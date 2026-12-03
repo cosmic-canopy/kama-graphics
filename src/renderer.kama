@@ -38,7 +38,7 @@
 import {
     std::collections::DynamicArray, std::collections::FixedArray,
     std::io::stderr, std::io::StdErr, std::memory::replace, std::memory::Weak,
-    std::math::Mat4, std::math::Vec3,
+    std::math::Mat4, std::math::Vec3, std::math::round,
     gpu::Device, gpu::Queue, gpu::GpuError, gpu::Texture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureFormat,
     gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::BufferRead, gpu::ReadStatus, gpu::BufferBinding,
     gpu::CommandEncoder, gpu::CommandBuffer, gpu::RenderPass, gpu::RenderPassDescriptor, gpu::ColorAttachment,
@@ -51,7 +51,7 @@ import {
     gpu::RenderPipeline, gpu::RenderPipelineDescriptor, gpu::RenderPipelineRequest, gpu::RenderPipelineStatus, gpu::PipelineError,
     gpu::StageMessages,
     gpu::CompilationInfo, gpu::CompilationMessage, gpu::VertexState, gpu::VertexBufferLayout, gpu::VertexFormat,
-    gpu::FragmentState, gpu::ColorTargetState, gpu::CullMode, gpu::FrontFace, gpu::DepthStencilState, gpu::CompareFunction,
+    gpu::FragmentState, gpu::ColorTargetState, gpu::BlendState, gpu::BlendComponent, gpu::BlendFactor, gpu::CullMode, gpu::FrontFace, gpu::DepthStencilState, gpu::CompareFunction,
     gpu::TextureDescriptor, gpu::TextureUsage, gpu::TextureBindingLayout, gpu::SamplerBindingLayout, gpu::Sampler,
     gpu::SamplerDescriptor, gpu::AddressMode, gpu::FilterMode, gpu::MipmapFilterMode, gpu::TexelCopyTextureInfo,
     gpu::TexelCopyBufferLayout, gpu::Extent3D, gpu::TextureDimension, gpu::TextureViewDimension, gpu::TextureSampleType,
@@ -61,7 +61,7 @@ import {
     window::Window, window::NativeWindow, window::Size,
     image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace,
     Color, RenderTarget, Scene, Walk, FlatRenderScene, PerspectiveCamera, Geometry, BufferGeometry, Material, MaterialSettings, NodeBuilder,
-    MeshStandardMaterial, View, ViewClear, ViewDrawn, Cell,
+    MeshStandardMaterial, View, ViewClear, ViewDrawn, ViewRect, Cell,
     dfgTable, ToneMapping, outputWgsl, readsTable, blenderAgxTable, blenderAgxSize, Antialiasing, samplesOf, resolveWgsl,
     Quality,
 };
@@ -203,8 +203,9 @@ comptime uint64 FRAME_BYTES = 112;
 // read fails. `Device`: a renderer made with a window got no GPU, its adapter or its device refused, so it draws
 // nothing. `Window`: the window refused something: a renderer made with a window has no surface on it, or the adapter
 // cannot draw into it; its surface refused its configuration or gave no frame; or it does not offer the present mode
-// the renderer asks for, which then presents with Fifo. `View`: a view drew nothing, its flat scene's cell size not a
-// finite number above 0. A later misuse joins the list, so a program's `match` on it has a `case _:`.
+// the renderer asks for, which then presents with Fifo. `View`: a view drew nothing, its rectangle holding a number that
+// is not finite or a span not above 0, or its flat scene's cell size not a finite number above 0. A later misuse joins
+// the list, so a program's `match` on it has a `case _:`.
 @nonExhaustive
 type enum GraphicsErrorKind { NoTarget, Material, Light, Pipeline, Device, Window, View }
 
@@ -656,6 +657,82 @@ fn bool offersMode(const ref SurfaceCapabilities caps, PresentMode mode) {
     return false;
 }
 
+// A view's own textures, for a view over part of its target (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part
+// 2, its fourth question, (A)), as Filament, Godot and Unity URP give each view its own: its scene's 16-bit float texture,
+// the multisampled scene a render draws, the scene's texture itself at one sample a texel, and its depth, `w` by `h` at
+// `samplesAt` samples a texel. The renderer keeps them by size, so views of one size take them in turn, and lets a set go
+// once three renders have not used it, as Bevy's `TextureCache` does.
+type resource PooledSet {
+    uint32 w;
+    uint32 h;
+    uint32 samplesAt;
+    Texture scene;
+    Texture samples;
+    Texture depth;
+    uint64 lastUsed;
+
+    friend Renderer[make, w, h, samplesAt, scene, samples, depth, lastUsed];
+
+    unsafe ctor make(ref Device device, uint32 width, uint32 height, uint32 count, uint64 now) {
+        this.w = width;
+        this.h = height;
+        this.samplesAt = count;
+        this.lastUsed = now;
+        TextureDescriptor s = TextureDescriptor.make(width: width, height: height, format: TextureFormat::RGBA16Float,
+                                                     usage: TextureUsage::RenderAttachment | TextureUsage::TextureBinding);
+        s.label(text: "a view's scene");
+        this.scene = device.createTexture(descriptor: give s);
+        if (count == 1) {
+            this.samples = copy this.scene;
+        } else {
+            TextureDescriptor m = TextureDescriptor.make(width: width, height: height, format: TextureFormat::RGBA16Float,
+                                                         usage: TextureUsage::RenderAttachment | TextureUsage::TextureBinding);
+            m.sampleCount(count: count);
+            m.label(text: "a view's multisampled scene");
+            this.samples = device.createTexture(descriptor: give m);
+        }
+        // TextureBinding too, as a target's depth is (render_target.kama): wgpu-native v29's D3D12 loses the device in a
+        // read-only depth pass over a depth texture that is only a RenderAttachment
+        TextureDescriptor d = TextureDescriptor.make(width: width, height: height, format: TextureFormat::Depth32Float,
+                                                     usage: TextureUsage::RenderAttachment | TextureUsage::TextureBinding);
+        d.sampleCount(count: count);
+        d.label(text: "a view's depth");
+        this.depth = device.createTexture(descriptor: give d);
+    }
+}
+
+// A view's rectangle on its target, in pixels from the target's top-left corner, as WebGPU's viewport counts them.
+@generate(of)
+type value Area {
+    public uint32 x;
+    public uint32 y;
+    public uint32 w;
+    public uint32 h;
+}
+
+// A fraction of a side `size` pixels long, rounded to the nearest pixel edge and clamped to the side, worked in float64.
+fn uint32 edgeOf(float64 fraction, uint32 size) {
+    float64 at = round(x: fraction * cast<float64>(size));
+    if (!(at > 0.0)) { return 0; }
+    if (at >= cast<float64>(size)) { return size; }
+    return cast<uint32>(at);
+}
+
+// `rect`, in fractions from the bottom-left corner, y up, on a target `width` by `height`: each edge rounded on its own,
+// so views side by side meet with no gap and no overlap, then counted from the top-left corner, as WebGPU counts them.
+// A drawable rectangle's span is above 0, and rounding and clamping keep their order, so its far edges are never before
+// its near ones.
+fn Area areaOf(ViewRect rect, uint32 width, uint32 height) {
+    float64 left = cast<float64>(rect.at.x);
+    float64 bottom = cast<float64>(rect.at.y);
+    uint32 x0 = edgeOf(fraction: left, size: width);
+    uint32 x1 = edgeOf(fraction: left + cast<float64>(rect.span.x), size: width);
+    uint32 y0 = edgeOf(fraction: bottom, size: height);
+    uint32 y1 = edgeOf(fraction: bottom + cast<float64>(rect.span.y), size: height);
+    Area a = Area.of(x: x0, y: height - y1, w: x1 - x0, h: y1 - y0);
+    return a;
+}
+
 // What the renderer's device makes, on the renderer while it has one: made at once by `withDevice`, and by
 // `make(window:, options:)` at the render that finds its device answered (kyoten's rendering.md § Decided, GFX-1's part
 // 6, step 1). The layouts, the frame's buffer, the DFG table and every pipeline the renderer asks for.
@@ -686,6 +763,7 @@ type resource RendererGpu {
     Optional<TextureView> agxTableView = Optional::None;   // Blender's AgX table, made the first time a camera uses it
     DynamicArray<ToneMapping> outputCurves;     // the output pass's pipelines, by the tone mapping they apply
     DynamicArray<TextureFormat> outputFormats;  // ...and the format they write: a target's, or the window's view's
+    DynamicArray<bool> outputBlended;           // ...and whether they blend over what is there, for `ViewClear::None`
     DynamicArray<Shared<PipelineSlot>> outputs;
     BindGroupLayout resolveLayout;              // the tone-mapped resolve's one binding: the multisampled scene
     PipelineLayout resolvePipelineLayout;
@@ -697,12 +775,15 @@ type resource RendererGpu {
     DynamicArray<TextureFormat> blitFormats;    // ...its pipelines, by the window's view format
     DynamicArray<Shared<PipelineSlot>> blits;
     DynamicArray<KeptDraws> kept;     // what it kept of each flat scene's draws
+    DynamicArray<Buffer> origins;     // where each view's output pass reads its scene from, a render's first view's first
+    DynamicArray<PooledSet> pool;     // the textures of views over part of a target
+    uint64 renders = 0;               // the renders drawn, which a pooled set's last use is counted in
 
     friend Renderer[make, device, queue, frameLayout, materialLayout, layout, frames, dfgView, dfgSampling, sources, flipped,
                     drawnAt, pipelines, prepasses, generalOf, generalSources, generalAt, generalShaded, generalDepth,
                     generalStandIn, outputLayout, outputPipelineLayout, tableLayout, tablePipelineLayout, agxTableView,
-                    outputCurves, outputFormats, outputs, resolveLayout, resolvePipelineLayout, resolving, windowTarget,
-                    blitLayout, blitPipelineLayout, blitFormats, blits, kept];
+                    outputCurves, outputFormats, outputBlended, outputs, resolveLayout, resolvePipelineLayout, resolving,
+                    windowTarget, blitLayout, blitPipelineLayout, blitFormats, blits, kept, origins, pool, renders];
 
     unsafe ctor make(Device device, Queue queue) {
         BindGroupLayoutDescriptor g0 = BindGroupLayoutDescriptor.make();
@@ -767,6 +848,8 @@ type resource RendererGpu {
         this.generalStandIn = DynamicArray.empty();
         BindGroupLayoutDescriptor o = BindGroupLayoutDescriptor.make();
         o.entry(binding: 0, visibility: ShaderStage::Fragment, layout: BindingLayout::Texture(layout: TextureBindingLayout.make()));
+        // the view's place in what it draws into: where its scene is read from
+        o.entry(binding: 2, visibility: ShaderStage::Fragment, layout: BindingLayout::Buffer(layout: BufferBindingLayout.make()));
         o.label(text: "the output pass's scene");
         this.outputLayout = device.createBindGroupLayout(descriptor: give o);
         PipelineLayoutDescriptor outputGroups = PipelineLayoutDescriptor.make();
@@ -778,6 +861,7 @@ type resource RendererGpu {
         TextureBindingLayout cube = TextureBindingLayout.make();
         cube.viewDimension = TextureViewDimension::D3;
         withTable.entry(binding: 1, visibility: ShaderStage::Fragment, layout: BindingLayout::Texture(layout: cube));
+        withTable.entry(binding: 2, visibility: ShaderStage::Fragment, layout: BindingLayout::Buffer(layout: BufferBindingLayout.make()));
         withTable.label(text: "the output pass's scene and Blender's AgX table");
         this.tableLayout = device.createBindGroupLayout(descriptor: give withTable);
         PipelineLayoutDescriptor tableGroups = PipelineLayoutDescriptor.make();
@@ -811,9 +895,12 @@ type resource RendererGpu {
         readGroups.label(text: "the window read's group");
         this.blitPipelineLayout = device.createPipelineLayout(descriptor: give readGroups);
         this.outputFormats = DynamicArray.empty();
+        this.outputBlended = DynamicArray.empty();
         this.blitFormats = DynamicArray.empty();
         this.blits = DynamicArray.empty();
         this.kept = DynamicArray.empty();
+        this.origins = DynamicArray.empty();
+        this.pool = DynamicArray.empty();
         this.device = give device;
         this.queue = give queue;
     }
@@ -1498,28 +1585,35 @@ type resource Renderer {
             int32 resolveMadeNone = this.provideResolve(gpu: ref gpu, now: false);
             asked.add(item: copy gpu.resolving);
         }
-        // each view's output pass: its tone mapping into an 8-bit target, or at the window's view format, with the window
-        // read's pass onto it
+        // each view's output pass as it will draw: its tone mapping into an 8-bit target, or at the window's view format,
+        // with the window read's pass onto it; a float target's, as it is, where the view is drawn into its own textures;
+        // blending for a view whose clear is `ViewClear::None`
         for (isize n = 0; n < views.length(); n = n + 1) {
             Shared<View> v = copy views[n];
             Optional<Shared<RenderTarget>> named = v.target();
             ToneMapping curve = v.toneMapping();
+            bool keeps = match (v.clear()) { case None: true; case _: false; };
             match (give named) {
                 case Some(value: t): {
-                    if (!t.holdsScene()) {
-                        isize o = this.outputFor(gpu: ref gpu, curve: curve, format: TextureFormat::RGBA8UnormSrgb);
-                        int32 outputMadeNone = this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: TextureFormat::RGBA8UnormSrgb,
-                                                                  now: false);
-                        asked.add(item: copy gpu.outputs[o]);
+                    TextureFormat format = TextureFormat::RGBA8UnormSrgb;
+                    if (t.holdsScene()) {
+                        Area onTarget = areaOf(rect: v.rectangle(), width: t.width(), height: t.height());
+                        bool whole = onTarget.x == 0 && onTarget.y == 0 && onTarget.w == t.width() && onTarget.h == t.height();
+                        if (whole && !keeps) { continue; }
+                        format = TextureFormat::RGBA16Float;
+                        curve = ToneMapping::None;
                     }
+                    isize o = this.outputFor(gpu: ref gpu, curve: curve, format: format, blended: keeps);
+                    int32 outputMadeNone = this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: format, blended: keeps, now: false);
+                    asked.add(item: copy gpu.outputs[o]);
                 }
                 case None: {
                     Optional<SurfaceConfig> config = this.windowConfig(mode: PresentMode::Fifo);
                     match (config) {
                         case Some(value: c): {
                             TextureFormat view = c.viewFormat;
-                            isize o = this.outputFor(gpu: ref gpu, curve: curve, format: view);
-                            int32 outputMadeNone = this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: view, now: false);
+                            isize o = this.outputFor(gpu: ref gpu, curve: curve, format: view, blended: keeps);
+                            int32 outputMadeNone = this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: view, blended: keeps, now: false);
                             asked.add(item: copy gpu.outputs[o]);
                             isize b = this.blitFor(gpu: ref gpu, format: view);
                             int32 blitMadeNone = this.provideBlit(gpu: ref gpu, b: b, format: view, now: false);
@@ -1663,24 +1757,33 @@ type resource Renderer {
 
     // The output pass's pipeline for `curve`, writing `format`, a target's or the window's view's: its slot, added the
     // first time, none asked for yet.
-    unsafe fn isize outputFor(ref RendererGpu gpu, ToneMapping curve, TextureFormat format) {
+    unsafe fn isize outputFor(ref RendererGpu gpu, ToneMapping curve, TextureFormat format, bool blended) {
         for (isize i = 0; i < gpu.outputCurves.length(); i = i + 1) {
-            if (gpu.outputCurves[i] == curve && gpu.outputFormats[i] == format) { return i; }
+            if (gpu.outputCurves[i] == curve && gpu.outputFormats[i] == format && gpu.outputBlended[i] == blended) { return i; }
         }
         Shared<PipelineSlot> slot = new PipelineSlot.make(what: "the output pass's pipeline was refused by the device, so the output pass is left out: ",
                                                           kind: GraphicsErrorKind::Pipeline);
         gpu.outputCurves.add(item: curve);
         gpu.outputFormats.add(item: format);
+        gpu.outputBlended.add(item: blended);
         gpu.outputs.add(item: give slot);
         return gpu.outputs.length() - 1;
     }
 
-    unsafe fn RenderPipelineDescriptor outputDescriptor(ref RendererGpu gpu, ToneMapping curve, TextureFormat format) {
-        ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: outputWgsl(curve: curve));
+    unsafe fn RenderPipelineDescriptor outputDescriptor(ref RendererGpu gpu, ToneMapping curve, TextureFormat format, bool blended) {
+        ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: outputWgsl(curve: curve, blended: blended,
+                                                                                        clamped: format != TextureFormat::RGBA16Float));
         described.label(text: "the output pass");
         ShaderModule shader = gpu.device.createShaderModule(descriptor: give described);
         FragmentState fragment = FragmentState.make(module: copy shader, entryPoint: "fs");
-        fragment.target(state: ColorTargetState.make(format: format));
+        ColorTargetState written = ColorTargetState.make(format: format);
+        if (blended) {
+            // premultiplied over what is there, as Filament's `TRANSLUCENT` view: ONE and ONE_MINUS_SRC_ALPHA
+            BlendComponent over = BlendComponent.make();
+            over.dstFactor = BlendFactor::OneMinusSrcAlpha;
+            written.blend = Optional::Some(value: BlendState.make(color: over, alpha: over));
+        }
+        fragment.target(state: written);
         PipelineLayout groups = readsTable(curve: curve) ? copy gpu.tablePipelineLayout : copy gpu.outputPipelineLayout;
         RenderPipelineDescriptor pipeline = RenderPipelineDescriptor.make(layout: Layout::Explicit(layout: give groups),
                                                                           vertex: VertexState.make(module: give shader, entryPoint: "vs"));
@@ -1691,16 +1794,16 @@ type resource Renderer {
 
     // Slot `o`'s output pass for `curve`: asked for off the frame if it is still wanted, or, `now`, made during this
     // render. How many pipelines it made now.
-    unsafe fn int32 provideOutput(ref RendererGpu gpu, isize o, ToneMapping curve, TextureFormat format, bool now) {
+    unsafe fn int32 provideOutput(ref RendererGpu gpu, isize o, ToneMapping curve, TextureFormat format, bool blended, bool now) {
         Shared<PipelineSlot> slot = copy gpu.outputs[o];
         if (slot.ready() || slot.refusedNow()) { return 0; }
         if (now) {
-            RenderPipelineDescriptor d = this.outputDescriptor(gpu: ref gpu, curve: curve, format: format);
+            RenderPipelineDescriptor d = this.outputDescriptor(gpu: ref gpu, curve: curve, format: format, blended: blended);
             slot.makeNow(device: ref gpu.device, descriptor: give d);
             return 1;
         }
         if (slot.wanted()) {
-            RenderPipelineDescriptor d = this.outputDescriptor(gpu: ref gpu, curve: curve, format: format);
+            RenderPipelineDescriptor d = this.outputDescriptor(gpu: ref gpu, curve: curve, format: format, blended: blended);
             slot.ask(device: ref gpu.device, descriptor: give d);
         }
         return 0;
@@ -1973,6 +2076,7 @@ type resource Renderer {
     // walk made first, and `fromCamera`, whether they are one camera's view of a scene, whose refusal names the camera.
     unsafe fn void drawViews(ref RendererGpu gpu, const ref DynamicArray<Shared<View>> views, int32 matrices, bool fromCamera) {
         this.settleAll(gpu: ref gpu);
+        gpu.renders = gpu.renders + 1;
         DynamicArray<isize> sorted = inOrder(views: views);
         // each flat scene the views name, once, in the order they first name it; what this render made of it, once a view
         // drawing it is reached; and each view's, in the list's order. Every view says it drew nothing until it draws.
@@ -2031,6 +2135,10 @@ type resource Renderer {
         bool reading = false;
         isize b = -1;
         Optional<Texture> readTexture = Optional::None;
+        // what each output pass writes into first this render fills what no view covers with the clear colour, as
+        // `clear(target:)` writes it; a later one keeps what is there. The targets written so far, and the window
+        bool windowWritten = false;
+        DynamicArray<UnsafeConstPtr> written = DynamicArray.empty();
         // the render's commands, begun at the first view drawn, so a render that draws nothing makes none
         Optional<CommandEncoder> pending = Optional::None;
         isize drawnCount = 0;
@@ -2050,6 +2158,18 @@ type resource Renderer {
                 }
                 continue;
             }
+            // a rectangle no view can draw by (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part 2): refused, and
+            // reported once until it changes
+            ViewRect rect = v.rectangle();
+            if (!rect.drawable()) {
+                if (!v.refusedRectangle()) {
+                    v.refuseRectangle(refused: true);
+                    this.refuse(kind: GraphicsErrorKind::View,
+                                message: "a view drew nothing: its rectangle, at (${rect.at.x}, ${rect.at.y}) spanning (${rect.span.x}, ${rect.span.y}), holds a number that is not finite, or a span not above 0");
+                }
+                continue;
+            }
+            v.refuseRectangle(refused: false);
             // into the window (kyoten's rendering.md § Decided, GFX-1's part 6, step 1): its surface configured at the
             // window's size and the present mode in effect, once a render. A window of no area, a closed one, or one whose
             // surface refused draws nothing this render.
@@ -2088,15 +2208,24 @@ type resource Renderer {
                     }
                 }
             }
-            // the view's output pass, into an 8-bit target or the window: while it compiles it is left out, the target left
-            // as it was, and the window showing the frame it showed last. Not a miss once refused.
-            TextureFormat outputFormat = toWindow ? windowFormat : TextureFormat::RGBA8UnormSrgb;
-            bool output = match (named) { case Some(value: t): !t.holdsScene(); case None: true; };
-            ToneMapping curve = v.toneMapping();
+            // a 16-bit float target holds the scene itself: a view over the whole of it with a clear of its own draws into
+            // it directly, and any other is drawn into textures of its own and passed onto its rectangle, as it is
+            bool floatTarget = match (named) { case Some(value: t): t.holdsScene(); case None: false; };
+            bool keeps = match (v.clear()) { case None: true; case _: false; };
+            uint32 targetWide = match (named) { case Some(value: t): t.width(); case None: wide; };
+            uint32 targetHigh = match (named) { case Some(value: t): t.height(); case None: high; };
+            Area onTarget = areaOf(rect: rect, width: targetWide, height: targetHigh);
+            bool whole = onTarget.x == 0 && onTarget.y == 0 && onTarget.w == targetWide && onTarget.h == targetHigh;
+            bool output = !floatTarget || !whole || keeps;
+            // the view's output pass, into an 8-bit target, the window, or a float target's rectangle: while it compiles it
+            // is left out, the target left as it was, and the window showing the frame it showed last. Not a miss once
+            // refused. A float target's is the scene as it is, through no curve.
+            TextureFormat outputFormat = toWindow ? windowFormat : floatTarget ? TextureFormat::RGBA16Float : TextureFormat::RGBA8UnormSrgb;
+            ToneMapping curve = floatTarget ? ToneMapping::None : v.toneMapping();
             isize o = -1;
             if (output) {
-                o = this.outputFor(gpu: ref gpu, curve: curve, format: outputFormat);
-                waited = waited + this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: outputFormat, now: now);
+                o = this.outputFor(gpu: ref gpu, curve: curve, format: outputFormat, blended: keeps);
+                waited = waited + this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: outputFormat, blended: keeps, now: now);
                 Shared<PipelineSlot> outputSlot = copy gpu.outputs[o];
                 if (!outputSlot.ready()) {
                     if (!outputSlot.refusedNow()) { misses = misses + 1; }
@@ -2134,10 +2263,15 @@ type resource Renderer {
                 }
             }
             if (toWindow && output && frameState < 0) { continue; }
-            Shared<RenderTarget> target = match (give named) {
-                case Some(value: t): give t;
-                case None: this.windowTargetAt(gpu: ref gpu, width: wide, height: high);
-            };
+            // the window's area, at the frame's own size
+            if (toWindow) {
+                targetWide = wide;
+                targetHigh = high;
+                onTarget = areaOf(rect: rect, width: wide, height: high);
+                whole = onTarget.x == 0 && onTarget.y == 0 && onTarget.w == wide && onTarget.h == high;
+            }
+            // a rectangle that rounds to no pixel draws nothing, as a minimised window does, and is no misuse
+            if (onTarget.w == 0 || onTarget.h == 0) { continue; }
             // its flat scene's records and lights, uploaded once a render, and its draws, gathered once
             isize f = flatOf[i];
             if (madeAt[f] < 0) {
@@ -2146,6 +2280,23 @@ type resource Renderer {
                 madeAt[f] = made.length() - 1;
             }
             isize m = madeAt[f];
+            // the textures it draws into: over the whole of its target, the target's own, the window's at the frame's
+            // size (as one view always drew); over part of it, or keeping a float target's scene, its own, sized to its
+            // rectangle (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part 2, its fourth question)
+            bool own = whole && !(floatTarget && keeps);
+            Shared<RenderTarget> target = match (give named) {
+                case Some(value: t): give t;
+                case None: this.windowTargetAt(gpu: ref gpu, width: wide, height: high);
+            };
+            Texture depth = target.depthOn(device: ref gpu.device, count: perTexel);
+            Texture sceneTexture = target.sceneOn(device: ref gpu.device, count: perTexel);
+            Texture sampled = target.samplesOn(device: ref gpu.device, count: perTexel);
+            if (!own) {
+                isize p = this.pooled(gpu: ref gpu, width: onTarget.w, height: onTarget.h, count: perTexel);
+                depth = copy gpu.pool[p].depth;
+                sceneTexture = copy gpu.pool[p].scene;
+                sampled = copy gpu.pool[p].samples;
+            }
             // what the output pass writes: the target's colour, or for the window the read's texture or its frame
             Texture colour = target.textureOn(device: ref gpu.device, count: perTexel);
             TextureView drawnInto = colour.createView(descriptor: TextureViewDescriptor.make());
@@ -2157,11 +2308,8 @@ type resource Renderer {
                     }
                 };
             }
-            Texture depth = target.depthOn(device: ref gpu.device, count: perTexel);
-            Texture sceneTexture = target.sceneOn(device: ref gpu.device, count: perTexel);
-            Texture sampled = target.samplesOn(device: ref gpu.device, count: perTexel);
-            // a view with no aspect of its own takes what it draws into's, width over height (step 1's question 1)
-            v.follow(width: target.width(), height: target.height());
+            // a view with no aspect of its own takes its rectangle's, width over height, in pixels (step 1's question 1)
+            v.follow(width: onTarget.w, height: onTarget.h);
             float32 exposure = v.exposureScale();
 
             // its frame block: the view-projection, its scene's ambient sum and directional count, the camera's position
@@ -2191,8 +2339,17 @@ type resource Renderer {
             putInt(into: ref frameBytes, value: cameraCell.z);
             putFloat(into: ref frameBytes, value: edge);
             Buffer frameBuffer = this.frameBufferAt(gpu: ref gpu, i: drawnCount);
-            drawnCount = drawnCount + 1;
             gpu.queue.writeBuffer(buffer: frameBuffer, offset: 0, data: frameBytes.view());
+            // ...and where its output pass reads its scene from: the rectangle's corner, 0 for a view drawn into its
+            // target's own textures
+            DynamicArray<uint8> placeBytes = DynamicArray.empty();
+            putInt(into: ref placeBytes, value: own ? 0 : cast<int32>(onTarget.x));
+            putInt(into: ref placeBytes, value: own ? 0 : cast<int32>(onTarget.y));
+            putInt(into: ref placeBytes, value: 0);
+            putInt(into: ref placeBytes, value: 0);
+            Buffer placeBuffer = this.originAt(gpu: ref gpu, i: drawnCount);
+            gpu.queue.writeBuffer(buffer: placeBuffer, offset: 0, data: placeBytes.view());
+            drawnCount = drawnCount + 1;
             BindGroupDescriptor bound = BindGroupDescriptor.make(layout: copy gpu.frameLayout);
             bound.entry(binding: 0, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: give frameBuffer)));
             bound.entry(binding: 1, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy made[m].records)));
@@ -2218,14 +2375,16 @@ type resource Renderer {
                      positions: made[m].positionsOf, normals: made[m].normalsOf, indices: made[m].indicesOf,
                      formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn);
             encoder = give dp.end();
-            // the shaded pass, into the multisampled scene: cleared as the view's clear says, exposed, then each instance
-            // shaded where the prepass's depth is its own, that depth read and never written. Under `Msaa4` the GPU
-            // resolves its samples into the scene's 16-bit float texture as the pass ends, averaging the linear scene, and
-            // the samples are not kept (part 4's question 1, the ladder's second rung); under `Msaa4ToneMapped` they are
-            // kept for the resolve pass below; under `None` the pass draws the scene's texture itself, one sample a texel
+            // the shaded pass, into the multisampled scene: cleared as the view's clear says, exposed, or under
+            // `ViewClear::None` to nothing at all, so its output pass blends only what it draws; then each instance shaded
+            // where the prepass's depth is its own, that depth read and never written. Under `Msaa4` the GPU resolves its
+            // samples into the scene's 16-bit float texture as the pass ends, averaging the linear scene, and the samples
+            // are not kept (part 4's question 1, the ladder's second rung); under `Msaa4ToneMapped` they are kept for the
+            // resolve pass below; under `None` the pass draws the scene's texture itself, one sample a texel
             GpuColor background = match (v.clear()) {
                 case Renderer: exposedColour(colour: this.clearTo, alpha: this.alpha, scale: exposure);
                 case Custom(color: tint, alpha: opacity): exposedColour(colour: tint, alpha: opacity, scale: exposure);
+                case None: GpuColor.of(r: 0.0, g: 0.0, b: 0.0, a: 0.0);
             };
             RenderPassDescriptor pass = RenderPassDescriptor.make();
             ColorAttachment shaded = ColorAttachment.make(view: sampled.createView(descriptor: TextureViewDescriptor.make()),
@@ -2262,24 +2421,46 @@ type resource Renderer {
                 tp.draw(vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0);
                 encoder = give tp.end();
             }
-            // the output pass, into an 8-bit target: the scene through the view's tone mapping. A 16-bit float target holds
-            // the scene itself, so it has none.
+            // the output pass, into its rectangle of an 8-bit target or the window, through the view's tone mapping, or of
+            // a float target, as it is: one full-screen triangle, its scissor the rectangle, each texel read by its own
+            // place less the rectangle's corner, so no viewport is set. The first this render into what it writes fills it with the clear colour as
+            // `clear(target:)` writes it, so what no view covers is defined; a later one keeps what is there. A view over
+            // the whole of a float target with a clear of its own drew into it already, so it has none.
             if (output) {
+                bool opening = false;
+                if (toWindow) {
+                    opening = !windowWritten;
+                    windowWritten = true;
+                } else {
+                    UnsafeConstPtr targetAt = addr(of: target.deref());
+                    opening = true;
+                    for (isize w = 0; w < written.length(); w = w + 1) { if (written[w] == targetAt) { opening = false; } }
+                    if (opening) { written.add(item: targetAt); }
+                }
                 bool table = readsTable(curve: curve);
                 BindGroupDescriptor sceneRead = BindGroupDescriptor.make(layout: table ? copy gpu.tableLayout : copy gpu.outputLayout);
                 sceneRead.entry(binding: 0, resource: BindingResource::Texture(view: sceneTexture.createView(descriptor: TextureViewDescriptor.make())));
                 if (table) { sceneRead.entry(binding: 1, resource: BindingResource::Texture(view: this.agxTable(gpu: ref gpu))); }
+                sceneRead.entry(binding: 2, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy placeBuffer)));
                 sceneRead.label(text: "the output pass's scene");
                 BindGroup readGroup = gpu.device.createBindGroup(descriptor: give sceneRead);
                 RenderPassDescriptor outputPass = RenderPassDescriptor.make();
-                outputPass.color(attachment: ColorAttachment.clearing(view: copy drawnInto, color: GpuColor.of(r: 0.0, g: 0.0, b: 0.0, a: 0.0)));
+                outputPass.color(attachment: ColorAttachment.make(view: copy drawnInto, load: opening ? LoadOp::Clear(color: this.clearing()) : LoadOp::Load,
+                                                                  store: StoreOp::Store));
                 outputPass.label(text: "the output pass");
                 RenderPass op = give encoder.beginRenderPass(descriptor: give outputPass);
                 Shared<PipelineSlot> outputSlot = copy gpu.outputs[o];
                 op.setPipeline(pipeline: outputSlot.pipeline());
                 op.setBindGroup(index: 0, group: readGroup);
+                op.setScissorRect(x: onTarget.x, y: onTarget.y, width: onTarget.w, height: onTarget.h);
                 op.draw(vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0);
                 encoder = give op.end();
+            } else if (floatTarget && own) {
+                // drawn into the float target's own scene, its colour: what it wrote is the target's, so a later view keeps it
+                UnsafeConstPtr targetAt = addr(of: target.deref());
+                bool seen = false;
+                for (isize w = 0; w < written.length(); w = w + 1) { if (written[w] == targetAt) { seen = true; } }
+                if (!seen) { written.add(item: targetAt); }
             }
             pending = Optional::Some(value: give encoder);
             // every draw of the view's instances the GPU was asked for, both passes', as three.js's `renderer.info` counts
@@ -2289,9 +2470,29 @@ type resource Renderer {
             skipped = skipped + made[m].skipped;
             byGeneral = byGeneral + made[m].byGeneral;
             byStandIn = byStandIn + made[m].byStandIn;
-            v.wasDrawn(what: ViewDrawn.of(width: target.width(), height: target.height(), projection: v.projectionMatrix()));
+            v.wasDrawn(what: ViewDrawn.of(width: onTarget.w, height: onTarget.h, projection: v.projectionMatrix()));
         }
 
+        // the window's frame, once acquired, is filled whatever its views drew: where none wrote it, with the clear colour
+        if (frameState > 0 && !windowWritten) {
+            TextureView windowInto = match (readTexture) {
+                case Some(value: x): x.createView(descriptor: TextureViewDescriptor.make());
+                case None: match (frame) {
+                    case Some(value: f): f.view();
+                    case None: { panic(msg: "a frame was acquired"); }
+                };
+            };
+            CommandEncoder encoder = match (give pending) {
+                case Some(value: e): give e;
+                case None: gpu.device.createCommandEncoder();
+            };
+            RenderPassDescriptor filling = RenderPassDescriptor.make();
+            filling.color(attachment: ColorAttachment.clearing(view: give windowInto, color: this.clearing()));
+            filling.label(text: "the window, where no view drew");
+            RenderPass fp = give encoder.beginRenderPass(descriptor: give filling);
+            encoder = give fp.end();
+            pending = Optional::Some(value: give encoder);
+        }
         // the window read: the frame copied out of the read's texture for each read held, then drawn onto the window's
         // frame, each texel as it is, by the pass onto the window
         uint32 row = rowBytes(width: wide, texel: 4);
@@ -2350,12 +2551,42 @@ type resource Renderer {
             case Some(value: f): { give f.present(); this.windowTold = ""; }
             case None: { }
         };
+        // the textures of views over part of a target that three renders have not used, let go
+        isize keptSets = 0;
+        while (keptSets < gpu.pool.length()) {
+            if (gpu.renders - gpu.pool[keptSets].lastUsed >= 3) { PooledSet gone = gpu.pool.remove(index: keptSets); continue; }
+            keptSets = keptSets + 1;
+        }
         int32 uploaded = 0;
         for (isize j = 0; j < made.length(); j = j + 1) { uploaded = uploaded + made[j].uploaded; }
         this.last = RenderInfo.of(calls: calls, triangles: triangles, objects: objects, matrices: matrices, records: uploaded,
                                   misses: misses + skipped + byGeneral + byStandIn, skipped: skipped, general: byGeneral,
                                   standIn: byStandIn, waited: waited);
         this.reportRefusals(gpu: ref gpu);
+    }
+
+    // A set of a view's own textures, `width` by `height` at `count` samples a texel: one the pool keeps, or one made and
+    // added. Views of one size take it in turn within a render, since its passes run in order.
+    unsafe fn isize pooled(ref RendererGpu gpu, uint32 width, uint32 height, uint32 count) {
+        for (isize i = 0; i < gpu.pool.length(); i = i + 1) {
+            if (gpu.pool[i].w == width && gpu.pool[i].h == height && gpu.pool[i].samplesAt == count) {
+                gpu.pool[i].lastUsed = gpu.renders;
+                return i;
+            }
+        }
+        gpu.pool.add(item: PooledSet.make(device: ref gpu.device, width: width, height: height, count: count, now: gpu.renders));
+        return gpu.pool.length() - 1;
+    }
+
+    // Where the output pass of a render's `i`th view drawn reads its scene from: made the first time a render draws that
+    // many, and kept.
+    unsafe fn Buffer originAt(ref RendererGpu gpu, isize i) {
+        while (gpu.origins.length() <= i) {
+            BufferDescriptor described = BufferDescriptor.make(size: 16, usage: BufferUsage::Uniform | BufferUsage::CopyDst);
+            described.label(text: "a view's place in its target");
+            gpu.origins.add(item: gpu.device.createBuffer(descriptor: give described));
+        }
+        return copy gpu.origins[i];
     }
 
     // What this render makes of `flat`, the first time a view drawing it is reached: its records and lights uploaded, where

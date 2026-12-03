@@ -10,7 +10,7 @@ scene of boxes through a perspective camera into a window or a render target, wi
 as an `@kama/image` `Image`, natively on Windows on wgpu-native v29.0.1.1 and on the web in headless Edge 157, Chrome for
 Testing 157 and Firefox 160. `examples/cube`, a lit cube spun in a window, draws from one source on both legs, its last
 frame held to its golden on each software GPU byte for byte, and on the GPU natively and in Edge by FLIP. Its web code
-as a player gets it is held by a ratchet: 180.7 KB of wasm and JS after brotli (`examples/cube/web-size.json`).
+as a player gets it is held by a ratchet: 183.3 KB of wasm and JS after brotli (`examples/cube/web-size.json`).
 A box is lit by directional and ambient lights through three.js r187's physical model (`MeshStandardMaterial`), or drawn
 unlit (`MeshBasicMaterial`). A material's shader is typed nodes compiled to WGSL at run time. A misuse the types cannot
 refuse is refused and reported, never ending the program. Every frame in the tests is held to its software GPU's golden.
@@ -314,6 +314,9 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   alone.
 - **A view naming no target, on a renderer with no window, draws nothing** (§ Views), refused as `NoTarget` in a view's
   words, as a camera's is in its own.
+- **A view whose rectangle holds a number that is not finite, or a span not above 0, draws nothing** (§ Views), refused
+  as `GraphicsErrorKind::View` once until its rectangle changes, and its `drawn()` is 0 by 0. A rectangle that rounds to
+  no pixel is no misuse.
 - **A view of a flat scene whose cell size is not a finite number above 0 draws nothing,** refused once, of kind
   `GraphicsErrorKind::View`, when a view first names it, whatever renders follow: a scene's cell size is fixed when it
   is made.
@@ -453,7 +456,7 @@ beside the tree's meshes, and its lights; a view draws any flat scene (§ Views)
 
 **A view is the one thing a renderer draws** (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's question 3, and
 2026-12-03, its part 2): a camera as data, placed in a cell, with a projection, its exposure and tone mapping, the target
-it draws into, an order and a clear. An engine keeps one for each camera it draws, as Filament's `View`, Godot's viewport
+it draws into, a rectangle of it, an order and a clear. An engine keeps one for each camera it draws, as Filament's `View`, Godot's viewport
 and Bevy's camera are kept, and draws every view of a frame in one render.
 
 - **`new View.make(scene:, fovRad:, near:, far:)`,** held through `Shared`, a view of a `FlatRenderScene`, `scene()`; and
@@ -465,16 +468,24 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   origin keeps its precision: one at x = −64 in cell (1, 0, 0) draws, byte for byte, what one at x = 0 in the origin's
   cell draws.
 - **Its projection and look are `PerspectiveCamera`'s property pairs** (§ The camera): `fovRad`, `near`, `far`, `aspect`
-  (`None` by default, following what it draws into, in pixels), `exposure` and `toneMapping`. `projectionMatrix()` is
+  (`None` by default, following its rectangle's own width over height, in pixels), `exposure` and `toneMapping`. `projectionMatrix()` is
   made from them when asked.
 - **`target()`/`targetMut()`,** an `Optional<Shared<RenderTarget>>`, `None` for the renderer's window.
+- **`rectangle()`/`rectangleMut()`, a `ViewRect`,** in fractions of its target from its bottom-left corner, y up (question
+  1): `at`, its bottom-left corner, and `span`, its width and height, as kyoten's `DrawnView` names them, and
+  `ViewRect.whole()` by default. A resize or a display's scale changes nothing. Each render rounds each edge to the
+  target's pixels on its own, so views side by side meet with no gap and no overlap (the halves of 63 are 32 and 31
+  wide), and clamps the edges to the target, so a rectangle partly off it draws in what remains. One that rounds to no
+  pixel draws nothing and reports nothing, as a minimised window.
 - **`order()`/`orderMut()`,** an `int32`, 0 by default: a frame's views are drawn in ascending order, views of one order
   in the list's order, as Bevy sorts its cameras.
 - **`clear()`/`clearMut()`, a `ViewClear`** (question 2): `Renderer`, the default, the renderer's `clearColor()` and
-  `clearAlpha()`; or `Custom(color:, alpha:)`, its own; each the scene's light, scaled by the view's exposure. **A view's
-  depth is always cleared,** so a far box a later view draws shows over a near one an earlier view drew.
-- **`drawn()`, a `ViewDrawn`,** what it drew at the last render: `width` and `height` in pixels, and `projection`, its
-  aspect resolved, which kyoten's `DrawnView` inverts. 0 by 0, with the identity, when it drew nothing.
+  `clearAlpha()`; `Custom(color:, alpha:)`, its own; each the scene's light, scaled by the view's exposure. Or `None`:
+  what an earlier view drew stays where this one draws nothing, and it draws over it, opaque, its edges blended by their
+  coverage. **A view's depth is always cleared,** so a far box a later view draws shows over a near one an earlier view
+  drew. Layering with transparency is screen layers'.
+- **`drawn()`, a `ViewDrawn`,** what it drew at the last render: `width` and `height`, its rectangle's pixels, and
+  `projection`, its aspect resolved, which kyoten's `DrawnView` inverts. 0 by 0, with the identity, when it drew nothing.
 
 **`renderer.renderViews(views:)` draws a frame's views, every one in one render:**
 - **One upload a frame:** each flat scene the views name has its records and its lights uploaded once, whatever views
@@ -484,7 +495,24 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   within its cell, its exposure, its cell and its scene's cell size.
 - **The window** is configured and acquired once for every view that draws into it, and presented once; a window read is
   the frame after the last view.
-- **Each view draws into its target's own textures,** as a camera always drew.
+- **Where a view draws** (question 4, (A), as Filament, Godot and Unity URP do): over the whole of its target, into the
+  target's own textures, as a camera always drew; over part of it, into textures of its own, its scene, multisampled
+  scene and depth, sized to its rectangle, so each clear is a load op on what it owns, since WebGPU's covers a whole
+  texture. The renderer keeps those by size and samples a texel, views of one size taking them in turn within a render,
+  and lets a set go once three renders have not used it, as Bevy's `TextureCache` does. Its output pass then writes its
+  rectangle of the target or the window, one full-screen triangle under a scissor, reading its scene at the rectangle's
+  corner.
+- **Under `ViewClear::None`** the view's own scene is cleared to transparent, and its output pass blends it premultiplied
+  over what is there, ONE and ONE_MINUS_SRC_ALPHA, as Filament's `TRANSLUCENT` view: the curve maps the colour over its
+  alpha, its coverage, clamped to 0 to 1 for an 8-bit target, and the result is scaled by the alpha again. So an edge
+  texel lies on the line, in linear light, from what is beneath to what the view drew, and what is beneath keeps its own
+  camera's tone mapping.
+- **A 16-bit float target** holds the scene: a view over the whole of it with a clear of its own draws into it
+  directly; any other is drawn into textures of its own and passed onto its rectangle as it is, through no curve, blended
+  under `None`.
+- **What no view of a render covers is the renderer's clear colour, as `clear(target:)` writes it:** the first pass into
+  a target or the window's frame in a render fills it, as Bevy's first camera clears its output; a later one keeps what is
+  there. A window frame acquired for views that draw no pixel is filled too.
 - **`info()` sums the render's views:** `calls`, `triangles` and what compiling cost, over every view; `objects`, each
   flat scene's instances once; `records`, each flat scene's upload.
 - **A flat scene's lights are its own,** so a view of a `Scene`'s flat scene is lit by the scene's lights; an engine's
@@ -493,8 +521,8 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   and target, its world matrix in the cell at the origin, cleared to the renderer's colour; a camera with no aspect then
   follows what it drew. Every golden drawn before views draws the same, byte for byte.
 - **`compileViews(views:)`** asks for every pipeline the views need, as `compile(scene:, camera:)` asks for one camera's,
-  which is one view: each flat scene's instances', the tone-mapped resolve's and each view's output pass, with the
-  window read's pass onto the window. Asked before a renderer made with a window has its GPU, it is asked by the first
+  which is one view: each flat scene's instances', the tone-mapped resolve's and each view's output pass as it will draw
+  it, blended or onto a float target's rectangle, with the window read's pass onto the window. Asked before a renderer made with a window has its GPU, it is asked by the first
   render that finds it.
 - **A `Scene` drawn in several views waits for GFX-6** (an editor's several views at once): its walk must run once for
   every view.
@@ -1291,9 +1319,31 @@ Firefox's WebGPU does.
   - `compileViews(views:)` comes to `Ready`, and the first render after it misses nothing, where a renderer that did not
     compile misses.
 
-  In the window (`tests/src/window.kama`), a `compileViews(views:)` asked before the renderer's GPU is `Pending`, then
+- **Views over part of their target, on each leg's GPU** (`tests/src/rects.kama`, its cases named `viewports:`), the
+  renderer's clear colour #336699, each view shown as it is:
+  - five views over parts of three targets in one render: a view over the bottom-left quarter of 64 by 48 fills the read
+    image's bottom-left 32 by 24 texels, rows read top first, and is `drawn()` 32 by 24; what no view covers is the clear
+    colour as written; the halves of a 63-wide target are 32 and 31 wide and meet with no gap and no overlap, the
+    left's projection one of 32 / 48; and the halves of a 64-wide one, which take one set of textures in turn, draw whole;
+  - a minimap over the top-right quarter of a full green view, under each clear: the full view's texels outside it; its
+    box inside; around the box the renderer's colour, its own, or, under `None`, the full view's, each edge texel on the
+    line, in linear light, from green to the box's colour; over-exposed four times under `None`, its box clamped before
+    it is blended, its edges on the line to the clamped colour;
+  - a float target: its bottom-left quarter its view's clear colour, linear, and the rest the renderer's, linear, as
+    written; a box under `None` over a full red view, on its top-right quarter and over the whole of it, the red kept
+    around it;
+  - a rectangle with a span of 0 refused once over two renders as `View`, then one holding a NaN refused again;
+    one that rounds to no pixel draws and reports nothing; one partly off the left, or past the top-right corner, is
+    clamped to it, 16 by 48 and 16 by 24, with no device error; a view of a size drawn before draws with no device
+    error once the samples a texel change;
+  - `compileViews(views:)` for a view under `None` and a float target's quarter comes to `Ready`, and the first render
+    after it misses nothing.
+
+  In the window (`tests/src/window.kama`): a `compileViews(views:)` asked before the renderer's GPU is `Pending`, then
   `Ready` once a render finds the GPU, and the view it names, of a material nothing else asked for, then draws with no
-  miss.
+  miss; two views over the window's left half and top-right quarter fill their rectangles of the frame, the quarter no
+  view covers the clear colour, as the window read shows; and a frame acquired for views that draw no pixel is still
+  filled, all of it the clear colour.
 - **Part 2's golden holds part 3's compiler:** `boxes/<gpu>.png` is matched byte for byte with `MeshBasicMaterial`'s
   nodes, as it was with its WGSL by hand.
 - **Printed from outside the program:** the gate counts each leg's printed lines: one for the render refused by the

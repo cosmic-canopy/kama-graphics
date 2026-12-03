@@ -248,3 +248,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `GraphicsErrorKind::View`: a view of a flat scene whose cell size is not a finite number above 0, refused once.
   - **Changed:** `render(scene:, camera:)` and `compile(scene:, camera:)` are one view of the scene's flat scene; a flat
     scene holds its lights, a `Scene`'s its own. Every golden and `examples/cube` draw as before, byte for byte.
+  - A view's rectangle, `rectangle()`/`rectangleMut()`, a `ViewRect` (`at`, `span`, `whole()`), in fractions of its
+    target from its bottom-left corner, y up, its edges rounded each on its own and clamped to the target. A view over
+    part of its target draws into textures of its own, sized to its rectangle, kept by size and let go once three renders
+    have not used them, and its output pass writes its rectangle under a scissor; what no view of a render covers is the
+    renderer's clear colour. `ViewClear::None` keeps what an earlier view drew, blending over it premultiplied. A float
+    target takes a view's scene onto its rectangle as it is. `GraphicsErrorKind::View` covers a rectangle holding a number
+    that is not finite or a span not above 0, refused once until it changes.

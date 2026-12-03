@@ -1,0 +1,579 @@
+// GFX-21's part 2 on the GPU, its second half: views over part of their target (kyoten's rendering.md § Decided,
+// 2026-12-03, GFX-21's part 2, questions 1, 2 and 4), each drawn into textures of its own, sized to its rectangle, its
+// output pass writing its rectangle. A step a tick on the device the check opened. Rows are read top first, so a
+// rectangle at the bottom-left, y up, is the read image's last rows.
+//
+// - **Where a rectangle lands:** a view over the bottom-left quarter fills the image's bottom-left 32 by 24 texels, and
+//   what no view covers is the renderer's clear colour, as `clear(target:)` writes it.
+// - **Neighbours tile:** two halves of a 63-wide target, each edge rounded on its own, meet with no gap and no overlap,
+//   32 and 31 wide; two halves of a 64-wide one, the same size, take one set of textures in turn, each drawn whole.
+// - **The aspect follows the rectangle,** in pixels: the 32 by 48 half's projection is one of 32 / 48.
+// - **A minimap over a full view,** under each clear: the renderer's colour, its own, or none, keeping the full view's
+//   texels where it draws nothing, its box's edges blended over them by their coverage, each on the straight line, in
+//   linear light, from the full view's colour to the box's.
+// - **A minimap over-exposed, keeping what is there:** its box's colour is clamped before it is blended, as an 8-bit
+//   target holds it, so its edges lie on the line to the clamped colour.
+// - **A float target:** a view over its bottom-left quarter holds its clear colour, linear, there, and the renderer's
+//   clear colour, linear, as written, elsewhere; a view keeping what is there, over its top-right quarter or over the
+//   whole of it, blends its box over a full view's red.
+// - **The pool:** a view of a size drawn before, after the renderer's samples a texel changed, draws with no error.
+// - **Refusals:** a rectangle with a span of 0, then one with a NaN, each reported once as `View`; a rectangle that rounds
+//   to no pixel draws nothing and reports nothing; one partly off its target, at either corner, is clamped to it.
+// - **`compileViews(views:)`** asks for the blended output pass and a float target's pass, so the first render after it
+//   misses nothing.
+
+import {
+    std::collections::DynamicArray,
+    std::math::Vec2, std::math::Vec3, std::math::Mat4, std::math::radians, std::math::pow,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue, gpu::DeviceErrors,
+    graphics::Color, graphics::Renderer, graphics::RenderInfo, graphics::RenderTarget, graphics::TargetFormat,
+    graphics::ToneMapping, graphics::BoxGeometry, graphics::Material, graphics::MeshBasicMaterial, graphics::PixelRead,
+    graphics::PixelStatus, graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::View, graphics::ViewClear,
+    graphics::ViewDrawn, graphics::ViewRect, graphics::RendererErrors, graphics::CompileRequest, graphics::CompileStatus,
+    graphics::WhileCompiling, graphics::Antialiasing, graphics::ev100For,
+    gpuResolved, Verdicts, encoded, halfValue,
+};
+export { RectsRun };
+
+comptime int64 SETTLE_MS = 10000;
+comptime uint32 RED = 0xcc3333;
+comptime uint32 BLUE = 0x3355cc;
+comptime uint32 GREEN = 0x22aa44;
+comptime uint32 SKY = 0x336699;
+
+fn int32 apartBy(int32 a, int32 b) { return a > b ? a - b : b - a; }
+
+// Whether the texel at `i` (its first byte) is within 2 steps of `colour` on each channel.
+fn bool isColour(const ref DynamicArray<uint8> frame, isize i, uint32 colour) {
+    if (i + 2 >= frame.length()) { return false; }
+    return apartBy(a: cast<int32>(frame[i]), b: cast<int32>((colour >> 16) & 255)) <= 2
+        && apartBy(a: cast<int32>(frame[i + 1]), b: cast<int32>((colour >> 8) & 255)) <= 2
+        && apartBy(a: cast<int32>(frame[i + 2]), b: cast<int32>(colour & 255)) <= 2;
+}
+
+// How many texels of `frame`, `wide` texels a row, in columns x0 to x1 and rows y0 to y1, each end left out, show
+// `colour`.
+fn isize countIn(const ref DynamicArray<uint8> frame, uint32 wide, uint32 x0, uint32 x1, uint32 y0, uint32 y1, uint32 colour) {
+    isize n = 0;
+    for (uint32 y = y0; y < y1; y = y + 1) {
+        for (uint32 x = x0; x < x1; x = x + 1) {
+            isize i = cast<isize>((y * wide + x) * 4);
+            if (isColour(frame: frame, i: i, colour: colour)) { n = n + 1; }
+        }
+    }
+    return n;
+}
+
+// "" when `got` texels of `colour` are `want`.
+fn string exactly(isize got, isize want, string what) {
+    return got == want ? "" : "${got} texels " + what + ", not ${want}";
+}
+
+// An sRGB byte's linear value.
+fn float64 linearByte(int32 b) {
+    float64 v = cast<float64>(b) / 255.0;
+    return v <= 0.04045 ? v / 12.92 : pow(x: (v + 0.055) / 1.055, y: 2.4);
+}
+fn float64 channelOf(uint32 colour, int32 shift) { return linearByte(b: cast<int32>((colour >> shift) & 255)); }
+
+// How many texels of `frame` in the given columns and rows lie off the straight line, in linear light, from `from` to
+// `to`, by more than 3 steps on a channel once encoded; and, in `between`, how many lie on it strictly between the two.
+fn isize offTheLine(const ref DynamicArray<uint8> frame, uint32 wide, uint32 x0, uint32 x1, uint32 y0, uint32 y1, uint32 from,
+                    uint32 to, ref isize between) {
+    float64 fr = channelOf(colour: from, shift: 16);
+    float64 fg = channelOf(colour: from, shift: 8);
+    float64 fb = channelOf(colour: from, shift: 0);
+    float64 dr = channelOf(colour: to, shift: 16) - fr;
+    float64 dg = channelOf(colour: to, shift: 8) - fg;
+    float64 db = channelOf(colour: to, shift: 0) - fb;
+    float64 length2 = dr * dr + dg * dg + db * db;
+    isize off = 0;
+    for (uint32 y = y0; y < y1; y = y + 1) {
+        for (uint32 x = x0; x < x1; x = x + 1) {
+            isize i = cast<isize>((y * wide + x) * 4);
+            if (i + 2 >= frame.length()) { continue; }
+            float64 r = linearByte(b: cast<int32>(frame[i]));
+            float64 g = linearByte(b: cast<int32>(frame[i + 1]));
+            float64 b = linearByte(b: cast<int32>(frame[i + 2]));
+            float64 t = ((r - fr) * dr + (g - fg) * dg + (b - fb) * db) / length2;
+            float64 along = t < 0.0 ? 0.0 : t > 1.0 ? 1.0 : t;
+            int32 er = encoded(c: fr + dr * along);
+            int32 eg = encoded(c: fg + dg * along);
+            int32 eb = encoded(c: fb + db * along);
+            if (apartBy(a: er, b: cast<int32>(frame[i])) > 3 || apartBy(a: eg, b: cast<int32>(frame[i + 1])) > 3
+                || apartBy(a: eb, b: cast<int32>(frame[i + 2])) > 3) {
+                off = off + 1;
+            } else if (along > 0.05 && along < 0.95) {
+                between = between + 1;
+            }
+        }
+    }
+    return off;
+}
+
+// "" when the half floats at texel (x, y) of a float target `wide` texels a row are `colour`'s linear channels, within
+// 0.002, and alpha 1.
+fn string halvesAre(const ref DynamicArray<uint16> halves, uint32 wide, uint32 x, uint32 y, uint32 colour) {
+    isize i = cast<isize>((y * wide + x) * 4);
+    isize held = halves.length();
+    if (i + 3 >= held) { return "the image holds ${held} halves"; }
+    float64 r = halfValue(h: halves[i]);
+    float64 g = halfValue(h: halves[i + 1]);
+    float64 b = halfValue(h: halves[i + 2]);
+    float64 a = halfValue(h: halves[i + 3]);
+    float64 wr = channelOf(colour: colour, shift: 16);
+    float64 wg = channelOf(colour: colour, shift: 8);
+    float64 wb = channelOf(colour: colour, shift: 0);
+    float64 er = r > wr ? r - wr : wr - r;
+    float64 eg = g > wg ? g - wg : wg - g;
+    float64 eb = b > wb ? b - wb : wb - b;
+    float64 ea = a > 1.0 ? a - 1.0 : 1.0 - a;
+    if (er > 0.002 || eg > 0.002 || eb > 0.002 || ea > 0.002) {
+        return "texel (${x}, ${y}) holds (${r}, ${g}, ${b}, ${a}), not (${wr}, ${wg}, ${wb}, 1)";
+    }
+    return "";
+}
+
+// "" when the projection's aspect, its y scale over its x scale, is `want`, within a part in a million.
+fn string aspectIs(Mat4 p, float32 want) {
+    float32 xs = p.get(c: 0, r: 0);
+    float32 ys = p.get(c: 1, r: 1);
+    float32 got = ys / xs;
+    float32 off = got > want ? got - want : want - got;
+    return off <= want * 0.000001 ? "" : "its aspect is ${got}, not ${want}";
+}
+
+// `colour` at `times` its light, each channel clamped to 1, as an 8-bit target holds it, 0xRRGGBB.
+fn uint32 brighter(uint32 colour, float64 times) {
+    float64 r = channelOf(colour: colour, shift: 16) * times;
+    float64 g = channelOf(colour: colour, shift: 8) * times;
+    float64 b = channelOf(colour: colour, shift: 0) * times;
+    int32 er = encoded(c: r > 1.0 ? 1.0 : r);
+    int32 eg = encoded(c: g > 1.0 ? 1.0 : g);
+    int32 eb = encoded(c: b > 1.0 ? 1.0 : b);
+    return (cast<uint32>(er) << 16) | (cast<uint32>(eg) << 8) | cast<uint32>(eb);
+}
+
+unsafe fn Shared<Material> tinted(uint32 colour) {
+    Shared<MeshBasicMaterial> look = new MeshBasicMaterial.make();
+    look.colorMut() = Color.fromHex(hex: colour);
+    return look;
+}
+
+// A view of `scene`, shown as it is, into `target`, over `rect`, cleared as `clearing` says, its camera 4 in front of the
+// origin.
+unsafe fn Shared<View> rectView(Shared<FlatRenderScene> scene, Shared<RenderTarget> target, ViewRect rect, ViewClear clearing) {
+    Shared<View> v = new View.make(scene: give scene, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+    v.toneMappingMut() = ToneMapping::None;
+    v.targetMut() = Optional::Some(value: give target);
+    v.rectangleMut() = rect;
+    v.clearMut() = clearing;
+    v.place(world: Mat4.translation(t: Vec3.of(x: 0.0, y: 0.0, z: 4.0)), cell: Cell.origin());
+    return v;
+}
+
+fn ViewRect rectOf(float32 x, float32 y, float32 w, float32 h) { return ViewRect.of(at: Vec2.of(x: x, y: y), span: Vec2.of(x: w, y: h)); }
+
+fn ViewClear own(uint32 colour) { return ViewClear::Custom(color: Color.fromHex(hex: colour), alpha: 1.0); }
+
+type resource RectsRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Renderer> compiled = Optional::None;
+    Optional<CompileRequest> compiling = Optional::None;
+    Shared<FlatRenderScene> empty;
+    Shared<FlatRenderScene> boxed;
+    Optional<Instance> box = Optional::None;
+    DynamicArray<Shared<View>> drawn;                  // the views of the render last drawn
+    DynamicArray<PixelRead> reads;
+    DynamicArray<bool> answered;
+    DynamicArray<DynamicArray<uint8>> got;
+    DynamicArray<DynamicArray<uint16>> halves;
+    DynamicArray<string> whys;
+
+    public unsafe ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        Shared<FlatRenderScene> nothing = new FlatRenderScene.make(cellSize: 64.0);
+        this.empty = give nothing;
+        Shared<FlatRenderScene> one = new FlatRenderScene.make(cellSize: 64.0);
+        this.boxed = give one;
+        this.drawn = DynamicArray.empty();
+        this.reads = DynamicArray.empty();
+        this.answered = DynamicArray.empty();
+        this.got = DynamicArray.empty();
+        this.halves = DynamicArray.empty();
+        this.whys = DynamicArray.empty();
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    unsafe fn RenderInfo drawAll(DynamicArray<Shared<View>> views) {
+        RenderInfo said = RenderInfo.of(calls: -1, triangles: -1, objects: -1, matrices: -1, records: -1, misses: -1, skipped: -1,
+                                        general: -1, standIn: -1, waited: -1);
+        match (this.renderer) { case Some(value: r): { r.renderViews(views: views); said = r.info(); } case None: { } };
+        this.drawn = give views;
+        return said;
+    }
+
+    unsafe fn RendererErrors errors() {
+        return match (this.renderer) { case Some(value: r): r.takeErrors(); case None: { panic(msg: "made at the first stage"); } };
+    }
+
+    unsafe fn void readEach(DynamicArray<Shared<RenderTarget>> which) {
+        this.reads.clear();
+        this.answered.clear();
+        this.got.clear();
+        this.halves.clear();
+        this.whys.clear();
+        match (this.renderer) {
+            case Some(value: r): {
+                for (isize i = 0; i < which.length(); i = i + 1) {
+                    this.reads.add(item: r.readRenderTargetPixels(target: copy which[i]));
+                    this.answered.add(item: false);
+                    this.got.add(item: DynamicArray.empty());
+                    this.halves.add(item: DynamicArray.empty());
+                    this.whys.add(item: "");
+                }
+            }
+            case None: { }
+        };
+        this.began = monotonicNow();
+    }
+
+    unsafe fn bool allRead() {
+        bool pending = false;
+        for (isize i = 0; i < this.reads.length(); i = i + 1) {
+            if (this.answered[i]) { continue; }
+            PixelStatus s = this.reads[i].poll();
+            match (give s) {
+                case Ready(image: img): {
+                    borrow img.samples8() as px { for (isize j = 0; j < px.length(); j = j + 1) { this.got[i].add(item: px[j]); } }
+                    borrow img.samples16() as hx { for (isize j = 0; j < hx.length(); j = j + 1) { this.halves[i].add(item: hx[j]); } }
+                    this.answered[i] = true;
+                }
+                case Failed(error: e): {
+                    this.whys[i] = "the read failed: " + e.message();
+                    this.answered[i] = true;
+                }
+                case Pending: { pending = true; }
+            };
+        }
+        if (pending && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+        for (isize i = 0; i < this.reads.length(); i = i + 1) {
+            if (!this.answered[i]) { this.whys[i] = "the read was still pending after ${SETTLE_MS} ms"; }
+        }
+        return true;
+    }
+
+    const fn string readOr(isize i, string then) {
+        if (i >= this.whys.length()) { return "no read was started"; }
+        if (!this.whys[i].isEmpty()) { return copy this.whys[i]; }
+        return give then;
+    }
+
+    unsafe fn ViewDrawn drewAt(isize i) {
+        if (i >= this.drawn.length()) { return ViewDrawn.nothing(); }
+        Shared<View> v = copy this.drawn[i];
+        return v.drawn();
+    }
+
+    public unsafe fn bool step() {
+        if (this.stage == 0) {
+            Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+            r.clearColorMut() = Color.fromHex(hex: SKY);
+            r.printErrorsMut() = false;
+            this.renderer = Optional::Some(value: give r);
+            Shared<BoxGeometry> cube = new BoxGeometry.make(width: 2.0, height: 2.0, depth: 2.0);
+            this.box = Optional::Some(value: Instance.make(scene: copy this.boxed, geometry: cube, material: tinted(colour: BLUE)));
+            // the bottom-left quarter of one target; two halves of a 63-wide one; two halves of a 64-wide one
+            Shared<RenderTarget> quarter = new RenderTarget.make(width: 64, height: 48);
+            Shared<RenderTarget> odd = new RenderTarget.make(width: 63, height: 48);
+            Shared<RenderTarget> even = new RenderTarget.make(width: 64, height: 48);
+            DynamicArray<Shared<View>> views = DynamicArray.empty();
+            views.add(item: rectView(scene: copy this.empty, target: copy quarter, rect: rectOf(x: 0.0, y: 0.0, w: 0.5, h: 0.5), clearing: own(colour: RED)));
+            views.add(item: rectView(scene: copy this.empty, target: copy odd, rect: rectOf(x: 0.0, y: 0.0, w: 0.5, h: 1.0), clearing: own(colour: RED)));
+            views.add(item: rectView(scene: copy this.empty, target: copy odd, rect: rectOf(x: 0.5, y: 0.0, w: 0.5, h: 1.0), clearing: own(colour: BLUE)));
+            views.add(item: rectView(scene: copy this.empty, target: copy even, rect: rectOf(x: 0.0, y: 0.0, w: 0.5, h: 1.0), clearing: own(colour: GREEN)));
+            views.add(item: rectView(scene: copy this.empty, target: copy even, rect: rectOf(x: 0.5, y: 0.0, w: 0.5, h: 1.0), clearing: own(colour: BLUE)));
+            RenderInfo said = this.drawAll(views: give views);
+            RendererErrors none = this.errors();
+            isize reported = none.reports().length();
+            this.found.add(name: "viewports: five views over parts of three targets draw in one render, reporting nothing",
+                           why: reported == 0 ? "" : "${reported} report(s)");
+            ViewDrawn q = this.drewAt(i: 0);
+            this.found.add(name: "viewports: drawn() is the rectangle's size in pixels: a quarter of 64 by 48 is 32 by 24",
+                           why: q.width == 32 && q.height == 24 ? "" : "${q.width} by ${q.height}");
+            ViewDrawn left = this.drewAt(i: 1);
+            ViewDrawn right = this.drewAt(i: 2);
+            this.found.add(name: "viewports: the halves of a 63-wide target round each edge on its own: 32 and 31 wide",
+                           why: left.width == 32 && right.width == 31 && left.height == 48 && right.height == 48
+                                ? "" : "${left.width} by ${left.height} and ${right.width} by ${right.height}");
+            this.found.add(name: "viewports: a view with no aspect of its own takes its rectangle's, in pixels: 32 / 48",
+                           why: aspectIs(p: left.projection, want: 32.0 / 48.0));
+            DynamicArray<Shared<RenderTarget>> all = DynamicArray.empty();
+            all.add(item: give quarter);
+            all.add(item: give odd);
+            all.add(item: give even);
+            this.readEach(which: give all);
+            this.stage = 1;
+            return false;
+        }
+        if (this.stage == 1) {
+            if (!this.allRead()) { return false; }
+            isize inQuarter = countIn(frame: this.got[0], wide: 64, x0: 0, x1: 32, y0: 24, y1: 48, colour: RED);
+            this.found.add(name: "viewports: a view over the bottom-left quarter fills the image's bottom-left 32 by 24 texels, rows read top first",
+                           why: this.readOr(i: 0, then: exactly(got: inQuarter, want: 768, what: "of the bottom-left quarter are its colour")));
+            isize elsewhere = countIn(frame: this.got[0], wide: 64, x0: 0, x1: 64, y0: 0, y1: 48, colour: SKY);
+            this.found.add(name: "viewports: what no view covers is the renderer's clear colour, as clear(target:) writes it",
+                           why: this.readOr(i: 0, then: exactly(got: elsewhere, want: 3072 - 768, what: "are the clear colour")));
+            isize leftRed = countIn(frame: this.got[1], wide: 63, x0: 0, x1: 32, y0: 0, y1: 48, colour: RED);
+            isize rightBlue = countIn(frame: this.got[1], wide: 63, x0: 32, x1: 63, y0: 0, y1: 48, colour: BLUE);
+            this.found.add(name: "viewports: the halves of a 63-wide target meet with no gap and no overlap: 32 columns of one, 31 of the other",
+                           why: this.readOr(i: 1, then: exactly(got: leftRed, want: 1536, what: "of the left 32 columns are its colour")
+                                                        + exactly(got: rightBlue, want: 1488, what: "of the right 31 columns are its colour")));
+            isize evenLeft = countIn(frame: this.got[2], wide: 64, x0: 0, x1: 32, y0: 0, y1: 48, colour: GREEN);
+            isize evenRight = countIn(frame: this.got[2], wide: 64, x0: 32, x1: 64, y0: 0, y1: 48, colour: BLUE);
+            this.found.add(name: "viewports: two views of one size, which take one set of textures in turn, each draw whole",
+                           why: this.readOr(i: 2, then: exactly(got: evenLeft, want: 1536, what: "of the left half are its colour")
+                                                        + exactly(got: evenRight, want: 1536, what: "of the right half are its colour")));
+            // a minimap over the top-right quarter of a full view, under each clear
+            Shared<RenderTarget> byRenderer = new RenderTarget.make(width: 64, height: 48);
+            Shared<RenderTarget> byOwn = new RenderTarget.make(width: 64, height: 48);
+            Shared<RenderTarget> keeping = new RenderTarget.make(width: 64, height: 48);
+            ViewRect corner = rectOf(x: 0.5, y: 0.5, w: 0.5, h: 0.5);
+            DynamicArray<Shared<View>> views = DynamicArray.empty();
+            views.add(item: rectView(scene: copy this.empty, target: copy byRenderer, rect: ViewRect.whole(), clearing: own(colour: GREEN)));
+            Shared<View> mapA = rectView(scene: copy this.boxed, target: copy byRenderer, rect: corner, clearing: ViewClear::Renderer);
+            mapA.orderMut() = 1;
+            views.add(item: give mapA);
+            views.add(item: rectView(scene: copy this.empty, target: copy byOwn, rect: ViewRect.whole(), clearing: own(colour: GREEN)));
+            Shared<View> mapB = rectView(scene: copy this.boxed, target: copy byOwn, rect: corner, clearing: own(colour: RED));
+            mapB.orderMut() = 1;
+            views.add(item: give mapB);
+            views.add(item: rectView(scene: copy this.empty, target: copy keeping, rect: ViewRect.whole(), clearing: own(colour: GREEN)));
+            Shared<View> mapC = rectView(scene: copy this.boxed, target: copy keeping, rect: corner, clearing: ViewClear::None);
+            mapC.orderMut() = 1;
+            views.add(item: give mapC);
+            Shared<RenderTarget> bright = new RenderTarget.make(width: 64, height: 48);
+            views.add(item: rectView(scene: copy this.empty, target: copy bright, rect: ViewRect.whole(), clearing: own(colour: GREEN)));
+            Shared<View> mapD = rectView(scene: copy this.boxed, target: copy bright, rect: corner, clearing: ViewClear::None);
+            mapD.orderMut() = 1;
+            mapD.exposureMut() = ev100For(exposure: 4.0);
+            views.add(item: give mapD);
+            RenderInfo said = this.drawAll(views: give views);
+            this.found.add(name: "viewports: the minimaps draw their box, four views' two passes each",
+                           why: said.calls == 8 ? "" : "calls ${said.calls}");
+            DynamicArray<Shared<RenderTarget>> all = DynamicArray.empty();
+            all.add(item: give byRenderer);
+            all.add(item: give byOwn);
+            all.add(item: give keeping);
+            all.add(item: give bright);
+            this.readEach(which: give all);
+            this.stage = 2;
+            return false;
+        }
+        if (this.stage == 2) {
+            if (!this.allRead()) { return false; }
+            // outside the top-right quarter: the full view's green, in each
+            for (isize t = 0; t < 3; t = t + 1) {
+                isize outside = countIn(frame: this.got[t], wide: 64, x0: 0, x1: 64, y0: 24, y1: 48, colour: GREEN)
+                              + countIn(frame: this.got[t], wide: 64, x0: 0, x1: 32, y0: 0, y1: 24, colour: GREEN);
+                this.found.add(name: "viewports: a minimap over the top-right quarter leaves the full view's texels outside it, case ${t}",
+                               why: this.readOr(i: t, then: exactly(got: outside, want: 2304, what: "outside the quarter are the full view's")));
+                isize boxIn = countIn(frame: this.got[t], wide: 64, x0: 32, x1: 64, y0: 0, y1: 24, colour: BLUE);
+                this.found.add(name: "viewports: the minimap's box shows in its quarter, case ${t}",
+                               why: this.readOr(i: t, then: boxIn >= 120 ? "" : "${boxIn} texels show it"));
+            }
+            isize skyIn = countIn(frame: this.got[0], wide: 64, x0: 32, x1: 64, y0: 0, y1: 24, colour: SKY);
+            isize greenUnder = countIn(frame: this.got[0], wide: 64, x0: 32, x1: 64, y0: 0, y1: 24, colour: GREEN);
+            this.found.add(name: "viewports: a minimap cleared to the renderer's colour shows it around its box, and none of the full view",
+                           why: this.readOr(i: 0, then: skyIn >= 200 && greenUnder == 0 ? "" : "${skyIn} texels of the clear colour, ${greenUnder} of the full view's"));
+            isize redIn = countIn(frame: this.got[1], wide: 64, x0: 32, x1: 64, y0: 0, y1: 24, colour: RED);
+            isize greenUnderOwn = countIn(frame: this.got[1], wide: 64, x0: 32, x1: 64, y0: 0, y1: 24, colour: GREEN);
+            this.found.add(name: "viewports: a minimap cleared to its own colour shows it around its box, and none of the full view",
+                           why: this.readOr(i: 1, then: redIn >= 200 && greenUnderOwn == 0 ? "" : "${redIn} texels of its colour, ${greenUnderOwn} of the full view's"));
+            isize kept = countIn(frame: this.got[2], wide: 64, x0: 32, x1: 64, y0: 0, y1: 24, colour: GREEN);
+            isize redKept = countIn(frame: this.got[2], wide: 64, x0: 32, x1: 64, y0: 0, y1: 24, colour: RED);
+            isize skyKept = countIn(frame: this.got[2], wide: 64, x0: 32, x1: 64, y0: 0, y1: 24, colour: SKY);
+            this.found.add(name: "viewports: a minimap that clears nothing keeps the full view's texels around its box",
+                           why: this.readOr(i: 2, then: kept >= 200 && redKept == 0 && skyKept == 0
+                                                        ? "" : "${kept} of the full view's, ${redKept} red, ${skyKept} of the clear colour"));
+            isize between = 0;
+            isize off = offTheLine(frame: this.got[2], wide: 64, x0: 32, x1: 64, y0: 0, y1: 24, from: GREEN, to: BLUE, between: ref between);
+            this.found.add(name: "viewports: its box's edges are blended over the full view by their coverage, each texel on the line in linear light from the full view's colour to the box's",
+                           why: this.readOr(i: 2, then: off == 0 && between >= 4 ? "" : "${off} texels off the line, ${between} between its ends"));
+            uint32 glare = brighter(colour: BLUE, times: 4.0);
+            isize glaring = countIn(frame: this.got[3], wide: 64, x0: 32, x1: 64, y0: 0, y1: 24, colour: glare);
+            isize brightBetween = 0;
+            isize brightOff = offTheLine(frame: this.got[3], wide: 64, x0: 32, x1: 64, y0: 0, y1: 24, from: GREEN, to: glare,
+                                         between: ref brightBetween);
+            this.found.add(name: "viewports: an over-exposed box keeping what is there is clamped before it is blended: its texels the clamped colour, its edges on the line to it",
+                           why: this.readOr(i: 3, then: glaring >= 120 && brightOff == 0 && brightBetween >= 4
+                                                        ? "" : "${glaring} texels of the clamped colour, ${brightOff} off the line, ${brightBetween} between"));
+            // a float target: a view over its bottom-left quarter; then, into another, a full red view and a box over its
+            // top-right quarter keeping what is there
+            Shared<RenderTarget> wide = new RenderTarget.withFormat(width: 64, height: 48, format: TargetFormat::Rgba16Float);
+            Shared<RenderTarget> layered = new RenderTarget.withFormat(width: 64, height: 48, format: TargetFormat::Rgba16Float);
+            DynamicArray<Shared<View>> views = DynamicArray.empty();
+            Shared<View> quarterView = rectView(scene: copy this.empty, target: copy wide, rect: rectOf(x: 0.0, y: 0.0, w: 0.5, h: 0.5),
+                                                clearing: own(colour: RED));
+            quarterView.toneMappingMut() = ToneMapping::BlenderAgX;
+            views.add(item: give quarterView);
+            views.add(item: rectView(scene: copy this.empty, target: copy layered, rect: ViewRect.whole(), clearing: own(colour: RED)));
+            Shared<View> over = rectView(scene: copy this.boxed, target: copy layered, rect: rectOf(x: 0.5, y: 0.5, w: 0.5, h: 0.5),
+                                         clearing: ViewClear::None);
+            over.orderMut() = 1;
+            views.add(item: give over);
+            Shared<RenderTarget> covered = new RenderTarget.withFormat(width: 64, height: 48, format: TargetFormat::Rgba16Float);
+            views.add(item: rectView(scene: copy this.empty, target: copy covered, rect: ViewRect.whole(), clearing: own(colour: RED)));
+            Shared<View> overAll = rectView(scene: copy this.boxed, target: copy covered, rect: ViewRect.whole(), clearing: ViewClear::None);
+            overAll.orderMut() = 1;
+            views.add(item: give overAll);
+            RenderInfo said = this.drawAll(views: give views);
+            DynamicArray<Shared<RenderTarget>> all = DynamicArray.empty();
+            all.add(item: give wide);
+            all.add(item: give layered);
+            all.add(item: give covered);
+            this.readEach(which: give all);
+            this.stage = 3;
+            return false;
+        }
+        if (this.stage == 3) {
+            if (!this.allRead()) { return false; }
+            this.found.add(name: "viewports: a view over a float target's bottom-left quarter holds its clear colour there, linear, whatever its tone mapping",
+                           why: this.readOr(i: 0, then: halvesAre(halves: this.halves[0], wide: 64, x: 0, y: 47, colour: RED)
+                                                        + halvesAre(halves: this.halves[0], wide: 64, x: 31, y: 24, colour: RED)));
+            this.found.add(name: "viewports: what no view of a float target covers is the renderer's clear colour, linear, as clear(target:) writes it",
+                           why: this.readOr(i: 0, then: halvesAre(halves: this.halves[0], wide: 64, x: 32, y: 47, colour: SKY)
+                                                        + halvesAre(halves: this.halves[0], wide: 64, x: 0, y: 23, colour: SKY)
+                                                        + halvesAre(halves: this.halves[0], wide: 64, x: 63, y: 0, colour: SKY)));
+            this.found.add(name: "viewports: a view keeping what a float target holds leaves a full view's red around its box",
+                           why: this.readOr(i: 1, then: halvesAre(halves: this.halves[1], wide: 64, x: 33, y: 1, colour: RED)
+                                                        + halvesAre(halves: this.halves[1], wide: 64, x: 0, y: 47, colour: RED)));
+            this.found.add(name: "viewports: ...and draws its box over it",
+                           why: this.readOr(i: 1, then: halvesAre(halves: this.halves[1], wide: 64, x: 48, y: 12, colour: BLUE)));
+            this.found.add(name: "viewports: a view over the whole of a float target keeping what is there leaves a full view's red around its box, and draws its box",
+                           why: this.readOr(i: 2, then: halvesAre(halves: this.halves[2], wide: 64, x: 0, y: 0, colour: RED)
+                                                        + halvesAre(halves: this.halves[2], wide: 64, x: 32, y: 24, colour: BLUE)));
+            // refusals: a span of 0, reported once over two renders; then a NaN, reported again
+            Shared<RenderTarget> t = new RenderTarget.make(width: 64, height: 48);
+            Shared<View> bad = rectView(scene: copy this.boxed, target: copy t, rect: rectOf(x: 0.0, y: 0.0, w: 0.0, h: 0.5), clearing: ViewClear::Renderer);
+            DynamicArray<Shared<View>> one = DynamicArray.empty();
+            one.add(item: copy bad);
+            RenderInfo firstTry = this.drawAll(views: copy one);
+            RenderInfo secondTry = this.drawAll(views: copy one);
+            RendererErrors told = this.errors();
+            isize n = told.reports().length();
+            string why = n == 1 ? "" : "${n} report(s)";
+            if (n == 1) {
+                bool ofView = match (told.reports()[0].kind()) { case View: true; case _: false; };
+                string words = told.reports()[0].message();
+                if (!ofView) { why = "it is reported as another kind: " + words; }
+                else if (!words.contains(substring: "rectangle")) { why = "its words are: " + words; }
+            }
+            this.found.add(name: "viewports: a rectangle with a span of 0 is refused once, as View, over two renders, and draws nothing",
+                           why: firstTry.calls == 0 && secondTry.calls == 0 ? copy why : "calls ${firstTry.calls} and ${secondTry.calls}");
+            ViewDrawn badDrew = bad.drawn();
+            this.found.add(name: "viewports: a refused rectangle's view says it drew 0 by 0",
+                           why: badDrew.width == 0 && badDrew.height == 0 ? "" : "${badDrew.width} by ${badDrew.height}");
+            // the same span of 0, moved: another rectangle, refused again
+            bad.rectangleMut() = rectOf(x: 0.25, y: 0.0, w: 0.0, h: 0.5);
+            RenderInfo moved = this.drawAll(views: copy one);
+            RendererErrors movedTold = this.errors();
+            isize mv = movedTold.reports().length();
+            this.found.add(name: "viewports: the refused rectangle moved, its span still 0, is another rectangle, refused again, once",
+                           why: mv == 1 && moved.calls == 0 ? "" : "${mv} report(s), calls ${moved.calls}");
+            bad.rectangleMut() = rectOf(x: bitcast<float32>(0x7fc00000), y: 0.0, w: 0.5, h: 0.5);
+            RenderInfo nanTry = this.drawAll(views: copy one);
+            RenderInfo nanAgain = this.drawAll(views: copy one);
+            RendererErrors nanTold = this.errors();
+            isize m = nanTold.reports().length();
+            this.found.add(name: "viewports: a rectangle changed to one holding a NaN is refused again, once",
+                           why: m == 1 && nanTry.calls == 0 && nanAgain.calls == 0 ? "" : "${m} report(s), calls ${nanTry.calls} and ${nanAgain.calls}");
+            // a rectangle that rounds to no pixel: nothing drawn, nothing reported
+            bad.rectangleMut() = rectOf(x: 0.25, y: 0.25, w: 0.001, h: 0.5);
+            RenderInfo tiny = this.drawAll(views: copy one);
+            RendererErrors quiet = this.errors();
+            isize q = quiet.reports().length();
+            ViewDrawn tinyDrew = bad.drawn();
+            this.found.add(name: "viewports: a rectangle that rounds to no pixel draws nothing and reports nothing",
+                           why: tiny.calls == 0 && q == 0 && tinyDrew.width == 0 ? "" : "calls ${tiny.calls}, ${q} report(s), drawn ${tinyDrew.width} wide");
+            // the NaN rectangle again, after a drawable one: refused again, once
+            bad.rectangleMut() = rectOf(x: bitcast<float32>(0x7fc00000), y: 0.0, w: 0.5, h: 0.5);
+            RenderInfo nanBack = this.drawAll(views: copy one);
+            RendererErrors backTold = this.errors();
+            isize nb = backTold.reports().length();
+            this.found.add(name: "viewports: a refused rectangle set again after a drawable one is refused again, once",
+                           why: nb == 1 && nanBack.calls == 0 ? "" : "${nb} report(s), calls ${nanBack.calls}");
+            // a rectangle partly off its target, clamped to it
+            bad.rectangleMut() = rectOf(x: -0.25, y: 0.0, w: 0.5, h: 1.0);
+            RenderInfo clamped = this.drawAll(views: copy one);
+            RendererErrors clampTold = this.errors();
+            isize c = clampTold.reports().length();
+            ViewDrawn clampDrew = bad.drawn();
+            this.found.add(name: "viewports: a rectangle partly off its target's left is clamped to it, drawn in what remains, with no report",
+                           why: clamped.calls == 2 && c == 0 && clampDrew.width == 16 && clampDrew.height == 48
+                                ? "" : "calls ${clamped.calls}, ${c} report(s), drawn ${clampDrew.width} by ${clampDrew.height}");
+            DeviceErrors earlier = this.device.takeErrors();
+            bad.rectangleMut() = rectOf(x: 0.75, y: 0.5, w: 0.5, h: 1.0);
+            RenderInfo past = this.drawAll(views: copy one);
+            RendererErrors pastTold = this.errors();
+            DeviceErrors pastDevice = this.device.takeErrors();
+            isize pc = pastTold.reports().length();
+            isize pd = pastDevice.reports().length();
+            ViewDrawn pastDrew = bad.drawn();
+            this.found.add(name: "viewports: a rectangle past its target's top-right corner is clamped to it, 16 by 24, with no report and no device error",
+                           why: past.calls == 2 && pc == 0 && pd == 0 && pastDrew.width == 16 && pastDrew.height == 24
+                                ? "" : "calls ${past.calls}, ${pc} report(s), ${pd} device error(s), drawn ${pastDrew.width} by ${pastDrew.height}");
+            // the quarter's size again, now at one sample a texel: the pool's set at 4 is not the one it takes
+            bad.rectangleMut() = rectOf(x: 0.0, y: 0.0, w: 0.5, h: 0.5);
+            RenderInfo atFour = this.drawAll(views: copy one);
+            match (this.renderer) { case Some(value: r): { r.antialiasingMut() = Antialiasing::None; } case None: { } };
+            RenderInfo atOne = this.drawAll(views: copy one);
+            match (this.renderer) { case Some(value: r): { r.antialiasingMut() = Antialiasing::Msaa4; } case None: { } };
+            DeviceErrors sampled = this.device.takeErrors();
+            isize sd = sampled.reports().length();
+            string firstSaid = sd > 0 ? sampled.reports()[0].message() : "";
+            this.found.add(name: "viewports: a view of a size drawn before draws with no device error once the samples a texel change",
+                           why: atOne.calls == 2 && sd == 0 ? "" : "calls ${atOne.calls}, ${sd} device error(s): " + firstSaid);
+            // compiled first: a view keeping what is there, and a float target's quarter, each with an output pass of its own
+            Renderer compiler = gpuResolved(device: copy this.device, queue: copy this.queue);
+            compiler.whileCompilingMut() = WhileCompiling::General;
+            Shared<RenderTarget> eight = new RenderTarget.make(width: 64, height: 48);
+            Shared<RenderTarget> sixteen = new RenderTarget.withFormat(width: 64, height: 48, format: TargetFormat::Rgba16Float);
+            DynamicArray<Shared<View>> views = DynamicArray.empty();
+            views.add(item: rectView(scene: copy this.boxed, target: give eight, rect: rectOf(x: 0.5, y: 0.5, w: 0.5, h: 0.5), clearing: ViewClear::None));
+            views.add(item: rectView(scene: copy this.boxed, target: give sixteen, rect: rectOf(x: 0.0, y: 0.0, w: 0.5, h: 0.5), clearing: ViewClear::Renderer));
+            this.compiling = Optional::Some(value: compiler.compileViews(views: views));
+            this.compiled = Optional::Some(value: give compiler);
+            this.drawn = give views;
+            this.began = monotonicNow();
+            this.stage = 4;
+            return false;
+        }
+        if (this.stage == 4) {
+            CompileStatus status = match (this.compiling) { case Some(value: q): q.poll(); case None: CompileStatus::Ready; };
+            bool ready = match (status) { case Ready: true; case _: false; };
+            if (!ready && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+            this.found.add(name: "viewports: compileViews(views:) for a view keeping what is there and a float target's quarter comes to Ready",
+                           why: ready ? "" : "it is still pending after ${SETTLE_MS} ms");
+            RenderInfo first = RenderInfo.of(calls: -1, triangles: -1, objects: -1, matrices: -1, records: -1, misses: -1, skipped: -1,
+                                             general: -1, standIn: -1, waited: -1);
+            DynamicArray<Shared<View>> asked = copy this.drawn;
+            match (this.compiled) { case Some(value: r): { r.renderViews(views: asked); first = r.info(); } case None: { } };
+            this.found.add(name: "viewports: ...so the first render after it draws both with no miss",
+                           why: first.misses == 0 && first.calls == 4 ? "" : "misses ${first.misses}, calls ${first.calls}");
+            this.compiled = Optional::None;
+            this.compiling = Optional::None;
+            return true;
+        }
+        return true;
+    }
+}

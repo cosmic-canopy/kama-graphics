@@ -851,7 +851,12 @@ The parts, depth-first, each a case and a number:
    texture (kyoten's owner, 2026-12-03, (A): "Everything renders to it's own 'target'"). Its output pass writes its
    rectangle, and under no clear blends premultiplied over what is there, as Filament's `TRANSLUCENT` view does. A view
    over its whole target draws into the target's own textures, as today. Set aside: (B) the target's full-size textures
-   shared view after view, as Bevy and three.js do;
+   shared view after view, as Bevy and three.js do. **Built** (kyoten's fifty-eighth session; SPEC § Views): `View`,
+   `ViewRect`, `ViewClear` and `ViewDrawn`, `renderViews(views:)` and `compileViews(views:)`, each flat scene uploaded
+   once a frame and each view a frame block of its own, the views over part of a target in textures of their own kept
+   by size, `ViewClear::None` blended premultiplied, a float target's rectangle, and what no view covers filled; a flat
+   scene holds its lights; `render(scene:, camera:)` one view, every golden and the cube byte for byte. A `Scene` drawn
+   in several views waits for GFX-6;
 3. lights and the environment as data in the `FlatRenderScene`;
 4. the scatter on `@kama/gpu`'s compute, the whole buffer above its share, the share measured;
 5. the numbers at 10⁴ against the scene graph's path.

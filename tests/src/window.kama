@@ -27,7 +27,7 @@
 import {
     core::println,
     std::collections::DynamicArray,
-    std::math::Vec3, std::math::Mat4, std::math::abs, std::math::radians,
+    std::math::Vec2, std::math::Vec3, std::math::Mat4, std::math::abs, std::math::radians,
     std::time::Instant, std::time::monotonicNow,
     std::memory::replace,
     gpu::Device, gpu::Queue, gpu::GpuError, gpu::PresentMode, gpu::AdapterInfo, gpu::AdapterKind, gpu::Backend,
@@ -37,7 +37,7 @@ import {
     graphics::PixelRead, graphics::PixelStatus, graphics::Scene, graphics::Mesh, graphics::PerspectiveCamera,
     graphics::BoxGeometry, graphics::MeshBasicMaterial, graphics::Euler, graphics::EulerOrder, graphics::RendererErrors,
     graphics::GraphicsErrorKind, graphics::CompileRequest, graphics::CompileStatus, graphics::View, graphics::FlatRenderScene,
-    graphics::Instance, graphics::MeshStandardMaterial, graphics::Cell,
+    graphics::Instance, graphics::MeshStandardMaterial, graphics::Cell, graphics::ViewRect, graphics::ViewClear, graphics::ToneMapping,
     Verdicts, canvasReadable, readCanvas, postedSizeTaken, checkGolden,
 };
 export { WindowRun };
@@ -261,6 +261,7 @@ type resource WindowRun {
     Optional<CompileRequest> compiling = Optional::None;
     Optional<CompileRequest> viewsCompiling = Optional::None;   // a view whose material only it compiles, into a target
     DynamicArray<Shared<View>> standardViews = DynamicArray.empty();
+    DynamicArray<Shared<View>> windowViews = DynamicArray.empty();   // two views over parts of the window
     Optional<Instance> standardBox = Optional::None;
     Optional<PixelRead> firstRead = Optional::None;
     Optional<PixelRead> secondRead = Optional::None;
@@ -363,7 +364,10 @@ type resource WindowRun {
         else if (this.stage == 9) { this.resizedSettled(); }
         else if (this.stage == 10) { this.presentStep(); }
         else if (this.stage == 11) { this.endsStep(); }
-        return this.stage >= 12;
+        else if (this.stage == 12) { this.viewsWindowStep(); }
+        else if (this.stage == 13) { this.viewsWindowSettled(); }
+        else if (this.stage == 14) { this.unwrittenSettled(); }
+        return this.stage >= 15;
     }
 
     // The window, unfocused, and a renderer on it whose device asks for a 2D texture limit past every adapter's.
@@ -387,7 +391,7 @@ type resource WindowRun {
             }
             case Err(error: e): {
                 this.found.add(name: "window: a window for the window cases", why: "none opened: " + e.message());
-                this.stage = 12;
+                this.stage = 15;
             }
         };
     }
@@ -477,7 +481,7 @@ type resource WindowRun {
             if (!this.late()) { return; }
             this.found.add(name: "window: a renderer made with a window draws once its GPU has answered",
                            why: "${this.blank} renders drew nothing in ${SETTLE_MS} ms");
-            this.stage = 12;
+            this.stage = 15;
             return;
         }
         this.found.add(name: "window: renders before the GPU answers draw nothing and report nothing, and one draws once it has",
@@ -679,6 +683,110 @@ type resource WindowRun {
             this.found.add(name: "window: ...and a camera with no aspect takes the frame's", why: aspectIs(p: this.camera.projectionMatrix(), want: want));
         }
         this.post(width: this.shownWide, height: this.shownHigh);
+        this.next(to: 12);
+    }
+
+    // Views over part of the window (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part 2): one over its left half,
+    // one over its top-right quarter, the bottom-right quarter covered by none, read back.
+    unsafe fn void viewsWindowStep() {
+        Shared<FlatRenderScene> nothing = new FlatRenderScene.make(cellSize: 64.0);
+        Shared<View> left = new View.make(scene: copy nothing, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        left.toneMappingMut() = ToneMapping::None;
+        left.rectangleMut() = ViewRect.of(at: Vec2.of(x: 0.0, y: 0.0), span: Vec2.of(x: 0.5, y: 1.0));
+        left.clearMut() = ViewClear::Custom(color: Color.fromHex(hex: 0xcc3333), alpha: 1.0);
+        Shared<View> corner = new View.make(scene: copy nothing, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        corner.toneMappingMut() = ToneMapping::None;
+        corner.rectangleMut() = ViewRect.of(at: Vec2.of(x: 0.5, y: 0.5), span: Vec2.of(x: 0.5, y: 0.5));
+        corner.clearMut() = ViewClear::Custom(color: Color.fromHex(hex: 0x3355cc), alpha: 1.0);
+        this.windowViews.add(item: give left);
+        this.windowViews.add(item: give corner);
+        this.firstRead = Optional::Some(value: this.askRead());
+        this.first = ReadOutcome.make();
+        this.renderWindowViews();
+        RendererErrors none = this.errors();
+        this.found.add(name: "window: two views over parts of the window draw in one render, reporting nothing", why: noReports(errors: none));
+        this.next(to: 13);
+    }
+
+    // The two views drawn into the window, the renderer's clear colour #336699 while they are. Until their output pass
+    // is compiled, off the frame, the window keeps its frame and the read waits.
+    unsafe fn void renderWindowViews() {
+        DynamicArray<Shared<View>> views = copy this.windowViews;
+        match (this.renderer) {
+            case Some(value: r): {
+                r.clearColorMut() = Color.fromHex(hex: 0x336699);
+                r.renderViews(views: views);
+                r.clearColorMut() = Color.fromHex(hex: 0x000000);
+            }
+            case None: { }
+        };
+    }
+
+    unsafe fn void viewsWindowSettled() {
+        if (!settleRead(read: ref this.firstRead, into: ref this.first, late: this.late())) { this.renderWindowViews(); return; }
+        string why = copy this.first.why;
+        if (why.isEmpty()) {
+            isize w = this.first.wide;
+            isize h = this.first.high;
+            isize half = (w + 1) / 2;
+            isize upper = h - (h + 1) / 2;
+            isize red = 0;
+            isize blue = 0;
+            isize sky = 0;
+            for (isize y = 0; y < h; y = y + 1) {
+                for (isize x = 0; x < w; x = x + 1) {
+                    isize i = (y * w + x) * 4;
+                    if (i + 2 >= this.first.bytes.length()) { continue; }
+                    int32 r = cast<int32>(this.first.bytes[i]);
+                    int32 g = cast<int32>(this.first.bytes[i + 1]);
+                    int32 b = cast<int32>(this.first.bytes[i + 2]);
+                    bool isRed = abs(x: cast<float64>(r - 0xcc)) <= 2.0 && abs(x: cast<float64>(g - 0x33)) <= 2.0 && abs(x: cast<float64>(b - 0x33)) <= 2.0;
+                    bool isBlue = abs(x: cast<float64>(r - 0x33)) <= 2.0 && abs(x: cast<float64>(g - 0x55)) <= 2.0 && abs(x: cast<float64>(b - 0xcc)) <= 2.0;
+                    bool isSky = abs(x: cast<float64>(r - 0x33)) <= 2.0 && abs(x: cast<float64>(g - 0x66)) <= 2.0 && abs(x: cast<float64>(b - 0x99)) <= 2.0;
+                    if (isRed && x < half) { red = red + 1; }
+                    if (isBlue && x >= half && y < upper) { blue = blue + 1; }
+                    if (isSky && x >= half && y >= upper) { sky = sky + 1; }
+                }
+            }
+            isize wantRed = half * h;
+            isize wantBlue = (w - half) * upper;
+            isize wantSky = (w - half) * (h - upper);
+            if (red != wantRed || blue != wantBlue || sky != wantSky) {
+                why = "of a ${w} by ${h} frame, ${red} of ${wantRed} left texels are the left view's, ${blue} of ${wantBlue} top-right ones the corner view's, ${sky} of ${wantSky} bottom-right ones the clear colour";
+            }
+        }
+        this.found.add(name: "window: views over the left half and the top-right quarter fill their rectangles of the frame, and the quarter no view covers is the clear colour, as the window read shows",
+                       why: give why);
+        // both rounding to no pixel: the frame acquired is still filled, all of it the clear colour
+        for (isize i = 0; i < this.windowViews.length(); i = i + 1) {
+            Shared<View> v = copy this.windowViews[i];
+            v.rectangleMut() = ViewRect.of(at: Vec2.of(x: 0.5, y: 0.5), span: Vec2.of(x: 0.0001, y: 0.0001));
+        }
+        this.firstRead = Optional::Some(value: this.askRead());
+        this.first = ReadOutcome.make();
+        this.renderWindowViews();
+        this.next(to: 14);
+    }
+
+    unsafe fn void unwrittenSettled() {
+        if (!settleRead(read: ref this.firstRead, into: ref this.first, late: this.late())) { this.renderWindowViews(); return; }
+        string why = copy this.first.why;
+        if (why.isEmpty()) {
+            isize w = this.first.wide;
+            isize h = this.first.high;
+            isize sky = 0;
+            for (isize i = 0; i + 2 < this.first.bytes.length(); i = i + 4) {
+                int32 r = cast<int32>(this.first.bytes[i]);
+                int32 g = cast<int32>(this.first.bytes[i + 1]);
+                int32 b = cast<int32>(this.first.bytes[i + 2]);
+                if (abs(x: cast<float64>(r - 0x33)) <= 2.0 && abs(x: cast<float64>(g - 0x66)) <= 2.0 && abs(x: cast<float64>(b - 0x99)) <= 2.0) {
+                    sky = sky + 1;
+                }
+            }
+            if (sky != w * h || w == 0) { why = "${sky} of the ${w} by ${h} frame's texels are the clear colour"; }
+        }
+        this.found.add(name: "window: a frame acquired for views that draw no pixel is still filled, all of it the clear colour, as the window read shows",
+                       why: give why);
         this.next(to: 10);
     }
 
@@ -811,6 +919,6 @@ type resource WindowRun {
         plain.render(scene: copy this.scene, camera: copy cam);
         this.found.add(name: "camera: set back to None, it follows the target again", why: aspectIs(p: cam.projectionMatrix(), want: 2.0));
         this.window = Optional::None;
-        this.stage = 12;
+        this.stage = 15;
     }
 }

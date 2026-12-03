@@ -91,8 +91,14 @@ fn string blenderAgx() {
         + "}\n";
 }
 
-// The output pass's WGSL for `curve`.
-fn string outputWgsl(ToneMapping curve) {
+// The output pass's WGSL for `curve`. It writes a view's rectangle of what it draws into, its scissor, each
+// texel read from the view's scene at the texel less the rectangle's corner, `place.origin` (kyoten's rendering.md §
+// Decided, 2026-12-03, GFX-21's part 2, its fourth question): the corner is 0 for a view over its whole target, whose
+// scene is the target's own and the same size. `blended`, for a view whose clear is `ViewClear::None`, writes its scene
+// premultiplied over what is there, the blend ONE and ONE_MINUS_SRC_ALPHA, as Filament's `TRANSLUCENT` view: the curve
+// maps the colour over its alpha, its coverage, and the result is scaled by it again, `clamped` to 0 to 1 first for an
+// 8-bit target, whose format would clamp the scaled colour, not the mapped one.
+fn string outputWgsl(ToneMapping curve, bool blended, bool clamped) {
     string functions = match (curve) {
         case None: "";
         case AgX: r187Agx();
@@ -103,7 +109,19 @@ fn string outputWgsl(ToneMapping curve) {
         case AgX: "  return vec4f(agx(scene.rgb), scene.a);\n";
         case BlenderAgX: "  return vec4f(blenderAgx(scene.rgb), scene.a);\n";
     };
+    if (blended) {
+        string curved = match (curve) {
+            case None: "colour";
+            case AgX: "agx(colour)";
+            case BlenderAgX: "blenderAgx(colour)";
+        };
+        string shown = clamped ? "clamp(" + curved + ", vec3f(0.0), vec3f(1.0))" : copy curved;
+        mapped = "  let colour = select(vec3f(0.0), scene.rgb / scene.a, scene.a > 0.0);\n"
+            + "  return vec4f(" + shown + " * scene.a, scene.a);\n";
+    }
     return "@group(0) @binding(0) var sceneTexture: texture_2d<f32>;\n"
+        + "struct Place { origin: vec2i, unused: vec2i };\n"
+        + "@group(0) @binding(2) var<uniform> place: Place;\n"
         + functions
         + "@vertex fn vs(@builtin(vertex_index) corner: u32) -> @builtin(position) vec4f {\n"
         + "  let x = f32((corner << 1u) & 2u);\n"
@@ -111,7 +129,7 @@ fn string outputWgsl(ToneMapping curve) {
         + "  return vec4f(x * 2.0 - 1.0, 1.0 - y * 2.0, 0.0, 1.0);\n"
         + "}\n"
         + "@fragment fn fs(@builtin(position) at: vec4f) -> @location(0) vec4f {\n"
-        + "  let scene = textureLoad(sceneTexture, vec2i(at.xy), 0);\n"
+        + "  let scene = textureLoad(sceneTexture, vec2i(at.xy) - place.origin, 0);\n"
         + mapped
         + "}\n";
 }

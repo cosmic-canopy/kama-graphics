@@ -32,14 +32,14 @@
 import {
     std::collections::DynamicArray,
     std::io::stderr, std::io::StdErr,
-    std::math::Vec3, std::math::Vec4, std::math::Quat, std::math::Mat3, std::math::Mat4, std::math::sqrt, std::math::tan,
+    std::math::Vec2, std::math::Vec3, std::math::Vec4, std::math::Quat, std::math::Mat3, std::math::Mat4, std::math::sqrt, std::math::tan,
     std::math::pow, std::math::log2,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage,
     Euler, EulerOrder, Geometry, Material, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
 };
 export { Object3D, NodePart, Walk, Scene, Group, Mesh, PerspectiveCamera, DirectionalLight, AmbientLight,
          ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Instance, View, ViewClear,
-         ViewDrawn };
+         ViewDrawn, ViewRect };
 
 // An object's record, as WGSL's `Object` reads it (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's settled
 // record): its world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64, for motion vectors;
@@ -1347,9 +1347,37 @@ type resource PerspectiveCamera implements Object3D {
 
 // How a view's colour starts, before it draws (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part 2, question 2):
 // `Renderer`, the default, the renderer's `clearColor()` and `clearAlpha()`; `Custom`, a colour and alpha of its own, as
-// Bevy's `ClearColorConfig::Custom`. Each is the scene's light, so it is scaled by the view's exposure as every
-// material's light is. A view's depth is always cleared.
-type enum ViewClear { Renderer, Custom(Color color, float32 alpha) }
+// Bevy's `ClearColorConfig::Custom`, each the scene's light, so scaled by the view's exposure as every material's light
+// is; or `None`, keeping what an earlier view drew where this one draws nothing, and drawing over it, opaque, its edges
+// blended by their coverage, as Filament's `TRANSLUCENT` view and Godot's transparent background are. A view's depth is
+// always cleared. Layering with transparency is screen layers'.
+type enum ViewClear { Renderer, Custom(Color color, float32 alpha), None }
+
+// A view's rectangle, in fractions of its target from its bottom-left corner, y up (kyoten's rendering.md § Decided,
+// 2026-12-03, GFX-21's part 2, question 1): `at` its bottom-left corner, `span` its width and height, as kyoten's
+// `DrawnView` names them, so a resize or a display's scale changes nothing. `whole()`, the default, is all of it. Its
+// edges are rounded to the target's pixels each render, each edge on its own, so views side by side meet with no gap and
+// no overlap, and clamped to the target.
+@generate(of)
+type value ViewRect {
+    public Vec2 at;
+    public Vec2 span;
+
+    // All of the target.
+    public default ctor whole() { return ViewRect.of(at: Vec2.zero(), span: Vec2.one()); }
+
+    // Whether `other` holds the same four numbers, bit for bit, so a NaN is the same as itself.
+    public const fn bool sameAs(const ref ViewRect other) {
+        return bitcast<uint32>(this.at.x) == bitcast<uint32>(other.at.x) && bitcast<uint32>(this.at.y) == bitcast<uint32>(other.at.y)
+            && bitcast<uint32>(this.span.x) == bitcast<uint32>(other.span.x) && bitcast<uint32>(this.span.y) == bitcast<uint32>(other.span.y);
+    }
+    // Whether a view can draw by it: each number finite, and its span above 0 both ways.
+    public const fn bool drawable() {
+        bool finite = this.at.x - this.at.x == 0.0 && this.at.y - this.at.y == 0.0 && this.span.x - this.span.x == 0.0
+            && this.span.y - this.span.y == 0.0;
+        return finite && this.span.x > 0.0 && this.span.y > 0.0;
+    }
+}
 
 // What a view drew at the last render, for a program turning the pointer through it (kyoten's `DrawnView`): the width and
 // height it drew, in pixels, and its projection, its aspect resolved. 0 by 0, with the identity, when it drew nothing.
@@ -1390,9 +1418,11 @@ type resource View {
     Optional<Shared<RenderTarget>> into = Optional::None;
     int32 rank = 0;
     ViewClear clearing = ViewClear::Renderer;
+    ViewRect area = ViewRect.whole();
+    Optional<ViewRect> refusedArea = Optional::None;   // the rectangle last refused and reported, until it changes
     ViewDrawn lastDrawn = ViewDrawn.nothing();
 
-    friend Renderer[follow, exposureScale, viewProjection, wasDrawn];
+    friend Renderer[follow, exposureScale, viewProjection, wasDrawn, refusedRectangle, refuseRectangle];
 
     // A view of `scene` with three.js's four but its aspect: the vertical field of view in radians, and the near and far
     // planes. Its camera at the identity in the cell at the origin, drawing into the window, over all of it.
@@ -1446,6 +1476,9 @@ type resource View {
     // How its colour starts: `ViewClear::Renderer` by default.
     public const fn ViewClear clear() { return this.clearing; }
     public fn ref ViewClear clearMut() { return this.clearing; }
+    // Where it is drawn in its target: `ViewRect.whole()` by default.
+    public const fn ViewRect rectangle() { return this.area; }
+    public fn ref ViewRect rectangleMut() { return this.area; }
     // What it drew at the last render: its size in pixels and its projection, 0 by 0 when it drew nothing.
     public const fn ViewDrawn drawn() { return this.lastDrawn; }
 
@@ -1469,6 +1502,13 @@ type resource View {
     // The projection times the view.
     const fn Mat4 viewProjection() { return this.projectionMatrix() * viewOf(w: this.placedWorld); }
     fn void wasDrawn(ViewDrawn what) { this.lastDrawn = what; }
+    // Whether its rectangle, refused, was reported already: it is reported once until it changes.
+    const fn bool refusedRectangle() {
+        return match (this.refusedArea) { case Some(value: r): r.sameAs(other: this.area); case None: false; };
+    }
+    fn void refuseRectangle(bool refused) {
+        this.refusedArea = refused ? Optional::Some(value: this.area) : Optional::None;
+    }
 }
 
 // A light from far away whose rays are parallel, as the sun's, as three.js's `DirectionalLight`. It points from its world

@@ -842,10 +842,18 @@ The parts, depth-first, each a case and a number:
    version, its material's graph or the renderer's samples changed. A cell size a view cannot draw is refused with part
    2, where a view first names a flat scene of its own;
 2. views as data: several views a frame, each with its rectangle and order and its own frame block, handing back what
-   it drew;
+   it drew. Its rectangle is fractions of its target, so a resize or a display's scale changes nothing; which corner it
+   counts from is the owner's to answer (bottom-left, y up, recommended). Each view clears its own depth always, and its
+   colour by its own setting: the renderer's clear colour by default, a colour of its own, or none, keeping what an
+   earlier view drew; it then draws over it, opaque. Layering with transparency is screen layers' (kyoten's owner,
+   2026-12-03, (A): "The layering happens with screen layers");
 3. lights and the environment as data in the `FlatRenderScene`;
 4. the scatter on `@kama/gpu`'s compute, the whole buffer above its share, the share measured;
 5. the numbers at 10⁴ against the scene graph's path.
+
+**Parts 4 and 5 follow kyoten's hello cube** (kyoten's owner, 2026-12-03, (A)): parts 2 and 3, then kyoten's drawing
+part and its default prefabs, so the hello cube draws, then parts 4 and 5 before the level (GFX-2), whose 10⁴ instances
+they serve. Nothing is dropped; the cube's one mesh needs neither.
 
 <a id="level"></a>
 ## GFX-2: a level

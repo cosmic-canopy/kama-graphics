@@ -175,6 +175,10 @@ Chrome for Testing's scale, against SwiftShader's, and both golden comparisons a
 169.1 KB, a golden for each feature GFX-1 built that draws something of its own, and FEATURES.md saying what is built,
 14 rows built and 9 partial. Next, kyoten's join draws the hello cube through the library, which closes GFX-1; GFX-20
 looks for what brings the cube under the 150 KB gauge.
+
+**GFX-21, the flat core's engine surface, is decided and under way** (ROADMAP_DETAIL § GFX-21): its four questions on
+2026-11-27, and on 2026-12-02 what holds the instances, a public `FlatRenderScene` that a `Scene` holds one of and each
+view names (kyoten's owner, (A)). `@kama/gpu`'s compute (its GPU-5, parts 1 to 3) is built for its scatter.
 GFX-1 is built depth-first, and every example is a test: a headless readback and a golden image, on web and native. A
 feature a program does not use drops out at link time. [SPEC.md](SPEC.md) is what is built so far, and grows with each
 part.

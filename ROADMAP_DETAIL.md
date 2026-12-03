@@ -822,6 +822,24 @@ Settled beside them:
 - **lights and the environment are data beside the instances;**
 - **each part is a case and a number at scale** against the scene graph's path.
 
+**What holds the instances, decided** (kyoten's owner, 2026-12-02, (A); kyoten's `docs/design/rendering.md` § Decided,
+2026-12-02): a public **`FlatRenderScene`**, a flat container of instances (each a geometry, a material, a world matrix
+and a cell), the lights and the environment, for drawing alone. A `Scene` holds one, so the scene graph is its client;
+each view names the `FlatRenderScene` it draws, so a program may keep several (a HUD's, a minimap's); an engine keeps its
+own and fills it directly. Filament's `Scene` ("a flat container of Renderable and Light instances… not a
+scene-graph") with its `View`, Godot's scenario under `World3D`, which a viewport names, and Unreal's `FScene` have this
+shape. The name says it: flat, not a tree; render, for drawing alone; a scene's contents. Set aside: (B) `Scene`
+taking instances directly beside its nodes.
+
+The parts, depth-first, each a case and a number:
+1. `FlatRenderScene` and its instances: the 192-byte record with its cell, the compare, each instance keeping its draw,
+   the scene graph as its client, goldens and `examples/cube` unchanged byte for byte;
+2. views as data: several views a frame, each with its rectangle and order and its own frame block, handing back what
+   it drew;
+3. lights and the environment as data in the `FlatRenderScene`;
+4. the scatter on `@kama/gpu`'s compute, the whole buffer above its share, the share measured;
+5. the numbers at 10⁴ against the scene graph's path.
+
 <a id="level"></a>
 ## GFX-2: a level
 

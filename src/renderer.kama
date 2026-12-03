@@ -60,7 +60,7 @@ import {
     gpu::SurfaceError, gpu::ConfigureError, gpu::PresentMode, gpu::AlphaMode as SurfaceAlpha,
     window::Window, window::NativeWindow, window::Size,
     image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace,
-    Color, RenderTarget, Scene, Walk, PerspectiveCamera, Geometry, BufferGeometry, Material, MaterialSettings, NodeBuilder,
+    Color, RenderTarget, Scene, Walk, FlatRenderScene, PerspectiveCamera, Geometry, BufferGeometry, Material, MaterialSettings, NodeBuilder,
     MeshStandardMaterial,
     dfgTable, ToneMapping, outputWgsl, readsTable, blenderAgxTable, blenderAgxSize, Antialiasing, samplesOf, resolveWgsl,
     Quality,
@@ -259,6 +259,57 @@ type value RenderInfo {
     public int32 general;
     public int32 standIn;
     public int32 waited;
+}
+
+// What a renderer kept of one flat scene's draws (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's draw path, each
+// instance keeping its draw): each record's pipeline entry, -1 for a material whose compile refused it, -2 for none
+// yet, with what it was found for, the record's draw version, its material's graph version and the samples a texel. It is
+// found again only when one of them changed, so a render that changes nothing copies no WGSL and compares none, where
+// each render did for every mesh. Each renderer keeps its own, so two drawing one scene never undo each other's, and the
+// scene is held weakly, so a scene dropped is let go.
+type resource KeptDraws {
+    Weak<FlatRenderScene> scene;
+    DynamicArray<isize> entries;
+    DynamicArray<uint64> versions;
+    DynamicArray<uint32> graphs;
+    DynamicArray<uint32> counts;
+
+    public ctor make(Weak<FlatRenderScene> scene) {
+        this.scene = give scene;
+        this.entries = DynamicArray.empty();
+        this.versions = DynamicArray.empty();
+        this.graphs = DynamicArray.empty();
+        this.counts = DynamicArray.empty();
+    }
+
+    // Whether its scene is still held by anyone.
+    public unsafe fn bool alive() {
+        Optional<Shared<FlatRenderScene>> up = this.scene.tryUpgrade();
+        return up.isSome();
+    }
+    // Whether it is `other`'s.
+    public unsafe fn bool holds(const ref FlatRenderScene other) {
+        Optional<Shared<FlatRenderScene>> up = this.scene.tryUpgrade();
+        return match (up) { case Some(value: s): addr(of: s.deref()) == addr(of: other); case None: false; };
+    }
+    // Record `slot`'s kept entry, when it was found for this version, graph and count; else -2.
+    public const fn isize keptAt(isize slot, uint64 version, uint32 graph, uint32 count) {
+        if (slot >= this.entries.length()) { return -2; }
+        if (this.versions[slot] != version || this.graphs[slot] != graph || this.counts[slot] != count) { return -2; }
+        return this.entries[slot];
+    }
+    public fn void keep(isize slot, uint64 version, uint32 graph, uint32 count, isize entry) {
+        while (this.entries.length() <= slot) {
+            this.entries.add(item: -2);
+            this.versions.add(item: 0);
+            this.graphs.add(item: 0);
+            this.counts.add(item: 0);
+        }
+        this.entries[slot] = entry;
+        this.versions[slot] = version;
+        this.graphs[slot] = graph;
+        this.counts[slot] = count;
+    }
 }
 
 // What a draw does while its pipelines compile (kyoten's rendering.md § Decided, GFX-1's part 5, question 1, the owner's
@@ -533,12 +584,13 @@ type resource RendererGpu {
     PipelineLayout blitPipelineLayout;
     DynamicArray<TextureFormat> blitFormats;    // ...its pipelines, by the window's view format
     DynamicArray<Shared<PipelineSlot>> blits;
+    DynamicArray<KeptDraws> kept;     // what it kept of each flat scene's draws
 
     friend Renderer[make, device, queue, frameLayout, materialLayout, layout, frame, dfgView, dfgSampling, sources, flipped,
                     drawnAt, pipelines, prepasses, generalOf, generalSources, generalAt, generalShaded, generalDepth,
                     generalStandIn, outputLayout, outputPipelineLayout, tableLayout, tablePipelineLayout, agxTableView,
                     outputCurves, outputFormats, outputs, resolveLayout, resolvePipelineLayout, resolving, windowTarget,
-                    blitLayout, blitPipelineLayout, blitFormats, blits];
+                    blitLayout, blitPipelineLayout, blitFormats, blits, kept];
 
     unsafe ctor make(Device device, Queue queue) {
         BindGroupLayoutDescriptor g0 = BindGroupLayoutDescriptor.make();
@@ -651,6 +703,7 @@ type resource RendererGpu {
         this.outputFormats = DynamicArray.empty();
         this.blitFormats = DynamicArray.empty();
         this.blits = DynamicArray.empty();
+        this.kept = DynamicArray.empty();
         this.device = give device;
         this.queue = give queue;
     }
@@ -1217,19 +1270,16 @@ type resource Renderer {
         DynamicArray<Shared<PipelineSlot>> asked = DynamicArray.empty();
         bool standInWanted = false;
         DynamicArray<isize> slots = scene.drawSlots();
+        isize k = this.keptFor(gpu: ref gpu, flat: scene.flat());
         for (isize i = 0; i < slots.length(); i = i + 1) {
             isize slot = slots[i];
             Shared<Material> material = scene.materialAt(slot: slot);
-            uint32 graph = material.graphVersion();
-            if (!material.gpuMut().compiledAt(graph: graph)) { this.compileNodes(material: copy material); }
-            DynamicArray<string> refused = material.gpuMut().refused();
-            if (refused.length() > 0) { continue; }
+            isize e = this.drawEntry(gpu: ref gpu, k: k, slot: slot, version: scene.drawVersionAt(slot: slot),
+                                     mirrored: scene.mirroredAt(slot: slot), material: copy material, count: perTexel);
+            if (e < 0) { continue; }
             // the draw's way: its mesh's, else the renderer's
             WhileCompiling drawWay = match (scene.wayAt(slot: slot)) { case Some(value: w): w; case None: this.way; };
             if (drawWay == WhileCompiling::StandIn) { standInWanted = true; }
-            string source = material.gpuMut().source();
-            string general = material.gpuMut().generalSource();
-            isize e = this.pipelineFor(gpu: ref gpu, source: source, general: general, mirrored: scene.mirroredAt(slot: slot), count: perTexel);
             int32 madeNone = this.provide(gpu: ref gpu, i: e, now: false);
             asked.add(item: copy gpu.pipelines[e]);
             asked.add(item: copy gpu.prepasses[e]);
@@ -1543,6 +1593,42 @@ type resource Renderer {
         gpu.queue.submit(commands: give commands);
     }
 
+    // What this renderer's GPU kept of `flat`'s draws: found, or added the first time it draws it; what it kept of a flat
+    // scene dropped since is let go.
+    unsafe fn isize keptFor(ref RendererGpu gpu, Shared<FlatRenderScene> flat) {
+        isize i = 0;
+        while (i < gpu.kept.length()) {
+            if (!gpu.kept[i].alive()) {
+                KeptDraws gone = gpu.kept.remove(index: i);
+                continue;
+            }
+            if (gpu.kept[i].holds(other: flat.deref())) { return i; }
+            i = i + 1;
+        }
+        gpu.kept.add(item: KeptDraws.make(scene: flat.downgrade()));
+        return gpu.kept.length() - 1;
+    }
+
+    // A record's pipeline entry, for its draw version, mirrored or not, with `material` at `count` samples a texel: the
+    // one kept while what it was found for holds; else its material compiled the first time at its graph, its entry
+    // found by its WGSL, and kept. -1 when the material's compile refused it, which never draws.
+    unsafe fn isize drawEntry(ref RendererGpu gpu, isize k, isize slot, uint64 version, bool mirrored, Shared<Material> material,
+                              uint32 count) {
+        uint32 graph = material.graphVersion();
+        isize held = gpu.kept[k].keptAt(slot: slot, version: version, graph: graph, count: count);
+        if (held != -2) { return held; }
+        if (!material.gpuMut().compiledAt(graph: graph)) { this.compileNodes(material: copy material); }
+        DynamicArray<string> refused = material.gpuMut().refused();
+        isize e = -1;
+        if (refused.length() == 0) {
+            string source = material.gpuMut().source();
+            string general = material.gpuMut().generalSource();
+            e = this.pipelineFor(gpu: ref gpu, source: source, general: general, mirrored: mirrored, count: count);
+        }
+        gpu.kept[k].keep(slot: slot, version: version, graph: graph, count: count, entry: e);
+        return e;
+    }
+
     // The pipelines that run `source`, a material's WGSL, for a mirrored mesh or not, at `count` samples a texel: their
     // entry, added the first time with a slot for the shaded one and one for its depth-only twin, none asked for yet, and
     // the entry of its general form, `general`.
@@ -1841,18 +1927,15 @@ type resource Renderer {
         DynamicArray<uint32> drawn = DynamicArray.empty();
         int32 triangles = 0;
         DynamicArray<isize> slots = scene.drawSlots();
+        isize k = this.keptFor(gpu: ref gpu, flat: scene.flat());
         for (isize i = 0; i < slots.length(); i = i + 1) {
             isize slot = slots[i];
             Shared<Material> material = scene.materialAt(slot: slot);
             Shared<Geometry> geometry = scene.geometryAt(slot: slot);
-            uint32 graph = material.graphVersion();
-            if (!material.gpuMut().compiledAt(graph: graph)) { this.compileNodes(material: copy material); }
-            DynamicArray<string> refused = material.gpuMut().refused();
-            if (refused.length() > 0) { continue; }
+            isize e = this.drawEntry(gpu: ref gpu, k: k, slot: slot, version: scene.drawVersionAt(slot: slot),
+                                     mirrored: scene.mirroredAt(slot: slot), material: copy material, count: perTexel);
+            if (e < 0) { continue; }
             WhileCompiling drawWay = match (scene.wayAt(slot: slot)) { case Some(value: w): w; case None: this.way; };
-            string source = material.gpuMut().source();
-            string general = material.gpuMut().generalSource();
-            isize e = this.pipelineFor(gpu: ref gpu, source: source, general: general, mirrored: scene.mirroredAt(slot: slot), count: perTexel);
             waited = waited + this.provide(gpu: ref gpu, i: e, now: drawWay == WhileCompiling::Wait);
             Shared<Material> drawnWith = copy material;
             Shared<PipelineSlot> shadedSlot = copy gpu.pipelines[e];

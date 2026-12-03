@@ -836,8 +836,9 @@ The parts, depth-first, each a case and a number:
    the scene graph as its client, goldens and `examples/cube` unchanged byte for byte. **Built** (kyoten's fifty-seventh
    session; SPEC § The flat scene): `FlatRenderScene`, `Instance` and `Cell`, the record with its previous matrix kept as
    Godot's forward renderer keeps it, the cell shift on the GPU relative to the camera's cell, and `RenderInfo.records`;
-   every golden and the cube unchanged byte for byte. A cell size a view cannot draw is refused with part 2, where a view
-   first names a flat scene of its own;
+   every golden and the cube unchanged byte for byte; and each instance keeping its draw, found again only when its draw
+   version, its material's graph or the renderer's samples changed. A cell size a view cannot draw is refused with part
+   2, where a view first names a flat scene of its own;
 2. views as data: several views a frame, each with its rectangle and order and its own frame block, handing back what
    it drew;
 3. lights and the environment as data in the `FlatRenderScene`;

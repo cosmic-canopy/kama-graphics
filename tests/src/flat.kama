@@ -15,6 +15,9 @@
 //   cell at x = 0, the scene's cell 64 wide: world space is relative to the camera's cell, the origin's in this part.
 // - **What an instance draws with** changes at the next render: its material, its geometry and its way while its
 //   pipelines compile.
+// - **Each instance keeps its draw,** found again only when what it was found for changed: drawn with the material
+//   written last, mirrored after it was drawn unmirrored (its front face shown, not its back), at the renderer's new
+//   samples a texel, and by a second renderer drawing the same scene, then by the first again.
 
 import {
     std::collections::DynamicArray,
@@ -26,7 +29,8 @@ import {
     graphics::MaterialSettings, graphics::NodeBuilder, graphics::MeshBasicMaterial, graphics::PixelRead,
     graphics::PixelStatus, graphics::Vec3Node, graphics::Vec4Node, graphics::vec3, graphics::vec4, graphics::constant,
     graphics::varying, graphics::saturate, graphics::modelWorldMatrix, graphics::modelPreviousWorldMatrix,
-    graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::WhileCompiling,
+    graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::WhileCompiling, graphics::normalWorld,
+    graphics::Antialiasing,
     gpuResolved, Verdicts, encoded,
 };
 export { FlatRun };
@@ -55,6 +59,28 @@ type resource ShowMotion implements Material {
         Vec3Node half = vec3(x: constant(value: 0.5), y: constant(value: 0.5), z: constant(value: 0.5));
         builder.fragmentColor(node: vec4(xyz: saturate(x: moved * 0.25 + half), w: constant(value: 1.0)));
     }
+}
+
+// A program's own material: its world normal as a colour, n / 2 + 1/2, opaque. A face seen from inside, its back,
+// shows its normal pointing away.
+type resource ShowFacing implements Material {
+    MaterialGpu cache;
+    public ctor make() { this.cache = MaterialGpu.make(); }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return 0; }
+    public const fn uint32 graphVersion() { return 0; }
+    public const fn void settings(ref MaterialSettings into) { }
+    public fn void shade(ref NodeBuilder builder) {
+        Vec3Node half = vec3(x: constant(value: 0.5), y: constant(value: 0.5), z: constant(value: 0.5));
+        builder.fragmentColor(node: vec4(xyz: normalWorld() * 0.5 + half, w: constant(value: 1.0)));
+    }
+}
+
+// The colour `ShowFacing` draws for a face whose world normal is (0, 0, nz), 0xRRGGBB.
+fn uint32 facingColour(float64 nz) {
+    int32 r = encoded(c: 0.5);
+    int32 b = encoded(c: 0.5 + nz / 2.0);
+    return (cast<uint32>(r) << 16) | (cast<uint32>(r) << 8) | cast<uint32>(b);
 }
 
 // The colour `ShowMotion` draws for a move of (dx, dy, dz), as the 8-bit sRGB target holds it, 0xRRGGBB.
@@ -112,6 +138,7 @@ type resource FlatRun {
     Device device;
     Queue queue;
     Optional<Renderer> renderer = Optional::None;
+    Optional<Renderer> secondRenderer = Optional::None;   // a second renderer, drawing the same scene
     Optional<Shared<RenderTarget>> target = Optional::None;
     Optional<Shared<PerspectiveCamera>> camera = Optional::None;
     Optional<Shared<Scene>> scene = Optional::None;
@@ -348,7 +375,11 @@ type resource FlatRun {
             if (same) { for (isize i = 0; i < before.length(); i = i + 1) { if (before[i] != this.kept[i]) { differ = differ + 1; } } }
             this.found.add(name: "flat-core: an instance in cell (1, 0, 0) at x = -64 draws the same frame, byte for byte, as one in the origin's cell at x = 0",
                            why: same && differ == 0 ? "" : "${differ} byte(s) differ, of ${had} and ${has}");
-            // the same matrix in another cell: the cell alone marks the record
+            // the same matrix in another cell: the cell alone marks the record. It draws with another material first, so
+            // the instance made in its record next is drawn with its own, not with the pipeline this one left
+            Shared<MeshBasicMaterial> left = new MeshBasicMaterial.make();
+            left.colorMut() = Color.fromHex(hex: RED);
+            match (this.placed) { case Some(value: i): { i.setMaterial(material: left); } case None: { } };
             this.put(world: at(x: -64.0), cell: Cell.of(x: 2, y: 0, z: 0));
             RenderInfo cellOnly = this.render(read: false);
             this.found.add(name: "flat-core: the same matrix placed in another cell uploads the record",
@@ -442,12 +473,75 @@ type resource FlatRun {
             RenderInfo back = this.render(read: false);
             this.found.add(name: "flat-core: a tree mesh written where it already was makes its matrix and uploads no record",
                            why: back.matrices == 1 && back.records == 0 ? "" : "matrices ${back.matrices}, records ${back.records}");
+            // each instance keeps its draw: what it was found for changed, it is found again
+            Shared<ShowFacing> facing = new ShowFacing.make();
+            Shared<BoxGeometry> unit = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+            match (this.placed) {
+                case Some(value: i): { i.setMaterial(material: facing); i.setGeometry(geometry: unit); }
+                case None: { }
+            };
+            this.put(world: at(x: 0.0), cell: Cell.origin());
+            RenderInfo front = this.render(read: true);
+            this.stage = 13;
+            return false;
+        }
+        if (this.stage == 13) {
+            if (!this.heldTo(name: "flat-core: a material written through the instance again is drawn: its front face's normal",
+                             colour: facingColour(nz: 1.0))) { return false; }
+            // mirrored on x: its triangles wind the other way, so its draw is found again, culling the other way
+            this.put(world: Mat4.scale(s: Vec3.of(x: -1.0, y: 1.0, z: 1.0)), cell: Cell.origin());
+            RenderInfo mirrored = this.render(read: true);
+            this.stage = 14;
+            return false;
+        }
+        if (this.stage == 14) {
+            if (!this.heldTo(name: "flat-core: an instance placed mirrored after it was drawn is drawn from outside: its front face, not its back",
+                             colour: facingColour(nz: 1.0))) { return false; }
+            // the renderer's samples a texel changed: its draws are found again
+            match (this.renderer) { case Some(value: r): { r.antialiasingMut() = Antialiasing::None; } case None: { } };
+            RenderInfo single = this.render(read: true);
+            this.stage = 15;
+            return false;
+        }
+        if (this.stage == 15) {
+            if (!this.heldTo(name: "flat-core: once the renderer's anti-aliasing changes, an instance's draw is found again at its samples a texel",
+                             colour: facingColour(nz: 1.0))) { return false; }
+            // a second renderer drawing the same scene keeps draws of its own
+            Renderer second = gpuResolved(device: copy this.device, queue: copy this.queue);
+            second.clearColorMut() = Color.fromHex(hex: 0x000000);
+            Shared<Scene> s = this.theScene();
+            match (this.camera) {
+                case Some(value: c): {
+                    second.render(scene: s, camera: copy c);
+                    match (this.target) {
+                        case Some(value: t): { this.reading = Optional::Some(value: second.readRenderTargetPixels(target: copy t)); }
+                        case None: { }
+                    };
+                }
+                case None: { }
+            };
+            this.began = monotonicNow();
+            this.secondRenderer = Optional::Some(value: give second);
+            this.stage = 16;
+            return false;
+        }
+        if (this.stage == 16) {
+            if (!this.heldTo(name: "flat-core: a second renderer drawing the same flat scene draws it, its draws its own",
+                             colour: facingColour(nz: 1.0))) { return false; }
+            // and the first again, its own kept draws as they were
+            RenderInfo first = this.render(read: true);
+            this.stage = 17;
+            return false;
+        }
+        if (this.stage == 17) {
+            if (!this.heldTo(name: "flat-core: the first renderer, drawing again after the second, still draws it",
+                             colour: facingColour(nz: 1.0))) { return false; }
             DeviceErrors errs = this.device.takeErrors();
             isize nerr = errs.reports().length();
             string firstError = nerr > 0 ? errs.reports()[0].message() : "";
             this.found.add(name: "flat-core: its frames raise no WebGPU error",
                            why: errs.isEmpty() ? "" : "the channel holds ${nerr} error(s), the first: " + firstError);
-            this.stage = 13;
+            this.stage = 18;
         }
         return true;
     }

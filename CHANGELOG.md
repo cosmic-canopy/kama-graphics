@@ -236,3 +236,5 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     bytes, with the camera's cell and the cell size; the general form reads the record's mirrored flag, so a program's
     function may be named `determinant`, and `objectShift`, `objectWorld` and `objectPrevious` are names the compiler
     writes. Every golden and `examples/cube` draw as before, byte for byte.
+  - Each instance keeps its draw: a renderer finds a record's pipeline again only when its draw version (a new instance,
+    another material, its mirror), its material's graph or the renderer's samples changed, not each render.

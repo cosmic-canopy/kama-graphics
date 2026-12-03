@@ -10,7 +10,7 @@ scene of boxes through a perspective camera into a window or a render target, wi
 as an `@kama/image` `Image`, natively on Windows on wgpu-native v29.0.1.1 and on the web in headless Edge 157, Chrome for
 Testing 157 and Firefox 160. `examples/cube`, a lit cube spun in a window, draws from one source on both legs, its last
 frame held to its golden on each software GPU byte for byte, and on the GPU natively and in Edge by FLIP. Its web code
-as a player gets it is held by a ratchet: 175.6 KB of wasm and JS after brotli (`examples/cube/web-size.json`).
+as a player gets it is held by a ratchet: 176.8 KB of wasm and JS after brotli (`examples/cube/web-size.json`).
 A box is lit by directional and ambient lights through three.js r187's physical model (`MeshStandardMaterial`), or drawn
 unlit (`MeshBasicMaterial`). A material's shader is typed nodes compiled to WGSL at run time. A misuse the types cannot
 refuse is refused and reported, never ending the program. Every frame in the tests is held to its software GPU's golden.
@@ -427,6 +427,12 @@ beside the tree's meshes; a view naming a flat scene of its own is GFX-21's part
   `modelPreviousWorldMatrix()` (§ Typed nodes).
 - **The mirrored flag is found when a matrix is written,** as Godot's `set_transform` finds it: the matrix's 3x3 has a
   negative determinant, so its triangles wind the other way.
+- **Each instance keeps its draw** (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's draw path): a renderer keeps,
+  for each flat scene it draws, each record's pipeline, found again only when what it was found for changed: the
+  record's draw version, which a new instance in it, another material or its mirror moves; its material's graph version;
+  and the renderer's samples a texel. A render that changes nothing copies no WGSL and compares none, where each render
+  did for every mesh. Each renderer keeps its own, so two drawing one scene keep theirs apart, and it holds the scene
+  weakly, so a scene dropped is let go.
 - **The records reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and
   otherwise where records changed, a `writeBuffer` each, until the scatter (GFX-21's part 4). A record is 192 bytes, as
   WGSL's `Object` reads it: the world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64; the
@@ -1203,6 +1209,11 @@ Firefox's WebGPU does.
   - its material, its geometry (48 triangles a pass) and its own way written through the instance take effect at the
     next render and upload no record;
   - a tree mesh and an instance draw together, and a tree mesh written where it was makes its matrix and uploads nothing;
+  - each instance keeping its draw, found again when what it was found for changed, a program's own material showing
+    its world normal as a colour: drawn with the material written last; an instance made in the record of one that
+    drew with another material, drawn with its own; placed mirrored after it was drawn unmirrored,
+    its front face shown, not its back; at the renderer's new samples a texel; by a second renderer drawing the same
+    scene; and by the first again;
   - the frames raise no WebGPU error.
 - **Part 2's golden holds part 3's compiler:** `boxes/<gpu>.png` is matched byte for byte with `MeshBasicMaterial`'s
   nodes, as it was with its WGSL by hand.

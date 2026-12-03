@@ -122,6 +122,10 @@ fn Mat4 shifted(const ref Mat4 m, Vec3 by) {
                          c3: Vec4.of(x: t.x + by.x, y: t.y + by.y, z: t.z + by.z, w: t.w));
 }
 
+// Whether `a` and `b` are one material: each material keeps its own compiled state, so the two share it only when they
+// are one object. Both are held here, so neither address can be another's.
+unsafe fn bool sameMaterial(Shared<Material> a, Shared<Material> b) { return addr(of: a.gpuMut()) == addr(of: b.gpuMut()); }
+
 // How far cell `from`'s origin is from cell `to`'s, `edge` a cell's size: worked in float64, so a difference of cells
 // far from the origin neither overflows an int32 nor loses its digits before it is rounded once to float32.
 fn Vec3 cellOffset(Cell from, Cell to, float32 edge) {
@@ -219,6 +223,9 @@ type resource TableGpu {
 //   no false motion.
 // - **The mirrored flag is found when a matrix is written,** not at each render: its 3x3 has a negative determinant, as
 //   three.js's `determinantAffine() < 0` and Godot's `set_transform` find it, so its triangles wind the other way.
+// - **Each instance keeps its draw** (GFX-21's settled draw path): a record's draw version changes only when what its
+//   pipeline is found from does, a new instance in it, another material, or its mirror, so a renderer finds its
+//   pipeline again only then, or when its material's graph or the renderer's samples changed, never each render.
 // - **The records reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and
 //   otherwise where they changed.
 type resource FlatRenderScene {
@@ -228,6 +235,7 @@ type resource FlatRenderScene {
     DynamicArray<Mat3> normals;   // each world matrix's normal matrix, made when it is written
     DynamicArray<Cell> cells;
     DynamicArray<bool> flips;     // each world matrix mirrored, found when it is written
+    DynamicArray<uint64> drawVersions;   // each record's draw version: a new instance in it, another material, a mirror
     DynamicArray<Optional<Shared<Geometry>>> geometries;
     DynamicArray<Optional<Shared<Material>>> materials;
     DynamicArray<Optional<WhileCompiling>> ways;   // each instance's own way while its pipelines compile, None the renderer's
@@ -246,7 +254,7 @@ type resource FlatRenderScene {
     friend Instance[take, release, placeAt, teleportAt, setGeometryAt, setMaterialAt, setWayAt, worldAt, cellAt,
                     previousAt, geometryAt, materialAt, wayAt];
     friend Walk[placeAt, setGeometryAt, setMaterialAt, setWayAt];
-    friend Scene[recordsOn, recordsWritten, slots, live, liveCount, geometryAt, materialAt, mirroredAt, wayAt];
+    friend Scene[recordsOn, recordsWritten, slots, live, liveCount, geometryAt, materialAt, mirroredAt, wayAt, drawVersionAt];
 
     public ctor make(float32 cellSize) {
         this.edge = cellSize;
@@ -255,6 +263,7 @@ type resource FlatRenderScene {
         this.normals = DynamicArray.empty();
         this.cells = DynamicArray.empty();
         this.flips = DynamicArray.empty();
+        this.drawVersions = DynamicArray.empty();
         this.geometries = DynamicArray.empty();
         this.materials = DynamicArray.empty();
         this.ways = DynamicArray.empty();
@@ -282,6 +291,7 @@ type resource FlatRenderScene {
             this.normals.add(item: Mat3.identity());
             this.cells.add(item: Cell.origin());
             this.flips.add(item: false);
+            this.drawVersions.add(item: 0);
             this.geometries.add(item: Optional::None);
             this.materials.add(item: Optional::None);
             this.ways.add(item: Optional::None);
@@ -296,6 +306,7 @@ type resource FlatRenderScene {
             this.normals[slot] = Mat3.identity();
             this.cells[slot] = Cell.origin();
             this.flips[slot] = false;
+            this.drawVersions[slot] = this.drawVersions[slot] + 1;
             this.shown[slot] = false;
             this.inMotion[slot] = false;
             this.movedAt[slot] = 0;
@@ -348,7 +359,11 @@ type resource FlatRenderScene {
         this.cells[slot] = cell;
         this.normals[slot] = normalMatrixOf(world: world);
         Mat3 turn = upperLeft(m: world);
-        this.flips[slot] = turn.determinant() < 0.0;
+        bool mirrored = turn.determinant() < 0.0;
+        if (mirrored != this.flips[slot]) {
+            this.flips[slot] = mirrored;
+            this.drawVersions[slot] = this.drawVersions[slot] + 1;
+        }
         this.mark(slot: slot);
     }
     unsafe fn void teleportAt(isize slot) {
@@ -361,6 +376,11 @@ type resource FlatRenderScene {
         this.geometries[slot] = give shape;
     }
     unsafe fn void setMaterialAt(isize slot, Shared<Material> material) {
+        bool same = match (this.materials[slot]) {
+            case Some(value: held): sameMaterial(a: copy held, b: copy material);
+            case None: false;
+        };
+        if (!same) { this.drawVersions[slot] = this.drawVersions[slot] + 1; }
         Optional<Shared<Material>> look = Optional::Some(value: give material);
         this.materials[slot] = give look;
     }
@@ -370,6 +390,7 @@ type resource FlatRenderScene {
     const fn Mat4 previousAt(isize slot) { return this.befores[slot]; }
     const fn Cell cellAt(isize slot) { return this.cells[slot]; }
     const fn isize slots() { return this.worlds.length(); }
+    const fn uint64 drawVersionAt(isize slot) { return this.drawVersions[slot]; }
     // Whether the instance in `slot` is mirrored, as its record's flag says.
     const fn bool mirroredAt(isize slot) { return this.flips[slot]; }
     // The way of the instance in `slot` while its pipelines compile: its own, or `None`, the renderer's.
@@ -1029,8 +1050,8 @@ type resource Scene implements Object3D {
     Shared<LightTable> lightTable;
 
     friend Renderer::renderOn[walkAll, recordsOn, recordsWritten, drawSlots, geometryAt, materialAt, mirroredAt, wayAt,
-                            objects, lightsOn, directionalCount, ambientLight, cellSize];
-    friend Renderer::compileOn[walkAll, drawSlots, materialAt, mirroredAt, wayAt];
+                            objects, lightsOn, directionalCount, ambientLight, cellSize, drawVersionAt];
+    friend Renderer::compileOn[walkAll, drawSlots, materialAt, mirroredAt, wayAt, drawVersionAt];
 
     public unsafe ctor make() {
         this.part = NodePart.make();
@@ -1071,6 +1092,7 @@ type resource Scene implements Object3D {
     unsafe fn Shared<Geometry> geometryAt(isize slot) { return this.table.geometryAt(slot: slot); }
     unsafe fn Shared<Material> materialAt(isize slot) { return this.table.materialAt(slot: slot); }
     unsafe fn bool mirroredAt(isize slot) { return this.table.mirroredAt(slot: slot); }
+    const fn uint64 drawVersionAt(isize slot) { return this.table.drawVersionAt(slot: slot); }
     unsafe fn Optional<WhileCompiling> wayAt(isize slot) { return this.table.wayAt(slot: slot); }
     const fn isize objects() { return this.table.liveCount(); }
 

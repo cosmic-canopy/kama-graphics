@@ -842,8 +842,8 @@ The parts, depth-first, each a case and a number:
    version, its material's graph or the renderer's samples changed. A cell size a view cannot draw is refused with part
    2, where a view first names a flat scene of its own;
 2. views as data: several views a frame, each with its rectangle and order and its own frame block, handing back what
-   it drew. Its rectangle is fractions of its target, so a resize or a display's scale changes nothing; which corner it
-   counts from is the owner's to answer (bottom-left, y up, recommended). Each view clears its own depth always, and its
+   it drew. Its rectangle is fractions of its target, from its bottom-left corner, y up, so a resize or a display's scale
+   changes nothing and y runs as clip space's does (kyoten's owner, 2026-12-03, (B)). Each view clears its own depth always, and its
    colour by its own setting: the renderer's clear colour by default, a colour of its own, or none, keeping what an
    earlier view drew; it then draws over it, opaque. Layering with transparency is screen layers' (kyoten's owner,
    2026-12-03, (A): "The layering happens with screen layers");

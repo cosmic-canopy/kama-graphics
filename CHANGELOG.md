@@ -238,3 +238,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     writes. Every golden and `examples/cube` draw as before, byte for byte.
   - Each instance keeps its draw: a renderer finds a record's pipeline again only when its draw version (a new instance,
     another material, its mirror), its material's graph or the renderer's samples changed, not each render.
+- GFX-21's second part: views as data (SPEC § Views).
+  - `View`, held through `Shared` (`new View.make(scene:, fovRad:, near:, far:)`, `withInfiniteFar`), a view of a flat
+    scene: its camera as data, `place(world:, cell:)`, `world()` and `cell()`; `PerspectiveCamera`'s projection and look as
+    property pairs; `target`, `order` and `clear`, a `ViewClear` (`Renderer` or `Custom(color:, alpha:)`); and
+    `drawn()`, a `ViewDrawn`, its size in pixels and projection at the last render.
+  - `renderer.renderViews(views:)` draws a frame's views in one render, in ascending order, each flat scene's records and
+    lights uploaded once and each view with a frame block of its own, its cell world space's; `compileViews(views:)`.
+  - `GraphicsErrorKind::View`: a view of a flat scene whose cell size is not a finite number above 0, refused once.
+  - **Changed:** `render(scene:, camera:)` and `compile(scene:, camera:)` are one view of the scene's flat scene; a flat
+    scene holds its lights, a `Scene`'s its own. Every golden and `examples/cube` draw as before, byte for byte.

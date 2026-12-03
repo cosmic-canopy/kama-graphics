@@ -10,7 +10,7 @@ scene of boxes through a perspective camera into a window or a render target, wi
 as an `@kama/image` `Image`, natively on Windows on wgpu-native v29.0.1.1 and on the web in headless Edge 157, Chrome for
 Testing 157 and Firefox 160. `examples/cube`, a lit cube spun in a window, draws from one source on both legs, its last
 frame held to its golden on each software GPU byte for byte, and on the GPU natively and in Edge by FLIP. Its web code
-as a player gets it is held by a ratchet: 176.8 KB of wasm and JS after brotli (`examples/cube/web-size.json`).
+as a player gets it is held by a ratchet: 180.7 KB of wasm and JS after brotli (`examples/cube/web-size.json`).
 A box is lit by directional and ambient lights through three.js r187's physical model (`MeshStandardMaterial`), or drawn
 unlit (`MeshBasicMaterial`). A material's shader is typed nodes compiled to WGSL at run time. A misuse the types cannot
 refuse is refused and reported, never ending the program. Every frame in the tests is held to its software GPU's golden.
@@ -115,7 +115,8 @@ a resource the program owns.
   cleared to `#336699` reads `0x33 0x66 0x99`. A 16-bit float target holds it linear, as it is: no camera, so no
   exposure.
 - **`render(scene:, camera:)` draws the scene as the camera sees it into the target the camera names** (part 1's
-  question 4; part 2):
+  question 4; part 2), as one view of the scene's flat scene (§ Views), which `renderViews(views:)` draws in the same
+  passes:
   - the scene's walk makes the world matrices that changed and writes its meshes' records and its lights' slots (§ The
     scene graph);
   - **a depth prepass draws every mesh into depth first** (kyoten's rendering.md § Decided, area 3 and GFX-1's part 4):
@@ -257,8 +258,8 @@ a resource the program owns.
   dimming a light compiles nothing, and no number of lights is too many.
 - **Each render writes the camera's position in world space into the frame block too,** its parents' moves included,
   which a physical model's view direction reads (`cameraPosition()`, § Typed nodes). Moving the camera compiles nothing.
-- **And the camera's cell and the scene's cell size** (§ The flat scene): the cell at the origin until views name their
-  own (GFX-21's part 2), so a world with no cells draws as before, byte for byte.
+- **And the camera's cell and the scene's cell size** (§ The flat scene): a view's own cell (§ Views), and for a camera
+  the origin's, so a world with no cells draws as before, byte for byte.
 
 ## Misuse
 
@@ -311,6 +312,11 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   passing 15 or 16 values, once, of kind `GraphicsErrorKind::Material`, its words beginning "a material's general form
   was refused by the device", whether or not any pipeline of its own is made, since the stand-in is drawn by it
   alone.
+- **A view naming no target, on a renderer with no window, draws nothing** (§ Views), refused as `NoTarget` in a view's
+  words, as a camera's is in its own.
+- **A view of a flat scene whose cell size is not a finite number above 0 draws nothing,** refused once, of kind
+  `GraphicsErrorKind::View`, when a view first names it, whatever renders follow: a scene's cell size is fixed when it
+  is made.
 - **A directional light at its own target lights nothing** (§ The scene graph): it has no direction, so its direction
   is the zero vector, never a NaN, and the renderer records the error, of kind `GraphicsErrorKind::Light`, when the light
   is written so. That is once each time it changes, never each frame.
@@ -391,7 +397,7 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
 2026-11-27, GFX-21's four questions, and 2026-12-02, its container): a flat container of instances, each a geometry drawn
 with a material at a world matrix within a cell, for drawing alone. It is no tree, as Filament's `Scene`, Godot's
 scenario and Unreal's `FScene` are none. A `Scene` holds one and hands it out, `flat()`, so an engine's instances draw
-beside the tree's meshes; a view naming a flat scene of its own is GFX-21's part 2.
+beside the tree's meshes, and its lights; a view draws any flat scene (§ Views).
 
 - **`new FlatRenderScene.make(cellSize:)`,** held through `Shared`, `cellSize` a cell's edge in world units, with
   `cellSize()` and `instanceCount()`. A `Scene`'s cells are 64 wide, and every mesh of its tree sits in the cell at the
@@ -442,6 +448,56 @@ beside the tree's meshes; a view naming a flat scene of its own is GFX-21's part
 - **The normal matrix** is the inverse transpose of the world matrix's 3x3, made on the CPU when the world matrix is
   written, as three.js's `modelNormalMatrix`, so a normal stays at right angles to its surface under any scale, shear or
   mirror. A world matrix with no inverse (a scale of 0) gives zeros, as three.js's `invert` does.
+
+## Views
+
+**A view is the one thing a renderer draws** (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's question 3, and
+2026-12-03, its part 2): a camera as data, placed in a cell, with a projection, its exposure and tone mapping, the target
+it draws into, an order and a clear. An engine keeps one for each camera it draws, as Filament's `View`, Godot's viewport
+and Bevy's camera are kept, and draws every view of a frame in one render.
+
+- **`new View.make(scene:, fovRad:, near:, far:)`,** held through `Shared`, a view of a `FlatRenderScene`, `scene()`; and
+  `View.withInfiniteFar(scene:, fovRad:, near:)`. Its camera is at the identity in the cell at the origin, drawing into
+  the window, until set.
+- **Its camera is data:** `place(world:, cell:)`, a world matrix within a cell, as an `Instance` is placed, read back with
+  `world()` and `cell()`. It looks down its −Z, its view the matrix inverted with its scale taken out, as
+  `PerspectiveCamera`'s. World space in a shader is relative to its cell (§ The flat scene), so a camera far from the
+  origin keeps its precision: one at x = −64 in cell (1, 0, 0) draws, byte for byte, what one at x = 0 in the origin's
+  cell draws.
+- **Its projection and look are `PerspectiveCamera`'s property pairs** (§ The camera): `fovRad`, `near`, `far`, `aspect`
+  (`None` by default, following what it draws into, in pixels), `exposure` and `toneMapping`. `projectionMatrix()` is
+  made from them when asked.
+- **`target()`/`targetMut()`,** an `Optional<Shared<RenderTarget>>`, `None` for the renderer's window.
+- **`order()`/`orderMut()`,** an `int32`, 0 by default: a frame's views are drawn in ascending order, views of one order
+  in the list's order, as Bevy sorts its cameras.
+- **`clear()`/`clearMut()`, a `ViewClear`** (question 2): `Renderer`, the default, the renderer's `clearColor()` and
+  `clearAlpha()`; or `Custom(color:, alpha:)`, its own; each the scene's light, scaled by the view's exposure. **A view's
+  depth is always cleared,** so a far box a later view draws shows over a near one an earlier view drew.
+- **`drawn()`, a `ViewDrawn`,** what it drew at the last render: `width` and `height` in pixels, and `projection`, its
+  aspect resolved, which kyoten's `DrawnView` inverts. 0 by 0, with the identity, when it drew nothing.
+
+**`renderer.renderViews(views:)` draws a frame's views, every one in one render:**
+- **One upload a frame:** each flat scene the views name has its records and its lights uploaded once, whatever views
+  draw it, so a frame stays one upload (§ The flat scene) and a moved instance shows its move in every view. Its draws
+  are gathered once.
+- **A frame block for each view,** in a buffer of its own: its view-projection, its scene's lights, its camera's position
+  within its cell, its exposure, its cell and its scene's cell size.
+- **The window** is configured and acquired once for every view that draws into it, and presented once; a window read is
+  the frame after the last view.
+- **Each view draws into its target's own textures,** as a camera always drew.
+- **`info()` sums the render's views:** `calls`, `triangles` and what compiling cost, over every view; `objects`, each
+  flat scene's instances once; `records`, each flat scene's upload.
+- **A flat scene's lights are its own,** so a view of a `Scene`'s flat scene is lit by the scene's lights; an engine's
+  own lights in a flat scene are GFX-21's part 3.
+- **`render(scene:, camera:)` is one view of the scene's flat scene:** the scene walked first, then the camera's settings
+  and target, its world matrix in the cell at the origin, cleared to the renderer's colour; a camera with no aspect then
+  follows what it drew. Every golden drawn before views draws the same, byte for byte.
+- **`compileViews(views:)`** asks for every pipeline the views need, as `compile(scene:, camera:)` asks for one camera's,
+  which is one view: each flat scene's instances', the tone-mapped resolve's and each view's output pass, with the
+  window read's pass onto the window. Asked before a renderer made with a window has its GPU, it is asked by the first
+  render that finds it.
+- **A `Scene` drawn in several views waits for GFX-6** (an editor's several views at once): its walk must run once for
+  every view.
 
 ## Rotation
 
@@ -1215,6 +1271,29 @@ Firefox's WebGPU does.
     its front face shown, not its back; at the renderer's new samples a texel; by a second renderer drawing the same
     scene; and by the first again;
   - the frames raise no WebGPU error.
+- **GFX-21's second part, views as data, on each leg's GPU** (`tests/src/views.kama`), a unit box seen from 4 away at 50
+  degrees across 64 x 48:
+  - two views of one flat scene, each into a target of its own through a camera of its own, are one render: one object,
+    one record, four calls; `drawn()` is 64 by 48 with the projection of an aspect of 64 / 48;
+  - each draws the instance, and the view whose camera is half a unit right shows it further left, a frame block each;
+  - a moved instance's record goes up once, and its move shows in both views;
+  - a camera at x = −64 in cell (1, 0, 0) draws, byte for byte, what one at x = 0 in the origin's cell draws;
+  - views into one target are drawn in ascending order, then those of one order in the list's order, either way round,
+    each clearing as it says: the renderer's colour or its own;
+  - a far box a later view draws shows over a near box an earlier view drew, each flat scene's record uploaded, two in
+    all;
+  - a view naming no target on a renderer with no window is refused as `NoTarget` in a view's words, and `drawn()` is 0
+    by 0, as it is for a view that drew before and draws nothing now;
+  - a flat scene whose cell size is 0 is refused once over two renders, as `View`, and ones of infinity and NaN each
+    once, drawing nothing;
+  - a view of a lit `Scene`'s flat scene draws as `render(scene:, camera:)` draws it, byte for byte, lit; a camera with
+    an aspect of its own, 2, draws as a view with that aspect draws, byte for byte, and not as one following its target;
+  - `compileViews(views:)` comes to `Ready`, and the first render after it misses nothing, where a renderer that did not
+    compile misses.
+
+  In the window (`tests/src/window.kama`), a `compileViews(views:)` asked before the renderer's GPU is `Pending`, then
+  `Ready` once a render finds the GPU, and the view it names, of a material nothing else asked for, then draws with no
+  miss.
 - **Part 2's golden holds part 3's compiler:** `boxes/<gpu>.png` is matched byte for byte with `MeshBasicMaterial`'s
   nodes, as it was with its WGSL by hand.
 - **Printed from outside the program:** the gate counts each leg's printed lines: one for the render refused by the

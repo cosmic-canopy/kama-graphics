@@ -61,7 +61,7 @@ import {
     window::Window, window::NativeWindow, window::Size,
     image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace,
     Color, RenderTarget, Scene, Walk, FlatRenderScene, PerspectiveCamera, Geometry, BufferGeometry, Material, MaterialSettings, NodeBuilder,
-    MeshStandardMaterial,
+    MeshStandardMaterial, View, ViewClear, ViewDrawn, Cell,
     dfgTable, ToneMapping, outputWgsl, readsTable, blenderAgxTable, blenderAgxSize, Antialiasing, samplesOf, resolveWgsl,
     Quality,
 };
@@ -203,10 +203,10 @@ comptime uint64 FRAME_BYTES = 112;
 // read fails. `Device`: a renderer made with a window got no GPU, its adapter or its device refused, so it draws
 // nothing. `Window`: the window refused something: a renderer made with a window has no surface on it, or the adapter
 // cannot draw into it; its surface refused its configuration or gave no frame; or it does not offer the present mode
-// the renderer asks for, which then presents with Fifo. A later misuse joins the list, so a program's `match` on it has
-// a `case _:`.
+// the renderer asks for, which then presents with Fifo. `View`: a view drew nothing, its flat scene's cell size not a
+// finite number above 0. A later misuse joins the list, so a program's `match` on it has a `case _:`.
 @nonExhaustive
-type enum GraphicsErrorKind { NoTarget, Material, Light, Pipeline, Device, Window }
+type enum GraphicsErrorKind { NoTarget, Material, Light, Pipeline, Device, Window, View }
 
 // One misuse a renderer refused, in its words, whole, as @kama/gpu's `GpuErrorReport`.
 type resource GraphicsErrorReport {
@@ -273,6 +273,7 @@ type resource KeptDraws {
     DynamicArray<uint64> versions;
     DynamicArray<uint32> graphs;
     DynamicArray<uint32> counts;
+    bool cellTold = false;   // its scene's cell size refused and reported, once
 
     public ctor make(Weak<FlatRenderScene> scene) {
         this.scene = give scene;
@@ -292,6 +293,9 @@ type resource KeptDraws {
         Optional<Shared<FlatRenderScene>> up = this.scene.tryUpgrade();
         return match (up) { case Some(value: s): addr(of: s.deref()) == addr(of: other); case None: false; };
     }
+    // Whether its scene's cell size was refused and reported: a scene's is fixed when it is made, so once.
+    public const fn bool cellRefused() { return this.cellTold; }
+    public fn void refuseCell() { this.cellTold = true; }
     // Record `slot`'s kept entry, when it was found for this version, graph and count; else -2.
     public const fn isize keptAt(isize slot, uint64 version, uint32 graph, uint32 count) {
         if (slot >= this.entries.length()) { return -2; }
@@ -467,19 +471,127 @@ type resource CompileRequest {
     }
 }
 
-// A compile asked before the renderer's GPU, kept until a render finds it.
+// A compile asked before the renderer's GPU, kept until a render finds it: a scene's, walked then, as its camera sees it,
+// or views'.
 type resource DeferredCompile {
-    Shared<Scene> scene;
-    Shared<PerspectiveCamera> camera;
+    Optional<Shared<Scene>> scene;
+    Optional<Shared<PerspectiveCamera>> camera;
+    DynamicArray<Shared<View>> views;
     Shared<CompileSlots> state;
 
-    friend Renderer[make, scene, camera, state];
+    friend Renderer[ofScene, ofViews, scene, camera, views, state];
 
-    ctor make(Shared<Scene> scene, Shared<PerspectiveCamera> camera, Shared<CompileSlots> state) {
-        this.scene = give scene;
-        this.camera = give camera;
+    ctor ofScene(Shared<Scene> scene, Shared<PerspectiveCamera> camera, Shared<CompileSlots> state) {
+        this.scene = Optional::Some(value: give scene);
+        this.camera = Optional::Some(value: give camera);
+        this.views = DynamicArray.empty();
         this.state = give state;
     }
+    ctor ofViews(DynamicArray<Shared<View>> views, Shared<CompileSlots> state) {
+        this.scene = Optional::None;
+        this.camera = Optional::None;
+        this.views = give views;
+        this.state = give state;
+    }
+}
+
+// What one render made of one flat scene, the first time it reached a view drawing it (kyoten's rendering.md § Decided,
+// 2026-12-03, GFX-21's part 2): its records and lights uploaded once, so a frame stays one upload of its records whatever
+// views draw it, and its draws gathered once, each with its pipelines, its material's group and its geometry's buffers,
+// which every view of it then draws.
+type resource FlatDrawn {
+    Buffer records;
+    Buffer lights;
+    Vec3 ambient;
+    uint32 directional;
+    int32 uploaded;
+    DynamicArray<isize> chosen;
+    DynamicArray<RenderPipeline> shadedWith;
+    DynamicArray<RenderPipeline> depthWith;
+    DynamicArray<BindGroup> looks;
+    DynamicArray<Buffer> positionsOf;
+    DynamicArray<Buffer> normalsOf;
+    DynamicArray<Buffer> indicesOf;
+    DynamicArray<IndexFormat> formats;
+    DynamicArray<uint32> counts;
+    DynamicArray<uint32> drawn;
+    int32 triangles = 0;
+    int32 skipped = 0;
+    int32 byGeneral = 0;
+    int32 byStandIn = 0;
+
+    friend Renderer[make, records, lights, ambient, directional, uploaded, chosen, shadedWith, depthWith, looks, positionsOf,
+                    normalsOf, indicesOf, formats, counts, drawn, triangles, skipped, byGeneral, byStandIn];
+
+    ctor make(Buffer records, Buffer lights, Vec3 ambient, uint32 directional, int32 uploaded) {
+        this.records = give records;
+        this.lights = give lights;
+        this.ambient = ambient;
+        this.directional = directional;
+        this.uploaded = uploaded;
+        this.chosen = DynamicArray.empty();
+        this.shadedWith = DynamicArray.empty();
+        this.depthWith = DynamicArray.empty();
+        this.looks = DynamicArray.empty();
+        this.positionsOf = DynamicArray.empty();
+        this.normalsOf = DynamicArray.empty();
+        this.indicesOf = DynamicArray.empty();
+        this.formats = DynamicArray.empty();
+        this.counts = DynamicArray.empty();
+        this.drawn = DynamicArray.empty();
+    }
+}
+
+// The order `views` are drawn in: ascending `order()`, views of one order in the list's order, as Bevy sorts its cameras.
+unsafe fn DynamicArray<isize> inOrder(const ref DynamicArray<Shared<View>> views) {
+    DynamicArray<int32> ranks = DynamicArray.empty();
+    DynamicArray<isize> sorted = DynamicArray.empty();
+    for (isize i = 0; i < views.length(); i = i + 1) {
+        Shared<View> v = copy views[i];
+        ranks.add(item: v.order());
+        sorted.add(item: i);
+    }
+    // an insertion sort, which never moves a view past one of its own order
+    for (isize i = 1; i < sorted.length(); i = i + 1) {
+        isize j = i;
+        while (j > 0 && ranks[sorted[j - 1]] > ranks[sorted[j]]) {
+            isize held = sorted[j - 1];
+            sorted[j - 1] = sorted[j];
+            sorted[j] = held;
+            j = j - 1;
+        }
+    }
+    return sorted;
+}
+
+// A colour and alpha as a render's scene holds them: linear, the light scaled by `scale`, the view's exposure, as every
+// material's is, so the output pass tone maps it with the scene, as three.js r187 tone maps its cleared frame target.
+fn GpuColor exposedColour(Color colour, float32 alpha, float32 scale) {
+    float64 s = cast<float64>(scale);
+    return GpuColor.of(r: cast<float64>(colour.linearR()) * s, g: cast<float64>(colour.linearG()) * s,
+                       b: cast<float64>(colour.linearB()) * s, a: cast<float64>(alpha));
+}
+
+// One camera's view of `flat`, as `render(scene:, camera:)` and `compile(scene:, camera:)` draw it: the camera's
+// projection, exposure, tone mapping and target, its world matrix in the cell at the origin, over the whole of its target,
+// cleared to the renderer's colour.
+unsafe fn Shared<View> cameraView(Shared<FlatRenderScene> flat, Shared<PerspectiveCamera> camera) {
+    Shared<View> v = new View.make(scene: give flat, fovRad: camera.fovRad(), near: camera.near(), far: camera.far());
+    v.aspectMut() = camera.aspect();
+    v.exposureMut() = camera.exposure();
+    v.toneMappingMut() = camera.toneMapping();
+    v.targetMut() = camera.target();
+    v.place(world: camera.matrixWorld(), cell: Cell.origin());
+    return v;
+}
+
+// An int32 as four little-endian bytes, as a frame block's `vec3i` holds it.
+fn void putInt(ref DynamicArray<uint8> into, int32 value) {
+    uint32 bits = truncate<uint32>(value);
+    into.add(item: truncate<uint8>(bits));
+    into.add(item: truncate<uint8>(bits >> 8));
+    into.add(item: truncate<uint8>(bits >> 16));
+    into.add(item: truncate<uint8>(bits >> 24));
 }
 
 // How `Renderer.make(window:, options:)` asks for its GPU (kyoten's rendering.md § Decided, GFX-1's part 6, step 1's
@@ -553,7 +665,7 @@ type resource RendererGpu {
     BindGroupLayout frameLayout;      // group 0: the frame, the object records, the DFG table and its sampler, the lights
     BindGroupLayout materialLayout;   // group 1: a material's settings
     PipelineLayout layout;
-    Buffer frame;                     // the frame's uniform: the view-projection, the ambient light, the lights' count
+    DynamicArray<Buffer> frames;      // each view's frame block, the first view of a render's first: its camera, its lights
     TextureView dfgView;              // three.js r187's DFG table, 16 x 16 RG16F, made once (src/dfg.kama)
     Sampler dfgSampling;              // linear, clamped to the edge, as r187's
     DynamicArray<string> sources;     // the meshes' pipelines, by the WGSL they run
@@ -586,7 +698,7 @@ type resource RendererGpu {
     DynamicArray<Shared<PipelineSlot>> blits;
     DynamicArray<KeptDraws> kept;     // what it kept of each flat scene's draws
 
-    friend Renderer[make, device, queue, frameLayout, materialLayout, layout, frame, dfgView, dfgSampling, sources, flipped,
+    friend Renderer[make, device, queue, frameLayout, materialLayout, layout, frames, dfgView, dfgSampling, sources, flipped,
                     drawnAt, pipelines, prepasses, generalOf, generalSources, generalAt, generalShaded, generalDepth,
                     generalStandIn, outputLayout, outputPipelineLayout, tableLayout, tablePipelineLayout, agxTableView,
                     outputCurves, outputFormats, outputs, resolveLayout, resolvePipelineLayout, resolving, windowTarget,
@@ -621,9 +733,7 @@ type resource RendererGpu {
         groups.group(layout: copy this.materialLayout);
         groups.label(text: "a mesh's groups");
         this.layout = device.createPipelineLayout(descriptor: give groups);
-        BufferDescriptor described = BufferDescriptor.make(size: FRAME_BYTES, usage: BufferUsage::Uniform | BufferUsage::CopyDst);
-        described.label(text: "the frame");
-        this.frame = device.createBuffer(descriptor: give described);
+        this.frames = DynamicArray.empty();
         // the DFG table, r187's 512 half floats as they are, 64 bytes a row
         TextureDescriptor table = TextureDescriptor.make(width: 16, height: 16, format: TextureFormat::RG16Float,
                                                          usage: TextureUsage::TextureBinding | TextureUsage::CopyDst);
@@ -913,10 +1023,18 @@ type resource Renderer {
         DynamicArray<DeferredCompile> none = DynamicArray.empty();
         DynamicArray<DeferredCompile> waiting = replace(place: this.deferred, with: give none);
         for (isize i = 0; i < waiting.length(); i = i + 1) {
-            Shared<Scene> scene = copy waiting[i].scene;
-            Shared<PerspectiveCamera> camera = copy waiting[i].camera;
             Shared<CompileSlots> state = copy waiting[i].state;
-            DynamicArray<Shared<PipelineSlot>> slots = this.compileOn(gpu: ref gpu, scene: give scene, camera: give camera);
+            DynamicArray<Shared<PipelineSlot>> slots = DynamicArray.empty();
+            if (waiting[i].scene.isSome()) {
+                Shared<Scene> walked = match (waiting[i].scene) { case Some(value: x): copy x; case None: { panic(msg: "checked above"); } };
+                Shared<PerspectiveCamera> seen = match (waiting[i].camera) {
+                    case Some(value: x): copy x;
+                    case None: { panic(msg: "a scene's compile names its camera"); }
+                };
+                slots = this.compileOn(gpu: ref gpu, scene: give walked, camera: give seen);
+            } else {
+                slots = this.compileViewsOn(gpu: ref gpu, views: waiting[i].views);
+            }
             state.derefMut().fill(slots: give slots);
         }
     }
@@ -1150,7 +1268,7 @@ type resource Renderer {
             case None: {
                 Shared<CompileSlots> state = new CompileSlots.make(slots: DynamicArray.empty(), asked: this.noGpu);
                 if (!this.noGpu) {
-                    this.deferred.add(item: DeferredCompile.make(scene: give scene, camera: give camera, state: copy state));
+                    this.deferred.add(item: DeferredCompile.ofScene(scene: give scene, camera: give camera, state: copy state));
                 } else {
                     Shared<Scene> unused = give scene;
                     Shared<PerspectiveCamera> unseen = give camera;
@@ -1160,19 +1278,76 @@ type resource Renderer {
         };
     }
 
-    // Draw `scene` as `camera` sees it, into the target the camera names, or with none into the window.
+    // Ask for every pipeline `views` need, off the frame, as `compile(scene:, camera:)` asks for one camera's: each
+    // instance's of each flat scene a view names, its material's general form's or the stand-in's as its way takes them,
+    // the tone-mapped resolve's when the method takes it, and each view's output pass, with the window read's pass onto
+    // the window for a view drawing into the window. Poll the request until it is `Ready`: `renderViews(views:)` then
+    // draws everything with no miss, while nothing new joins the scenes and the method and each view's tone mapping stay
+    // as they were.
+    public unsafe fn CompileRequest compileViews(const ref DynamicArray<Shared<View>> views) {
+        Optional<RendererGpu> taken = replace(place: this.gpu, with: Optional::None);
+        match (give taken) {
+            case Some(value: g): {
+                RendererGpu half = give g;
+                DynamicArray<Shared<PipelineSlot>> slots = this.compileViewsOn(gpu: ref half, views: views);
+                this.gpu = Optional::Some(value: give half);
+                Shared<CompileSlots> state = new CompileSlots.make(slots: give slots, asked: true);
+                return CompileRequest.make(state: give state);
+            }
+            case None: {
+                Shared<CompileSlots> state = new CompileSlots.make(slots: DynamicArray.empty(), asked: this.noGpu);
+                if (!this.noGpu) {
+                    DynamicArray<Shared<View>> held = DynamicArray.empty();
+                    for (isize i = 0; i < views.length(); i = i + 1) { held.add(item: copy views[i]); }
+                    this.deferred.add(item: DeferredCompile.ofViews(views: give held, state: copy state));
+                }
+                return CompileRequest.make(state: give state);
+            }
+        };
+    }
+
+    // Draw `scene` as `camera` sees it, into the target the camera names, or with none into the window: one view of the
+    // scene's flat scene, its camera in the cell at the origin, over the whole of its target, cleared to the renderer's
+    // colour.
     public unsafe fn void render(Shared<Scene> scene, Shared<PerspectiveCamera> camera) {
         this.start();
         Optional<RendererGpu> taken = replace(place: this.gpu, with: Optional::None);
         match (give taken) {
             case Some(value: g): {
                 RendererGpu half = give g;
-                this.renderOn(gpu: ref half, scene: give scene, camera: give camera);
+                this.renderSceneOn(gpu: ref half, scene: give scene, camera: give camera);
                 this.gpu = Optional::Some(value: give half);
             }
             case None: {
                 Shared<Scene> unused = give scene;
                 Shared<PerspectiveCamera> unseen = give camera;
+                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, misses: 0, skipped: 0, general: 0,
+                                          standIn: 0, waited: 0);
+            }
+        };
+    }
+
+    // Draw a frame's views, every one in this render (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's question 3,
+    // and 2026-12-03, its part 2): in ascending `order()`, views of one order in the list's order, each into the target
+    // it names, or with none into the window, which is acquired once and presented once. Each flat scene the views name
+    // has its records and lights uploaded once, so a frame stays one upload whatever views draw it, and each view has a
+    // frame block of its own: its camera, relative to its cell, its exposure and its scene's lights. Each view's depth is
+    // cleared, and its colour as `clear()` says. Each view's `drawn()` says what it drew. Before a renderer made with a
+    // window has its GPU, nothing is drawn.
+    public unsafe fn void renderViews(const ref DynamicArray<Shared<View>> views) {
+        this.start();
+        Optional<RendererGpu> taken = replace(place: this.gpu, with: Optional::None);
+        match (give taken) {
+            case Some(value: g): {
+                RendererGpu half = give g;
+                this.drawViews(gpu: ref half, views: views, matrices: 0, fromCamera: false);
+                this.gpu = Optional::Some(value: give half);
+            }
+            case None: {
+                for (isize i = 0; i < views.length(); i = i + 1) {
+                    Shared<View> v = copy views[i];
+                    v.wasDrawn(what: ViewDrawn.nothing());
+                }
                 this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, misses: 0, skipped: 0, general: 0,
                                           standIn: 0, waited: 0);
             }
@@ -1260,34 +1435,54 @@ type resource Renderer {
     public unsafe const fn Shared<Material> standIn() { return copy this.standing; }
     public fn ref Shared<Material> standInMut() { return this.standing; }
 
-    // `compile`'s pipelines, asked for on the GPU's half (see `compile`).
+    // `compile`'s pipelines, asked for on the GPU's half (see `compile`): the scene walked, as a render walks it, then
+    // the pipelines of the one view of it a render draws.
     unsafe fn DynamicArray<Shared<PipelineSlot>> compileOn(ref RendererGpu gpu, Shared<Scene> scene, Shared<PerspectiveCamera> camera) {
-        this.settleAll(gpu: ref gpu);
         Walk walk = scene.walkAll();
         DynamicArray<string> found = walk.refusals();
         for (isize i = 0; i < found.length(); i = i + 1) { this.refuse(kind: GraphicsErrorKind::Light, message: copy found[i]); }
+        DynamicArray<Shared<View>> one = DynamicArray.empty();
+        one.add(item: cameraView(flat: scene.flat(), camera: give camera));
+        return this.compileViewsOn(gpu: ref gpu, views: one);
+    }
+
+    // `compileViews`'s pipelines, asked for on the GPU's half (see `compileViews`): each flat scene's once, whatever views
+    // name it, then each view's frame passes.
+    unsafe fn DynamicArray<Shared<PipelineSlot>> compileViewsOn(ref RendererGpu gpu, const ref DynamicArray<Shared<View>> views) {
+        this.settleAll(gpu: ref gpu);
         uint32 perTexel = samplesOf(method: this.method);
         DynamicArray<Shared<PipelineSlot>> asked = DynamicArray.empty();
         bool standInWanted = false;
-        DynamicArray<isize> slots = scene.drawSlots();
-        isize k = this.keptFor(gpu: ref gpu, flat: scene.flat());
-        for (isize i = 0; i < slots.length(); i = i + 1) {
-            isize slot = slots[i];
-            Shared<Material> material = scene.materialAt(slot: slot);
-            isize e = this.drawEntry(gpu: ref gpu, k: k, slot: slot, version: scene.drawVersionAt(slot: slot),
-                                     mirrored: scene.mirroredAt(slot: slot), material: copy material, count: perTexel);
-            if (e < 0) { continue; }
-            // the draw's way: its mesh's, else the renderer's
-            WhileCompiling drawWay = match (scene.wayAt(slot: slot)) { case Some(value: w): w; case None: this.way; };
-            if (drawWay == WhileCompiling::StandIn) { standInWanted = true; }
-            int32 madeNone = this.provide(gpu: ref gpu, i: e, now: false);
-            asked.add(item: copy gpu.pipelines[e]);
-            asked.add(item: copy gpu.prepasses[e]);
-            if (drawWay == WhileCompiling::General) {
-                isize g = gpu.generalOf[e];
-                this.provideGeneral(gpu: ref gpu, g: g);
-                asked.add(item: copy gpu.generalShaded[g]);
-                asked.add(item: copy gpu.generalDepth[g]);
+        DynamicArray<Shared<FlatRenderScene>> seen = DynamicArray.empty();
+        for (isize n = 0; n < views.length(); n = n + 1) {
+            Shared<View> v = copy views[n];
+            Shared<FlatRenderScene> flat = v.scene();
+            bool again = false;
+            for (isize j = 0; j < seen.length(); j = j + 1) {
+                Shared<FlatRenderScene> other = copy seen[j];
+                if (addr(of: other.deref()) == addr(of: flat.deref())) { again = true; }
+            }
+            if (again) { continue; }
+            seen.add(item: copy flat);
+            isize k = this.keptFor(gpu: ref gpu, flat: copy flat);
+            for (isize slot = 0; slot < flat.slots(); slot = slot + 1) {
+                if (!flat.live(slot: slot)) { continue; }
+                Shared<Material> material = flat.materialAt(slot: slot);
+                isize e = this.drawEntry(gpu: ref gpu, k: k, slot: slot, version: flat.drawVersionAt(slot: slot),
+                                         mirrored: flat.mirroredAt(slot: slot), material: copy material, count: perTexel);
+                if (e < 0) { continue; }
+                // the draw's way: its instance's, else the renderer's
+                WhileCompiling drawWay = match (flat.wayAt(slot: slot)) { case Some(value: w): w; case None: this.way; };
+                if (drawWay == WhileCompiling::StandIn) { standInWanted = true; }
+                int32 madeNone = this.provide(gpu: ref gpu, i: e, now: false);
+                asked.add(item: copy gpu.pipelines[e]);
+                asked.add(item: copy gpu.prepasses[e]);
+                if (drawWay == WhileCompiling::General) {
+                    isize g = gpu.generalOf[e];
+                    this.provideGeneral(gpu: ref gpu, g: g);
+                    asked.add(item: copy gpu.generalShaded[g]);
+                    asked.add(item: copy gpu.generalDepth[g]);
+                }
             }
         }
         // the stand-in's general form, once, when any draw's way is `StandIn`
@@ -1303,34 +1498,38 @@ type resource Renderer {
             int32 resolveMadeNone = this.provideResolve(gpu: ref gpu, now: false);
             asked.add(item: copy gpu.resolving);
         }
-        Optional<Shared<RenderTarget>> named = camera.target();
-        ToneMapping curve = camera.toneMapping();
-        match (give named) {
-            case Some(value: t): {
-                if (!t.holdsScene()) {
-                    isize o = this.outputFor(gpu: ref gpu, curve: curve, format: TextureFormat::RGBA8UnormSrgb);
-                    int32 outputMadeNone = this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: TextureFormat::RGBA8UnormSrgb,
-                                                              now: false);
-                    asked.add(item: copy gpu.outputs[o]);
-                }
-            }
-            case None: {
-                // into the window: the output pass at the window's view format, and the window read's pass onto it
-                Optional<SurfaceConfig> config = this.windowConfig(mode: PresentMode::Fifo);
-                match (config) {
-                    case Some(value: c): {
-                        TextureFormat view = c.viewFormat;
-                        isize o = this.outputFor(gpu: ref gpu, curve: curve, format: view);
-                        int32 outputMadeNone = this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: view, now: false);
+        // each view's output pass: its tone mapping into an 8-bit target, or at the window's view format, with the window
+        // read's pass onto it
+        for (isize n = 0; n < views.length(); n = n + 1) {
+            Shared<View> v = copy views[n];
+            Optional<Shared<RenderTarget>> named = v.target();
+            ToneMapping curve = v.toneMapping();
+            match (give named) {
+                case Some(value: t): {
+                    if (!t.holdsScene()) {
+                        isize o = this.outputFor(gpu: ref gpu, curve: curve, format: TextureFormat::RGBA8UnormSrgb);
+                        int32 outputMadeNone = this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: TextureFormat::RGBA8UnormSrgb,
+                                                                  now: false);
                         asked.add(item: copy gpu.outputs[o]);
-                        isize b = this.blitFor(gpu: ref gpu, format: view);
-                        int32 blitMadeNone = this.provideBlit(gpu: ref gpu, b: b, format: view, now: false);
-                        asked.add(item: copy gpu.blits[b]);
                     }
-                    case None: { }
-                };
-            }
-        };
+                }
+                case None: {
+                    Optional<SurfaceConfig> config = this.windowConfig(mode: PresentMode::Fifo);
+                    match (config) {
+                        case Some(value: c): {
+                            TextureFormat view = c.viewFormat;
+                            isize o = this.outputFor(gpu: ref gpu, curve: curve, format: view);
+                            int32 outputMadeNone = this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: view, now: false);
+                            asked.add(item: copy gpu.outputs[o]);
+                            isize b = this.blitFor(gpu: ref gpu, format: view);
+                            int32 blitMadeNone = this.provideBlit(gpu: ref gpu, b: b, format: view, now: false);
+                            asked.add(item: copy gpu.blits[b]);
+                        }
+                        case None: { }
+                    };
+                }
+            };
+        }
         return asked;
     }
 
@@ -1460,14 +1659,6 @@ type resource Renderer {
             this.overflow = this.overflow + 1;
             string unkept = give message;
         }
-    }
-
-    // The clear colour as a render's scene holds it: linear, its light scaled by the camera's exposure as every material's
-    // is, so the output pass tone maps it with the scene, as three.js r187 tone maps its cleared frame target.
-    fn GpuColor clearingExposed(float32 scale) {
-        float64 s = cast<float64>(scale);
-        return GpuColor.of(r: cast<float64>(this.clearTo.linearR()) * s, g: cast<float64>(this.clearTo.linearG()) * s,
-                           b: cast<float64>(this.clearTo.linearB()) * s, a: cast<float64>(this.alpha));
     }
 
     // The output pass's pipeline for `curve`, writing `format`, a target's or the window's view's: its slot, added the
@@ -1751,32 +1942,61 @@ type resource Renderer {
         material.gpuMut().store(wgsl: give wgsl, general: give general, problems: give problems, graph: graph);
     }
 
-    // Draw `scene` as `camera` sees it, into the target the camera names, or with none into the window.
-    unsafe fn void renderOn(ref RendererGpu gpu, Shared<Scene> scene, Shared<PerspectiveCamera> camera) {
-        this.settleAll(gpu: ref gpu);
+    // `render`'s drawing on the GPU's half: the scene walked, its world matrices made and its records and lights written
+    // where they changed, then the one view of it the camera sees, which the camera's aspect then follows.
+    unsafe fn void renderSceneOn(ref RendererGpu gpu, Shared<Scene> scene, Shared<PerspectiveCamera> camera) {
         Walk walk = scene.walkAll();
         int32 made = walk.matrices();
         DynamicArray<string> found = walk.refusals();
         for (isize i = 0; i < found.length(); i = i + 1) { this.refuse(kind: GraphicsErrorKind::Light, message: copy found[i]); }
         camera.placeAlone();
-        int32 objects = cast<int32>(scene.objects());
-        RenderInfo nothing = RenderInfo.of(calls: 0, triangles: 0, objects: objects, matrices: made, records: 0, misses: 0, skipped: 0, general: 0,
-                                           standIn: 0, waited: 0);
-        Optional<Shared<RenderTarget>> named = camera.target();
-        bool toWindow = named.isNone();
-        if (toWindow && this.onWindow.isNone()) {
-            this.last = nothing;
-            this.refuse(kind: GraphicsErrorKind::NoTarget,
-                        message: "render drew nothing: the camera names no render target, and this renderer has no window to draw into (name a target with the camera's targetMut())");
-            return;
+        Shared<View> v = cameraView(flat: scene.flat(), camera: copy camera);
+        DynamicArray<Shared<View>> one = DynamicArray.empty();
+        one.add(item: copy v);
+        this.drawViews(gpu: ref gpu, views: one, matrices: made, fromCamera: true);
+        ViewDrawn drew = v.drawn();
+        camera.follow(width: drew.width, height: drew.height);
+    }
+
+    // The frame block of a render's `i`th view drawn, the first view's first: made the first time a render draws that
+    // many, and kept.
+    unsafe fn Buffer frameBufferAt(ref RendererGpu gpu, isize i) {
+        while (gpu.frames.length() <= i) {
+            BufferDescriptor described = BufferDescriptor.make(size: FRAME_BYTES, usage: BufferUsage::Uniform | BufferUsage::CopyDst);
+            described.label(text: "a view's frame");
+            gpu.frames.add(item: gpu.device.createBuffer(descriptor: give described));
         }
-        // into the window (kyoten's rendering.md § Decided, GFX-1's part 6, step 1): its surface configured at the window's
-        // size and the present mode in effect. A window of no area, a closed one, or one whose surface refused draws
-        // nothing this render.
-        TextureFormat outputFormat = TextureFormat::RGBA8UnormSrgb;
-        if (toWindow) {
-            if (!this.configureWindow(gpu: ref gpu)) { this.last = nothing; return; }
-            outputFormat = this.windowView;
+        return copy gpu.frames[i];
+    }
+
+    // Draw `views` on the GPU's half (see `renderViews`), in one command buffer: `matrices`, the world matrices a scene's
+    // walk made first, and `fromCamera`, whether they are one camera's view of a scene, whose refusal names the camera.
+    unsafe fn void drawViews(ref RendererGpu gpu, const ref DynamicArray<Shared<View>> views, int32 matrices, bool fromCamera) {
+        this.settleAll(gpu: ref gpu);
+        DynamicArray<isize> sorted = inOrder(views: views);
+        // each flat scene the views name, once, in the order they first name it; what this render made of it, once a view
+        // drawing it is reached; and each view's, in the list's order. Every view says it drew nothing until it draws.
+        DynamicArray<Shared<FlatRenderScene>> flats = DynamicArray.empty();
+        DynamicArray<isize> madeAt = DynamicArray.empty();
+        DynamicArray<FlatDrawn> made = DynamicArray.empty();
+        DynamicArray<isize> flatOf = DynamicArray.empty();
+        int32 objects = 0;
+        for (isize i = 0; i < views.length(); i = i + 1) {
+            Shared<View> v = copy views[i];
+            v.wasDrawn(what: ViewDrawn.nothing());
+            Shared<FlatRenderScene> viewed = v.scene();
+            isize f = -1;
+            for (isize j = 0; j < flats.length(); j = j + 1) {
+                Shared<FlatRenderScene> other = copy flats[j];
+                if (addr(of: other.deref()) == addr(of: viewed.deref())) { f = j; }
+            }
+            if (f < 0) {
+                objects = objects + cast<int32>(viewed.instanceCount());
+                flats.add(item: copy viewed);
+                madeAt.add(item: -1);
+                f = flats.length() - 1;
+            }
+            flatOf.add(item: f);
         }
         // the method, as set now: its samples a texel, and how they become the scene (antialiasing.kama)
         uint32 perTexel = samplesOf(method: this.method);
@@ -1784,297 +2004,304 @@ type resource Renderer {
         bool toneMappedResolve = this.method == Antialiasing::Msaa4ToneMapped;
         // the pipelines a draw needs and has not, asked for off the frame, or made now under `Wait`: what this render
         // made itself, and what it drew other than as asked (`info()`). The frame's own passes take the renderer's way,
-        // and each mesh its own, else the renderer's.
+        // and each instance its own, else the renderer's.
         bool now = this.way == WhileCompiling::Wait;
         int32 waited = 0;
         int32 misses = 0;
+        int32 calls = 0;
+        int32 triangles = 0;
         int32 skipped = 0;
         int32 byGeneral = 0;
         int32 byStandIn = 0;
         isize standInAt = -2;   // the stand-in's general entry, found by the first draw that takes it: -1 refused
-        // the frame's own passes: while the tone-mapped resolve compiles the GPU resolves, the ladder's next rung, and
-        // while the output pass compiles it is left out, the target left as it was, and the window showing the frame it
-        // showed last. Neither is a miss once refused.
-        if (toneMappedResolve) {
-            waited = waited + this.provideResolve(gpu: ref gpu, now: now);
-            if (!gpu.resolving.ready()) {
-                if (!gpu.resolving.refusedNow()) { misses = misses + 1; }
-                toneMappedResolve = false;
-                byGpu = true;
-            }
-        }
-        bool output = match (named) { case Some(value: t): !t.holdsScene(); case None: true; };
-        ToneMapping curve = camera.toneMapping();
-        isize o = -1;
-        if (output) {
-            o = this.outputFor(gpu: ref gpu, curve: curve, format: outputFormat);
-            waited = waited + this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: outputFormat, now: now);
-            Shared<PipelineSlot> outputSlot = copy gpu.outputs[o];
-            if (!outputSlot.ready()) {
-                if (!outputSlot.refusedNow()) { misses = misses + 1; }
-                output = false;
-            }
-        }
-        // the window's frame, acquired only when the output pass will write it, so the window is never shown a frame
-        // nothing was written into; with none to draw into this render, nothing is drawn
+        bool passesSettled = false;
+        // the window: configured at the first view drawing into it, 1 once it is and -1 when it cannot be this render; its
+        // frame acquired at the first view writing it, 1 once it is and -1 when there is none to draw into this render
+        int32 windowState = 0;
+        int32 frameState = 0;
+        TextureFormat windowFormat = TextureFormat::RGBA8UnormSrgb;
         Optional<SurfaceTexture> frame = Optional::None;
-        uint32 wide = cast<uint32>(this.configuredWidth);
-        uint32 high = cast<uint32>(this.configuredHeight);
-        if (toWindow && output) {
-            frame = this.acquireWindow(gpu: ref gpu);
-            if (frame.isNone()) { this.last = nothing; return; }
-            match (frame) {
-                case Some(value: f): { Texture shown = f.texture(); wide = shown.width(); high = shown.height(); }
-                case None: { }
-            };
-        }
-        Shared<RenderTarget> target = match (give named) {
-            case Some(value: t): give t;
-            case None: this.windowTargetAt(gpu: ref gpu, width: wide, height: high);
-        };
-        // the window reads held (step 1's third question, Bevy's way): this frame is drawn into a texture of its own,
-        // copied out for each, and drawn onto the window by the pass onto it, once that pass is compiled. While it
-        // compiles the frame is drawn into the window as ever, and the reads wait; where the device refused it, they fail.
+        uint32 wide = 0;
+        uint32 high = 0;
+        // the window reads held (step 1's third question, Bevy's way): the frame is drawn into a texture of its own, copied
+        // out for each after the last view, and drawn onto the window by the pass onto it, once that pass is compiled.
+        // While it compiles the frame is drawn into the window as ever, and the reads wait; where the device refused it,
+        // they fail.
         DynamicArray<Shared<FrameCapture>> held = DynamicArray.empty();
         bool reading = false;
         isize b = -1;
-        if (frame.isSome()) {
-            held = this.heldCaptures();
-            if (held.length() == 0) { this.captures.clear(); }
-            else {
-                b = this.blitFor(gpu: ref gpu, format: outputFormat);
-                waited = waited + this.provideBlit(gpu: ref gpu, b: b, format: outputFormat, now: now);
-                Shared<PipelineSlot> blitSlot = copy gpu.blits[b];
-                if (blitSlot.ready()) { reading = true; }
-                else if (blitSlot.refusedNow()) {
-                    this.failCaptures(words: "the device refused the window read's pass onto the window, so the window cannot be read");
-                    held.clear();
-                }
-            }
-        }
-        Texture colour = target.textureOn(device: ref gpu.device, count: perTexel);
         Optional<Texture> readTexture = Optional::None;
-        if (reading) {
-            TextureDescriptor r = TextureDescriptor.make(width: wide, height: high, format: outputFormat,
-                                                         usage: TextureUsage::RenderAttachment | TextureUsage::CopySrc | TextureUsage::TextureBinding);
-            r.label(text: "a window read's frame");
-            readTexture = Optional::Some(value: gpu.device.createTexture(descriptor: give r));
-        }
-        // what the output pass writes: the target's colour, the read's texture, or the window's frame
-        TextureView drawnInto = match (readTexture) {
-            case Some(value: x): x.createView(descriptor: TextureViewDescriptor.make());
-            case None: match (frame) {
-                case Some(value: f): f.view();
-                case None: colour.createView(descriptor: TextureViewDescriptor.make());
-            };
-        };
-        Texture depth = target.depthOn(device: ref gpu.device, count: perTexel);
-        Texture sceneTexture = target.sceneOn(device: ref gpu.device, count: perTexel);
-        Texture sampled = target.samplesOn(device: ref gpu.device, count: perTexel);
-        // a camera with no aspect of its own takes what it draws into's, width over height (step 1's question 1)
-        camera.follow(width: target.width(), height: target.height());
-        float32 exposure = camera.exposureScale();
+        // the render's commands, begun at the first view drawn, so a render that draws nothing makes none
+        Optional<CommandEncoder> pending = Optional::None;
+        isize drawnCount = 0;
 
-        DynamicArray<uint8> frameBytes = DynamicArray.empty();
-        Mat4 vp = camera.viewProjection();
-        for (int32 c = 0; c < 4; c = c + 1) {
-            for (int32 r = 0; r < 4; r = r + 1) { putFloat(into: ref frameBytes, value: vp.get(c: c, r: r)); }
-        }
-        Vec3 ambient = scene.ambientLight();
-        putFloat(into: ref frameBytes, value: ambient.x);
-        putFloat(into: ref frameBytes, value: ambient.y);
-        putFloat(into: ref frameBytes, value: ambient.z);
-        uint32 directional = cast<uint32>(scene.directionalCount());
-        frameBytes.add(item: truncate<uint8>(directional));
-        frameBytes.add(item: truncate<uint8>(directional >> 8));
-        frameBytes.add(item: truncate<uint8>(directional >> 16));
-        frameBytes.add(item: truncate<uint8>(directional >> 24));
-        // the camera's world position, the translation of its world matrix: its parent's moves included, since the
-        // scene's walk above placed it
-        Mat4 seen = camera.matrixWorld();
-        putFloat(into: ref frameBytes, value: seen.get(c: 3, r: 0));
-        putFloat(into: ref frameBytes, value: seen.get(c: 3, r: 1));
-        putFloat(into: ref frameBytes, value: seen.get(c: 3, r: 2));
-        // the camera's exposure, what every material's light is scaled by before it is stored (part 4, question 3)
-        putFloat(into: ref frameBytes, value: exposure);
-        // the camera's cell, the origin's, and the scene's cell size
-        for (int32 zero = 0; zero < 12; zero = zero + 1) { frameBytes.add(item: 0); }
-        putFloat(into: ref frameBytes, value: scene.cellSize());
-        gpu.queue.writeBuffer(buffer: gpu.frame, offset: 0, data: frameBytes.view());
-        Buffer records = scene.recordsOn(device: ref gpu.device, queue: ref gpu.queue);
-        int32 uploaded = scene.recordsWritten();
-        Buffer lights = scene.lightsOn(device: ref gpu.device, queue: ref gpu.queue);
-        BindGroupDescriptor bound = BindGroupDescriptor.make(layout: copy gpu.frameLayout);
-        bound.entry(binding: 0, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy gpu.frame)));
-        bound.entry(binding: 1, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: give records)));
-        bound.entry(binding: 2, resource: BindingResource::Texture(view: copy gpu.dfgView));
-        bound.entry(binding: 3, resource: BindingResource::Sampler(sampler: copy gpu.dfgSampling));
-        bound.entry(binding: 4, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: give lights)));
-        bound.label(text: "the frame, the object records, the DFG table and the lights");
-        BindGroup frameGroup = gpu.device.createBindGroup(descriptor: give bound);
-
-        // Each mesh's draw, gathered once: its material compiled the first time, its pipelines ready or asked for, its
-        // settings and buffers written when they changed. The depth prepass and the shaded pass then draw the same list.
-        DynamicArray<isize> chosen = DynamicArray.empty();
-        DynamicArray<RenderPipeline> shadedWith = DynamicArray.empty();
-        DynamicArray<RenderPipeline> depthWith = DynamicArray.empty();
-        DynamicArray<BindGroup> looks = DynamicArray.empty();
-        DynamicArray<Buffer> positionsOf = DynamicArray.empty();
-        DynamicArray<Buffer> normalsOf = DynamicArray.empty();
-        DynamicArray<Buffer> indicesOf = DynamicArray.empty();
-        DynamicArray<IndexFormat> formats = DynamicArray.empty();
-        DynamicArray<uint32> counts = DynamicArray.empty();
-        DynamicArray<uint32> drawn = DynamicArray.empty();
-        int32 triangles = 0;
-        DynamicArray<isize> slots = scene.drawSlots();
-        isize k = this.keptFor(gpu: ref gpu, flat: scene.flat());
-        for (isize i = 0; i < slots.length(); i = i + 1) {
-            isize slot = slots[i];
-            Shared<Material> material = scene.materialAt(slot: slot);
-            Shared<Geometry> geometry = scene.geometryAt(slot: slot);
-            isize e = this.drawEntry(gpu: ref gpu, k: k, slot: slot, version: scene.drawVersionAt(slot: slot),
-                                     mirrored: scene.mirroredAt(slot: slot), material: copy material, count: perTexel);
-            if (e < 0) { continue; }
-            WhileCompiling drawWay = match (scene.wayAt(slot: slot)) { case Some(value: w): w; case None: this.way; };
-            waited = waited + this.provide(gpu: ref gpu, i: e, now: drawWay == WhileCompiling::Wait);
-            Shared<Material> drawnWith = copy material;
-            Shared<PipelineSlot> shadedSlot = copy gpu.pipelines[e];
-            Shared<PipelineSlot> depthSlot = copy gpu.prepasses[e];
-            if (shadedSlot.ready() && depthSlot.ready()) {
-                chosen.add(item: e);
-                shadedWith.add(item: shadedSlot.pipeline());
-                depthWith.add(item: depthSlot.pipeline());
-            } else {
-                // refused, and never drawn, so no miss
-                if (shadedSlot.refusedNow() || depthSlot.refusedNow()) { continue; }
-                // compiling: under `General`, drawn by its material's general form once that is ready, asked for now if
-                // it is not yet; under `StandIn`, by the stand-in's, its look the stand-in's; else skipped
-                bool drawable = false;
-                if (drawWay == WhileCompiling::General) {
-                    isize g = gpu.generalOf[e];
-                    this.provideGeneral(gpu: ref gpu, g: g);
-                    Shared<PipelineSlot> shadedGeneral = copy gpu.generalShaded[g];
-                    Shared<PipelineSlot> depthGeneral = copy gpu.generalDepth[g];
-                    if (shadedGeneral.ready() && depthGeneral.ready()) {
-                        drawable = true;
-                        chosen.add(item: -2 - g);
-                        shadedWith.add(item: shadedGeneral.pipeline());
-                        depthWith.add(item: depthGeneral.pipeline());
-                        byGeneral = byGeneral + 1;
+        for (isize n = 0; n < sorted.length(); n = n + 1) {
+            isize i = sorted[n];
+            Shared<View> v = copy views[i];
+            Optional<Shared<RenderTarget>> named = v.target();
+            bool toWindow = named.isNone();
+            if (toWindow && this.onWindow.isNone()) {
+                if (fromCamera) {
+                    this.refuse(kind: GraphicsErrorKind::NoTarget,
+                                message: "render drew nothing: the camera names no render target, and this renderer has no window to draw into (name a target with the camera's targetMut())");
+                } else {
+                    this.refuse(kind: GraphicsErrorKind::NoTarget,
+                                message: "a view drew nothing: it names no render target, and this renderer has no window to draw into (name a target with the view's targetMut())");
+                }
+                continue;
+            }
+            // into the window (kyoten's rendering.md § Decided, GFX-1's part 6, step 1): its surface configured at the
+            // window's size and the present mode in effect, once a render. A window of no area, a closed one, or one whose
+            // surface refused draws nothing this render.
+            if (toWindow) {
+                if (windowState == 0) {
+                    windowState = this.configureWindow(gpu: ref gpu) ? 1 : -1;
+                    windowFormat = this.windowView;
+                    wide = cast<uint32>(this.configuredWidth);
+                    high = cast<uint32>(this.configuredHeight);
+                }
+                if (windowState < 0) { continue; }
+            }
+            // a flat scene whose cell size no view can draw by (GFX-21's part 1, its deferred detail): refused once, when a
+            // view first names it, since a scene's cell size is fixed when it is made
+            Shared<FlatRenderScene> viewed = v.scene();
+            isize k = this.keptFor(gpu: ref gpu, flat: copy viewed);
+            float32 edge = viewed.cellSize();
+            if (!(edge > 0.0) || edge > 3.40282347e38) {
+                if (!gpu.kept[k].cellRefused()) {
+                    gpu.kept[k].refuseCell();
+                    this.refuse(kind: GraphicsErrorKind::View,
+                                message: "a view drew nothing: its flat scene's cell size, ${edge}, is not a finite number above 0 (FlatRenderScene.make(cellSize:))");
+                }
+                continue;
+            }
+            // the frame's own passes, settled at the first view drawn: while the tone-mapped resolve compiles the GPU
+            // resolves, the ladder's next rung. Not a miss once refused.
+            if (!passesSettled) {
+                passesSettled = true;
+                if (toneMappedResolve) {
+                    waited = waited + this.provideResolve(gpu: ref gpu, now: now);
+                    if (!gpu.resolving.ready()) {
+                        if (!gpu.resolving.refusedNow()) { misses = misses + 1; }
+                        toneMappedResolve = false;
+                        byGpu = true;
                     }
                 }
-                if (drawWay == WhileCompiling::StandIn) {
-                    if (standInAt == -2) { standInAt = this.standInEntry(gpu: ref gpu, count: perTexel); }
-                    if (standInAt >= 0) {
-                        this.provideGeneral(gpu: ref gpu, g: standInAt);
-                        Shared<PipelineSlot> shadedStandIn = copy gpu.generalShaded[standInAt];
-                        Shared<PipelineSlot> depthStandIn = copy gpu.generalDepth[standInAt];
-                        if (shadedStandIn.ready() && depthStandIn.ready()) {
-                            drawable = true;
-                            chosen.add(item: -2 - standInAt);
-                            shadedWith.add(item: shadedStandIn.pipeline());
-                            depthWith.add(item: depthStandIn.pipeline());
-                            drawnWith = this.standIn();
-                            byStandIn = byStandIn + 1;
+            }
+            // the view's output pass, into an 8-bit target or the window: while it compiles it is left out, the target left
+            // as it was, and the window showing the frame it showed last. Not a miss once refused.
+            TextureFormat outputFormat = toWindow ? windowFormat : TextureFormat::RGBA8UnormSrgb;
+            bool output = match (named) { case Some(value: t): !t.holdsScene(); case None: true; };
+            ToneMapping curve = v.toneMapping();
+            isize o = -1;
+            if (output) {
+                o = this.outputFor(gpu: ref gpu, curve: curve, format: outputFormat);
+                waited = waited + this.provideOutput(gpu: ref gpu, o: o, curve: curve, format: outputFormat, now: now);
+                Shared<PipelineSlot> outputSlot = copy gpu.outputs[o];
+                if (!outputSlot.ready()) {
+                    if (!outputSlot.refusedNow()) { misses = misses + 1; }
+                    output = false;
+                }
+            }
+            // the window's frame, acquired once, at the first view whose output pass will write it, so the window is never
+            // shown a frame nothing was written into; with none to draw into this render, no view draws into the window
+            if (toWindow && output && frameState == 0) {
+                frame = this.acquireWindow(gpu: ref gpu);
+                frameState = frame.isSome() ? 1 : -1;
+                match (frame) {
+                    case Some(value: f): { Texture shown = f.texture(); wide = shown.width(); high = shown.height(); }
+                    case None: { }
+                };
+                if (frameState > 0) {
+                    held = this.heldCaptures();
+                    if (held.length() == 0) { this.captures.clear(); }
+                    else {
+                        b = this.blitFor(gpu: ref gpu, format: outputFormat);
+                        waited = waited + this.provideBlit(gpu: ref gpu, b: b, format: outputFormat, now: now);
+                        Shared<PipelineSlot> blitSlot = copy gpu.blits[b];
+                        if (blitSlot.ready()) { reading = true; }
+                        else if (blitSlot.refusedNow()) {
+                            this.failCaptures(words: "the device refused the window read's pass onto the window, so the window cannot be read");
+                            held.clear();
                         }
                     }
+                    if (reading) {
+                        TextureDescriptor r = TextureDescriptor.make(width: wide, height: high, format: outputFormat,
+                                                                     usage: TextureUsage::RenderAttachment | TextureUsage::CopySrc | TextureUsage::TextureBinding);
+                        r.label(text: "a window read's frame");
+                        readTexture = Optional::Some(value: gpu.device.createTexture(descriptor: give r));
+                    }
                 }
-                if (!drawable) { skipped = skipped + 1; continue; }
             }
-            DynamicArray<uint8> settings = DynamicArray.empty();
-            if (drawnWith.gpuMut().staleOn(device: gpu.device, version: drawnWith.version())) {
-                MaterialSettings declared = MaterialSettings.make();
-                drawnWith.settings(into: ref declared);
-                settings = declared.bytes();
+            if (toWindow && output && frameState < 0) { continue; }
+            Shared<RenderTarget> target = match (give named) {
+                case Some(value: t): give t;
+                case None: this.windowTargetAt(gpu: ref gpu, width: wide, height: high);
+            };
+            // its flat scene's records and lights, uploaded once a render, and its draws, gathered once
+            isize f = flatOf[i];
+            if (madeAt[f] < 0) {
+                made.add(item: this.gatherFlat(gpu: ref gpu, flat: copy viewed, k: k, perTexel: perTexel, standInAt: ref standInAt,
+                                               waited: ref waited));
+                madeAt[f] = made.length() - 1;
             }
-            looks.add(item: drawnWith.gpuMut().groupOn(device: ref gpu.device, queue: ref gpu.queue, layout: gpu.materialLayout,
-                                                       settings: settings, version: drawnWith.version()));
-            positionsOf.add(item: geometry.buffersMut().positionsOn(device: ref gpu.device, queue: ref gpu.queue));
-            normalsOf.add(item: geometry.buffersMut().normalsOn(device: ref gpu.device, queue: ref gpu.queue));
-            indicesOf.add(item: geometry.buffersMut().indicesOn(device: ref gpu.device, queue: ref gpu.queue));
-            formats.add(item: geometry.buffers().indexFormat());
-            isize count = geometry.buffers().indexCount();
-            counts.add(item: cast<uint32>(count));
-            drawn.add(item: cast<uint32>(slot));
-            triangles = triangles + cast<int32>(count / 3);
+            isize m = madeAt[f];
+            // what the output pass writes: the target's colour, or for the window the read's texture or its frame
+            Texture colour = target.textureOn(device: ref gpu.device, count: perTexel);
+            TextureView drawnInto = colour.createView(descriptor: TextureViewDescriptor.make());
+            if (toWindow) {
+                match (readTexture) {
+                    case Some(value: x): { drawnInto = x.createView(descriptor: TextureViewDescriptor.make()); }
+                    case None: {
+                        match (frame) { case Some(value: shownFrame): { drawnInto = shownFrame.view(); } case None: { } };
+                    }
+                };
+            }
+            Texture depth = target.depthOn(device: ref gpu.device, count: perTexel);
+            Texture sceneTexture = target.sceneOn(device: ref gpu.device, count: perTexel);
+            Texture sampled = target.samplesOn(device: ref gpu.device, count: perTexel);
+            // a view with no aspect of its own takes what it draws into's, width over height (step 1's question 1)
+            v.follow(width: target.width(), height: target.height());
+            float32 exposure = v.exposureScale();
+
+            // its frame block: the view-projection, its scene's ambient sum and directional count, the camera's position
+            // within its cell, its exposure, its cell and the scene's cell size
+            DynamicArray<uint8> frameBytes = DynamicArray.empty();
+            Mat4 vp = v.viewProjection();
+            for (int32 c = 0; c < 4; c = c + 1) {
+                for (int32 r = 0; r < 4; r = r + 1) { putFloat(into: ref frameBytes, value: vp.get(c: c, r: r)); }
+            }
+            Vec3 ambient = made[m].ambient;
+            putFloat(into: ref frameBytes, value: ambient.x);
+            putFloat(into: ref frameBytes, value: ambient.y);
+            putFloat(into: ref frameBytes, value: ambient.z);
+            uint32 directional = made[m].directional;
+            frameBytes.add(item: truncate<uint8>(directional));
+            frameBytes.add(item: truncate<uint8>(directional >> 8));
+            frameBytes.add(item: truncate<uint8>(directional >> 16));
+            frameBytes.add(item: truncate<uint8>(directional >> 24));
+            Mat4 placed = v.world();
+            putFloat(into: ref frameBytes, value: placed.get(c: 3, r: 0));
+            putFloat(into: ref frameBytes, value: placed.get(c: 3, r: 1));
+            putFloat(into: ref frameBytes, value: placed.get(c: 3, r: 2));
+            putFloat(into: ref frameBytes, value: exposure);
+            Cell cameraCell = v.cell();
+            putInt(into: ref frameBytes, value: cameraCell.x);
+            putInt(into: ref frameBytes, value: cameraCell.y);
+            putInt(into: ref frameBytes, value: cameraCell.z);
+            putFloat(into: ref frameBytes, value: edge);
+            Buffer frameBuffer = this.frameBufferAt(gpu: ref gpu, i: drawnCount);
+            drawnCount = drawnCount + 1;
+            gpu.queue.writeBuffer(buffer: frameBuffer, offset: 0, data: frameBytes.view());
+            BindGroupDescriptor bound = BindGroupDescriptor.make(layout: copy gpu.frameLayout);
+            bound.entry(binding: 0, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: give frameBuffer)));
+            bound.entry(binding: 1, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy made[m].records)));
+            bound.entry(binding: 2, resource: BindingResource::Texture(view: copy gpu.dfgView));
+            bound.entry(binding: 3, resource: BindingResource::Sampler(sampler: copy gpu.dfgSampling));
+            bound.entry(binding: 4, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy made[m].lights)));
+            bound.label(text: "the frame, the object records, the DFG table and the lights");
+            BindGroup frameGroup = gpu.device.createBindGroup(descriptor: give bound);
+
+            CommandEncoder encoder = match (give pending) {
+                case Some(value: e): give e;
+                case None: gpu.device.createCommandEncoder();
+            };
+            // the depth prepass (kyoten's rendering.md § Decided, area 3; part 4): every instance's nearest depth, the
+            // view's depth cleared to 0 first since depth is reversed, so the shaded pass shades each texel once
+            RenderPassDescriptor depthPass = RenderPassDescriptor.make();
+            depthPass.depthStencil(attachment: DepthStencilAttachment.clearingDepth(view: depth.createView(descriptor: TextureViewDescriptor.make()),
+                                                                                   value: 0.0));
+            depthPass.label(text: "a scene's depth");
+            RenderPass dp = give encoder.beginRenderPass(descriptor: give depthPass);
+            dp.setBindGroup(index: 0, group: frameGroup);
+            drawEach(pass: ref dp, pipelines: made[m].depthWith, chosen: made[m].chosen, looks: made[m].looks,
+                     positions: made[m].positionsOf, normals: made[m].normalsOf, indices: made[m].indicesOf,
+                     formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn);
+            encoder = give dp.end();
+            // the shaded pass, into the multisampled scene: cleared as the view's clear says, exposed, then each instance
+            // shaded where the prepass's depth is its own, that depth read and never written. Under `Msaa4` the GPU
+            // resolves its samples into the scene's 16-bit float texture as the pass ends, averaging the linear scene, and
+            // the samples are not kept (part 4's question 1, the ladder's second rung); under `Msaa4ToneMapped` they are
+            // kept for the resolve pass below; under `None` the pass draws the scene's texture itself, one sample a texel
+            GpuColor background = match (v.clear()) {
+                case Renderer: exposedColour(colour: this.clearTo, alpha: this.alpha, scale: exposure);
+                case Custom(color: tint, alpha: opacity): exposedColour(colour: tint, alpha: opacity, scale: exposure);
+            };
+            RenderPassDescriptor pass = RenderPassDescriptor.make();
+            ColorAttachment shaded = ColorAttachment.make(view: sampled.createView(descriptor: TextureViewDescriptor.make()),
+                                                          load: LoadOp::Clear(color: background),
+                                                          store: byGpu ? StoreOp::Discard : StoreOp::Store);
+            if (byGpu) { shaded.resolveTarget(view: sceneTexture.createView(descriptor: TextureViewDescriptor.make())); }
+            pass.color(attachment: give shaded);
+            DepthStencilAttachment tested = DepthStencilAttachment.make(view: depth.createView(descriptor: TextureViewDescriptor.make()));
+            tested.depth(access: DepthAccess::ReadOnly);
+            pass.depthStencil(attachment: give tested);
+            pass.label(text: "a scene");
+            RenderPass rp = give encoder.beginRenderPass(descriptor: give pass);
+            rp.setBindGroup(index: 0, group: frameGroup);
+            drawEach(pass: ref rp, pipelines: made[m].shadedWith, chosen: made[m].chosen, looks: made[m].looks,
+                     positions: made[m].positionsOf, normals: made[m].normalsOf, indices: made[m].indicesOf,
+                     formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn);
+            encoder = give rp.end();
+            // the tone-mapped resolve (part 4's question 1, the ladder's best rung): one full-screen triangle writing the
+            // scene's 16-bit float texture from the samples the shaded pass kept, each weighed by 1/(1 + its brightest
+            // channel), averaged and the weight undone, so it stays linear (antialiasing.kama). The frame's own pass, as the
+            // output pass is, so `info()` does not count it
+            if (toneMappedResolve) {
+                BindGroupDescriptor samplesRead = BindGroupDescriptor.make(layout: copy gpu.resolveLayout);
+                samplesRead.entry(binding: 0, resource: BindingResource::Texture(view: sampled.createView(descriptor: TextureViewDescriptor.make())));
+                samplesRead.label(text: "the tone-mapped resolve's samples");
+                BindGroup resolveGroup = gpu.device.createBindGroup(descriptor: give samplesRead);
+                RenderPassDescriptor resolvePass = RenderPassDescriptor.make();
+                resolvePass.color(attachment: ColorAttachment.clearing(view: sceneTexture.createView(descriptor: TextureViewDescriptor.make()),
+                                                                color: GpuColor.of(r: 0.0, g: 0.0, b: 0.0, a: 0.0)));
+                resolvePass.label(text: "the tone-mapped resolve");
+                RenderPass tp = give encoder.beginRenderPass(descriptor: give resolvePass);
+                tp.setPipeline(pipeline: gpu.resolving.pipeline());
+                tp.setBindGroup(index: 0, group: resolveGroup);
+                tp.draw(vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0);
+                encoder = give tp.end();
+            }
+            // the output pass, into an 8-bit target: the scene through the view's tone mapping. A 16-bit float target holds
+            // the scene itself, so it has none.
+            if (output) {
+                bool table = readsTable(curve: curve);
+                BindGroupDescriptor sceneRead = BindGroupDescriptor.make(layout: table ? copy gpu.tableLayout : copy gpu.outputLayout);
+                sceneRead.entry(binding: 0, resource: BindingResource::Texture(view: sceneTexture.createView(descriptor: TextureViewDescriptor.make())));
+                if (table) { sceneRead.entry(binding: 1, resource: BindingResource::Texture(view: this.agxTable(gpu: ref gpu))); }
+                sceneRead.label(text: "the output pass's scene");
+                BindGroup readGroup = gpu.device.createBindGroup(descriptor: give sceneRead);
+                RenderPassDescriptor outputPass = RenderPassDescriptor.make();
+                outputPass.color(attachment: ColorAttachment.clearing(view: copy drawnInto, color: GpuColor.of(r: 0.0, g: 0.0, b: 0.0, a: 0.0)));
+                outputPass.label(text: "the output pass");
+                RenderPass op = give encoder.beginRenderPass(descriptor: give outputPass);
+                Shared<PipelineSlot> outputSlot = copy gpu.outputs[o];
+                op.setPipeline(pipeline: outputSlot.pipeline());
+                op.setBindGroup(index: 0, group: readGroup);
+                op.draw(vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0);
+                encoder = give op.end();
+            }
+            pending = Optional::Some(value: give encoder);
+            // every draw of the view's instances the GPU was asked for, both passes', as three.js's `renderer.info` counts
+            // a shadow pass's; the frame's own passes are not the scene's
+            calls = calls + cast<int32>(made[m].chosen.length()) * 2;
+            triangles = triangles + made[m].triangles * 2;
+            skipped = skipped + made[m].skipped;
+            byGeneral = byGeneral + made[m].byGeneral;
+            byStandIn = byStandIn + made[m].byStandIn;
+            v.wasDrawn(what: ViewDrawn.of(width: target.width(), height: target.height(), projection: v.projectionMatrix()));
         }
 
-        CommandEncoder encoder = gpu.device.createCommandEncoder();
-        // the depth prepass (kyoten's rendering.md § Decided, area 3; part 4): every mesh's nearest depth, cleared to 0
-        // first since depth is reversed, so the shaded pass shades each texel once
-        RenderPassDescriptor depthPass = RenderPassDescriptor.make();
-        depthPass.depthStencil(attachment: DepthStencilAttachment.clearingDepth(view: depth.createView(descriptor: TextureViewDescriptor.make()),
-                                                                               value: 0.0));
-        depthPass.label(text: "a scene's depth");
-        RenderPass dp = give encoder.beginRenderPass(descriptor: give depthPass);
-        dp.setBindGroup(index: 0, group: frameGroup);
-        drawEach(pass: ref dp, pipelines: depthWith, chosen: chosen, looks: looks, positions: positionsOf,
-                 normals: normalsOf, indices: indicesOf, formats: formats, counts: counts, slots: drawn);
-        encoder = give dp.end();
-        // the shaded pass, into the multisampled scene: cleared to the clear colour, exposed, then each mesh shaded where
-        // the prepass's depth is its own, that depth read and never written. Under `Msaa4` the GPU resolves its samples
-        // into the scene's 16-bit float texture as the pass ends, averaging the linear scene, and the samples are not kept
-        // (part 4's question 1, the ladder's second rung); under `Msaa4ToneMapped` they are kept for the resolve pass
-        // below; under `None` the pass draws the scene's texture itself, one sample a texel
-        RenderPassDescriptor pass = RenderPassDescriptor.make();
-        ColorAttachment shaded = ColorAttachment.make(view: sampled.createView(descriptor: TextureViewDescriptor.make()),
-                                                      load: LoadOp::Clear(color: this.clearingExposed(scale: exposure)),
-                                                      store: byGpu ? StoreOp::Discard : StoreOp::Store);
-        if (byGpu) { shaded.resolveTarget(view: sceneTexture.createView(descriptor: TextureViewDescriptor.make())); }
-        pass.color(attachment: give shaded);
-        DepthStencilAttachment tested = DepthStencilAttachment.make(view: depth.createView(descriptor: TextureViewDescriptor.make()));
-        tested.depth(access: DepthAccess::ReadOnly);
-        pass.depthStencil(attachment: give tested);
-        pass.label(text: "a scene");
-        RenderPass rp = give encoder.beginRenderPass(descriptor: give pass);
-        rp.setBindGroup(index: 0, group: frameGroup);
-        drawEach(pass: ref rp, pipelines: shadedWith, chosen: chosen, looks: looks, positions: positionsOf,
-                 normals: normalsOf, indices: indicesOf, formats: formats, counts: counts, slots: drawn);
-        encoder = give rp.end();
-        // the tone-mapped resolve (part 4's question 1, the ladder's best rung): one full-screen triangle writing the
-        // scene's 16-bit float texture from the samples the shaded pass kept, each weighed by 1/(1 + its brightest
-        // channel), averaged and the weight undone, so it stays linear (antialiasing.kama). The frame's own pass, as the
-        // output pass is, so `info()` does not count it
-        if (toneMappedResolve) {
-            BindGroupDescriptor samplesRead = BindGroupDescriptor.make(layout: copy gpu.resolveLayout);
-            samplesRead.entry(binding: 0, resource: BindingResource::Texture(view: sampled.createView(descriptor: TextureViewDescriptor.make())));
-            samplesRead.label(text: "the tone-mapped resolve's samples");
-            BindGroup resolveGroup = gpu.device.createBindGroup(descriptor: give samplesRead);
-            RenderPassDescriptor resolvePass = RenderPassDescriptor.make();
-            resolvePass.color(attachment: ColorAttachment.clearing(view: sceneTexture.createView(descriptor: TextureViewDescriptor.make()),
-                                                            color: GpuColor.of(r: 0.0, g: 0.0, b: 0.0, a: 0.0)));
-            resolvePass.label(text: "the tone-mapped resolve");
-            RenderPass tp = give encoder.beginRenderPass(descriptor: give resolvePass);
-            tp.setPipeline(pipeline: gpu.resolving.pipeline());
-            tp.setBindGroup(index: 0, group: resolveGroup);
-            tp.draw(vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0);
-            encoder = give tp.end();
-        }
-        // the output pass, into an 8-bit target: the scene through the camera's tone mapping. A 16-bit float target holds
-        // the scene itself, so it has none.
-        if (output) {
-            bool table = readsTable(curve: curve);
-            BindGroupDescriptor sceneRead = BindGroupDescriptor.make(layout: table ? copy gpu.tableLayout : copy gpu.outputLayout);
-            sceneRead.entry(binding: 0, resource: BindingResource::Texture(view: sceneTexture.createView(descriptor: TextureViewDescriptor.make())));
-            if (table) { sceneRead.entry(binding: 1, resource: BindingResource::Texture(view: this.agxTable(gpu: ref gpu))); }
-            sceneRead.label(text: "the output pass's scene");
-            BindGroup readGroup = gpu.device.createBindGroup(descriptor: give sceneRead);
-            RenderPassDescriptor outputPass = RenderPassDescriptor.make();
-            outputPass.color(attachment: ColorAttachment.clearing(view: copy drawnInto, color: GpuColor.of(r: 0.0, g: 0.0, b: 0.0, a: 0.0)));
-            outputPass.label(text: "the output pass");
-            RenderPass op = give encoder.beginRenderPass(descriptor: give outputPass);
-            Shared<PipelineSlot> outputSlot = copy gpu.outputs[o];
-            op.setPipeline(pipeline: outputSlot.pipeline());
-            op.setBindGroup(index: 0, group: readGroup);
-            op.draw(vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0);
-            encoder = give op.end();
-        }
         // the window read: the frame copied out of the read's texture for each read held, then drawn onto the window's
         // frame, each texel as it is, by the pass onto the window
         uint32 row = rowBytes(width: wide, texel: 4);
         uint64 size = cast<uint64>(row) * cast<uint64>(high);
         DynamicArray<Buffer> copies = DynamicArray.empty();
         if (reading) {
+            CommandEncoder encoder = match (give pending) {
+                case Some(value: e): give e;
+                case None: gpu.device.createCommandEncoder();
+            };
             Texture readFrom = match (readTexture) { case Some(value: x): copy x; case None: { panic(msg: "made above"); } };
             for (isize i = 0; i < held.length(); i = i + 1) {
                 BufferDescriptor described = BufferDescriptor.make(size: size, usage: BufferUsage::MapRead | BufferUsage::CopyDst);
@@ -2097,17 +2324,24 @@ type resource Renderer {
             wp.setBindGroup(index: 0, group: readGroup);
             wp.draw(vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0);
             encoder = give wp.end();
+            pending = Optional::Some(value: give encoder);
         }
-        CommandBuffer commands = give encoder.finish();
-        gpu.queue.submit(commands: give commands);
+        match (give pending) {
+            case Some(value: e): {
+                CommandEncoder encoder = give e;
+                CommandBuffer commands = give encoder.finish();
+                gpu.queue.submit(commands: give commands);
+            }
+            case None: { }
+        };
         if (reading) {
-            bool bgra = outputFormat == TextureFormat::BGRA8UnormSrgb;
+            bool bgra = windowFormat == TextureFormat::BGRA8UnormSrgb;
             for (isize i = 0; i < held.length(); i = i + 1) {
                 Buffer copied = copy copies[i];
                 BufferRead read = copied.mapRead(offset: 0, size: size);
-                Shared<FrameCapture> c = copy held[i];
-                c.derefMut().fill(copied: CopiedFrame.make(device: copy gpu.device, buffer: give copied, read: give read, width: wide,
-                                                           height: high, row: row, wide: false, bgra: bgra));
+                Shared<FrameCapture> capture = copy held[i];
+                capture.derefMut().fill(copied: CopiedFrame.make(device: copy gpu.device, buffer: give copied, read: give read, width: wide,
+                                                                 height: high, row: row, wide: false, bgra: bgra));
             }
             this.captures.clear();
         }
@@ -2116,13 +2350,95 @@ type resource Renderer {
             case Some(value: f): { give f.present(); this.windowTold = ""; }
             case None: { }
         };
-        // every draw of the scene's meshes the GPU was asked for, both passes', as three.js's `renderer.info` counts a
-        // shadow pass's; the frame's own pass, the output, is not the scene's
-        int32 calls = cast<int32>(chosen.length()) * 2;
-        this.last = RenderInfo.of(calls: calls, triangles: triangles * 2, objects: objects, matrices: made, records: uploaded,
+        int32 uploaded = 0;
+        for (isize j = 0; j < made.length(); j = j + 1) { uploaded = uploaded + made[j].uploaded; }
+        this.last = RenderInfo.of(calls: calls, triangles: triangles, objects: objects, matrices: matrices, records: uploaded,
                                   misses: misses + skipped + byGeneral + byStandIn, skipped: skipped, general: byGeneral,
                                   standIn: byStandIn, waited: waited);
         this.reportRefusals(gpu: ref gpu);
+    }
+
+    // What this render makes of `flat`, the first time a view drawing it is reached: its records and lights uploaded, where
+    // they changed, and each instance's draw gathered once, its material compiled the first time, its pipelines ready or
+    // asked for, its settings and buffers written when they changed. Every view of it then draws the same list.
+    unsafe fn FlatDrawn gatherFlat(ref RendererGpu gpu, Shared<FlatRenderScene> flat, isize k, uint32 perTexel, ref isize standInAt,
+                                   ref int32 waited) {
+        Buffer records = flat.recordsOn(device: ref gpu.device, queue: ref gpu.queue);
+        int32 uploaded = flat.recordsWritten();
+        Buffer lights = flat.lightsOn(device: ref gpu.device, queue: ref gpu.queue);
+        FlatDrawn d = FlatDrawn.make(records: give records, lights: give lights, ambient: flat.ambient(),
+                                     directional: cast<uint32>(flat.directionalCount()), uploaded: uploaded);
+        for (isize slot = 0; slot < flat.slots(); slot = slot + 1) {
+            if (!flat.live(slot: slot)) { continue; }
+            Shared<Material> material = flat.materialAt(slot: slot);
+            Shared<Geometry> geometry = flat.geometryAt(slot: slot);
+            isize e = this.drawEntry(gpu: ref gpu, k: k, slot: slot, version: flat.drawVersionAt(slot: slot),
+                                     mirrored: flat.mirroredAt(slot: slot), material: copy material, count: perTexel);
+            if (e < 0) { continue; }
+            WhileCompiling drawWay = match (flat.wayAt(slot: slot)) { case Some(value: w): w; case None: this.way; };
+            waited = waited + this.provide(gpu: ref gpu, i: e, now: drawWay == WhileCompiling::Wait);
+            Shared<Material> drawnWith = copy material;
+            Shared<PipelineSlot> shadedSlot = copy gpu.pipelines[e];
+            Shared<PipelineSlot> depthSlot = copy gpu.prepasses[e];
+            if (shadedSlot.ready() && depthSlot.ready()) {
+                d.chosen.add(item: e);
+                d.shadedWith.add(item: shadedSlot.pipeline());
+                d.depthWith.add(item: depthSlot.pipeline());
+            } else {
+                // refused, and never drawn, so no miss
+                if (shadedSlot.refusedNow() || depthSlot.refusedNow()) { continue; }
+                // compiling: under `General`, drawn by its material's general form once that is ready, asked for now if
+                // it is not yet; under `StandIn`, by the stand-in's, its look the stand-in's; else skipped
+                bool drawable = false;
+                if (drawWay == WhileCompiling::General) {
+                    isize g = gpu.generalOf[e];
+                    this.provideGeneral(gpu: ref gpu, g: g);
+                    Shared<PipelineSlot> shadedGeneral = copy gpu.generalShaded[g];
+                    Shared<PipelineSlot> depthGeneral = copy gpu.generalDepth[g];
+                    if (shadedGeneral.ready() && depthGeneral.ready()) {
+                        drawable = true;
+                        d.chosen.add(item: -2 - g);
+                        d.shadedWith.add(item: shadedGeneral.pipeline());
+                        d.depthWith.add(item: depthGeneral.pipeline());
+                        d.byGeneral = d.byGeneral + 1;
+                    }
+                }
+                if (drawWay == WhileCompiling::StandIn) {
+                    if (standInAt == -2) { standInAt = this.standInEntry(gpu: ref gpu, count: perTexel); }
+                    if (standInAt >= 0) {
+                        this.provideGeneral(gpu: ref gpu, g: standInAt);
+                        Shared<PipelineSlot> shadedStandIn = copy gpu.generalShaded[standInAt];
+                        Shared<PipelineSlot> depthStandIn = copy gpu.generalDepth[standInAt];
+                        if (shadedStandIn.ready() && depthStandIn.ready()) {
+                            drawable = true;
+                            d.chosen.add(item: -2 - standInAt);
+                            d.shadedWith.add(item: shadedStandIn.pipeline());
+                            d.depthWith.add(item: depthStandIn.pipeline());
+                            drawnWith = this.standIn();
+                            d.byStandIn = d.byStandIn + 1;
+                        }
+                    }
+                }
+                if (!drawable) { d.skipped = d.skipped + 1; continue; }
+            }
+            DynamicArray<uint8> settings = DynamicArray.empty();
+            if (drawnWith.gpuMut().staleOn(device: gpu.device, version: drawnWith.version())) {
+                MaterialSettings declared = MaterialSettings.make();
+                drawnWith.settings(into: ref declared);
+                settings = declared.bytes();
+            }
+            d.looks.add(item: drawnWith.gpuMut().groupOn(device: ref gpu.device, queue: ref gpu.queue, layout: gpu.materialLayout,
+                                                         settings: settings, version: drawnWith.version()));
+            d.positionsOf.add(item: geometry.buffersMut().positionsOn(device: ref gpu.device, queue: ref gpu.queue));
+            d.normalsOf.add(item: geometry.buffersMut().normalsOn(device: ref gpu.device, queue: ref gpu.queue));
+            d.indicesOf.add(item: geometry.buffersMut().indicesOn(device: ref gpu.device, queue: ref gpu.queue));
+            d.formats.add(item: geometry.buffers().indexFormat());
+            isize count = geometry.buffers().indexCount();
+            d.counts.add(item: cast<uint32>(count));
+            d.drawn.add(item: cast<uint32>(slot));
+            d.triangles = d.triangles + cast<int32>(count / 3);
+        }
+        return d;
     }
 
     // Start reading the target back, as three.js's `readRenderTargetPixelsAsync`: poll the read until it hands back its

@@ -38,7 +38,8 @@ import {
     Euler, EulerOrder, Geometry, Material, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
 };
 export { Object3D, NodePart, Walk, Scene, Group, Mesh, PerspectiveCamera, DirectionalLight, AmbientLight,
-         ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Instance };
+         ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Instance, View, ViewClear,
+         ViewDrawn };
 
 // An object's record, as WGSL's `Object` reads it (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's settled
 // record): its world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64, for motion vectors;
@@ -171,6 +172,29 @@ fn Quat rotationOf(const ref Mat4 m) {
     return fromAxes(x: x, y: y, z: z);
 }
 
+// A perspective projection with reversed depth, as three.js r187's `makePerspective` with `reversedDepth`: the vertical
+// field of view in radians, the near plane mapped to 1 and the far to 0, a far of +infinity taking the limit, and
+// `aspect` width over height. A camera's and a view's.
+fn Mat4 perspectiveMatrix(float32 fovRad, float32 near, float32 far, float32 aspect) {
+    float32 f = 1.0 / tan(x: fovRad / 2.0);
+    float32 c = 0.0;
+    float32 d = near;
+    if (far <= 3.40282347e38) {
+        c = near / (far - near);
+        d = far * near / (far - near);
+    }
+    return Mat4.fromCols(c0: Vec4.of(x: f / aspect, y: 0.0, z: 0.0, w: 0.0),
+                         c1: Vec4.of(x: 0.0, y: f, z: 0.0, w: 0.0),
+                         c2: Vec4.of(x: 0.0, y: 0.0, z: c, w: -1.0),
+                         c3: Vec4.of(x: 0.0, y: 0.0, z: d, w: 0.0));
+}
+
+// The view of a camera at world matrix `w`: its inverse, its scale taken out, as three.js's.
+fn Mat4 viewOf(const ref Mat4 w) {
+    Vec3 at = Vec3.of(x: w.get(c: 3, r: 0), y: w.get(c: 3, r: 1), z: w.get(c: 3, r: 2));
+    return composed(position: at, rotation: rotationOf(m: w), scale: Vec3.one()).inverse();
+}
+
 // ---- the flat core ----
 
 // A cell of a flat scene's grid: a whole number on each axis (kyoten's rendering.md § Decided, 2026-11-27, step 9's
@@ -250,11 +274,14 @@ type resource FlatRenderScene {
     int32 written = 0;            // the records the last upload wrote
     bool rewrite = true;          // the GPU's copy is to be written whole
     Optional<TableGpu> gpu = Optional::None;
+    Shared<LightTable> lighting;  // its lights, which every view of it reads
 
     friend Instance[take, release, placeAt, teleportAt, setGeometryAt, setMaterialAt, setWayAt, worldAt, cellAt,
                     previousAt, geometryAt, materialAt, wayAt];
     friend Walk[placeAt, setGeometryAt, setMaterialAt, setWayAt];
-    friend Scene[recordsOn, recordsWritten, slots, live, liveCount, geometryAt, materialAt, mirroredAt, wayAt, drawVersionAt];
+    friend Scene[lights];
+    friend Renderer[recordsOn, recordsWritten, slots, live, geometryAt, materialAt, mirroredAt, wayAt, drawVersionAt, lightsOn,
+                    directionalCount, ambient];
 
     public ctor make(float32 cellSize) {
         this.edge = cellSize;
@@ -274,6 +301,8 @@ type resource FlatRenderScene {
         this.free = DynamicArray.empty();
         this.dirty = DynamicArray.empty();
         this.moving = DynamicArray.empty();
+        Shared<LightTable> l = new LightTable.make();
+        this.lighting = give l;
     }
 
     // A cell's edge, in world units.
@@ -405,6 +434,12 @@ type resource FlatRenderScene {
     }
     // How many records the last upload wrote.
     const fn int32 recordsWritten() { return this.written; }
+    // Its lights' table, which a `Scene`'s walk writes its lights into.
+    unsafe fn Shared<LightTable> lights() { return copy this.lighting; }
+    // Its directional lights on `device`, how many there are, and its ambient lights' sum.
+    unsafe fn Buffer lightsOn(ref Device device, ref Queue queue) { return this.lighting.lightsOn(device: ref device, queue: ref queue); }
+    const fn isize directionalCount() { return this.lighting.directionalCount(); }
+    const fn Vec3 ambient() { return this.lighting.ambient(); }
 
     // The records on `device`, written where they changed: whole when the buffer is new, grown or another device's. The
     // frame's moves are settled first: a record that moved in an earlier frame and not since has its previous matrix
@@ -669,7 +704,7 @@ type resource Walk {
     friend Mesh[push];
     friend DirectionalLight[pushLight, refuse];
     friend AmbientLight[pushLight];
-    friend Renderer::renderOn[matrices, refusals];
+    friend Renderer::renderSceneOn[matrices, refusals];
     friend Renderer::compileOn[refusals];
 
     ctor make(Shared<FlatRenderScene> table, Shared<LightTable> lights) {
@@ -817,7 +852,7 @@ type resource NodePart {
     friend PerspectiveCamera[...];
     friend DirectionalLight[...];
     friend AmbientLight[...];
-    friend Renderer::renderOn[...];
+    friend Renderer::renderSceneOn[...];
 
     unsafe ctor make() {
         this.pos = Vec3.zero();
@@ -1049,16 +1084,13 @@ type resource Scene implements Object3D {
     Shared<FlatRenderScene> table;
     Shared<LightTable> lightTable;
 
-    friend Renderer::renderOn[walkAll, recordsOn, recordsWritten, drawSlots, geometryAt, materialAt, mirroredAt, wayAt,
-                            objects, lightsOn, directionalCount, ambientLight, cellSize, drawVersionAt];
-    friend Renderer::compileOn[walkAll, drawSlots, materialAt, mirroredAt, wayAt, drawVersionAt];
+    friend Renderer[walkAll];
 
     public unsafe ctor make() {
         this.part = NodePart.make();
         Shared<FlatRenderScene> t = new FlatRenderScene.make(cellSize: SCENE_CELL);
+        this.lightTable = t.lights();
         this.table = give t;
-        Shared<LightTable> l = new LightTable.make();
-        this.lightTable = give l;
     }
 
     public const fn const ref NodePart node() { return this.part; }
@@ -1075,26 +1107,8 @@ type resource Scene implements Object3D {
         this.place(walk: ref walk, parentWorld: Mat4.identity(), parentMoved: false);
         return walk;
     }
-    unsafe fn Buffer recordsOn(ref Device device, ref Queue queue) { return this.table.recordsOn(device: ref device, queue: ref queue); }
-    const fn int32 recordsWritten() { return this.table.recordsWritten(); }
-    const fn float32 cellSize() { return this.table.cellSize(); }
-    unsafe fn Buffer lightsOn(ref Device device, ref Queue queue) { return this.lightTable.lightsOn(device: ref device, queue: ref queue); }
-    const fn isize directionalCount() { return this.lightTable.directionalCount(); }
-    const fn Vec3 ambientLight() { return this.lightTable.ambient(); }
-    // The slots that hold a record, in order.
-    unsafe fn DynamicArray<isize> drawSlots() {
-        DynamicArray<isize> slots = DynamicArray.empty();
-        for (isize s = 0; s < this.table.slots(); s = s + 1) { if (this.table.live(slot: s)) { slots.add(item: s); } }
-        return slots;
-    }
-    // The flat scene its meshes' records are in, which an engine may fill with instances of its own.
+    // The flat scene its meshes' records and its lights are in, which an engine may fill with instances of its own.
     public unsafe fn Shared<FlatRenderScene> flat() { return copy this.table; }
-    unsafe fn Shared<Geometry> geometryAt(isize slot) { return this.table.geometryAt(slot: slot); }
-    unsafe fn Shared<Material> materialAt(isize slot) { return this.table.materialAt(slot: slot); }
-    unsafe fn bool mirroredAt(isize slot) { return this.table.mirroredAt(slot: slot); }
-    const fn uint64 drawVersionAt(isize slot) { return this.table.drawVersionAt(slot: slot); }
-    unsafe fn Optional<WhileCompiling> wayAt(isize slot) { return this.table.wayAt(slot: slot); }
-    const fn isize objects() { return this.table.liveCount(); }
 
     public const fn Vec3 position() { return this.part.position(); }
     public unsafe fn ref Vec3 positionMut() { return this.part.positionMut(); }
@@ -1244,7 +1258,7 @@ type resource PerspectiveCamera implements Object3D {
     float32 ev = ev100For(exposure: 1.0);
     ToneMapping curve = ToneMapping::BlenderAgX;
 
-    friend Renderer::renderOn[placeAlone, viewProjection, exposureScale, follow];
+    friend Renderer[placeAlone, follow];
 
     // three.js's four but its aspect: the vertical field of view in radians, and the near and far planes. Its aspect
     // follows what it draws into unless the program fixes it (`aspectMut()`).
@@ -1285,44 +1299,19 @@ type resource PerspectiveCamera implements Object3D {
     public const fn ToneMapping toneMapping() { return this.curve; }
     public fn ref ToneMapping toneMappingMut() { return this.curve; }
 
-    // What the scene's light is scaled by: 2^−EV100 / 1.2, worked in float64.
-    const fn float32 exposureScale() {
-        float64 two = 2.0;
-        float64 stops = cast<float64>(this.ev);
-        return cast<float32>(pow(x: two, y: -stops) / 1.2);
-    }
-
     // The projection, remade from the camera's settings whenever it is asked for, so there is no
     // `updateProjectionMatrix()`.
     public const fn Mat4 projectionMatrix() {
-        float32 f = 1.0 / tan(x: this.fovValue / 2.0);
-        float32 c = 0.0;
-        float32 d = this.nearValue;
-        if (this.farValue <= 3.40282347e38) {
-            c = this.nearValue / (this.farValue - this.nearValue);
-            d = this.farValue * this.nearValue / (this.farValue - this.nearValue);
-        }
         float32 aspect = match (this.fixedAspect) { case Some(value: a): a; case None: this.followed; };
-        return Mat4.fromCols(c0: Vec4.of(x: f / aspect, y: 0.0, z: 0.0, w: 0.0),
-                             c1: Vec4.of(x: 0.0, y: f, z: 0.0, w: 0.0),
-                             c2: Vec4.of(x: 0.0, y: 0.0, z: c, w: -1.0),
-                             c3: Vec4.of(x: 0.0, y: 0.0, z: d, w: 0.0));
+        return perspectiveMatrix(fovRad: this.fovValue, near: this.nearValue, far: this.farValue, aspect: aspect);
     }
 
     unsafe fn void placeAlone() { this.part.placeAlone(); }
 
-    // What a render draws into, `width` by `height`: the aspect a camera with none of its own takes.
+    // What a render drew it into, `width` by `height`: the aspect a camera with none of its own takes.
     fn void follow(uint32 width, uint32 height) {
         if (width == 0 || height == 0) { return; }
         this.followed = cast<float32>(width) / cast<float32>(height);
-    }
-
-    // The projection times the view: the inverse of the camera's world matrix, its scale taken out, as three.js's.
-    const fn Mat4 viewProjection() {
-        Mat4 w = this.part.matrixWorld();
-        Vec3 at = Vec3.of(x: w.get(c: 3, r: 0), y: w.get(c: 3, r: 1), z: w.get(c: 3, r: 2));
-        Mat4 view = composed(position: at, rotation: rotationOf(m: w), scale: Vec3.one()).inverse();
-        return this.projectionMatrix() * view;
     }
 
     public const fn const ref NodePart node() { return this.part; }
@@ -1352,6 +1341,134 @@ type resource PerspectiveCamera implements Object3D {
     public const fn isize childCount() { return this.part.childCount(); }
     public unsafe const fn Shared<Object3D> child(isize index) { return this.part.child(index: index); }
     public const fn Mat4 matrixWorld() { return this.part.matrixWorld(); }
+}
+
+// ---- views ----
+
+// How a view's colour starts, before it draws (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part 2, question 2):
+// `Renderer`, the default, the renderer's `clearColor()` and `clearAlpha()`; `Custom`, a colour and alpha of its own, as
+// Bevy's `ClearColorConfig::Custom`. Each is the scene's light, so it is scaled by the view's exposure as every
+// material's light is. A view's depth is always cleared.
+type enum ViewClear { Renderer, Custom(Color color, float32 alpha) }
+
+// What a view drew at the last render, for a program turning the pointer through it (kyoten's `DrawnView`): the width and
+// height it drew, in pixels, and its projection, its aspect resolved. 0 by 0, with the identity, when it drew nothing.
+@generate(of)
+type value ViewDrawn {
+    public uint32 width;
+    public uint32 height;
+    public Mat4 projection;
+
+    // Nothing drawn.
+    public default ctor nothing() { return ViewDrawn.of(width: 0, height: 0, projection: Mat4.identity()); }
+}
+
+// A view of a flat scene, the one thing a renderer draws (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's question 3,
+// and 2026-12-03, its part 2): a camera as data, placed in a cell, as an engine places it, with a projection, its exposure
+// and tone mapping, the target it draws into, and its order and clear. Held through `Shared` as every shared object is,
+// since a view is kept from frame to frame, as Filament's `View`, Godot's viewport and Bevy's camera are: a frame's
+// `renderViews(views:)` draws each in its order, every one in one render.
+//
+// - **Its camera is data:** `place(world:, cell:)`, its world matrix within its cell, as an `Instance` is placed, its view
+//   the matrix inverted with its scale taken out, as `PerspectiveCamera`'s. World space in a shader is relative to its
+//   cell, so a camera far from the origin keeps its precision.
+// - **Its projection and its look are `PerspectiveCamera`'s,** each a property pair: the vertical field of view in
+//   radians, the near and far planes, depth reversed; the aspect, which follows what it draws into unless the program
+//   fixes it; the exposure in EV100, and the tone mapping.
+// - **What it drew** comes back as `drawn()`, written by each render.
+type resource View {
+    Shared<FlatRenderScene> source;
+    Mat4 placedWorld = Mat4.identity();
+    Cell placedCell = Cell.origin();
+    float32 fovValue;
+    float32 nearValue;
+    float32 farValue;
+    Optional<float32> fixedAspect = Optional::None;
+    float32 followed = 1.0;
+    float32 ev = ev100For(exposure: 1.0);
+    ToneMapping curve = ToneMapping::BlenderAgX;
+    Optional<Shared<RenderTarget>> into = Optional::None;
+    int32 rank = 0;
+    ViewClear clearing = ViewClear::Renderer;
+    ViewDrawn lastDrawn = ViewDrawn.nothing();
+
+    friend Renderer[follow, exposureScale, viewProjection, wasDrawn];
+
+    // A view of `scene` with three.js's four but its aspect: the vertical field of view in radians, and the near and far
+    // planes. Its camera at the identity in the cell at the origin, drawing into the window, over all of it.
+    public unsafe ctor make(Shared<FlatRenderScene> scene, float32 fovRad, float32 near, float32 far) {
+        this.source = give scene;
+        this.fovValue = fovRad;
+        this.nearValue = near;
+        this.farValue = far;
+    }
+    // A view that sees to infinity: its far plane is +infinity.
+    public unsafe ctor withInfiniteFar(Shared<FlatRenderScene> scene, float32 fovRad, float32 near) {
+        this.source = give scene;
+        this.fovValue = fovRad;
+        this.nearValue = near;
+        this.farValue = bitcast<float32>(0x7f800000);
+    }
+
+    // The flat scene it draws.
+    public unsafe const fn Shared<FlatRenderScene> scene() { return copy this.source; }
+
+    // Its camera placed at `world`, a matrix within `cell`, looking down its -Z.
+    public fn void place(Mat4 world, Cell cell) {
+        this.placedWorld = world;
+        this.placedCell = cell;
+    }
+    public const fn Mat4 world() { return this.placedWorld; }
+    public const fn Cell cell() { return this.placedCell; }
+
+    public const fn float32 fovRad() { return this.fovValue; }
+    public fn ref float32 fovRadMut() { return this.fovValue; }
+    // Width over height: the program's own, or None, the default, when it follows what the view draws into.
+    public const fn Optional<float32> aspect() { return this.fixedAspect; }
+    public fn ref Optional<float32> aspectMut() { return this.fixedAspect; }
+    public const fn float32 near() { return this.nearValue; }
+    public fn ref float32 nearMut() { return this.nearValue; }
+    public const fn float32 far() { return this.farValue; }
+    public fn ref float32 farMut() { return this.farValue; }
+    // The exposure, in EV100: `ev100For(exposure: 1.0)` by default.
+    public const fn float32 exposure() { return this.ev; }
+    public fn ref float32 exposureMut() { return this.ev; }
+    // How the scene is brought to an 8-bit target: Blender's AgX by default. A view drawing into a 16-bit float target
+    // ignores it.
+    public const fn ToneMapping toneMapping() { return this.curve; }
+    public fn ref ToneMapping toneMappingMut() { return this.curve; }
+    // The target it draws into, or None, the default, the renderer's window.
+    public unsafe const fn Optional<Shared<RenderTarget>> target() { return copy this.into; }
+    public fn ref Optional<Shared<RenderTarget>> targetMut() { return this.into; }
+    // Where it is drawn among a frame's views: in ascending order, views of one order in the list's order. 0 by default.
+    public const fn int32 order() { return this.rank; }
+    public fn ref int32 orderMut() { return this.rank; }
+    // How its colour starts: `ViewClear::Renderer` by default.
+    public const fn ViewClear clear() { return this.clearing; }
+    public fn ref ViewClear clearMut() { return this.clearing; }
+    // What it drew at the last render: its size in pixels and its projection, 0 by 0 when it drew nothing.
+    public const fn ViewDrawn drawn() { return this.lastDrawn; }
+
+    // The projection, remade from its settings whenever it is asked for.
+    public const fn Mat4 projectionMatrix() {
+        float32 aspect = match (this.fixedAspect) { case Some(value: a): a; case None: this.followed; };
+        return perspectiveMatrix(fovRad: this.fovValue, near: this.nearValue, far: this.farValue, aspect: aspect);
+    }
+
+    // What a render draws it into, `width` by `height`: the aspect a view with none of its own takes.
+    fn void follow(uint32 width, uint32 height) {
+        if (width == 0 || height == 0) { return; }
+        this.followed = cast<float32>(width) / cast<float32>(height);
+    }
+    // What the scene's light is scaled by: 2^−EV100 / 1.2, worked in float64.
+    const fn float32 exposureScale() {
+        float64 two = 2.0;
+        float64 stops = cast<float64>(this.ev);
+        return cast<float32>(pow(x: two, y: -stops) / 1.2);
+    }
+    // The projection times the view.
+    const fn Mat4 viewProjection() { return this.projectionMatrix() * viewOf(w: this.placedWorld); }
+    fn void wasDrawn(ViewDrawn what) { this.lastDrawn = what; }
 }
 
 // A light from far away whose rays are parallel, as the sun's, as three.js's `DirectionalLight`. It points from its world

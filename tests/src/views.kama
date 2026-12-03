@@ -1,0 +1,621 @@
+// GFX-21's part 2 on the GPU: views as data (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's question 3, and
+// 2026-12-03, its part 2), each a camera placed in a cell with a projection, a target, an order and a clear, a frame's
+// views drawn together by `renderViews(views:)`. A step a tick on the device the check opened, every view over its whole
+// target.
+//
+// - **Two views of one flat scene,** each into a target of its own through a camera of its own, are drawn in one render:
+//   the scene's one instance counted once, its record uploaded once, each view's two passes counted.
+// - **Each view has a frame block of its own:** a view whose camera is half a unit to the right draws the box further
+//   left.
+// - **A frame is one upload of a scene's records,** whatever views draw it: a moved instance shows its move in both views.
+// - **A camera placed in another cell draws relative to it:** at x = -64 in cell (1, 0, 0) it draws, byte for byte, the
+//   frame a camera at x = 0 in the origin's cell draws.
+// - **The order:** views into one target are drawn in ascending `order()`, views of one order in the list's order, each
+//   clearing as its `clear()` says, the renderer's colour or its own.
+// - **Each view clears its own depth:** a far box a later view draws shows over a near box an earlier view drew.
+// - **What a view drew,** `drawn()`: its size in pixels and its projection, its aspect followed; 0 by 0 when it drew
+//   nothing. A view naming no target on a renderer with no window is refused as `NoTarget`, and a flat scene whose cell
+//   size is 0 is refused once, as `View`, whatever renders follow.
+// - **A view of a `Scene`'s flat scene** draws as `render(scene:, camera:)` draws it, byte for byte, lit by the scene's
+//   lights, which are its flat scene's.
+// - **`compileViews(views:)`,** polled until `Ready`, lets the first render draw with no miss, where a renderer that did
+//   not compile misses.
+
+import {
+    std::collections::DynamicArray,
+    std::math::Vec3, std::math::Mat4, std::math::radians,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue,
+    graphics::Color, graphics::Renderer, graphics::RenderInfo, graphics::RenderTarget, graphics::Scene, graphics::Mesh,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::BoxGeometry, graphics::Material, graphics::MaterialGpu,
+    graphics::MaterialSettings, graphics::NodeBuilder, graphics::MeshBasicMaterial, graphics::MeshStandardMaterial,
+    graphics::DirectionalLight, graphics::AmbientLight, graphics::PixelRead, graphics::PixelStatus, graphics::Vec3Node,
+    graphics::Vec4Node, graphics::vec3, graphics::vec4, graphics::constant, graphics::varying, graphics::saturate,
+    graphics::modelWorldMatrix, graphics::modelPreviousWorldMatrix, graphics::FlatRenderScene, graphics::Instance,
+    graphics::Cell, graphics::View, graphics::ViewClear, graphics::ViewDrawn, graphics::RendererErrors,
+    graphics::CompileRequest, graphics::CompileStatus, graphics::WhileCompiling,
+    gpuResolved, Verdicts, encoded,
+};
+export { ViewsRun };
+
+comptime int64 SETTLE_MS = 10000;
+comptime uint32 WIDE = 64;
+comptime uint32 HIGH = 48;
+comptime uint32 RED = 0xcc3333;
+comptime uint32 BLUE = 0x3355cc;
+comptime uint32 GREEN = 0x22aa44;
+comptime uint32 SKY = 0x336699;
+// The texels a box at the middle of the frame covers at the least, its edges left out.
+comptime isize COVERS = 60;
+
+// A program's own material: how far its object moved since the previous frame, the world matrix's origin less the
+// previous matrix's, as a colour, 0.5 + offset / 4 on each axis, opaque (flat.kama's).
+type resource ShowsMotion implements Material {
+    MaterialGpu cache;
+    public ctor make() { this.cache = MaterialGpu.make(); }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return 0; }
+    public const fn uint32 graphVersion() { return 0; }
+    public const fn void settings(ref MaterialSettings into) { }
+    public fn void shade(ref NodeBuilder builder) {
+        Vec4Node centre = vec4(xyz: vec3(x: constant(value: 0.0), y: constant(value: 0.0), z: constant(value: 0.0)), w: constant(value: 1.0));
+        Vec4Node current = modelWorldMatrix() * centre;
+        Vec4Node earlier = modelPreviousWorldMatrix() * centre;
+        Vec3Node moved = varying(value: current.xyz() - earlier.xyz());
+        Vec3Node half = vec3(x: constant(value: 0.5), y: constant(value: 0.5), z: constant(value: 0.5));
+        builder.fragmentColor(node: vec4(xyz: saturate(x: moved * 0.25 + half), w: constant(value: 1.0)));
+    }
+}
+
+// The colour `ShowsMotion` draws for a move of `dx` along x, as the 8-bit sRGB target holds it, 0xRRGGBB.
+fn uint32 motionAlongX(float64 dx) {
+    int32 r = encoded(c: 0.5 + dx / 4.0);
+    int32 g = encoded(c: 0.5);
+    return (cast<uint32>(r) << 16) | (cast<uint32>(g) << 8) | cast<uint32>(g);
+}
+
+fn int32 gap(int32 a, int32 b) { return a > b ? a - b : b - a; }
+
+// How many texels of `frame` are within 2 steps of `colour` on each channel.
+fn isize within(const ref DynamicArray<uint8> frame, uint32 colour) {
+    isize n = 0;
+    int32 r = cast<int32>((colour >> 16) & 255);
+    int32 g = cast<int32>((colour >> 8) & 255);
+    int32 b = cast<int32>(colour & 255);
+    for (isize i = 0; i + 3 < frame.length(); i = i + 4) {
+        if (gap(a: cast<int32>(frame[i]), b: r) <= 2 && gap(a: cast<int32>(frame[i + 1]), b: g) <= 2
+            && gap(a: cast<int32>(frame[i + 2]), b: b) <= 2) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+// "" when the frame is a whole frame and at least `least` of its texels show `colour`.
+fn string showsAtLeast(const ref DynamicArray<uint8> frame, uint32 colour, isize least) {
+    isize bytes = frame.length();
+    if (bytes != cast<isize>(WIDE * HIGH * 4)) { return "the frame holds ${bytes} bytes"; }
+    isize n = within(frame: frame, colour: colour);
+    if (n < least) { return "${n} texels show ${colour}, where ${least} or more should"; }
+    return "";
+}
+
+// The leftmost column of `frame` holding a texel brighter than the black backdrop, -1 for none.
+fn isize leftmost(const ref DynamicArray<uint8> frame) {
+    for (isize x = 0; x < cast<isize>(WIDE); x = x + 1) {
+        for (isize y = 0; y < cast<isize>(HIGH); y = y + 1) {
+            isize i = (y * cast<isize>(WIDE) + x) * 4;
+            if (i + 2 < frame.length() && (frame[i] > 8 || frame[i + 1] > 8 || frame[i + 2] > 8)) { return x; }
+        }
+    }
+    return -1;
+}
+
+// "" when `a` and `b` are the same whole frame, byte for byte.
+fn string sameFrame(const ref DynamicArray<uint8> a, const ref DynamicArray<uint8> b) {
+    isize had = a.length();
+    isize has = b.length();
+    if (had != has || had == 0) { return "the frames hold ${had} and ${has} bytes"; }
+    isize differ = 0;
+    for (isize i = 0; i < had; i = i + 1) { if (a[i] != b[i]) { differ = differ + 1; } }
+    return differ == 0 ? "" : "${differ} byte(s) differ";
+}
+
+// "" when `got` is `want`, bit for bit.
+fn string sameMatrix(Mat4 got, Mat4 want) {
+    for (int32 c = 0; c < 4; c = c + 1) {
+        for (int32 r = 0; r < 4; r = r + 1) {
+            float32 g = got.get(c: c, r: r);
+            float32 w = want.get(c: c, r: r);
+            if (bitcast<uint32>(g) != bitcast<uint32>(w)) { return "column ${c} row ${r} is ${g}, not ${w}"; }
+        }
+    }
+    return "";
+}
+
+fn Mat4 moveTo(float32 x, float32 y, float32 z) { return Mat4.translation(t: Vec3.of(x: x, y: y, z: z)); }
+
+// A box of `colour`, unlit.
+unsafe fn Shared<Material> painted(uint32 colour) {
+    Shared<MeshBasicMaterial> look = new MeshBasicMaterial.make();
+    look.colorMut() = Color.fromHex(hex: colour);
+    return look;
+}
+
+// A view of `scene` at 50 degrees, from 0.1 to 100, shown as it is, into `target`, its camera at `world` in `cell`.
+unsafe fn Shared<View> viewInto(Shared<FlatRenderScene> scene, Shared<RenderTarget> target, Mat4 world, Cell cell) {
+    Shared<View> v = new View.make(scene: give scene, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+    v.toneMappingMut() = ToneMapping::None;
+    v.targetMut() = Optional::Some(value: give target);
+    v.place(world: world, cell: cell);
+    return v;
+}
+
+unsafe fn Shared<RenderTarget> newTarget() {
+    Shared<RenderTarget> t = new RenderTarget.make(width: WIDE, height: HIGH);
+    return t;
+}
+
+// The targets `views` name, in order.
+unsafe fn DynamicArray<Shared<RenderTarget>> targetsOf(const ref DynamicArray<Shared<View>> views) {
+    DynamicArray<Shared<RenderTarget>> all = DynamicArray.empty();
+    for (isize i = 0; i < views.length(); i = i + 1) {
+        Shared<View> v = copy views[i];
+        Optional<Shared<RenderTarget>> named = v.target();
+        match (give named) { case Some(value: t): { all.add(item: give t); } case None: { } };
+    }
+    return all;
+}
+
+type resource ViewsRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Renderer> compiled = Optional::None;      // a renderer that compiles its views first
+    Optional<Renderer> uncompiled = Optional::None;    // ...and one that does not
+    Optional<CompileRequest> compiling = Optional::None;
+    DynamicArray<Shared<View>> pair;                   // view A and view B, of one flat scene
+    DynamicArray<Shared<View>> ordered;                // two views into one target
+    DynamicArray<Shared<View>> layered;                // a near box, then a far box, into one target
+    DynamicArray<Shared<View>> lone;                   // a view of a scene's flat scene, or one compiled first
+    Optional<Instance> mover = Optional::None;
+    Optional<Shared<Scene>> lit = Optional::None;
+    Optional<Shared<PerspectiveCamera>> litCamera = Optional::None;
+    DynamicArray<Shared<RenderTarget>> targets;        // the targets the reads below read, in order
+    DynamicArray<PixelRead> reads;
+    DynamicArray<bool> answered;
+    DynamicArray<DynamicArray<uint8>> got;
+    DynamicArray<string> whys;
+
+    public ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        this.pair = DynamicArray.empty();
+        this.ordered = DynamicArray.empty();
+        this.layered = DynamicArray.empty();
+        this.lone = DynamicArray.empty();
+        this.targets = DynamicArray.empty();
+        this.reads = DynamicArray.empty();
+        this.answered = DynamicArray.empty();
+        this.got = DynamicArray.empty();
+        this.whys = DynamicArray.empty();
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    // `views` drawn by the test's renderer: what the render said.
+    unsafe fn RenderInfo drawAll(DynamicArray<Shared<View>> views) {
+        RenderInfo said = RenderInfo.of(calls: -1, triangles: -1, objects: -1, matrices: -1, records: -1, misses: -1, skipped: -1,
+                                        general: -1, standIn: -1, waited: -1);
+        match (this.renderer) {
+            case Some(value: r): {
+                r.renderViews(views: views);
+                said = r.info();
+            }
+            case None: { }
+        };
+        return said;
+    }
+
+    // A read started for each of `which`, in order, its texels and words kept once it answers.
+    unsafe fn void readEach(DynamicArray<Shared<RenderTarget>> which) {
+        this.reads.clear();
+        this.answered.clear();
+        this.got.clear();
+        this.whys.clear();
+        match (this.renderer) {
+            case Some(value: r): {
+                for (isize i = 0; i < which.length(); i = i + 1) {
+                    this.reads.add(item: r.readRenderTargetPixels(target: copy which[i]));
+                    this.answered.add(item: false);
+                    this.got.add(item: DynamicArray.empty());
+                    this.whys.add(item: "");
+                }
+            }
+            case None: { }
+        };
+        this.began = monotonicNow();
+    }
+
+    // Whether every read has answered, or the wait is over: false while one is pending.
+    unsafe fn bool allRead() {
+        bool pending = false;
+        for (isize i = 0; i < this.reads.length(); i = i + 1) {
+            if (this.answered[i]) { continue; }
+            PixelStatus s = this.reads[i].poll();
+            match (give s) {
+                case Ready(image: img): {
+                    borrow img.samples8() as px { for (isize j = 0; j < px.length(); j = j + 1) { this.got[i].add(item: px[j]); } }
+                    this.answered[i] = true;
+                }
+                case Failed(error: e): {
+                    this.whys[i] = "the read failed: " + e.message();
+                    this.answered[i] = true;
+                }
+                case Pending: { pending = true; }
+            };
+        }
+        if (pending && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+        for (isize i = 0; i < this.reads.length(); i = i + 1) {
+            if (!this.answered[i]) { this.whys[i] = "the read was still pending after ${SETTLE_MS} ms"; }
+        }
+        return true;
+    }
+
+    // Read `i`'s words when it failed, else `then`.
+    const fn string readOr(isize i, string then) {
+        if (i >= this.whys.length()) { return "no read was started"; }
+        if (!this.whys[i].isEmpty()) { return copy this.whys[i]; }
+        return give then;
+    }
+
+    public unsafe fn bool step() {
+        uint32 still = motionAlongX(dx: 0.0);
+        if (this.stage == 0) {
+            Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+            r.clearColorMut() = Color.fromHex(hex: 0x000000);
+            r.printErrorsMut() = false;
+            this.renderer = Optional::Some(value: give r);
+            Shared<FlatRenderScene> flat = new FlatRenderScene.make(cellSize: 64.0);
+            Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+            Shared<ShowsMotion> look = new ShowsMotion.make();
+            Instance made = Instance.make(scene: copy flat, geometry: box, material: look);
+            this.mover = Optional::Some(value: give made);
+            this.pair.add(item: viewInto(scene: copy flat, target: newTarget(), world: moveTo(x: 0.0, y: 0.0, z: 4.0), cell: Cell.origin()));
+            this.pair.add(item: viewInto(scene: copy flat, target: newTarget(), world: moveTo(x: 0.5, y: 0.0, z: 4.0), cell: Cell.origin()));
+            RenderInfo said = this.drawAll(views: copy this.pair);
+            this.found.add(name: "views: two views of one flat scene are one render: its instance counted once, its record uploaded once, each view's two passes",
+                           why: said.objects == 1 && said.records == 1 && said.calls == 4
+                                ? "" : "objects ${said.objects}, records ${said.records}, calls ${said.calls}");
+            // what view A drew: the target's size, and its projection with the aspect it followed, 64 / 48
+            Shared<View> first = copy this.pair[0];
+            ViewDrawn drew = first.drawn();
+            Shared<View> fixed = new View.make(scene: copy flat, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+            fixed.aspectMut() = Optional::Some(value: cast<float32>(WIDE) / cast<float32>(HIGH));
+            string projected = sameMatrix(got: drew.projection, want: fixed.projectionMatrix());
+            this.found.add(name: "views: drawn() is the size a view drew, in pixels, and its projection, its aspect following its target's",
+                           why: drew.width == WIDE && drew.height == HIGH ? copy projected : "it drew ${drew.width} by ${drew.height}");
+            this.readEach(which: targetsOf(views: this.pair));
+            this.stage = 1;
+            return false;
+        }
+        if (this.stage == 1) {
+            if (!this.allRead()) { return false; }
+            this.found.add(name: "views: view A draws the flat scene's instance into its own target",
+                           why: this.readOr(i: 0, then: showsAtLeast(frame: this.got[0], colour: still, least: COVERS)));
+            this.found.add(name: "views: view B draws the same instance into its own target",
+                           why: this.readOr(i: 1, then: showsAtLeast(frame: this.got[1], colour: still, least: COVERS)));
+            isize a = leftmost(frame: this.got[0]);
+            isize b = leftmost(frame: this.got[1]);
+            this.found.add(name: "views: each view draws through its own camera, a frame block of its own: B's camera half a unit right shows the box further left",
+                           why: a > 0 && b >= 0 && b + 3 < a ? "" : "the box's left edge is at column ${a} in A and ${b} in B");
+            match (this.mover) { case Some(value: i): { i.place(world: moveTo(x: 0.5, y: 0.0, z: 0.0), cell: Cell.origin()); } case None: { } };
+            RenderInfo moved = this.drawAll(views: copy this.pair);
+            this.found.add(name: "views: a moved instance's record goes up once, whatever views draw its scene",
+                           why: moved.records == 1 ? "" : "${moved.records} record(s)");
+            this.readEach(which: targetsOf(views: this.pair));
+            this.stage = 2;
+            return false;
+        }
+        if (this.stage == 2) {
+            if (!this.allRead()) { return false; }
+            uint32 shifted = motionAlongX(dx: 0.5);
+            this.found.add(name: "views: a frame is one upload of a scene's records: the move shows in the first view",
+                           why: this.readOr(i: 0, then: showsAtLeast(frame: this.got[0], colour: shifted, least: COVERS)));
+            this.found.add(name: "views: a frame is one upload of a scene's records: the move shows in the second view too",
+                           why: this.readOr(i: 1, then: showsAtLeast(frame: this.got[1], colour: shifted, least: COVERS)));
+            // the box back at the origin; view B's camera at x = -64 in cell (1, 0, 0), where view A's is at x = 0
+            match (this.mover) {
+                case Some(value: i): { i.place(world: moveTo(x: 0.0, y: 0.0, z: 0.0), cell: Cell.origin()); i.teleport(); }
+                case None: { }
+            };
+            Shared<View> second = copy this.pair[1];
+            second.place(world: moveTo(x: -64.0, y: 0.0, z: 4.0), cell: Cell.of(x: 1, y: 0, z: 0));
+            RenderInfo crossed = this.drawAll(views: copy this.pair);
+            this.readEach(which: targetsOf(views: this.pair));
+            this.stage = 3;
+            return false;
+        }
+        if (this.stage == 3) {
+            if (!this.allRead()) { return false; }
+            this.found.add(name: "views: a camera in cell (1, 0, 0) at x = -64 draws, byte for byte, the frame a camera in the origin's cell at x = 0 draws",
+                           why: this.readOr(i: 0, then: this.readOr(i: 1, then: sameFrame(a: this.got[0], b: this.got[1]))));
+            this.found.add(name: "views: the camera in another cell sees the box where it is",
+                           why: this.readOr(i: 1, then: showsAtLeast(frame: this.got[1], colour: still, least: COVERS)));
+            // two views of an empty scene into one target: the later drawn shows, cleared as its clear says
+            Shared<FlatRenderScene> bare = new FlatRenderScene.make(cellSize: 64.0);
+            Shared<RenderTarget> shared = newTarget();
+            match (this.renderer) { case Some(value: r): { r.clearColorMut() = Color.fromHex(hex: SKY); } case None: { } };
+            Shared<View> own = viewInto(scene: copy bare, target: copy shared, world: Mat4.identity(), cell: Cell.origin());
+            own.clearMut() = ViewClear::Custom(color: Color.fromHex(hex: RED), alpha: 1.0);
+            own.orderMut() = 1;
+            Shared<View> renderers = viewInto(scene: copy bare, target: copy shared, world: Mat4.identity(), cell: Cell.origin());
+            this.ordered.add(item: give own);
+            this.ordered.add(item: give renderers);
+            RenderInfo orderedSaid = this.drawAll(views: copy this.ordered);
+            DynamicArray<Shared<RenderTarget>> one = DynamicArray.empty();
+            one.add(item: give shared);
+            this.readEach(which: give one);
+            this.stage = 4;
+            return false;
+        }
+        if (this.stage == 4) {
+            if (!this.allRead()) { return false; }
+            isize all = cast<isize>(WIDE * HIGH);
+            this.found.add(name: "views: views into one target are drawn in ascending order: the view of order 1, cleared to its own colour, is drawn last",
+                           why: this.readOr(i: 0, then: showsAtLeast(frame: this.got[0], colour: RED, least: all)));
+            // of one order: the list's order, its own colour first, then the renderer's
+            Shared<View> own = copy this.ordered[0];
+            own.orderMut() = 0;
+            RenderInfo tied = this.drawAll(views: copy this.ordered);
+            this.readEach(which: targetsOf(views: this.ordered));
+            this.stage = 5;
+            return false;
+        }
+        if (this.stage == 5) {
+            if (!this.allRead()) { return false; }
+            isize all = cast<isize>(WIDE * HIGH);
+            this.found.add(name: "views: views of one order are drawn in the list's order, the last cleared to the renderer's colour",
+                           why: this.readOr(i: 0, then: showsAtLeast(frame: this.got[0], colour: SKY, least: all)));
+            // the list the other way round: its own colour last
+            Shared<View> own = copy this.ordered[0];
+            Shared<View> renderers = copy this.ordered[1];
+            this.ordered.clear();
+            this.ordered.add(item: give renderers);
+            this.ordered.add(item: give own);
+            RenderInfo swapped = this.drawAll(views: copy this.ordered);
+            this.readEach(which: targetsOf(views: this.ordered));
+            this.stage = 6;
+            return false;
+        }
+        if (this.stage == 6) {
+            if (!this.allRead()) { return false; }
+            isize all = cast<isize>(WIDE * HIGH);
+            this.found.add(name: "views: views of one order follow the list's order whichever way round it is",
+                           why: this.readOr(i: 0, then: showsAtLeast(frame: this.got[0], colour: RED, least: all)));
+            // a red box filling the first view, nearer than the blue box the second view draws into the same target: if the
+            // second kept the first's depth, its box would fail the depth test everywhere
+            Shared<FlatRenderScene> nearby = new FlatRenderScene.make(cellSize: 64.0);
+            Shared<FlatRenderScene> distant = new FlatRenderScene.make(cellSize: 64.0);
+            Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+            Instance nearBox = Instance.make(scene: copy nearby, geometry: copy box, material: painted(colour: RED));
+            nearBox.place(world: moveTo(x: 0.0, y: 0.0, z: 3.0), cell: Cell.origin());
+            Instance distantBox = Instance.make(scene: copy distant, geometry: copy box, material: painted(colour: BLUE));
+            distantBox.place(world: moveTo(x: 0.0, y: 0.0, z: -5.0), cell: Cell.origin());
+            Shared<RenderTarget> shared = newTarget();
+            Shared<View> front = viewInto(scene: copy nearby, target: copy shared, world: moveTo(x: 0.0, y: 0.0, z: 4.0), cell: Cell.origin());
+            Shared<View> back = viewInto(scene: copy distant, target: copy shared, world: moveTo(x: 0.0, y: 0.0, z: 4.0), cell: Cell.origin());
+            back.orderMut() = 1;
+            back.clearMut() = ViewClear::Custom(color: Color.fromHex(hex: 0x000000), alpha: 1.0);
+            this.layered.add(item: give front);
+            this.layered.add(item: give back);
+            RenderInfo stacked = this.drawAll(views: copy this.layered);
+            this.found.add(name: "views: each view's instances are drawn, the near box's and the far box's, each flat scene's one record uploaded, two in all",
+                           why: stacked.calls == 4 && stacked.objects == 2 && stacked.records == 2
+                                ? "" : "calls ${stacked.calls}, objects ${stacked.objects}, records ${stacked.records}");
+            DynamicArray<Shared<RenderTarget>> one = DynamicArray.empty();
+            one.add(item: give shared);
+            this.readEach(which: give one);
+            this.stage = 7;
+            return false;
+        }
+        if (this.stage == 7) {
+            if (!this.allRead()) { return false; }
+            this.found.add(name: "views: each view clears its own depth: a far box a later view draws shows over the near box an earlier view drew",
+                           why: this.readOr(i: 0, then: showsAtLeast(frame: this.got[0], colour: BLUE, least: 16)));
+            // refusals: a view naming no target, on a renderer with no window; a flat scene whose cell size is 0
+            RendererErrors before = match (this.renderer) { case Some(value: r): r.takeErrors(); case None: { panic(msg: "made at the first stage"); } };
+            Shared<FlatRenderScene> bare = new FlatRenderScene.make(cellSize: 64.0);
+            Shared<View> nowhere = new View.make(scene: give bare, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+            DynamicArray<Shared<View>> untargeted = DynamicArray.empty();
+            untargeted.add(item: copy nowhere);
+            RenderInfo none = this.drawAll(views: copy untargeted);
+            RendererErrors told = match (this.renderer) { case Some(value: r): r.takeErrors(); case None: { panic(msg: "made at the first stage"); } };
+            isize kept = told.reports().length();
+            string why = kept == 1 ? "" : "${kept} report(s)";
+            if (kept == 1) {
+                bool noTarget = match (told.reports()[0].kind()) { case NoTarget: true; case _: false; };
+                string words = told.reports()[0].message();
+                if (!noTarget) { why = "it is reported as another kind: " + words; }
+                else if (!words.contains(substring: "a view drew nothing: it names no render target")) { why = "its words are: " + words; }
+            }
+            this.found.add(name: "views: a view naming no target, on a renderer with no window, is refused as NoTarget and draws nothing",
+                           why: none.calls == 0 ? copy why : "calls ${none.calls}");
+            ViewDrawn drewNothing = nowhere.drawn();
+            this.found.add(name: "views: drawn() is 0 by 0 for a view that drew nothing",
+                           why: drewNothing.width == 0 && drewNothing.height == 0 ? "" : "${drewNothing.width} by ${drewNothing.height}");
+            // view A, which drew before, drawing nothing now: what it drew is no longer what it says
+            Shared<View> once = copy this.pair[0];
+            once.targetMut() = Optional::None;
+            DynamicArray<Shared<View>> dropped = DynamicArray.empty();
+            dropped.add(item: copy once);
+            RenderInfo nothingNow = this.drawAll(views: copy dropped);
+            RendererErrors drained = match (this.renderer) { case Some(value: r): r.takeErrors(); case None: { panic(msg: "made at the first stage"); } };
+            ViewDrawn nowNothing = once.drawn();
+            this.found.add(name: "views: a view that drew before and draws nothing now says 0 by 0",
+                           why: nowNothing.width == 0 && nowNothing.height == 0 ? "" : "${nowNothing.width} by ${nowNothing.height}");
+            Shared<FlatRenderScene> flat0 = new FlatRenderScene.make(cellSize: 0.0);
+            Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+            Instance inside = Instance.make(scene: copy flat0, geometry: box, material: painted(colour: RED));
+            DynamicArray<Shared<View>> unsized = DynamicArray.empty();
+            unsized.add(item: viewInto(scene: copy flat0, target: newTarget(), world: moveTo(x: 0.0, y: 0.0, z: 4.0), cell: Cell.origin()));
+            RenderInfo firstTry = this.drawAll(views: copy unsized);
+            RenderInfo secondTry = this.drawAll(views: copy unsized);
+            RendererErrors sized = match (this.renderer) { case Some(value: r): r.takeErrors(); case None: { panic(msg: "made at the first stage"); } };
+            isize said = sized.reports().length();
+            string sizeWhy = said == 1 ? "" : "${said} report(s) over two renders";
+            if (said == 1) {
+                bool ofView = match (sized.reports()[0].kind()) { case View: true; case _: false; };
+                string words = sized.reports()[0].message();
+                if (!ofView) { sizeWhy = "it is reported as another kind: " + words; }
+                else if (!words.contains(substring: "cell size")) { sizeWhy = "its words are: " + words; }
+            }
+            this.found.add(name: "views: a flat scene whose cell size is 0 is refused once, as View, however many renders name it, and draws nothing",
+                           why: firstTry.calls == 0 && secondTry.calls == 0 ? copy sizeWhy : "calls ${firstTry.calls} and ${secondTry.calls}");
+            Shared<View> unsizedView = copy unsized[0];
+            ViewDrawn unsizedDrew = unsizedView.drawn();
+            this.found.add(name: "views: a view refused for its scene's cell size draws nothing: drawn() is 0 by 0",
+                           why: unsizedDrew.width == 0 ? "" : "it drew ${unsizedDrew.width} by ${unsizedDrew.height}");
+            // an infinite cell size and a NaN one: neither is a finite number above 0
+            Shared<FlatRenderScene> flatInf = new FlatRenderScene.make(cellSize: bitcast<float32>(0x7f800000));
+            Shared<FlatRenderScene> flatNan = new FlatRenderScene.make(cellSize: bitcast<float32>(0x7fc00000));
+            Shared<BoxGeometry> other = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+            Instance inInf = Instance.make(scene: copy flatInf, geometry: copy other, material: painted(colour: RED));
+            Instance inNan = Instance.make(scene: copy flatNan, geometry: copy other, material: painted(colour: RED));
+            DynamicArray<Shared<View>> unbounded = DynamicArray.empty();
+            unbounded.add(item: viewInto(scene: copy flatInf, target: newTarget(), world: moveTo(x: 0.0, y: 0.0, z: 4.0), cell: Cell.origin()));
+            unbounded.add(item: viewInto(scene: copy flatNan, target: newTarget(), world: moveTo(x: 0.0, y: 0.0, z: 4.0), cell: Cell.origin()));
+            RenderInfo boundless = this.drawAll(views: copy unbounded);
+            RendererErrors twoTold = match (this.renderer) { case Some(value: r): r.takeErrors(); case None: { panic(msg: "made at the first stage"); } };
+            isize ofView = 0;
+            for (isize e = 0; e < twoTold.reports().length(); e = e + 1) {
+                bool isView = match (twoTold.reports()[e].kind()) { case View: true; case _: false; };
+                if (isView) { ofView = ofView + 1; }
+            }
+            isize allTold = twoTold.reports().length();
+            this.found.add(name: "views: flat scenes whose cell size is infinite or NaN are refused too, each once, as View, and draw nothing",
+                           why: boundless.calls == 0 && ofView == 2 && allTold == 2
+                                ? "" : "calls ${boundless.calls}, ${ofView} of ${allTold} report(s) of kind View");
+            // a lit scene: rendered as a scene, then drawn as a view of its flat scene by the same camera
+            Shared<Scene> s = new Scene.make();
+            Shared<BoxGeometry> litBox = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+            Shared<MeshStandardMaterial> standard = new MeshStandardMaterial.make();
+            standard.colorMut() = Color.fromHex(hex: 0xffffff);
+            Shared<Mesh> m = new Mesh.make(geometry: litBox, material: standard);
+            m.rotateY(rad: 0.5);
+            s.add(object: m);
+            Shared<DirectionalLight> sun = new DirectionalLight.make();
+            sun.positionMut() = Vec3.of(x: 1.0, y: 2.0, z: 3.0);
+            s.add(object: sun);
+            Shared<AmbientLight> ambient = new AmbientLight.make();
+            ambient.intensityMut() = 0.2;
+            s.add(object: ambient);
+            Shared<RenderTarget> asScene = newTarget();
+            Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+            cam.toneMappingMut() = ToneMapping::None;
+            cam.positionMut() = Vec3.of(x: 0.0, y: 0.0, z: 4.0);
+            cam.targetMut() = Optional::Some(value: copy asScene);
+            Shared<RenderTarget> asView = newTarget();
+            match (this.renderer) {
+                case Some(value: r): {
+                    r.clearColorMut() = Color.fromHex(hex: 0x000000);
+                    r.render(scene: copy s, camera: copy cam);
+                }
+                case None: { }
+            };
+            this.lone.add(item: viewInto(scene: s.flat(), target: copy asView, world: cam.matrixWorld(), cell: Cell.origin()));
+            RenderInfo asViewSaid = this.drawAll(views: copy this.lone);
+            this.found.add(name: "views: a view of a Scene's flat scene draws its mesh",
+                           why: asViewSaid.calls == 2 && asViewSaid.objects == 1 ? "" : "calls ${asViewSaid.calls}, objects ${asViewSaid.objects}");
+            // the camera with an aspect of its own, 2, as render(scene:, camera:) draws it, and as a view with the same
+            Shared<RenderTarget> asFixed = newTarget();
+            Shared<RenderTarget> asFixedView = newTarget();
+            cam.aspectMut() = Optional::Some(value: 2.0);
+            cam.targetMut() = Optional::Some(value: copy asFixed);
+            match (this.renderer) { case Some(value: r): { r.render(scene: copy s, camera: copy cam); } case None: { } };
+            Shared<View> wider = viewInto(scene: s.flat(), target: copy asFixedView, world: cam.matrixWorld(), cell: Cell.origin());
+            wider.aspectMut() = Optional::Some(value: 2.0);
+            DynamicArray<Shared<View>> fixedOne = DynamicArray.empty();
+            fixedOne.add(item: give wider);
+            RenderInfo fixedSaid = this.drawAll(views: give fixedOne);
+            // the same view, its camera's matrix scaled by 2 along x alone, which a perspective divide does not undo as it
+            // would a uniform scale: a view takes its camera's scale out
+            Shared<RenderTarget> asScaled = newTarget();
+            Mat4 scaled = cam.matrixWorld() * Mat4.scale(s: Vec3.of(x: 2.0, y: 1.0, z: 1.0));
+            DynamicArray<Shared<View>> scaledOne = DynamicArray.empty();
+            scaledOne.add(item: viewInto(scene: s.flat(), target: copy asScaled, world: scaled, cell: Cell.origin()));
+            RenderInfo scaledSaid = this.drawAll(views: give scaledOne);
+            DynamicArray<Shared<RenderTarget>> both = DynamicArray.empty();
+            both.add(item: give asScene);
+            both.add(item: give asView);
+            both.add(item: give asFixed);
+            both.add(item: give asFixedView);
+            both.add(item: give asScaled);
+            this.readEach(which: give both);
+            this.lit = Optional::Some(value: give s);
+            this.litCamera = Optional::Some(value: give cam);
+            this.stage = 8;
+            return false;
+        }
+        if (this.stage == 8) {
+            if (!this.allRead()) { return false; }
+            this.found.add(name: "views: a view of a Scene's flat scene draws as render(scene:, camera:) draws it, byte for byte, lit by the scene's lights",
+                           why: this.readOr(i: 0, then: this.readOr(i: 1, then: sameFrame(a: this.got[0], b: this.got[1]))));
+            isize litTexels = cast<isize>(WIDE * HIGH) - within(frame: this.got[1], colour: 0x000000);
+            this.found.add(name: "views: the scene's lights reach the view through its flat scene: the box is lit",
+                           why: this.readOr(i: 1, then: litTexels >= COVERS ? "" : "${litTexels} texels are not black"));
+            this.found.add(name: "views: a view's camera placed with a scale draws as it does with none, byte for byte: its view takes the scale out",
+                           why: this.readOr(i: 1, then: this.readOr(i: 4, then: sameFrame(a: this.got[1], b: this.got[4]))));
+            string differs = sameFrame(a: this.got[0], b: this.got[2]);
+            this.found.add(name: "views: a camera with an aspect of its own draws by it, as a view with the same aspect draws, byte for byte, unlike one following its target",
+                           why: this.readOr(i: 2, then: this.readOr(i: 3, then: sameFrame(a: this.got[2], b: this.got[3])
+                                                                                + (differs.isEmpty() ? "it draws as the camera following its target draws" : ""))));
+            // a renderer that compiles a view's pipelines first, and one that does not
+            Shared<FlatRenderScene> fresh = new FlatRenderScene.make(cellSize: 64.0);
+            Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+            Instance green = Instance.make(scene: copy fresh, geometry: box, material: painted(colour: GREEN));
+            this.mover = Optional::Some(value: give green);
+            this.lone.clear();
+            this.lone.add(item: viewInto(scene: copy fresh, target: newTarget(), world: moveTo(x: 0.0, y: 0.0, z: 4.0), cell: Cell.origin()));
+            // each drawing by its material's general form while its pipelines compile, the default, not waiting
+            Renderer compiler = gpuResolved(device: copy this.device, queue: copy this.queue);
+            compiler.whileCompilingMut() = WhileCompiling::General;
+            Renderer cold = gpuResolved(device: copy this.device, queue: copy this.queue);
+            cold.whileCompilingMut() = WhileCompiling::General;
+            DynamicArray<Shared<View>> asked = copy this.lone;
+            this.compiling = Optional::Some(value: compiler.compileViews(views: asked));
+            this.compiled = Optional::Some(value: give compiler);
+            this.uncompiled = Optional::Some(value: give cold);
+            this.began = monotonicNow();
+            this.stage = 9;
+            return false;
+        }
+        if (this.stage == 9) {
+            CompileStatus status = match (this.compiling) { case Some(value: q): q.poll(); case None: CompileStatus::Ready; };
+            bool ready = match (status) { case Ready: true; case _: false; };
+            if (!ready && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+            this.found.add(name: "views: compileViews(views:) comes to Ready", why: ready ? "" : "it is still pending after ${SETTLE_MS} ms");
+            RenderInfo afterCompile = RenderInfo.of(calls: -1, triangles: -1, objects: -1, matrices: -1, records: -1, misses: -1, skipped: -1,
+                                                    general: -1, standIn: -1, waited: -1);
+            DynamicArray<Shared<View>> drawn = copy this.lone;
+            match (this.compiled) { case Some(value: r): { r.renderViews(views: drawn); afterCompile = r.info(); } case None: { } };
+            this.found.add(name: "views: the first render after compileViews(views:) draws everything, with no miss",
+                           why: afterCompile.misses == 0 && afterCompile.calls == 2
+                                ? "" : "misses ${afterCompile.misses}, calls ${afterCompile.calls}");
+            RenderInfo unready = RenderInfo.of(calls: -1, triangles: -1, objects: -1, matrices: -1, records: -1, misses: -1, skipped: -1,
+                                            general: -1, standIn: -1, waited: -1);
+            match (this.uncompiled) { case Some(value: r): { r.renderViews(views: drawn); unready = r.info(); } case None: { } };
+            this.found.add(name: "views: a renderer that did not compile the view first misses its draw",
+                           why: unready.misses >= 1 ? "" : "misses ${unready.misses}");
+            this.compiled = Optional::None;
+            this.uncompiled = Optional::None;
+            this.compiling = Optional::None;
+            return true;
+        }
+        return true;
+    }
+}

@@ -36,7 +36,8 @@ import {
     graphics::Color, graphics::Renderer, graphics::RendererOptions, graphics::RenderInfo, graphics::RenderTarget,
     graphics::PixelRead, graphics::PixelStatus, graphics::Scene, graphics::Mesh, graphics::PerspectiveCamera,
     graphics::BoxGeometry, graphics::MeshBasicMaterial, graphics::Euler, graphics::EulerOrder, graphics::RendererErrors,
-    graphics::GraphicsErrorKind, graphics::CompileRequest, graphics::CompileStatus,
+    graphics::GraphicsErrorKind, graphics::CompileRequest, graphics::CompileStatus, graphics::View, graphics::FlatRenderScene,
+    graphics::Instance, graphics::MeshStandardMaterial, graphics::Cell,
     Verdicts, canvasReadable, readCanvas, postedSizeTaken, checkGolden,
 };
 export { WindowRun };
@@ -258,6 +259,9 @@ type resource WindowRun {
     Shared<Scene> scene;
     Shared<PerspectiveCamera> camera;
     Optional<CompileRequest> compiling = Optional::None;
+    Optional<CompileRequest> viewsCompiling = Optional::None;   // a view whose material only it compiles, into a target
+    DynamicArray<Shared<View>> standardViews = DynamicArray.empty();
+    Optional<Instance> standardBox = Optional::None;
     Optional<PixelRead> firstRead = Optional::None;
     Optional<PixelRead> secondRead = Optional::None;
     Optional<PixelRead> targetRead = Optional::None;
@@ -441,6 +445,23 @@ type resource WindowRun {
         this.found.add(name: "window: a compile asked before the renderer's GPU answered is Pending",
                        why: cs == CompileStatus::Pending ? "" : "it is Ready");
         this.compiling = Optional::Some(value: give c);
+        // views too: one of a flat scene of its own, its box's material one the scene does not use, into a target, so
+        // only this compile asks for its pipelines
+        Shared<FlatRenderScene> own = new FlatRenderScene.make(cellSize: 64.0);
+        Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+        Shared<MeshStandardMaterial> standard = new MeshStandardMaterial.make();
+        this.standardBox = Optional::Some(value: Instance.make(scene: copy own, geometry: box, material: standard));
+        Shared<View> aside = new View.make(scene: give own, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        Shared<RenderTarget> into = new RenderTarget.make(width: 64, height: 48);
+        aside.targetMut() = Optional::Some(value: give into);
+        aside.place(world: Mat4.translation(t: Vec3.of(x: 0.0, y: 0.0, z: 4.0)), cell: Cell.origin());
+        this.standardViews.add(item: give aside);
+        DynamicArray<Shared<View>> views = copy this.standardViews;
+        CompileRequest vc = r.compileViews(views: views);
+        CompileStatus vcs = vc.poll();
+        this.found.add(name: "window: a compileViews(views:) asked before the renderer's GPU answered is Pending",
+                       why: vcs == CompileStatus::Pending ? "" : "it is Ready");
+        this.viewsCompiling = Optional::Some(value: give vc);
         this.renderer = Optional::Some(value: give r);
         this.next(to: 3);
     }
@@ -482,9 +503,18 @@ type resource WindowRun {
     // no miss, its draws into the window counted.
     unsafe fn void awaitCompile() {
         CompileStatus cs = match (this.compiling) { case Some(value: c): c.poll(); case None: CompileStatus::Ready; };
-        if (cs == CompileStatus::Pending && !this.late()) { RenderInfo meanwhile = this.render(); return; }
+        CompileStatus vcs = match (this.viewsCompiling) { case Some(value: c): c.poll(); case None: CompileStatus::Ready; };
+        if ((cs == CompileStatus::Pending || vcs == CompileStatus::Pending) && !this.late()) { RenderInfo meanwhile = this.render(); return; }
         this.found.add(name: "window: ...the compile asked before it is asked once a render finds the GPU, and is Ready once its pipelines are",
                        why: cs == CompileStatus::Ready ? "" : "still pending after ${SETTLE_MS} ms");
+        this.found.add(name: "window: ...and so is the compileViews(views:) asked before it",
+                       why: vcs == CompileStatus::Ready ? "" : "still pending after ${SETTLE_MS} ms");
+        RenderInfo viewed = RenderInfo.of(calls: -1, triangles: -1, objects: -1, matrices: -1, records: -1, misses: -1, skipped: -1, general: -1,
+                                          standIn: -1, waited: -1);
+        DynamicArray<Shared<View>> asked = copy this.standardViews;
+        match (this.renderer) { case Some(value: r): { r.renderViews(views: asked); viewed = r.info(); } case None: { } };
+        this.found.add(name: "window: ...then the views it asked for draw with no miss, their material's pipelines asked for by it alone",
+                       why: viewed.misses == 0 && viewed.calls == 2 ? "" : "calls ${viewed.calls}, misses ${viewed.misses}");
         RenderInfo got = this.render();
         RendererErrors said = this.errors();
         string why = noReports(errors: said);

@@ -797,8 +797,10 @@ up by a `writeBuffer` of its own. That fits a program, as three.js does. An engi
 - **one `writeBuffer` a changed record,** as the core uploads today, costs about 1.8 µs each: 4.0 ms at 15 % of 10,000
   and 27.5 ms with all;
 - **the whole buffer** costs 0.2 ms whatever changed;
-- **the scene graph's path at 10,000 meshes** takes 12.4 ms of CPU a render with nothing moved, most of it each
-  mesh's two WGSL strings copied and compared to find its pipeline, and its two draws.
+- **the scene graph's path at 10,000 meshes** takes 12.4 ms of CPU a render with nothing moved: each mesh's two draws,
+  and, until the first part kept each instance's draw, its two WGSL strings copied and compared to find its pipeline,
+  which measured 0.3 to 0.8 ms of it (kyoten's fifty-seventh session). Batching (GFX-2) and render bundles
+  (`@kama/gpu`'s GPU-7) address the draws.
 
 What the row builds:
 1. **An instance is an owned handle the core hands back,** its slot freed when it is dropped, and refused on another

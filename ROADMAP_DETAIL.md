@@ -846,7 +846,12 @@ The parts, depth-first, each a case and a number:
    changes nothing and y runs as clip space's does (kyoten's owner, 2026-12-03, (B)). Each view clears its own depth always, and its
    colour by its own setting: the renderer's clear colour by default, a colour of its own, or none, keeping what an
    earlier view drew; it then draws over it, opaque. Layering with transparency is screen layers' (kyoten's owner,
-   2026-12-03, (A): "The layering happens with screen layers");
+   2026-12-03, (A): "The layering happens with screen layers"). A view over part of its target draws into textures of
+   its own, sized to its rectangle, as Filament, Godot and Unity URP do, since WebGPU's load-op clear covers a whole
+   texture (kyoten's owner, 2026-12-03, (A): "Everything renders to it's own 'target'"). Its output pass writes its
+   rectangle, and under no clear blends premultiplied over what is there, as Filament's `TRANSLUCENT` view does. A view
+   over its whole target draws into the target's own textures, as today. Set aside: (B) the target's full-size textures
+   shared view after view, as Bevy and three.js do;
 3. lights and the environment as data in the `FlatRenderScene`;
 4. the scatter on `@kama/gpu`'s compute, the whole buffer above its share, the share measured;
 5. the numbers at 10⁴ against the scene graph's path.

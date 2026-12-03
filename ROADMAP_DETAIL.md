@@ -857,7 +857,16 @@ The parts, depth-first, each a case and a number:
    by size, `ViewClear::None` blended premultiplied, a float target's rectangle, and what no view covers filled; a flat
    scene holds its lights; `render(scene:, camera:)` one view, every golden and the cube byte for byte. A `Scene` drawn
    in several views waits for GFX-6;
-3. lights and the environment as data in the `FlatRenderScene`;
+3. lights and the environment as data in the `FlatRenderScene` (kyoten's owner, 2026-12-03, its three questions, each
+   (A); kyoten's `docs/design/rendering.md` § Decided, the peers read at source): a light is one owned handle,
+   `LightInstance`, whose `LightKind` cases carry each kind's own settings, so no setter a kind ignores can be written,
+   as it can under Filament's, Godot's and Unity's one light type; it is placed as an instance and a view are,
+   `place(world:, cell:)`, and shines along its −Z, its direction the matrix's Z column normalized, as Godot and Bevy
+   read it; and a flat scene holds its environment, an ambient light and a background, none by default and a colour
+   now, the slot GFX-3's HDR background and GFX-12's sky go into, which every view of it draws unless the view clears
+   to its own, as Filament's `Skybox` on its `Scene`, Godot's `Environment` on its scenario and three.js's
+   `scene.background` have it. Set aside: (B) a handle a kind, as Bevy and three.js; (B) a direction handed in; (B) the
+   background in each view's clear, as Bevy's `ClearColor`;
 4. the scatter on `@kama/gpu`'s compute, the whole buffer above its share, the share measured;
 5. the numbers at 10⁴ against the scene graph's path.
 

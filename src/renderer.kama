@@ -186,9 +186,10 @@ unsafe fn void drawEach(ref RenderPass pass, const ref DynamicArray<RenderPipeli
 comptime isize KEPT = 64;
 
 // The frame block as WGSL's `Frame` lays it out: the view-projection, a mat4x4f at 0; the ambient lights' sum, a vec3f at
-// 64; the directional lights' count, a u32 at 76; the camera's position in world space, a vec3f at 80; and the
-// camera's exposure, an f32 at 92, what the scene's light is scaled by before it is stored.
-comptime uint64 FRAME_BYTES = 96;
+// 64; the directional lights' count, a u32 at 76; the camera's position in world space, a vec3f at 80; the camera's
+// exposure, an f32 at 92, what the scene's light is scaled by before it is stored; the camera's cell, a vec3i at 96, the
+// cell world space is relative to, the origin's until views name their own; and the scene's cell size, an f32 at 108.
+comptime uint64 FRAME_BYTES = 112;
 
 // What kind of misuse a renderer refused. `NoTarget`: a camera naming no render target was rendered by a renderer with
 // no window to draw into. `Material`: a material's nodes were refused by its compile (node_builder.kama), or the device
@@ -252,6 +253,7 @@ type value RenderInfo {
     public int32 triangles;
     public int32 objects;
     public int32 matrices;
+    public int32 records;
     public int32 misses;
     public int32 skipped;
     public int32 general;
@@ -684,7 +686,7 @@ type resource Renderer {
     Optional<RendererGpu> gpu = Optional::None;
     Color clearTo = Color.fromHex(hex: 0x000000);
     float32 alpha = 1.0;
-    RenderInfo last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, misses: 0, skipped: 0, general: 0, standIn: 0,
+    RenderInfo last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, misses: 0, skipped: 0, general: 0, standIn: 0,
                                     waited: 0);
     // How a render anti-aliases (antialiasing.kama; kyoten's rendering.md § Decided, part 4's question 1 and the owner's
     // (A) of 2026-11-18): 4x MSAA by default, the one count above 1 WebGPU guarantees on every device, resolved by the
@@ -1118,7 +1120,7 @@ type resource Renderer {
             case None: {
                 Shared<Scene> unused = give scene;
                 Shared<PerspectiveCamera> unseen = give camera;
-                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, misses: 0, skipped: 0, general: 0,
+                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, misses: 0, skipped: 0, general: 0,
                                           standIn: 0, waited: 0);
             }
         };
@@ -1672,7 +1674,7 @@ type resource Renderer {
         for (isize i = 0; i < found.length(); i = i + 1) { this.refuse(kind: GraphicsErrorKind::Light, message: copy found[i]); }
         camera.placeAlone();
         int32 objects = cast<int32>(scene.objects());
-        RenderInfo nothing = RenderInfo.of(calls: 0, triangles: 0, objects: objects, matrices: made, misses: 0, skipped: 0, general: 0,
+        RenderInfo nothing = RenderInfo.of(calls: 0, triangles: 0, objects: objects, matrices: made, records: 0, misses: 0, skipped: 0, general: 0,
                                            standIn: 0, waited: 0);
         Optional<Shared<RenderTarget>> named = camera.target();
         bool toWindow = named.isNone();
@@ -1809,8 +1811,12 @@ type resource Renderer {
         putFloat(into: ref frameBytes, value: seen.get(c: 3, r: 2));
         // the camera's exposure, what every material's light is scaled by before it is stored (part 4, question 3)
         putFloat(into: ref frameBytes, value: exposure);
+        // the camera's cell, the origin's, and the scene's cell size
+        for (int32 zero = 0; zero < 12; zero = zero + 1) { frameBytes.add(item: 0); }
+        putFloat(into: ref frameBytes, value: scene.cellSize());
         gpu.queue.writeBuffer(buffer: gpu.frame, offset: 0, data: frameBytes.view());
         Buffer records = scene.recordsOn(device: ref gpu.device, queue: ref gpu.queue);
+        int32 uploaded = scene.recordsWritten();
         Buffer lights = scene.lightsOn(device: ref gpu.device, queue: ref gpu.queue);
         BindGroupDescriptor bound = BindGroupDescriptor.make(layout: copy gpu.frameLayout);
         bound.entry(binding: 0, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy gpu.frame)));
@@ -2030,7 +2036,7 @@ type resource Renderer {
         // every draw of the scene's meshes the GPU was asked for, both passes', as three.js's `renderer.info` counts a
         // shadow pass's; the frame's own pass, the output, is not the scene's
         int32 calls = cast<int32>(chosen.length()) * 2;
-        this.last = RenderInfo.of(calls: calls, triangles: triangles * 2, objects: objects, matrices: made,
+        this.last = RenderInfo.of(calls: calls, triangles: triangles * 2, objects: objects, matrices: made, records: uploaded,
                                   misses: misses + skipped + byGeneral + byStandIn, skipped: skipped, general: byGeneral,
                                   standIn: byStandIn, waited: waited);
         this.reportRefusals(gpu: ref gpu);

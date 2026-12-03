@@ -171,7 +171,8 @@ fn bool compilerName(const ref string name) {
     return name == "vs" || name == "fs" || name == "v" || name == "object" || name == "position" || name == "frame"
         || name == "objects" || name == "material" || name == "Frame" || name == "Material" || name == "Varyings"
         || name == "normal" || name == "Object" || name == "dfgTable" || name == "dfgTable_sampler"
-        || name == "DirectionalLight" || name == "directionalLights" || name == "shaded" || name == "facing" || name == "fsCull";
+        || name == "DirectionalLight" || name == "directionalLights" || name == "shaded" || name == "facing" || name == "fsCull"
+        || name == "objectShift" || name == "objectWorld" || name == "objectPrevious";
 }
 fn bool isLetName(const ref string name) {
     if (name.length() < 2 || name[0] != 110) { return false; }   // 'n'
@@ -211,15 +212,21 @@ fn string nameProblem(const ref string name, const ref string what) {
 }
 
 // What the renderer gives every material's WGSL in group 0: the frame (the camera's view and projection, the ambient
-// lights' sum, how many directional lights there are, the camera's position in world space, and its exposure, what the
-// scene's light is scaled by) and the object records, a world matrix and a normal matrix each, indexed by the draw's
-// instance; and, to a material that reads it, the DFG table and its sampler, and the scene's directional lights, each
-// its direction and its colour × intensity.
+// lights' sum, how many directional lights there are, the camera's position in world space, its exposure, what the
+// scene's light is scaled by, the camera's cell and the scene's cell size) and the object records, indexed by the draw's
+// instance, each a world matrix within its cell, the previous frame's, a normal matrix, its cell and its flags (bit 0,
+// mirrored); and, to a material that reads it, the DFG table and its sampler, and the scene's directional lights, each
+// its direction and its colour × intensity. World space in a shader is relative to the camera's cell (kyoten's
+// rendering.md § Decided, 2026-11-27, step 9's kyoten half, question 2): `objectWorld` and `objectPrevious` add the
+// record's cell's offset from it to the record's translation, so a world with no cells reads its matrices as they are.
 fn string prelude(bool dfgRead, bool lightsRead) {
-    string written = "struct Frame { viewProjection: mat4x4f, ambient: vec3f, directionalCount: u32, cameraPosition: vec3f, exposure: f32 };\n"
+    string written = "struct Frame { viewProjection: mat4x4f, ambient: vec3f, directionalCount: u32, cameraPosition: vec3f, exposure: f32, cameraCell: vec3i, cellSize: f32 };\n"
         + "@group(0) @binding(0) var<uniform> frame: Frame;\n"
-        + "struct Object { world: mat4x4f, normal: mat3x3f };\n"
-        + "@group(0) @binding(1) var<storage, read> objects: array<Object>;\n";
+        + "struct Object { world: mat4x4f, previous: mat4x4f, normal: mat3x3f, cell: vec3i, flags: u32 };\n"
+        + "@group(0) @binding(1) var<storage, read> objects: array<Object>;\n"
+        + "fn objectShift(i: u32) -> vec3f { return vec3f(objects[i].cell - frame.cameraCell) * frame.cellSize; }\n"
+        + "fn objectWorld(i: u32) -> mat4x4f { let m = objects[i].world; return mat4x4f(m[0], m[1], m[2], vec4f(m[3].xyz + objectShift(i), m[3].w)); }\n"
+        + "fn objectPrevious(i: u32) -> mat4x4f { let m = objects[i].previous; return mat4x4f(m[0], m[1], m[2], vec4f(m[3].xyz + objectShift(i), m[3].w)); }\n";
     if (dfgRead) {
         written = written + "@group(0) @binding(2) var dfgTable: texture_2d<f32>;\n"
             + "@group(0) @binding(3) var dfgTable_sampler: sampler;\n";
@@ -644,8 +651,8 @@ type resource NodeBuilder {
     // The material's general form (kyoten's rendering.md § Decided, GFX-1's part 5, question 1): its module with every
     // option a pipeline would otherwise compile in read by the shader instead, so one pipeline draws every variant, the
     // same pixels more slowly, while a variant's own pipeline compiles. Today's one option is the cull flip of a mirrored
-    // object: one more varying, flat, says whether the object is mirrored, written by the vertex stage from the sign of
-    // its world matrix's determinant as the renderer's `mirroredAt` decides it; the fragment stage discards a face that
+    // object: one more varying, flat, says whether the object is mirrored, written by the vertex stage from its record's
+    // mirrored flag, the one the renderer's `mirroredAt` reads; the fragment stage discards a face that
     // faces away, after its shading, so a texture sample stays in uniform control flow; and `fsCull`, the test alone, is
     // the depth prepass's fragment stage, since a pipeline that culls nothing writes a back face's depth otherwise.
     // Written in the same pass as `wgsl()`, the first time either is asked for.
@@ -693,10 +700,6 @@ type resource NodeBuilder {
             varyingWrites = varyingWrites + "  v.v${i} = " + value + ";\n";
             varyingFields = varyingFields + "  @location(${i}) v${i}: " + typed + ",\n";
         }
-        // the general form calls WGSL's determinant, so a function of that name would hide it there
-        bool determinantKnown = false;
-        for (isize k = 0; k < this.builtins.length(); k = k + 1) { if (this.builtins[k] == "determinant") { determinantKnown = true; } }
-        if (!determinantKnown) { this.builtins.add(item: "determinant"); }
         for (isize i = 0; i < this.functionNames.length(); i = i + 1) {
             for (isize k = 0; k < this.builtins.length(); k = k + 1) {
                 if (this.functionNames[i] == this.builtins[k]) {
@@ -744,7 +747,7 @@ type resource NodeBuilder {
         this.generalText = general + "struct Varyings {\n  @builtin(position) @invariant clip: vec4f,\n" + varyingFields
             + "  @location(${beyond}) @interpolate(flat) mirrored: u32,\n};\n"
             + vertex
-            + "  v.mirrored = u32(determinant(mat3x3f(objects[object].world[0].xyz, objects[object].world[1].xyz, objects[object].world[2].xyz)) < 0.0);\n"
+            + "  v.mirrored = objects[object].flags & 1u;\n"
             + "  return v;\n}\n"
             + "@fragment fn fs(v: Varyings, @builtin(front_facing) facing: bool) -> @location(0) vec4f {\n" + shading + culled + exposed
             + "@fragment fn fsCull(v: Varyings, @builtin(front_facing) facing: bool) {\n" + culled + "}\n";

@@ -38,11 +38,24 @@ import {
     Euler, EulerOrder, Geometry, Material, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
 };
 export { Object3D, NodePart, Walk, Scene, Group, Mesh, PerspectiveCamera, DirectionalLight, AmbientLight,
-         ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For };
+         ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Instance };
 
-// An object's record: its world matrix, WGSL's mat4x4f, then its normal matrix, a mat3x3f, whose three columns take 16
-// bytes each (the owner's (A), kyoten's rendering.md § Decided, GFX-1's part 3, its second part's question 1).
-comptime isize RECORD_BYTES = 112;
+// An object's record, as WGSL's `Object` reads it (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's settled
+// record): its world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64, for motion vectors;
+// its normal matrix, a mat3x3f at 128, whose three columns take 16 bytes each (GFX-1's part 3, its second part's
+// question 1); its cell, a vec3i at 176; and its flags, a u32 at 188.
+comptime isize RECORD_BYTES = 192;
+// A record's flag: its world matrix's 3x3 has a negative determinant, found when it is written.
+comptime uint32 MIRRORED = 1;
+// The cell size of a `Scene`'s own flat scene, whose meshes all sit in the cell at the origin, so it moves nothing.
+comptime float32 SCENE_CELL = 64.0;
+
+fn void putWord(ref DynamicArray<uint8> into, uint32 bits) {
+    into.add(item: truncate<uint8>(bits));
+    into.add(item: truncate<uint8>(bits >> 8));
+    into.add(item: truncate<uint8>(bits >> 16));
+    into.add(item: truncate<uint8>(bits >> 24));
+}
 
 fn void putFloat(ref DynamicArray<uint8> into, float32 value) {
     uint32 bits = bitcast<uint32>(value);
@@ -74,13 +87,49 @@ fn Mat3 normalMatrixOf(const ref Mat4 world) {
     return m.inverse().transpose();
 }
 
-// A record as WGSL's `Object` reads it: the world matrix, then the normal matrix's columns, each padded to 16 bytes.
-fn void putRecord(ref DynamicArray<uint8> into, const ref Mat4 world, const ref Mat3 normal) {
+// A record as WGSL's `Object` reads it: the world matrix, the previous frame's, the normal matrix's columns, each padded
+// to 16 bytes, the cell and the flags.
+fn void putRecord(ref DynamicArray<uint8> into, const ref Mat4 world, const ref Mat4 previous, const ref Mat3 normal,
+                  Cell cell, uint32 flags) {
     putMatrix(into: ref into, m: world);
+    putMatrix(into: ref into, m: previous);
     for (int32 c = 0; c < 3; c = c + 1) {
         for (int32 r = 0; r < 3; r = r + 1) { putFloat(into: ref into, value: normal.get(c: c, r: r)); }
         putFloat(into: ref into, value: 0.0);
     }
+    putWord(into: ref into, bits: truncate<uint32>(cell.x));
+    putWord(into: ref into, bits: truncate<uint32>(cell.y));
+    putWord(into: ref into, bits: truncate<uint32>(cell.z));
+    putWord(into: ref into, bits: flags);
+}
+
+// Whether two matrices hold the same 16 floats, bit for bit: a write that changes nothing marks nothing, and a matrix
+// holding a NaN is never equal to itself under `==`, so the bits are compared, as a record holds them.
+fn bool sameBits(const ref Mat4 a, const ref Mat4 b) {
+    for (int32 c = 0; c < 4; c = c + 1) {
+        for (int32 r = 0; r < 4; r = r + 1) {
+            if (bitcast<uint32>(a.get(c: c, r: r)) != bitcast<uint32>(b.get(c: c, r: r))) { return false; }
+        }
+    }
+    return true;
+}
+
+// `m` with `by` added to its translation, its other columns as they are, bit for bit: a matrix within one cell
+// re-expressed within another.
+fn Mat4 shifted(const ref Mat4 m, Vec3 by) {
+    Vec4 t = m.cols[3];
+    return Mat4.fromCols(c0: m.cols[0], c1: m.cols[1], c2: m.cols[2],
+                         c3: Vec4.of(x: t.x + by.x, y: t.y + by.y, z: t.z + by.z, w: t.w));
+}
+
+// How far cell `from`'s origin is from cell `to`'s, `edge` a cell's size: worked in float64, so a difference of cells
+// far from the origin neither overflows an int32 nor loses its digits before it is rounded once to float32.
+fn Vec3 cellOffset(Cell from, Cell to, float32 edge) {
+    float64 e = cast<float64>(edge);
+    float64 dx = cast<float64>(cast<int64>(from.x) - cast<int64>(to.x)) * e;
+    float64 dy = cast<float64>(cast<int64>(from.y) - cast<int64>(to.y)) * e;
+    float64 dz = cast<float64>(cast<int64>(from.z) - cast<int64>(to.z)) * e;
+    return Vec3.of(x: cast<float32>(dx), y: cast<float32>(dy), z: cast<float32>(dz));
 }
 
 // The local matrix of a position, a rotation and a scale, as three.js's `compose`.
@@ -120,7 +169,24 @@ fn Quat rotationOf(const ref Mat4 m) {
 
 // ---- the flat core ----
 
-// A scene's records on one device: its storage buffer and which records changed since it was last written.
+// A cell of a flat scene's grid: a whole number on each axis (kyoten's rendering.md § Decided, 2026-11-27, step 9's
+// kyoten half, question 2, and GFX-21's settled record, three `int32`s). A large world keeps each position as a cell and
+// a place within it, so a float32 keeps its precision wherever an instance is, and each view draws relative to its own
+// camera's cell. Its own type, as Bevy's `big_space` keeps a `CellCoord`, so a texel or a voxel coordinate cannot be
+// passed for it; std::math has no integer vector yet (kama's KR-343), and one may sit inside it later.
+@generate(of)
+type value Cell implements Equatable<This> {
+    public int32 x;
+    public int32 y;
+    public int32 z;
+
+    // The cell at the origin, where a world with no cells keeps everything.
+    public default ctor origin() { return Cell.of(x: 0, y: 0, z: 0); }
+
+    public const fn bool equals(const ref Cell other) { return this.x == other.x && this.y == other.y && this.z == other.z; }
+}
+
+// A flat scene's records on one device: its storage buffer and how many records it has room for.
 type resource TableGpu {
     UnsafePtr device;
     Buffer buffer;
@@ -135,79 +201,211 @@ type resource TableGpu {
     public unsafe fn Buffer records() { return copy this.buffer; }
 }
 
-// The packed records under a scene: a mesh's slot is its own while it is in the scene.
-type resource CoreTable {
+// A flat container of instances, for drawing alone (kyoten's rendering.md § Decided, 2026-12-02, GFX-21's container,
+// (A)): each a geometry drawn with a material at a world matrix within a cell. Not a tree: an engine that already has
+// its world matrices keeps one and fills it directly, an `Instance` for each thing it draws, and a `Scene` holds one, its
+// meshes' records in it (`Scene.flat()`). Held through `Shared`: `new FlatRenderScene.make(cellSize:)`, `cellSize` a
+// cell's edge in world units. Filament's `Scene`, Godot's scenario and Unreal's `FScene` have this shape.
+//
+// - **A write that changes nothing marks nothing** (GFX-21's question 4, (A)): `place` compares the matrix and the cell
+//   it is handed with those it holds, bit for bit, and marks the record only when either differs, as Godot's
+//   `instance_set_transform` returns when they are equal.
+// - **Each record keeps the previous frame's matrix,** for motion vectors, as Godot's forward renderer keeps it
+//   (`GeometryInstanceForwardClustered::set_transform`, `reset_motion_vectors` and `_fill_render_list`, at master): an
+//   instance's first move in a frame keeps the matrix it moved from, and later moves that frame keep it still; the frame
+//   after it stops, the previous matrix becomes its world, uploaded once more; `teleport()` makes it the world at once, so
+//   that move shows no motion; and an instance not yet drawn shows none. A frame is one upload of the records, so one
+//   render of the scene. A move into another cell re-expresses the previous matrix in the new cell, so a crossing shows
+//   no false motion.
+// - **The mirrored flag is found when a matrix is written,** not at each render: its 3x3 has a negative determinant, as
+//   three.js's `determinantAffine() < 0` and Godot's `set_transform` find it, so its triangles wind the other way.
+// - **The records reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and
+//   otherwise where they changed.
+type resource FlatRenderScene {
+    float32 edge;
     DynamicArray<Mat4> worlds;
+    DynamicArray<Mat4> befores;   // each record's previous frame's matrix, within its cell
     DynamicArray<Mat3> normals;   // each world matrix's normal matrix, made when it is written
+    DynamicArray<Cell> cells;
+    DynamicArray<bool> flips;     // each world matrix mirrored, found when it is written
     DynamicArray<Optional<Shared<Geometry>>> geometries;
     DynamicArray<Optional<Shared<Material>>> materials;
-    DynamicArray<Optional<WhileCompiling>> ways;   // each mesh's own way while its pipelines compile, None the renderer's
+    DynamicArray<Optional<WhileCompiling>> ways;   // each instance's own way while its pipelines compile, None the renderer's
+    DynamicArray<bool> shown;     // each record uploaded since its instance was made: until then it shows no motion
+    DynamicArray<bool> marked;    // each record in `dirty`
+    DynamicArray<bool> inMotion;  // each record in `moving`
+    DynamicArray<uint64> movedAt; // the frame of each record's last move, plus one: 0 for none
     DynamicArray<isize> free;
-    DynamicArray<isize> dirty;   // records written since the GPU's copy was
-    bool rewrite = true;         // the GPU's copy is to be written whole
+    DynamicArray<isize> dirty;    // records changed since the GPU's copy was written
+    DynamicArray<isize> moving;   // records moved, whose previous matrix is still to settle
+    uint64 frame = 0;             // the uploads made so far: the frame now being made
+    int32 written = 0;            // the records the last upload wrote
+    bool rewrite = true;          // the GPU's copy is to be written whole
     Optional<TableGpu> gpu = Optional::None;
 
-    public ctor make() {
+    friend Instance[take, release, placeAt, teleportAt, setGeometryAt, setMaterialAt, setWayAt, worldAt, cellAt,
+                    previousAt, geometryAt, materialAt, wayAt];
+    friend Walk[placeAt, setGeometryAt, setMaterialAt, setWayAt];
+    friend Scene[recordsOn, recordsWritten, slots, live, liveCount, geometryAt, materialAt, mirroredAt, wayAt];
+
+    public ctor make(float32 cellSize) {
+        this.edge = cellSize;
         this.worlds = DynamicArray.empty();
+        this.befores = DynamicArray.empty();
         this.normals = DynamicArray.empty();
+        this.cells = DynamicArray.empty();
+        this.flips = DynamicArray.empty();
         this.geometries = DynamicArray.empty();
         this.materials = DynamicArray.empty();
         this.ways = DynamicArray.empty();
+        this.shown = DynamicArray.empty();
+        this.marked = DynamicArray.empty();
+        this.inMotion = DynamicArray.empty();
+        this.movedAt = DynamicArray.empty();
         this.free = DynamicArray.empty();
         this.dirty = DynamicArray.empty();
+        this.moving = DynamicArray.empty();
     }
 
-    public unsafe fn isize take() {
+    // A cell's edge, in world units.
+    public const fn float32 cellSize() { return this.edge; }
+    // How many instances it holds.
+    public const fn isize instanceCount() { return this.worlds.length() - this.free.length(); }
+
+    // A record for a new instance, at the identity in the cell at the origin, marked to go up.
+    unsafe fn isize take(Shared<Geometry> geometry, Shared<Material> material) {
         Optional<isize> reused = this.free.pop();
         isize slot = match (reused) { case Some(value: s): s; case None: -1; };
-        if (slot >= 0) { return slot; }
-        this.worlds.add(item: Mat4.identity());
-        this.normals.add(item: Mat3.identity());
-        this.geometries.add(item: Optional::None);
-        this.materials.add(item: Optional::None);
-        this.ways.add(item: Optional::None);
-        return this.worlds.length() - 1;
+        if (slot < 0) {
+            this.worlds.add(item: Mat4.identity());
+            this.befores.add(item: Mat4.identity());
+            this.normals.add(item: Mat3.identity());
+            this.cells.add(item: Cell.origin());
+            this.flips.add(item: false);
+            this.geometries.add(item: Optional::None);
+            this.materials.add(item: Optional::None);
+            this.ways.add(item: Optional::None);
+            this.shown.add(item: false);
+            this.marked.add(item: false);
+            this.inMotion.add(item: false);
+            this.movedAt.add(item: 0);
+            slot = this.worlds.length() - 1;
+        } else {
+            this.worlds[slot] = Mat4.identity();
+            this.befores[slot] = Mat4.identity();
+            this.normals[slot] = Mat3.identity();
+            this.cells[slot] = Cell.origin();
+            this.flips[slot] = false;
+            this.shown[slot] = false;
+            this.inMotion[slot] = false;
+            this.movedAt[slot] = 0;
+        }
+        Optional<Shared<Geometry>> shape = Optional::Some(value: give geometry);
+        Optional<Shared<Material>> look = Optional::Some(value: give material);
+        this.geometries[slot] = give shape;
+        this.materials[slot] = give look;
+        this.ways[slot] = Optional::None;
+        this.mark(slot: slot);
+        return slot;
     }
-    public unsafe fn void release(isize slot) {
+    unsafe fn void release(isize slot) {
         Optional<Shared<Geometry>> noShape = Optional::None;
         Optional<Shared<Material>> noLook = Optional::None;
         this.geometries[slot] = give noShape;
         this.materials[slot] = give noLook;
         this.ways[slot] = Optional::None;
+        this.inMotion[slot] = false;
         this.free.add(item: slot);
     }
-    public unsafe fn void write(isize slot, Mat4 world, Shared<Geometry> geometry, Shared<Material> material,
-                               Optional<WhileCompiling> way) {
-        Optional<Shared<Geometry>> shape = Optional::Some(value: give geometry);
-        Optional<Shared<Material>> look = Optional::Some(value: give material);
-        this.worlds[slot] = world;
-        this.normals[slot] = normalMatrixOf(world: world);
-        this.geometries[slot] = give shape;
-        this.materials[slot] = give look;
-        this.ways[slot] = way;
+
+    unsafe fn void mark(isize slot) {
+        if (this.marked[slot]) { return; }
+        this.marked[slot] = true;
         this.dirty.add(item: slot);
     }
 
-    public const fn isize slots() { return this.worlds.length(); }
-    // Whether the mesh in `slot` is mirrored: its world matrix's 3x3 has a negative determinant, as three.js's
-    // `determinantAffine() < 0`, so its triangles wind the other way on screen.
-    public const fn bool mirroredAt(isize slot) {
-        Mat3 turn = upperLeft(m: this.worlds[slot]);
-        return turn.determinant() < 0.0;
+    unsafe fn void placeAt(isize slot, Mat4 world, Cell cell) {
+        Cell held = this.cells[slot];
+        bool sameCell = held.equals(other: cell);
+        if (sameCell && sameBits(a: this.worlds[slot], b: world)) { return; }
+        if (this.shown[slot]) {
+            // the first move of this frame keeps the matrix it moved from
+            if (this.movedAt[slot] != this.frame + 1) {
+                this.befores[slot] = this.worlds[slot];
+                this.movedAt[slot] = this.frame + 1;
+                if (!this.inMotion[slot]) {
+                    this.inMotion[slot] = true;
+                    this.moving.add(item: slot);
+                }
+            }
+            if (!sameCell) {
+                this.befores[slot] = shifted(m: this.befores[slot], by: cellOffset(from: held, to: cell, edge: this.edge));
+            }
+        } else {
+            this.befores[slot] = world;
+        }
+        this.worlds[slot] = world;
+        this.cells[slot] = cell;
+        this.normals[slot] = normalMatrixOf(world: world);
+        Mat3 turn = upperLeft(m: world);
+        this.flips[slot] = turn.determinant() < 0.0;
+        this.mark(slot: slot);
     }
-    // The way of the mesh in `slot` while its pipelines compile: its own, or `None`, the renderer's.
-    public const fn Optional<WhileCompiling> wayAt(isize slot) { return this.ways[slot]; }
-    public const fn bool live(isize slot) { return this.geometries[slot].isSome(); }
-    public const fn isize liveCount() { return this.worlds.length() - this.free.length(); }
-    public unsafe fn Shared<Geometry> geometryAt(isize slot) {
+    unsafe fn void teleportAt(isize slot) {
+        if (sameBits(a: this.befores[slot], b: this.worlds[slot])) { return; }
+        this.befores[slot] = this.worlds[slot];
+        this.mark(slot: slot);
+    }
+    unsafe fn void setGeometryAt(isize slot, Shared<Geometry> geometry) {
+        Optional<Shared<Geometry>> shape = Optional::Some(value: give geometry);
+        this.geometries[slot] = give shape;
+    }
+    unsafe fn void setMaterialAt(isize slot, Shared<Material> material) {
+        Optional<Shared<Material>> look = Optional::Some(value: give material);
+        this.materials[slot] = give look;
+    }
+    unsafe fn void setWayAt(isize slot, Optional<WhileCompiling> way) { this.ways[slot] = way; }
+
+    const fn Mat4 worldAt(isize slot) { return this.worlds[slot]; }
+    const fn Mat4 previousAt(isize slot) { return this.befores[slot]; }
+    const fn Cell cellAt(isize slot) { return this.cells[slot]; }
+    const fn isize slots() { return this.worlds.length(); }
+    // Whether the instance in `slot` is mirrored, as its record's flag says.
+    const fn bool mirroredAt(isize slot) { return this.flips[slot]; }
+    // The way of the instance in `slot` while its pipelines compile: its own, or `None`, the renderer's.
+    const fn Optional<WhileCompiling> wayAt(isize slot) { return this.ways[slot]; }
+    const fn bool live(isize slot) { return this.geometries[slot].isSome(); }
+    const fn isize liveCount() { return this.worlds.length() - this.free.length(); }
+    unsafe fn Shared<Geometry> geometryAt(isize slot) {
         return match (this.geometries[slot]) { case Some(value: g): copy g; case None: { panic(msg: "no geometry in a free slot"); } };
     }
-    public unsafe fn Shared<Material> materialAt(isize slot) {
+    unsafe fn Shared<Material> materialAt(isize slot) {
         return match (this.materials[slot]) { case Some(value: m): copy m; case None: { panic(msg: "no material in a free slot"); } };
     }
+    // How many records the last upload wrote.
+    const fn int32 recordsWritten() { return this.written; }
 
-    // The records on `device`, written where they changed: whole when the buffer is new, grown or another device's.
-    public unsafe fn Buffer recordsOn(ref Device device, ref Queue queue) {
+    // The records on `device`, written where they changed: whole when the buffer is new, grown or another device's. The
+    // frame's moves are settled first: a record that moved in an earlier frame and not since has its previous matrix
+    // made its world, and goes up once more.
+    unsafe fn Buffer recordsOn(ref Device device, ref Queue queue) {
+        isize kept = 0;
+        for (isize i = 0; i < this.moving.length(); i = i + 1) {
+            isize s = this.moving[i];
+            if (!this.inMotion[s]) { continue; }
+            if (this.movedAt[s] == this.frame + 1) {
+                this.moving[kept] = s;
+                kept = kept + 1;
+                continue;
+            }
+            this.inMotion[s] = false;
+            if (!sameBits(a: this.befores[s], b: this.worlds[s])) {
+                this.befores[s] = this.worlds[s];
+                this.mark(slot: s);
+            }
+        }
+        while (this.moving.length() > kept) { Optional<isize> gone = this.moving.pop(); }
+
         isize need = this.worlds.length() < 64 ? 64 : this.worlds.length();
         bool fresh = match (this.gpu) {
             case Some(value: g): g.on() != device.raw() || g.room() < need;
@@ -226,33 +424,70 @@ type resource CoreTable {
         Buffer target = match (this.gpu) { case Some(value: g): g.records(); case None: { panic(msg: "the records were just made"); } };
         if (this.rewrite) {
             DynamicArray<uint8> all = DynamicArray.empty();
-            for (isize s = 0; s < this.worlds.length(); s = s + 1) { putRecord(into: ref all, world: this.worlds[s], normal: this.normals[s]); }
+            for (isize s = 0; s < this.worlds.length(); s = s + 1) {
+                putRecord(into: ref all, world: this.worlds[s], previous: this.befores[s], normal: this.normals[s],
+                          cell: this.cells[s], flags: this.flips[s] ? MIRRORED : 0);
+                this.shown[s] = true;
+            }
             if (all.length() > 0) { queue.writeBuffer(buffer: target, offset: 0, data: all.view()); }
+            this.written = cast<int32>(this.worlds.length());
         } else {
             for (isize i = 0; i < this.dirty.length(); i = i + 1) {
                 isize s = this.dirty[i];
                 DynamicArray<uint8> one = DynamicArray.empty();
-                putRecord(into: ref one, world: this.worlds[s], normal: this.normals[s]);
+                putRecord(into: ref one, world: this.worlds[s], previous: this.befores[s], normal: this.normals[s],
+                          cell: this.cells[s], flags: this.flips[s] ? MIRRORED : 0);
                 queue.writeBuffer(buffer: target, offset: cast<uint64>(s * RECORD_BYTES), data: one.view());
+                this.shown[s] = true;
             }
+            this.written = cast<int32>(this.dirty.length());
         }
+        for (isize i = 0; i < this.dirty.length(); i = i + 1) { this.marked[this.dirty[i]] = false; }
         this.rewrite = false;
         this.dirty.clear();
+        this.frame = this.frame + 1;
         return target;
     }
 }
 
-// A mesh's record in a scene's table, freed when it is dropped: when the mesh leaves the scene, or is dropped itself.
+// An instance in a `FlatRenderScene`: a geometry drawn with a material at a world matrix within a cell (GFX-21's question
+// 1, (A)). Its record is the scene's while it lives and freed when it is dropped, so a record can be neither leaked nor
+// freed twice, and it holds its scene, which outlives it. Made at the identity in the cell at the origin; drawn at the
+// next render, as every change to it is.
 type resource Instance {
-    Shared<CoreTable> table;
+    Shared<FlatRenderScene> table;
     isize slot;
-    public unsafe ctor make(Shared<CoreTable> table) {
-        this.slot = table.take();
-        this.table = give table;
+
+    friend Walk[inTable, at];
+
+    public unsafe ctor make(Shared<FlatRenderScene> scene, Shared<Geometry> geometry, Shared<Material> material) {
+        this.slot = scene.take(geometry: give geometry, material: give material);
+        this.table = give scene;
     }
     ~Instance() { this.table.release(slot: this.slot); }
-    public const fn isize at() { return this.slot; }
-    public unsafe const fn bool inTable(const ref CoreTable other) { return addr(of: this.table.deref()) == addr(of: other); }
+
+    // Placed at `world`, a matrix within `cell`. Its record is marked only when either differs, bit for bit, from what
+    // it holds.
+    public unsafe fn void place(Mat4 world, Cell cell) { this.table.placeAt(slot: this.slot, world: world, cell: cell); }
+    // Drawn where it is with no motion: its previous matrix made its world, as Godot's `instance_teleport`, for a move
+    // that is a cut, such as a teleport or a respawn. Called after the `place` that moved it.
+    public unsafe fn void teleport() { this.table.teleportAt(slot: this.slot); }
+    public unsafe fn void setGeometry(Shared<Geometry> geometry) { this.table.setGeometryAt(slot: this.slot, geometry: give geometry); }
+    public unsafe fn void setMaterial(Shared<Material> material) { this.table.setMaterialAt(slot: this.slot, material: give material); }
+    // What its draw does while its pipelines compile, over the renderer's `whileCompiling()`: `None`, the default, the
+    // renderer's.
+    public unsafe fn void setWhileCompiling(Optional<WhileCompiling> way) { this.table.setWayAt(slot: this.slot, way: way); }
+
+    public unsafe const fn Mat4 world() { return this.table.worldAt(slot: this.slot); }
+    public unsafe const fn Cell cell() { return this.table.cellAt(slot: this.slot); }
+    // The matrix its record holds as the previous frame's, within its cell.
+    public unsafe const fn Mat4 previousWorld() { return this.table.previousAt(slot: this.slot); }
+    public unsafe fn Shared<Geometry> geometry() { return this.table.geometryAt(slot: this.slot); }
+    public unsafe fn Shared<Material> material() { return this.table.materialAt(slot: this.slot); }
+    public unsafe const fn Optional<WhileCompiling> whileCompiling() { return this.table.wayAt(slot: this.slot); }
+
+    unsafe const fn bool inTable(const ref FlatRenderScene other) { return addr(of: this.table.deref()) == addr(of: other); }
+    const fn isize at() { return this.slot; }
 }
 
 // ---- the lights ----
@@ -403,7 +638,7 @@ fn Vec3 radiance(Color colour, float32 intensity) {
 // What one render's walk carries: the scene's tables, how many world matrices it made, and the misuses it found. Only a
 // renderer makes one.
 type resource Walk {
-    Shared<CoreTable> table;
+    Shared<FlatRenderScene> table;
     Shared<LightTable> lightTable;
     int32 made = 0;
     DynamicArray<string> found;
@@ -416,7 +651,7 @@ type resource Walk {
     friend Renderer::renderOn[matrices, refusals];
     friend Renderer::compileOn[refusals];
 
-    ctor make(Shared<CoreTable> table, Shared<LightTable> lights) {
+    ctor make(Shared<FlatRenderScene> table, Shared<LightTable> lights) {
         this.table = give table;
         this.lightTable = give lights;
         this.found = DynamicArray.empty();
@@ -441,7 +676,9 @@ type resource Walk {
         this.lightTable.write(slot: at, kind: kind, direction: direction, colour: colour);
     }
 
-    // A mesh's record written: in its instance, made the first time and again when the mesh came from another scene.
+    // A mesh's record written: in its instance, made the first time and again when the mesh came from another scene,
+    // placed in the cell at the origin through the calls an `Instance` makes, so the scene graph is a client of its flat
+    // scene, and a mesh that moved back where it was marks nothing.
     unsafe fn void push(ref Optional<Instance> instance, Mat4 world, Shared<Geometry> geometry, Shared<Material> material,
                         Optional<WhileCompiling> way) {
         bool fresh = match (instance) {
@@ -450,10 +687,13 @@ type resource Walk {
         };
         if (fresh) {
             instance = Optional::None;
-            instance = Optional::Some(value: Instance.make(table: copy this.table));
+            instance = Optional::Some(value: Instance.make(scene: copy this.table, geometry: copy geometry, material: copy material));
         }
         isize slot = match (instance) { case Some(value: i): i.at(); case None: -1; };
-        this.table.write(slot: slot, world: world, geometry: give geometry, material: give material, way: way);
+        this.table.placeAt(slot: slot, world: world, cell: Cell.origin());
+        this.table.setGeometryAt(slot: slot, geometry: give geometry);
+        this.table.setMaterialAt(slot: slot, material: give material);
+        this.table.setWayAt(slot: slot, way: way);
     }
 }
 
@@ -781,19 +1021,20 @@ type resource NodePart {
 
 // ---- the kinds ----
 
-// The root a renderer draws: its tree, the flat core of its meshes' records, and its lights.
+// The root a renderer draws: its tree, the flat scene its meshes' records are in, and its lights. The flat scene is
+// its own (`flat()`), so instances an engine places there are drawn beside the tree's meshes.
 type resource Scene implements Object3D {
     NodePart part;
-    Shared<CoreTable> table;
+    Shared<FlatRenderScene> table;
     Shared<LightTable> lightTable;
 
-    friend Renderer::renderOn[walkAll, recordsOn, drawSlots, geometryAt, materialAt, mirroredAt, wayAt, objects, lightsOn,
-                            directionalCount, ambientLight];
+    friend Renderer::renderOn[walkAll, recordsOn, recordsWritten, drawSlots, geometryAt, materialAt, mirroredAt, wayAt,
+                            objects, lightsOn, directionalCount, ambientLight, cellSize];
     friend Renderer::compileOn[walkAll, drawSlots, materialAt, mirroredAt, wayAt];
 
     public unsafe ctor make() {
         this.part = NodePart.make();
-        Shared<CoreTable> t = new CoreTable.make();
+        Shared<FlatRenderScene> t = new FlatRenderScene.make(cellSize: SCENE_CELL);
         this.table = give t;
         Shared<LightTable> l = new LightTable.make();
         this.lightTable = give l;
@@ -814,6 +1055,8 @@ type resource Scene implements Object3D {
         return walk;
     }
     unsafe fn Buffer recordsOn(ref Device device, ref Queue queue) { return this.table.recordsOn(device: ref device, queue: ref queue); }
+    const fn int32 recordsWritten() { return this.table.recordsWritten(); }
+    const fn float32 cellSize() { return this.table.cellSize(); }
     unsafe fn Buffer lightsOn(ref Device device, ref Queue queue) { return this.lightTable.lightsOn(device: ref device, queue: ref queue); }
     const fn isize directionalCount() { return this.lightTable.directionalCount(); }
     const fn Vec3 ambientLight() { return this.lightTable.ambient(); }
@@ -823,6 +1066,8 @@ type resource Scene implements Object3D {
         for (isize s = 0; s < this.table.slots(); s = s + 1) { if (this.table.live(slot: s)) { slots.add(item: s); } }
         return slots;
     }
+    // The flat scene its meshes' records are in, which an engine may fill with instances of its own.
+    public unsafe fn Shared<FlatRenderScene> flat() { return copy this.table; }
     unsafe fn Shared<Geometry> geometryAt(isize slot) { return this.table.geometryAt(slot: slot); }
     unsafe fn Shared<Material> materialAt(isize slot) { return this.table.materialAt(slot: slot); }
     unsafe fn bool mirroredAt(isize slot) { return this.table.mirroredAt(slot: slot); }

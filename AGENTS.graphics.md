@@ -178,7 +178,9 @@ looks for what brings the cube under the 150 KB gauge.
 
 **GFX-21, the flat core's engine surface, is decided and under way** (ROADMAP_DETAIL § GFX-21): its four questions on
 2026-11-27, and on 2026-12-02 what holds the instances, a public `FlatRenderScene` that a `Scene` holds one of and each
-view names (kyoten's owner, (A)). `@kama/gpu`'s compute (its GPU-5, parts 1 to 3) is built for its scatter.
+view names (kyoten's owner, (A)). `@kama/gpu`'s compute (its GPU-5, parts 1 to 3) is built for its scatter. Its first
+part is built (SPEC § The flat scene): `FlatRenderScene`, `Instance` and `Cell`, the 192-byte record with the previous
+frame's matrix, and the scene graph as its client. Next, its part 2, views as data.
 GFX-1 is built depth-first, and every example is a test: a headless readback and a golden image, on web and native. A
 feature a program does not use drops out at link time. [SPEC.md](SPEC.md) is what is built so far, and grows with each
 part.

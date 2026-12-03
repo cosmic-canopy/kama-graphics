@@ -18,26 +18,29 @@ export { nodeCases, ShaderCase, nodeShaders };
 
 // What the renderer gives every material in group 0.
 fn string prelude() {
-    return "struct Frame { viewProjection: mat4x4f, ambient: vec3f, directionalCount: u32, cameraPosition: vec3f, exposure: f32 };\n"
+    return "struct Frame { viewProjection: mat4x4f, ambient: vec3f, directionalCount: u32, cameraPosition: vec3f, exposure: f32, cameraCell: vec3i, cellSize: f32 };\n"
         + "@group(0) @binding(0) var<uniform> frame: Frame;\n"
-        + "struct Object { world: mat4x4f, normal: mat3x3f };\n"
-        + "@group(0) @binding(1) var<storage, read> objects: array<Object>;\n";
+        + "struct Object { world: mat4x4f, previous: mat4x4f, normal: mat3x3f, cell: vec3i, flags: u32 };\n"
+        + "@group(0) @binding(1) var<storage, read> objects: array<Object>;\n"
+        + "fn objectShift(i: u32) -> vec3f { return vec3f(objects[i].cell - frame.cameraCell) * frame.cellSize; }\n"
+        + "fn objectWorld(i: u32) -> mat4x4f { let m = objects[i].world; return mat4x4f(m[0], m[1], m[2], vec4f(m[3].xyz + objectShift(i), m[3].w)); }\n"
+        + "fn objectPrevious(i: u32) -> mat4x4f { let m = objects[i].previous; return mat4x4f(m[0], m[1], m[2], vec4f(m[3].xyz + objectShift(i), m[3].w)); }\n";
 }
 // Every mesh's vertex stage, with no varying.
 fn string standardVertex() {
     return "struct Varyings {\n  @builtin(position) @invariant clip: vec4f,\n};\n"
         + "@vertex fn vs(@builtin(instance_index) object: u32, @location(0) position: vec3f, @location(1) normal: vec3f) -> Varyings {\n"
         + "  var v: Varyings;\n"
-        + "  v.clip = ((frame.viewProjection * objects[object].world) * vec4f(position, 1.0));\n"
+        + "  v.clip = ((frame.viewProjection * objectWorld(object)) * vec4f(position, 1.0));\n"
         + "  return v;\n}\n";
 }
 fn string fragment(const ref string body) {
     return "@fragment fn fs(v: Varyings) -> @location(0) vec4f {\n" + body + "}\n";
 }
 // A general form's (kyoten's rendering.md § Decided, GFX-1's part 5, question 1): the vertex stage's last write, whether
-// the object is mirrored, from the sign of its world matrix's determinant, as the renderer's `mirroredAt`...
+// the object is mirrored, its record's flag, the one the renderer's `mirroredAt` reads...
 fn string mirroredWrite() {
-    return "  v.mirrored = u32(determinant(mat3x3f(objects[object].world[0].xyz, objects[object].world[1].xyz, objects[object].world[2].xyz)) < 0.0);\n";
+    return "  v.mirrored = objects[object].flags & 1u;\n";
 }
 // ...and its fragment stages: `fs`, its `shading` (the stage up to its `let shaded`), then a face that faces away
 // discarded, then the light exposed; and `fsCull`, the test alone.
@@ -356,9 +359,9 @@ unsafe fn void compileCases(ref Verdicts found, ref DynamicArray<ShaderCase> sha
             + "struct Varyings {\n  @builtin(position) @invariant clip: vec4f,\n  @location(0) v0: vec3f,\n  @location(1) v1: vec3f,\n};\n"
             + "@vertex fn vs(@builtin(instance_index) object: u32, @location(0) position: vec3f, @location(1) normal: vec3f) -> Varyings {\n"
             + "  var v: Varyings;\n"
-            + "  v.clip = ((frame.viewProjection * objects[object].world) * vec4f(position, 1.0));\n"
+            + "  v.clip = ((frame.viewProjection * objectWorld(object)) * vec4f(position, 1.0));\n"
             + "  v.v0 = (objects[object].normal * normal);\n"
-            + "  v.v1 = (objects[object].world * vec4f(position, 1.0)).xyz;\n"
+            + "  v.v1 = (objectWorld(object) * vec4f(position, 1.0)).xyz;\n"
             + "  return v;\n}\n"
             + fragment(body: "  let shaded = max(vec4f(((normalize(v.v0) + v.v1) + normalize(v.v0)), 1.0), vec4f(0.0));\n  return vec4f(shaded.rgb * frame.exposure, shaded.a);\n");
         found.add(name: "NodeBuilder: normalWorld() is the normal matrix times the vertex's normal through a varying, normalized; positionWorld() the world position; two reads of one value share a varying",
@@ -378,9 +381,9 @@ unsafe fn void compileCases(ref Verdicts found, ref DynamicArray<ShaderCase> sha
             + "  @location(2) @interpolate(flat) mirrored: u32,\n};\n"
             + "@vertex fn vs(@builtin(instance_index) object: u32, @location(0) position: vec3f, @location(1) normal: vec3f) -> Varyings {\n"
             + "  var v: Varyings;\n"
-            + "  v.clip = ((frame.viewProjection * objects[object].world) * vec4f(position, 1.0));\n"
+            + "  v.clip = ((frame.viewProjection * objectWorld(object)) * vec4f(position, 1.0));\n"
             + "  v.v0 = (objects[object].normal * normal);\n"
-            + "  v.v1 = (objects[object].world * vec4f(position, 1.0)).xyz;\n"
+            + "  v.v1 = (objectWorld(object) * vec4f(position, 1.0)).xyz;\n"
             + mirroredWrite()
             + "  return v;\n}\n"
             + generalFragment(shading: "  let shaded = max(vec4f(((normalize(v.v0) + v.v1) + normalize(v.v0)), 1.0), vec4f(0.0));\n");
@@ -412,7 +415,7 @@ unsafe fn void compileCases(ref Verdicts found, ref DynamicArray<ShaderCase> sha
             + "struct Varyings {\n  @builtin(position) @invariant clip: vec4f,\n  @location(0) @interpolate(flat) mirrored: u32,\n};\n"
             + "@vertex fn vs(@builtin(instance_index) object: u32, @location(0) position: vec3f, @location(1) normal: vec3f) -> Varyings {\n"
             + "  var v: Varyings;\n"
-            + "  v.clip = ((frame.viewProjection * objects[object].world) * vec4f(position, 1.0));\n"
+            + "  v.clip = ((frame.viewProjection * objectWorld(object)) * vec4f(position, 1.0));\n"
             + mirroredWrite()
             + "  return v;\n}\n"
             + generalFragment(shading: "  let shaded = max(vec4f(vec3f(1.0, 1.0, 1.0), 1.0), vec4f(0.0));\n");
@@ -470,9 +473,9 @@ unsafe fn void compileCases(ref Verdicts found, ref DynamicArray<ShaderCase> sha
             + "struct Varyings {\n  @builtin(position) @invariant clip: vec4f,\n  @location(0) v0: vec3f,\n  @location(1) v1: vec3f,\n};\n"
             + "@vertex fn vs(@builtin(instance_index) object: u32, @location(0) position: vec3f, @location(1) normal: vec3f) -> Varyings {\n"
             + "  var v: Varyings;\n"
-            + "  v.clip = ((frame.viewProjection * objects[object].world) * vec4f(position, 1.0));\n"
+            + "  v.clip = ((frame.viewProjection * objectWorld(object)) * vec4f(position, 1.0));\n"
             + "  v.v0 = position;\n"
-            + "  v.v1 = (objects[object].world * vec4f(position, 1.0)).xyz;\n"
+            + "  v.v1 = (objectWorld(object) * vec4f(position, 1.0)).xyz;\n"
             + "  return v;\n}\n"
             + fragment(body: "  let n0 = saturate(dot(normalize(v.v0), normalize(v.v1)));\n  let shaded = max(vec4f(mix(v.v0, v.v1, n0), n0), vec4f(0.0));\n  return vec4f(shaded.rgb * frame.exposure, shaded.a);\n");
         found.add(name: "NodeBuilder: a vertex attribute read in the fragment stage, and a varying(), each pass through a varying",
@@ -491,7 +494,7 @@ unsafe fn void compileCases(ref Verdicts found, ref DynamicArray<ShaderCase> sha
             + "struct Varyings {\n  @builtin(position) @invariant clip: vec4f,\n  @location(0) v0: vec3f,\n};\n"
             + "@vertex fn vs(@builtin(instance_index) object: u32, @location(0) position: vec3f, @location(1) normal: vec3f) -> Varyings {\n"
             + "  var v: Varyings;\n"
-            + "  let n0 = (objects[object].world * vec4f(position, 1.0));\n"
+            + "  let n0 = (objectWorld(object) * vec4f(position, 1.0));\n"
             + "  v.clip = (frame.viewProjection * n0);\n"
             + "  v.v0 = n0.xyz;\n"
             + "  return v;\n}\n"
@@ -549,7 +552,7 @@ unsafe fn void refusalCases(ref Verdicts found) {
         string all = b.wgsl();
         DynamicArray<string> problems = b.problems();
         found.add(name: "NodeBuilder refuses the object's world matrix read in the fragment stage",
-                  why: sameProblems(problems: problems, want: one(a: "`objects[object].world` is the vertex stage's alone: read it there, and hand the fragment stage what it needs through varying()")));
+                  why: sameProblems(problems: problems, want: one(a: "`objectWorld(object)` is the vertex stage's alone: read it there, and hand the fragment stage what it needs through varying()")));
     }
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
@@ -634,21 +637,34 @@ unsafe fn void refusalCases(ref Verdicts found) {
         found.add(name: "NodeBuilder refuses a shader function that would hide a WGSL built-in the shader calls",
                   why: sameProblems(problems: b.problems(), want: one(a: "the shader function `max` would hide WGSL's built-in `max`, which this shader calls")));
     }
-    // the names the general form writes: its fragment stage's `facing` and its `fsCull`, and WGSL's `determinant`, which
-    // every general form calls, so a material's module is refused alike whichever form is asked for
+    // the names the general form writes, its fragment stage's `facing` and its `fsCull`, so a material's module is refused
+    // alike whichever form is asked for; and the functions every module's group 0 writes, `objectShift`, `objectWorld`
+    // and `objectPrevious`. WGSL's `determinant` is a name a program's function may take: the general form reads its
+    // record's mirrored flag, and calls no built-in of its own
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         Shared<ShaderFunction> f = new ShaderFunction.make(name: "fsCull");
         FloatNode x = param(function: f, name: "facing", value: constant(value: 2.0));
         Shared<ShaderFunction> g = new ShaderFunction.make(name: "determinant");
         FloatNode y = param(function: g, name: "y", value: constant(value: 2.0));
-        b.fragmentColor(node: vec4(xyz: positionLocal(), w: called(function: f, body: x) + called(function: g, body: y)));
+        Shared<ShaderFunction> h = new ShaderFunction.make(name: "objectShift");
+        FloatNode z = param(function: h, name: "z", value: constant(value: 2.0));
+        Shared<ShaderFunction> k = new ShaderFunction.make(name: "objectWorld");
+        FloatNode u = param(function: k, name: "u", value: constant(value: 2.0));
+        Shared<ShaderFunction> q = new ShaderFunction.make(name: "objectPrevious");
+        FloatNode w = param(function: q, name: "w", value: constant(value: 2.0));
+        FloatNode sum = called(function: f, body: x) + called(function: g, body: y) + called(function: h, body: z)
+            + called(function: k, body: u) + called(function: q, body: w);
+        b.fragmentColor(node: vec4(xyz: positionLocal(), w: sum));
         string all = b.wgsl();
+        string general = b.generalWgsl();
         DynamicArray<string> want = DynamicArray.empty();
         want.add(item: "the shader function `fsCull` is a name the compiler writes");
         want.add(item: "the parameter `facing` is a name the compiler writes");
-        want.add(item: "the shader function `determinant` would hide WGSL's built-in `determinant`, which this shader calls");
-        found.add(name: "NodeBuilder refuses the names a general form writes: a function fsCull, a parameter facing, and a function hiding WGSL's determinant",
+        want.add(item: "the shader function `objectShift` is a name the compiler writes");
+        want.add(item: "the shader function `objectWorld` is a name the compiler writes");
+        want.add(item: "the shader function `objectPrevious` is a name the compiler writes");
+        found.add(name: "NodeBuilder refuses the names a module writes: a function fsCull, a parameter facing, the functions objectShift, objectWorld and objectPrevious; a function named determinant is the program's",
                   why: sameProblems(problems: b.problems(), want: want));
     }
     {

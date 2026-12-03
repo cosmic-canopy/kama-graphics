@@ -222,3 +222,17 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   built row's test to its golden, an example's goldens or cases named for it, and its budget to the example's
   web-size record. The cases holding the flat core, presets, pipelines compiled off the frame, material values and
   buffer geometry carry those tests' names.
+- GFX-21's first part: an engine's instances in a flat scene (SPEC § The flat scene).
+  - `FlatRenderScene`, a flat container of instances for drawing alone, made with `new FlatRenderScene.make(cellSize:)`,
+    with `cellSize()` and `instanceCount()`; `Scene.flat()` hands out a scene's own, whose instances draw beside its tree.
+  - `Instance.make(scene:, geometry:, material:)`, an owned handle freed when dropped: `place(world:, cell:)`, which marks
+    nothing when nothing changed, `teleport()`, `setGeometry`, `setMaterial`, `setWhileCompiling`, and `world()`,
+    `cell()`, `previousWorld()`, `geometry()`, `material()` and `whileCompiling()`.
+  - `Cell`, three `int32`s (`Cell.of`, `Cell.origin()`): world space in a shader is relative to the camera's cell.
+  - `modelPreviousWorldMatrix()`, the object's world matrix as of the previous frame, kept as Godot's forward renderer
+    keeps it.
+  - `RenderInfo.records`, the records a render uploaded.
+  - **Changed:** a record is 192 bytes, with the previous frame's matrix, the cell and the flags; the frame block is 112
+    bytes, with the camera's cell and the cell size; the general form reads the record's mirrored flag, so a program's
+    function may be named `determinant`, and `objectShift`, `objectWorld` and `objectPrevious` are names the compiler
+    writes. Every golden and `examples/cube` draw as before, byte for byte.

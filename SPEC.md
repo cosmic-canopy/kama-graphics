@@ -10,7 +10,7 @@ scene of boxes through a perspective camera into a window or a render target, wi
 as an `@kama/image` `Image`, natively on Windows on wgpu-native v29.0.1.1 and on the web in headless Edge 157, Chrome for
 Testing 157 and Firefox 160. `examples/cube`, a lit cube spun in a window, draws from one source on both legs, its last
 frame held to its golden on each software GPU byte for byte, and on the GPU natively and in Edge by FLIP. Its web code
-as a player gets it is held by a ratchet: 173.0 KB of wasm and JS after brotli (`examples/cube/web-size.json`).
+as a player gets it is held by a ratchet: 175.6 KB of wasm and JS after brotli (`examples/cube/web-size.json`).
 A box is lit by directional and ambient lights through three.js r187's physical model (`MeshStandardMaterial`), or drawn
 unlit (`MeshBasicMaterial`). A material's shader is typed nodes compiled to WGSL at run time. A misuse the types cannot
 refuse is refused and reported, never ending the program. Every frame in the tests is held to its software GPU's golden.
@@ -158,11 +158,12 @@ a resource the program owns.
     Tint write it as HLSL's `precise` and SPIR-V's `Invariant`, and a prepass and a shaded pass shade exactly the texels
     one pass does on every leg (kyoten's part 4 check 1);
   - each mesh is one draw in each pass, of its geometry's triangles, with back faces not drawn (three.js's `FrontSide`),
-    its vertex shader reading its world matrix and normal matrix from the scene's records by its instance index, and
-    each vertex's position and normal from the geometry's buffers;
-  - a mirrored mesh, whose world matrix's 3x3 has a negative determinant, is drawn with its winding flipped, as three.js
-    r187 flips it (`WebGPUPipelineUtils.js`), so its front faces stay its front. Its pipelines are its material's
-    other ones;
+    its vertex shader reading its world matrix, moved by its cell's offset from the camera's (§ The flat scene), and its
+    normal matrix from the scene's records by its instance index, and each vertex's position and normal from the
+    geometry's buffers;
+  - a mirrored mesh, whose world matrix's 3x3 has a negative determinant (its record's mirrored flag, found when the
+    matrix is written), is drawn with its winding flipped, as three.js r187 flips it (`WebGPUPipelineUtils.js`), so its
+    front faces stay its front. Its pipelines are its material's other ones;
   - **then, into an 8-bit target, the output pass:** one full-screen triangle reading the scene's texture at each texel
     and writing it through the camera's tone mapping (§ The camera), Blender's AgX by default, with its table bound beside
     the scene when the curve reads it. The target's format clamps each channel to 0 to 1
@@ -237,8 +238,9 @@ a resource the program owns.
   renderer whose GPU never came it is `Ready` at once, having asked for nothing.
 - **`info()` says what the last render did,** as three.js's `renderer.info`: `calls` and `triangles`, every draw of the
   scene's meshes the GPU was asked for, both passes' (a mesh is two calls, as three.js counts a shadow pass's draws),
-  `objects` (the meshes the scene holds a record for) and `matrices` (the world matrices its walk made: 0 when nothing in
-  the scene changed). The output pass is the frame's, not the scene's, so it is not counted. Then what its pipelines
+  `objects` (the meshes and instances the scene holds a record for), `matrices` (the world matrices its walk made: 0
+  when nothing in the scene changed) and `records` (the records it uploaded: 0 when nothing moved, every record when the
+  buffer was written whole, § The flat scene). The output pass is the frame's, not the scene's, so it is not counted. Then what its pipelines
   compiling cost it: `misses`, what it drew other than as asked, each mesh skipped, drawn by its material's general
   form or drawn by the stand-in, and each frame pass not run as asked, 0 when the render is the one asked for, which a
   loading screen or a test waits for; `skipped`, the meshes skipped; `general`, the meshes drawn by their material's
@@ -255,6 +257,8 @@ a resource the program owns.
   dimming a light compiles nothing, and no number of lights is too many.
 - **Each render writes the camera's position in world space into the frame block too,** its parents' moves included,
   which a physical model's view direction reads (`cameraPosition()`, § Typed nodes). Moving the camera compiles nothing.
+- **And the camera's cell and the scene's cell size** (§ The flat scene): the cell at the origin until views name their
+  own (GFX-21's part 2), so a world with no cells draws as before, byte for byte.
 
 ## Misuse
 
@@ -359,14 +363,10 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   the renderer's. A hero beside the camera may wait while fifty of its material in the distance skip, which a way on
   the material could not say. A write marks the mesh changed, as a transform's does, so the next render writes its
   record again, and takes effect there. A later drawable kind, such as an instanced mesh, carries the same pair.
-- **The flat core:** each mesh in a scene owns a record in the scene's table (its world matrix, geometry, material and
-  way), written when it changed and given up when the mesh leaves the scene.
-  - The table reaches the GPU as one storage buffer, written where it changed. A record is 112 bytes: the world matrix,
-    then its normal matrix (kyoten's rendering.md § Decided, GFX-1's part 3, its second part's question 1).
-  - The normal matrix is the inverse transpose of the world matrix's 3x3, made on the CPU when the world matrix is
-    written, as three.js's `modelNormalMatrix`, so a normal stays at right angles to its surface under any scale, shear
-    or mirror. A world matrix with no inverse (a scale of 0) gives zeros, as three.js's `invert` does.
-  - It is internal; an engine's way to drive it is decided when one first does.
+- **The flat core:** a scene holds a `FlatRenderScene` (§ The flat scene), `flat()`, and each mesh in it owns an
+  instance there, placed in the cell at the origin through the calls an engine's `Instance` makes, so the scene graph is
+  a client of the same surface. A mesh's record is written when it moved, and given up when the mesh leaves the scene. A
+  mesh moved back where it was marks nothing, since the flat scene compares what it is handed.
 - **Lights are scene nodes** (kyoten's rendering.md § Decided, part 3's third part, questions 1 and 3), as three.js's,
   each made with `new …make()` and added where any node is:
   - **`DirectionalLight`** is light from far away, its rays parallel, as the sun's. It points from its world position to
@@ -384,6 +384,58 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   - The directional lights reach the GPU as one storage buffer, written again when one changed: 32 bytes each, the
     direction and the colour each a vec3f padded to 16. It holds 4 at first and doubles as it grows, so it is never empty,
     and a frame says how many are live.
+
+## The flat scene
+
+**An engine that already has its world matrices draws through a `FlatRenderScene`** (kyoten's rendering.md § Decided,
+2026-11-27, GFX-21's four questions, and 2026-12-02, its container): a flat container of instances, each a geometry drawn
+with a material at a world matrix within a cell, for drawing alone. It is no tree, as Filament's `Scene`, Godot's
+scenario and Unreal's `FScene` are none. A `Scene` holds one and hands it out, `flat()`, so an engine's instances draw
+beside the tree's meshes; a view naming a flat scene of its own is GFX-21's part 2.
+
+- **`new FlatRenderScene.make(cellSize:)`,** held through `Shared`, `cellSize` a cell's edge in world units, with
+  `cellSize()` and `instanceCount()`. A `Scene`'s cells are 64 wide, and every mesh of its tree sits in the cell at the
+  origin.
+- **`Cell`,** a cell of the grid: three `int32`s, `Cell.of(x:, y:, z:)`, and `Cell.origin()`, the default. A large world
+  keeps each position as a cell and a place within it, so a float32 keeps its precision wherever an instance is (kyoten's
+  rendering.md § Decided, 2026-11-27, step 9's kyoten half, question 2). World space in a shader is relative to the
+  camera's cell: the GPU moves a record's matrix by its cell's offset from the camera's, (cell − the camera's cell) ×
+  the cell size. Until views name their own, the camera's cell is the origin's. `Cell` is a type of its own, as Bevy's
+  `big_space` keeps a `CellCoord`, so a texel or a voxel coordinate cannot be passed for one.
+- **`Instance`,** an instance in a flat scene, `Instance.make(scene:, geometry:, material:)`, at the identity in the cell
+  at the origin. It owns its record, freed when it is dropped, so a record is neither leaked nor freed twice (question 1,
+  (A)), and it holds its scene, which outlives it. Each of these takes effect at the next render:
+  - `place(world:, cell:)`, its matrix within its cell;
+  - `teleport()`: drawn where it is with no motion, its previous matrix made its world, as Godot's `instance_teleport`,
+    for a move that is a cut (a teleport, a respawn), called after the `place` that moved it;
+  - `setGeometry(geometry:)`, `setMaterial(material:)` and `setWhileCompiling(way:)`, its own way while its pipelines
+    compile (§ The renderer), `None` the renderer's;
+  - read back with `world()`, `cell()`, `previousWorld()`, `geometry()`, `material()` and `whileCompiling()`.
+- **A write that changes nothing marks nothing** (question 4, (A)): `place` compares the matrix and the cell it is handed
+  with those it holds, bit for bit, and marks the record only when either differs, as Godot's `instance_set_transform`
+  returns when they are equal.
+- **Each record keeps the previous frame's matrix,** for motion vectors (kyoten's rendering.md § Decided, area 3,
+  question 4), as Godot's forward renderer keeps it (`GeometryInstanceForwardClustered::set_transform`,
+  `reset_motion_vectors` and `_fill_render_list`, at master):
+  - an instance's first move in a frame keeps the matrix it moved from, and its later moves that frame keep it still;
+  - the frame after it stops, the previous matrix becomes its world, and its record is uploaded once more;
+  - `teleport()` makes it the world at once;
+  - an instance not yet drawn shows no motion, whatever record it was made in;
+  - a move into another cell re-expresses it in the new cell, so a crossing shows only the true move.
+
+  A frame is one upload of the scene's records, one render of it. A material reads it through
+  `modelPreviousWorldMatrix()` (§ Typed nodes).
+- **The mirrored flag is found when a matrix is written,** as Godot's `set_transform` finds it: the matrix's 3x3 has a
+  negative determinant, so its triangles wind the other way.
+- **The records reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and
+  otherwise where records changed, a `writeBuffer` each, until the scatter (GFX-21's part 4). A record is 192 bytes, as
+  WGSL's `Object` reads it: the world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64; the
+  normal matrix, a mat3x3f at 128, its three columns 16 bytes each (kyoten's rendering.md § Decided, GFX-1's part 3, its
+  second part's question 1); the cell, a vec3i at 176; and the flags, a u32 at 188, bit 0 set when the matrix is
+  mirrored.
+- **The normal matrix** is the inverse transpose of the world matrix's 3x3, made on the CPU when the world matrix is
+  written, as three.js's `modelNormalMatrix`, so a normal stays at right angles to its surface under any scale, shear or
+  mirror. A world matrix with no inverse (a scale of 0) gives zeros, as three.js's `invert` does.
 
 ## Rotation
 
@@ -476,8 +528,11 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
     `pow(x:, power:)`, and `mix(from:, to:, by:)`, whose `by` is a float.
 - **What the renderer gives every material,** as TSL's:
   - `positionLocal()` and `normalLocal()`, the vertex's position and normal in its mesh;
-  - `modelWorldMatrix()` and `modelNormalMatrix()`, the object's world matrix and normal matrix, read in the vertex stage
-    alone;
+  - `modelWorldMatrix()` and `modelNormalMatrix()`, the object's world matrix, relative to the camera's cell (§ The flat
+    scene), and its normal matrix, read in the vertex stage alone;
+  - `modelPreviousWorldMatrix()`, the object's world matrix as of the previous frame, in the same space, read in the
+    vertex stage alone: where a motion vector starts. An object that did not move, or was teleported, reads its world
+    matrix;
   - `cameraViewProjectionMatrix()`, and `cameraPosition()`, the camera's position in world space, read by either stage
     from the frame;
   - `normalWorld()`, the surface's normal in world space: the normal matrix times the vertex's normal, through a varying,
@@ -542,8 +597,12 @@ the material's nodes: `vertexPosition(node:)` and `fragmentColor(node:)`, as TSL
 
 - **group 0, what the renderer gives:**
   - `frame`, at binding 0, read by both stages: the view-projection, `ambient` (the ambient lights' sum),
-    `directionalCount`, `cameraPosition` and `exposure`, what the scene's light is scaled by, 96 bytes;
-  - `objects`, at binding 1: each mesh's `Object`, its `world` and `normal` matrices;
+    `directionalCount`, `cameraPosition`, `exposure`, what the scene's light is scaled by, `cameraCell` and
+    `cellSize`, 112 bytes;
+  - `objects`, at binding 1: each record's `Object`, its `world`, `previous` and `normal` matrices, its `cell` and its
+    `flags` (§ The flat scene);
+  - `objectShift`, `objectWorld` and `objectPrevious`, the functions that read a record's matrices relative to the
+    camera's cell, which `modelWorldMatrix()` and `modelPreviousWorldMatrix()` call;
   - to a material that reads it, the DFG table, `dfgTable` (a `texture_2d<f32>` at binding 2), and its sampler,
     `dfgTable_sampler` (binding 3), which a sample is written with: `textureSample(dfgTable, dfgTable_sampler, uv)`;
   - to a material that reads the lights, `directionalLights` (binding 4, read by both stages), each a
@@ -578,16 +637,16 @@ for, and its module differs from `wgsl()`'s in four places:
   which WebGPU counts as one of the values passed between the stages (`maxInterStageShaderVariables`, 16), a general
   form takes two more than its material, so a material passing 15 or 16 has none. Measured on wgpu-native and on Dawn,
   in Edge and in Chrome for Testing: 14 values have a general form, 15 and 16 none;
-- the vertex stage's last write: `v.mirrored = u32(determinant(mat3x3f(…)) < 0.0);`, the sign of the world matrix's
-  3x3's determinant, as the renderer's `mirroredAt` decides it;
+- the vertex stage's last write: `v.mirrored = objects[object].flags & 1u;`, its record's mirrored flag, the one the
+  renderer reads;
 - `fs` takes `@builtin(front_facing) facing: bool` and, after its `let shaded`, discards a face that faces away,
   `if (facing == (v.mirrored != 0u)) { discard; }`, so a texture sample stays in uniform control flow. The depth prepass
   already leaves only the nearest faces, so this decides only where a face and one facing away lie on one another;
 - `fsCull`, the same test alone, the depth prepass's fragment stage with no colour target, so a face that faces away
   writes no depth.
 
-`facing` and `fsCull` are names the compiler writes, and every general form calls WGSL's `determinant`, so a function of
-that name is refused as hiding a built-in, whichever form is asked for.
+`facing` and `fsCull` are names the compiler writes, so either is refused whichever form is asked for. A general form
+calls no built-in of its own, so a program's function may be named `determinant`.
 
 **A node used more than once in a function or a stage is written once, as a `let`** (`n0`, `n1`, …), so the WGSL reads
 as written by hand. A number, a name, a parameter, an attribute and a varying read in the fragment stage are written where
@@ -1122,8 +1181,29 @@ Firefox's WebGPU does.
   and `tone-mapping-none` and `resize` beside their runs (above). On every leg each frame is held to being read back
   with something drawn, and the frames raise no WebGPU error. **Named cases** hold what draws nothing of its own, each
   printed with its test's name: `flat-core:` (the records a frame writes, one moved, the scene moved, a mesh added and
-  removed), `presets:` (the quality cases), `pipeline-cache:` (the compiling cases), `material-values:` (a value's change
+  removed, and GFX-21's flat scene, below), `presets:` (the quality cases), `pipeline-cache:` (the compiling cases), `material-values:` (a value's change
   compiles nothing) and `geometry-buffer:` (the box's index and groups).
+- **GFX-21's first part, an engine's instances in a flat scene, on each leg's GPU** (`tests/src/flat.kama`), in a
+  scene's own flat scene beside its tree, a unit box seen from 4 away at 50 degrees across 64 x 48. A program's own
+  material shows how far its object moved since the previous frame, the world matrix's origin less
+  `modelPreviousWorldMatrix()`'s, as a colour, 0.5 + offset / 4 on each axis, held on 60 texels or more within 2 steps:
+  - an instance first placed shows no motion and its previous matrix is its world; the first render draws it, one object
+    and one record;
+  - placed where it is, bit for bit, it uploads no record; moved, its previous matrix is the one it moved from, one
+    record goes up, and it shows the move; the frame after, its previous matrix is its world, one record goes up once
+    more, and it shows none; then it uploads nothing;
+  - two moves in one frame keep the frame's first matrix, upload once, and show the frame's whole move; a move and a
+    `teleport()` upload once and show none, and leave nothing to settle;
+  - a move into the next cell, x = −63.5 in cell (1, 0, 0), re-expresses the previous matrix there, uploads once, draws
+    it at x = 0.5 and shows only its true move;
+  - an instance in cell (1, 0, 0) at x = −64 draws the same frame, byte for byte, as one in the origin's cell at x = 0;
+    the same matrix in another cell uploads the record;
+  - a dropped instance is no object and draws nothing; one made in the record it left shows no motion at its first place,
+    one never placed is drawn at the identity beside it, the flat scene holds the two, and each record goes up;
+  - its material, its geometry (48 triangles a pass) and its own way written through the instance take effect at the
+    next render and upload no record;
+  - a tree mesh and an instance draw together, and a tree mesh written where it was makes its matrix and uploads nothing;
+  - the frames raise no WebGPU error.
 - **Part 2's golden holds part 3's compiler:** `boxes/<gpu>.png` is matched byte for byte with `MeshBasicMaterial`'s
   nodes, as it was with its WGSL by hand.
 - **Printed from outside the program:** the gate counts each leg's printed lines: one for the render refused by the

@@ -1,0 +1,454 @@
+// GFX-21's first part on the GPU: an engine's instances in a `FlatRenderScene` (kyoten's rendering.md § Decided,
+// 2026-11-27, GFX-21's four questions, and 2026-12-02, its container), each a geometry drawn with a material at a world
+// matrix within a cell, placed in a scene's own flat scene beside its tree. A step a tick on the device the check opened.
+//
+// - **An instance is drawn where it is placed,** counted as an object, and drawn no more once dropped.
+// - **A write that changes nothing marks nothing** (GFX-21's question 4): `RenderInfo.records` counts the records each
+//   render uploaded, so an equal `place`, or a tree mesh moved back where it was, uploads none, and a move, or a cell
+//   alone, uploads one.
+// - **The previous frame's matrix,** as Godot's forward renderer keeps it, read by a program's own material through
+//   `modelPreviousWorldMatrix()`, its offset from the world matrix shown as a colour, 0.5 + offset / 4 on each axis:
+//   none at the first place; the move's after a move; none again the frame after it stops, which uploads one record
+//   more; the frame's first matrix after two moves in one frame; none after `teleport()`; the true move across a cell;
+//   and none for an instance made again in the record one dropped left.
+// - **The cell:** an instance in cell (1, 0, 0) at x = −64 draws the same frame, byte for byte, as one in the origin's
+//   cell at x = 0, the scene's cell 64 wide: world space is relative to the camera's cell, the origin's in this part.
+// - **What an instance draws with** changes at the next render: its material, its geometry and its way while its
+//   pipelines compile.
+
+import {
+    std::collections::DynamicArray,
+    std::math::Vec3, std::math::Mat4, std::math::radians, std::math::pow, std::math::round,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue, gpu::DeviceErrors,
+    graphics::Color, graphics::Renderer, graphics::RenderInfo, graphics::RenderTarget, graphics::Scene, graphics::Mesh,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::BoxGeometry, graphics::Material, graphics::MaterialGpu,
+    graphics::MaterialSettings, graphics::NodeBuilder, graphics::MeshBasicMaterial, graphics::PixelRead,
+    graphics::PixelStatus, graphics::Vec3Node, graphics::Vec4Node, graphics::vec3, graphics::vec4, graphics::constant,
+    graphics::varying, graphics::saturate, graphics::modelWorldMatrix, graphics::modelPreviousWorldMatrix,
+    graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::WhileCompiling,
+    gpuResolved, Verdicts, encoded,
+};
+export { FlatRun };
+
+comptime int64 SETTLE_MS = 10000;
+comptime uint32 WIDE = 64;
+comptime uint32 HIGH = 48;
+comptime uint32 RED = 0xcc3333;
+// The texels a box at the middle of the frame covers at the least, its edges left out.
+comptime isize COVERS = 60;
+
+// A program's own material: how far its object moved since the previous frame, the world matrix's origin less the
+// previous matrix's, as a colour, 0.5 + offset / 4 on each axis, opaque.
+type resource ShowMotion implements Material {
+    MaterialGpu cache;
+    public ctor make() { this.cache = MaterialGpu.make(); }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return 0; }
+    public const fn uint32 graphVersion() { return 0; }
+    public const fn void settings(ref MaterialSettings into) { }
+    public fn void shade(ref NodeBuilder builder) {
+        Vec4Node centre = vec4(xyz: vec3(x: constant(value: 0.0), y: constant(value: 0.0), z: constant(value: 0.0)), w: constant(value: 1.0));
+        Vec4Node current = modelWorldMatrix() * centre;
+        Vec4Node earlier = modelPreviousWorldMatrix() * centre;
+        Vec3Node moved = varying(value: current.xyz() - earlier.xyz());
+        Vec3Node half = vec3(x: constant(value: 0.5), y: constant(value: 0.5), z: constant(value: 0.5));
+        builder.fragmentColor(node: vec4(xyz: saturate(x: moved * 0.25 + half), w: constant(value: 1.0)));
+    }
+}
+
+// The colour `ShowMotion` draws for a move of (dx, dy, dz), as the 8-bit sRGB target holds it, 0xRRGGBB.
+fn uint32 motionColour(float64 dx, float64 dy, float64 dz) {
+    int32 r = encoded(c: 0.5 + dx / 4.0);
+    int32 g = encoded(c: 0.5 + dy / 4.0);
+    int32 b = encoded(c: 0.5 + dz / 4.0);
+    return (cast<uint32>(r) << 16) | (cast<uint32>(g) << 8) | cast<uint32>(b);
+}
+
+fn int32 apart(int32 a, int32 b) { return a > b ? a - b : b - a; }
+
+// How many texels are within 2 steps of `colour` on each channel.
+fn isize near(const ref DynamicArray<uint8> frame, uint32 colour) {
+    isize n = 0;
+    int32 r = cast<int32>((colour >> 16) & 255);
+    int32 g = cast<int32>((colour >> 8) & 255);
+    int32 b = cast<int32>(colour & 255);
+    for (isize i = 0; i + 3 < frame.length(); i = i + 4) {
+        if (apart(a: cast<int32>(frame[i]), b: r) <= 2 && apart(a: cast<int32>(frame[i + 1]), b: g) <= 2
+            && apart(a: cast<int32>(frame[i + 2]), b: b) <= 2) {
+            n = n + 1;
+        }
+    }
+    return n;
+}
+
+// "" when the box shows in `colour` on `COVERS` texels or more.
+fn string shows(const ref DynamicArray<uint8> frame, uint32 colour) {
+    isize bytes = frame.length();
+    if (bytes != cast<isize>(WIDE * HIGH * 4)) { return "the frame holds ${bytes} bytes"; }
+    isize n = near(frame: frame, colour: colour);
+    if (n < COVERS) { return "${n} texels show ${colour}, where the box covers ${COVERS} or more"; }
+    return "";
+}
+
+// "" when `got` is `want`, bit for bit, translation and all.
+fn string matrixIs(Mat4 got, Mat4 want) {
+    for (int32 c = 0; c < 4; c = c + 1) {
+        for (int32 r = 0; r < 4; r = r + 1) {
+            float32 g = got.get(c: c, r: r);
+            float32 w = want.get(c: c, r: r);
+            if (bitcast<uint32>(g) != bitcast<uint32>(w)) { return "column ${c} row ${r} is ${g}, not ${w}"; }
+        }
+    }
+    return "";
+}
+
+fn Mat4 at(float32 x) { return Mat4.translation(t: Vec3.of(x: x, y: 0.0, z: 0.0)); }
+
+type resource FlatRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Shared<RenderTarget>> target = Optional::None;
+    Optional<Shared<PerspectiveCamera>> camera = Optional::None;
+    Optional<Shared<Scene>> scene = Optional::None;
+    Optional<Instance> placed = Optional::None;
+    Optional<PixelRead> reading = Optional::None;
+    DynamicArray<uint8> kept;   // a frame held to the next, byte for byte
+
+    public ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        this.kept = DynamicArray.empty();
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    unsafe fn Shared<Scene> theScene() {
+        return match (this.scene) { case Some(value: s): copy s; case None: { panic(msg: "made at the first stage"); } };
+    }
+
+    // The instance placed at `world` within `cell`.
+    unsafe fn void put(Mat4 world, Cell cell) {
+        match (this.placed) { case Some(value: i): { i.place(world: world, cell: cell); } case None: { } };
+    }
+
+    // The scene rendered with the test's camera, and, when `read`, its read started: what the render said.
+    unsafe fn RenderInfo render(bool read) {
+        RenderInfo said = RenderInfo.of(calls: -1, triangles: -1, objects: -1, matrices: -1, records: -1, misses: -1, skipped: -1,
+                                        general: -1, standIn: -1, waited: -1);
+        Shared<Scene> s = this.theScene();
+        match (this.renderer) {
+            case Some(value: r): {
+                match (this.camera) {
+                    case Some(value: c): {
+                        r.render(scene: s, camera: copy c);
+                        said = r.info();
+                        if (read) {
+                            match (this.target) {
+                                case Some(value: t): { this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy t)); }
+                                case None: { }
+                            };
+                        }
+                    }
+                    case None: { }
+                };
+            }
+            case None: { }
+        };
+        this.began = monotonicNow();
+        return said;
+    }
+
+    // The read's texels once it answers; empty while pending; "failed" in `why` when it failed.
+    unsafe fn bool polled(ref DynamicArray<uint8> frame, ref string why) {
+        PixelStatus s = match (this.reading) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
+        bool pending = match (s) { case Pending: true; case _: false; };
+        if (pending && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+        this.reading = Optional::None;
+        match (give s) {
+            case Ready(image: img): {
+                borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { frame.add(item: px[i]); } }
+            }
+            case Failed(error: e): { why = "the read failed: " + e.message(); }
+            case Pending: { why = "the read was still pending after ${SETTLE_MS} ms"; }
+        };
+        return true;
+    }
+
+    // The frame read, and the case named `name` held to the box showing in `colour`; false while the read is pending.
+    unsafe fn bool heldTo(string name, uint32 colour) {
+        DynamicArray<uint8> frame = DynamicArray.empty();
+        string why = "";
+        if (!this.polled(frame: ref frame, why: ref why)) { return false; }
+        if (why.isEmpty()) { why = shows(frame: frame, colour: colour); }
+        this.found.add(name: give name, why: give why);
+        this.kept = give frame;
+        return true;
+    }
+
+    // The leftmost column of the frame last read that holds a texel other than the black backdrop, -1 for none. A unit
+    // box at the identity, seen from 4 away at 50 degrees across 48 rows, has its front face's left edge at column
+    // 32 - 32 × 0.5 / (3.5 × tan 25° × 64 / 48), about 24.6; one at x = 0.5 has it at 32.
+    unsafe fn isize firstLit() {
+        for (isize x = 0; x < cast<isize>(WIDE); x = x + 1) {
+            for (isize y = 0; y < cast<isize>(HIGH); y = y + 1) {
+                isize i = (y * cast<isize>(WIDE) + x) * 4;
+                if (i + 2 < this.kept.length() && (this.kept[i] != 0 || this.kept[i + 1] != 0 || this.kept[i + 2] != 0)) { return x; }
+            }
+        }
+        return -1;
+    }
+
+    unsafe fn string previousIs(Mat4 want) {
+        return match (this.placed) { case Some(value: i): matrixIs(got: i.previousWorld(), want: want); case None: "no instance"; };
+    }
+
+    public unsafe fn bool step() {
+        uint32 still = motionColour(dx: 0.0, dy: 0.0, dz: 0.0);
+        if (this.stage == 0) {
+            Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+            r.clearColorMut() = Color.fromHex(hex: 0x000000);
+            Shared<RenderTarget> t = new RenderTarget.make(width: WIDE, height: HIGH);
+            Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+            cam.toneMappingMut() = ToneMapping::None;
+            cam.positionMut() = Vec3.of(x: 0.0, y: 0.0, z: 4.0);
+            cam.targetMut() = Optional::Some(value: copy t);
+            Shared<Scene> s = new Scene.make();
+            Shared<FlatRenderScene> flat = s.flat();
+            Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+            Shared<ShowMotion> look = new ShowMotion.make();
+            Instance made = Instance.make(scene: copy flat, geometry: box, material: look);
+            made.place(world: at(x: 0.0), cell: Cell.origin());
+            this.found.add(name: "flat-core: an instance first placed shows no motion: its previous matrix is the one it was placed at",
+                           why: matrixIs(got: made.previousWorld(), want: at(x: 0.0)));
+            isize count = flat.instanceCount();
+            float32 edge = flat.cellSize();
+            this.found.add(name: "flat-core: a scene's flat scene holds the instance made in it, its cells 64 wide",
+                           why: count == 1 && edge == 64.0 ? "" : "${count} instance(s), cells ${edge} wide");
+            this.placed = Optional::Some(value: give made);
+            this.renderer = Optional::Some(value: give r);
+            this.target = Optional::Some(value: give t);
+            this.camera = Optional::Some(value: give cam);
+            this.scene = Optional::Some(value: give s);
+            RenderInfo said = this.render(read: true);
+            this.found.add(name: "flat-core: the first render draws the instance, one object, uploading its one record",
+                           why: said.objects == 1 && said.records == 1 && said.calls == 2
+                                ? "" : "objects ${said.objects}, records ${said.records}, calls ${said.calls}");
+            this.stage = 1;
+            return false;
+        }
+        if (this.stage == 1) {
+            if (!this.heldTo(name: "flat-core: an instance is drawn where it is placed, with no motion at its first place", colour: still)) { return false; }
+            this.put(world: at(x: 0.0), cell: Cell.origin());
+            RenderInfo same = this.render(read: false);
+            this.found.add(name: "flat-core: placed where it already is, bit for bit, the instance uploads no record",
+                           why: same.records == 0 ? "" : "${same.records} record(s)");
+            this.put(world: at(x: 0.5), cell: Cell.origin());
+            this.found.add(name: "flat-core: after a move, the previous matrix is the one it moved from",
+                           why: this.previousIs(want: at(x: 0.0)));
+            RenderInfo moved = this.render(read: true);
+            this.found.add(name: "flat-core: a move uploads its one record",
+                           why: moved.records == 1 ? "" : "${moved.records} record(s)");
+            this.stage = 2;
+            return false;
+        }
+        if (this.stage == 2) {
+            if (!this.heldTo(name: "flat-core: a moved instance's material reads its move through modelPreviousWorldMatrix()",
+                             colour: motionColour(dx: 0.5, dy: 0.0, dz: 0.0))) { return false; }
+            RenderInfo stopped = this.render(read: true);
+            this.found.add(name: "flat-core: the frame after an instance stops, its previous matrix becomes its world, uploaded once more",
+                           why: stopped.records == 1 ? this.previousIs(want: at(x: 0.5)) : "${stopped.records} record(s)");
+            this.stage = 3;
+            return false;
+        }
+        if (this.stage == 3) {
+            if (!this.heldTo(name: "flat-core: the frame after it stops, the instance shows no motion", colour: still)) { return false; }
+            RenderInfo again = this.render(read: false);
+            this.found.add(name: "flat-core: once settled, an instance that does not move uploads nothing",
+                           why: again.records == 0 ? "" : "${again.records} record(s)");
+            this.put(world: at(x: 1.0), cell: Cell.origin());
+            this.put(world: at(x: 0.75), cell: Cell.origin());
+            this.found.add(name: "flat-core: two moves in one frame keep the matrix of the frame's first",
+                           why: this.previousIs(want: at(x: 0.5)));
+            RenderInfo twice = this.render(read: true);
+            this.found.add(name: "flat-core: two moves in one frame upload the record once",
+                           why: twice.records == 1 ? "" : "${twice.records} record(s)");
+            this.stage = 4;
+            return false;
+        }
+        if (this.stage == 4) {
+            if (!this.heldTo(name: "flat-core: after two moves in one frame, the instance shows the frame's whole move",
+                             colour: motionColour(dx: 0.25, dy: 0.0, dz: 0.0))) { return false; }
+            this.put(world: at(x: 1.0), cell: Cell.origin());
+            match (this.placed) { case Some(value: i): { i.teleport(); } case None: { } };
+            this.found.add(name: "flat-core: teleport() makes the previous matrix the world at once",
+                           why: this.previousIs(want: at(x: 1.0)));
+            RenderInfo cut = this.render(read: true);
+            this.found.add(name: "flat-core: a move and a teleport upload the record once",
+                           why: cut.records == 1 ? "" : "${cut.records} record(s)");
+            this.stage = 5;
+            return false;
+        }
+        if (this.stage == 5) {
+            if (!this.heldTo(name: "flat-core: a teleported instance shows no motion", colour: still)) { return false; }
+            RenderInfo settled = this.render(read: false);
+            this.found.add(name: "flat-core: a teleport leaves nothing to settle the frame after",
+                           why: settled.records == 0 ? "" : "${settled.records} record(s)");
+            // into the next cell: x = -63.5 in cell (1, 0, 0) is 0.5 in the origin's, half a unit back from 1
+            this.put(world: at(x: -63.5), cell: Cell.of(x: 1, y: 0, z: 0));
+            this.found.add(name: "flat-core: a move into another cell re-expresses the previous matrix in the new cell",
+                           why: this.previousIs(want: at(x: -63.0)));
+            RenderInfo crossed = this.render(read: true);
+            this.found.add(name: "flat-core: a move into another cell uploads the record once",
+                           why: crossed.records == 1 ? "" : "${crossed.records} record(s)");
+            this.stage = 6;
+            return false;
+        }
+        if (this.stage == 6) {
+            if (!this.heldTo(name: "flat-core: an instance moved into the next cell is drawn where it is, and shows only its true move",
+                             colour: motionColour(dx: -0.5, dy: 0.0, dz: 0.0))) { return false; }
+            // teleport() a frame after the move, with no place: its record goes up, showing no motion
+            match (this.placed) { case Some(value: i): { i.teleport(); } case None: { } };
+            RenderInfo later = this.render(read: true);
+            this.found.add(name: "flat-core: teleport() a frame after the move uploads the record once",
+                           why: later.records == 1 ? "" : "${later.records} record(s)");
+            this.stage = 7;
+            return false;
+        }
+        if (this.stage == 7) {
+            if (!this.heldTo(name: "flat-core: teleport() a frame after the move, with no place, shows no motion", colour: still)) { return false; }
+            this.put(world: at(x: 0.0), cell: Cell.origin());
+            match (this.placed) { case Some(value: i): { i.teleport(); } case None: { } };
+            RenderInfo origin = this.render(read: true);
+            this.stage = 8;
+            return false;
+        }
+        if (this.stage == 8) {
+            if (!this.heldTo(name: "flat-core: placed back at x = 0 in the origin's cell, it is drawn there", colour: still)) { return false; }
+            // the same place, as cell (1, 0, 0) at x = -64
+            this.put(world: at(x: -64.0), cell: Cell.of(x: 1, y: 0, z: 0));
+            this.found.add(name: "flat-core: placed at the same place in another cell, it shows no motion",
+                           why: this.previousIs(want: at(x: -64.0)));
+            RenderInfo other = this.render(read: true);
+            this.stage = 9;
+            return false;
+        }
+        if (this.stage == 9) {
+            DynamicArray<uint8> before = copy this.kept;
+            if (!this.heldTo(name: "flat-core: cell (1, 0, 0) at x = -64 is drawn where it is", colour: still)) { return false; }
+            isize had = before.length();
+            isize has = this.kept.length();
+            bool same = had == has && had > 0;
+            isize differ = 0;
+            if (same) { for (isize i = 0; i < before.length(); i = i + 1) { if (before[i] != this.kept[i]) { differ = differ + 1; } } }
+            this.found.add(name: "flat-core: an instance in cell (1, 0, 0) at x = -64 draws the same frame, byte for byte, as one in the origin's cell at x = 0",
+                           why: same && differ == 0 ? "" : "${differ} byte(s) differ, of ${had} and ${has}");
+            // the same matrix in another cell: the cell alone marks the record
+            this.put(world: at(x: -64.0), cell: Cell.of(x: 2, y: 0, z: 0));
+            RenderInfo cellOnly = this.render(read: false);
+            this.found.add(name: "flat-core: the same matrix placed in another cell uploads the record",
+                           why: cellOnly.records == 1 ? "" : "${cellOnly.records} record(s)");
+            // dropped: drawn no more
+            this.placed = Optional::None;
+            RenderInfo gone = this.render(read: true);
+            this.found.add(name: "flat-core: a dropped instance is no longer an object",
+                           why: gone.objects == 0 && gone.calls == 0 ? "" : "objects ${gone.objects}, calls ${gone.calls}");
+            this.stage = 10;
+            return false;
+        }
+        if (this.stage == 10) {
+            DynamicArray<uint8> frame = DynamicArray.empty();
+            string why = "";
+            if (!this.polled(frame: ref frame, why: ref why)) { return false; }
+            if (why.isEmpty()) {
+                isize lit = 0;
+                for (isize i = 0; i + 3 < frame.length(); i = i + 4) { if (frame[i] != 0 || frame[i + 1] != 0 || frame[i + 2] != 0) { lit = lit + 1; } }
+                if (lit > 0) { why = "${lit} texels are not the backdrop"; }
+            }
+            this.found.add(name: "flat-core: a dropped instance is drawn no more", why: give why);
+            // made again, in the record the dropped one left: it shows none of the old one's motion
+            Shared<Scene> s = this.theScene();
+            Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+            Shared<ShowMotion> look = new ShowMotion.make();
+            Instance remade = Instance.make(scene: s.flat(), geometry: box, material: look);
+            remade.place(world: at(x: 0.5), cell: Cell.origin());
+            this.found.add(name: "flat-core: an instance made in a record a dropped one left shows no motion at its first place",
+                           why: matrixIs(got: remade.previousWorld(), want: at(x: 0.5)));
+            this.placed = Optional::Some(value: give remade);
+            // and one made and never placed: drawn at the identity, in a record of its own
+            Shared<ShowMotion> also = new ShowMotion.make();
+            Instance unplaced = Instance.make(scene: s.flat(), geometry: copy box, material: also);
+            Shared<FlatRenderScene> flat = s.flat();
+            isize count = flat.instanceCount();
+            this.found.add(name: "flat-core: the dropped instance's record is taken again, so the flat scene holds the two instances made since",
+                           why: count == 2 ? "" : "${count} instance(s)");
+            RenderInfo back = this.render(read: true);
+            this.found.add(name: "flat-core: an instance made again and one never placed are two objects, each record uploaded",
+                           why: back.objects == 2 && back.records == 2 ? "" : "objects ${back.objects}, records ${back.records}");
+            this.stage = 11;
+            return false;
+        }
+        if (this.stage == 11) {
+            // the frame's 10 texels and more on each side of the middle: the instance never placed at the identity, the other
+            // half a unit to its right
+            if (!this.heldTo(name: "flat-core: an instance made in a dropped one's record, and one never placed, are each drawn with no motion", colour: still)) { return false; }
+            isize leftmost = this.firstLit();
+            this.found.add(name: "flat-core: an instance never placed is drawn at the identity, the one placed at x = 0.5 beside it",
+                           why: leftmost >= 23 && leftmost <= 26 ? "" : "the leftmost lit column is ${leftmost}");
+            // what it draws with, changed through the instance, takes effect at the next render
+            Shared<MeshBasicMaterial> red = new MeshBasicMaterial.make();
+            red.colorMut() = Color.fromHex(hex: RED);
+            Shared<BoxGeometry> finer = new BoxGeometry.withSegments(width: 1.0, height: 1.0, depth: 1.0, widthSegments: 2,
+                                                                     heightSegments: 2, depthSegments: 2);
+            match (this.placed) {
+                case Some(value: i): {
+                    i.setMaterial(material: red);
+                    i.setGeometry(geometry: finer);
+                    i.setWhileCompiling(way: Optional::Some(value: WhileCompiling::Wait));
+                }
+                case None: { }
+            };
+            bool waits = match (this.placed) {
+                case Some(value: i): match (i.whileCompiling()) { case Some(value: w): w == WhileCompiling::Wait; case None: false; };
+                case None: false;
+            };
+            this.found.add(name: "flat-core: an instance's own way while its pipelines compile is the one written", why: waits ? "" : "it is not Wait");
+            RenderInfo redone = this.render(read: true);
+            this.found.add(name: "flat-core: a geometry written through the instance is drawn at the next render: 48 triangles a pass",
+                           why: redone.triangles == 96 ? "" : "${redone.triangles} triangles");
+            this.found.add(name: "flat-core: a geometry or a material written through the instance uploads no record",
+                           why: redone.records == 0 ? "" : "${redone.records} record(s)");
+            this.stage = 12;
+            return false;
+        }
+        if (this.stage == 12) {
+            if (!this.heldTo(name: "flat-core: a material written through the instance draws at the next render", colour: RED)) { return false; }
+            // the scene graph is a client of the same flat scene: a tree mesh moved back where it was marks nothing
+            Shared<Scene> s = this.theScene();
+            Shared<BoxGeometry> box = new BoxGeometry.make(width: 0.2, height: 0.2, depth: 0.2);
+            Shared<MeshBasicMaterial> plain = new MeshBasicMaterial.make();
+            Shared<Mesh> m = new Mesh.make(geometry: box, material: plain);
+            m.positionMut() = Vec3.of(x: -1.0, y: 0.0, z: 0.0);
+            s.add(object: m);
+            RenderInfo both = this.render(read: false);
+            this.found.add(name: "flat-core: a tree mesh and an instance are drawn together, two objects in one flat scene",
+                           why: both.objects == 2 && both.records == 1 ? "" : "objects ${both.objects}, records ${both.records}");
+            m.positionMut().x = -1.0;
+            RenderInfo back = this.render(read: false);
+            this.found.add(name: "flat-core: a tree mesh written where it already was makes its matrix and uploads no record",
+                           why: back.matrices == 1 && back.records == 0 ? "" : "matrices ${back.matrices}, records ${back.records}");
+            DeviceErrors errs = this.device.takeErrors();
+            isize nerr = errs.reports().length();
+            string firstError = nerr > 0 ? errs.reports()[0].message() : "";
+            this.found.add(name: "flat-core: its frames raise no WebGPU error",
+                           why: errs.isEmpty() ? "" : "the channel holds ${nerr} error(s), the first: " + firstError);
+            this.stage = 13;
+        }
+        return true;
+    }
+}

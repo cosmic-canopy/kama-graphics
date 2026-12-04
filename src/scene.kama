@@ -38,7 +38,7 @@ import {
     Euler, EulerOrder, Geometry, Material, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
 };
 export { Object3D, NodePart, Walk, Scene, Group, Mesh, PerspectiveCamera, DirectionalLight, AmbientLight,
-         ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Instance, LightKind,
+         ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Background, Instance, LightKind,
          LightInstance, View, ViewClear, ViewDrawn, ViewRect };
 
 // An object's record, as WGSL's `Object` reads it (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's settled
@@ -248,6 +248,11 @@ type resource TableGpu {
 //   pipeline again only then, or when its material's graph or the renderer's samples changed, never each render.
 // - **The records reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and
 //   otherwise where they changed.
+// - **It holds its environment** (GFX-21's part 3, question 3, (A)): an ambient light, `ambientColor` and
+//   `ambientIntensity`, none by default, which lights every surface alike and adds to any `AmbientLight` of a `Scene`'s
+//   tree; and its `background`, what every view of it shows behind everything unless the view clears to its own, as
+//   Filament's `Skybox` on its `Scene`, Godot's `Environment` on its scenario and three.js's `scene.background` are. Each
+//   is read at every render, so a change shows at the next.
 type resource FlatRenderScene {
     float32 edge;
     DynamicArray<Mat4> worlds;
@@ -271,6 +276,9 @@ type resource FlatRenderScene {
     bool rewrite = true;          // the GPU's copy is to be written whole
     Optional<TableGpu> gpu = Optional::None;
     Shared<LightTable> lighting;  // its lights, which every view of it reads
+    Color ambientTint = Color.fromHex(hex: 0xffffff);
+    float32 ambientStrength = 0.0;
+    Background backdrop = Background::None;
 
     friend Instance[take, release, placeAt, teleportAt, setGeometryAt, setMaterialAt, setWayAt, worldAt, cellAt,
                     previousAt, geometryAt, materialAt, wayAt];
@@ -278,7 +286,7 @@ type resource FlatRenderScene {
     friend Scene[lights];
     friend LightInstance[lights];
     friend Renderer[recordsOn, recordsWritten, slots, live, geometryAt, materialAt, mirroredAt, wayAt, drawVersionAt, lightsOn,
-                    lightsWritten, lightRefusals, directionalCount, ambient];
+                    lightsWritten, lightRefusals, directionalCount, ambient, backdropOf];
 
     public ctor make(float32 cellSize) {
         this.edge = cellSize;
@@ -306,6 +314,16 @@ type resource FlatRenderScene {
     public const fn float32 cellSize() { return this.edge; }
     // How many instances it holds.
     public const fn isize instanceCount() { return this.worlds.length() - this.free.length(); }
+
+    // Its ambient light's colour, written in sRGB and held linear, as every colour is: white by default.
+    public const fn Color ambientColor() { return this.ambientTint; }
+    public fn ref Color ambientColorMut() { return this.ambientTint; }
+    // Its ambient light's strength, a factor on its linear colour: 0 by default, so none.
+    public const fn float32 ambientIntensity() { return this.ambientStrength; }
+    public fn ref float32 ambientIntensityMut() { return this.ambientStrength; }
+    // What every view of it shows behind everything: `Background::None` by default, the renderer's clear colour.
+    public const fn Background background() { return this.backdrop; }
+    public fn ref Background backgroundMut() { return this.backdrop; }
 
     // A record for a new instance, at the identity in the cell at the origin, marked to go up.
     unsafe fn isize take(Shared<Geometry> geometry, Shared<Material> material) {
@@ -440,7 +458,10 @@ type resource FlatRenderScene {
     // The misuses its lights' writes found since the renderer last asked, which it reports.
     unsafe fn DynamicArray<string> lightRefusals() { return this.lighting.takeRefusals(); }
     const fn isize directionalCount() { return this.lighting.directionalCount(); }
-    const fn Vec3 ambient() { return this.lighting.ambient(); }
+    // Its ambient light: its own, linear colour × intensity, and its tree's ambient lights' sum.
+    const fn Vec3 ambient() { return this.lighting.ambient() + radiance(colour: this.ambientTint, intensity: this.ambientStrength); }
+    // Its background, as a render reads it.
+    const fn Background backdropOf() { return this.backdrop; }
 
     // The records on `device`, written where they changed: whole when the buffer is new, grown or another device's. The
     // frame's moves are settled first: a record that moved in an earlier frame and not since has its previous matrix
@@ -1461,15 +1482,23 @@ type resource PerspectiveCamera implements Object3D {
     public const fn Mat4 matrixWorld() { return this.part.matrixWorld(); }
 }
 
+// What a flat scene shows behind everything (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part 3, question 3,
+// (A)): `None`, the default, so a view shows the renderer's clear colour, as three.js's `scene.background` of null does;
+// or `Color`, opaque, the scene's light, so scaled by each view's exposure as every material's light is. GFX-3's HDR
+// background and GFX-12's sky join as cases of their own.
+type enum Background { None, Color(Color color) }
+
 // ---- views ----
 
-// How a view's colour starts, before it draws (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part 2, question 2):
-// `Renderer`, the default, the renderer's `clearColor()` and `clearAlpha()`; `Custom`, a colour and alpha of its own, as
-// Bevy's `ClearColorConfig::Custom`, each the scene's light, so scaled by the view's exposure as every material's light
-// is; or `None`, keeping what an earlier view drew where this one draws nothing, and drawing over it, opaque, its edges
-// blended by their coverage, as Filament's `TRANSLUCENT` view and Godot's transparent background are. A view's depth is
-// always cleared. Layering with transparency is screen layers'.
-type enum ViewClear { Renderer, Custom(Color color, float32 alpha), None }
+// How a view's colour starts, before it draws (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part 2, question 2,
+// and part 3, question 3): `Background`, the default, its scene's background, or the renderer's `clearColor()` and
+// `clearAlpha()` where it has none, as three.js's `Background.js` reads `scene.background`; `Renderer`, the renderer's
+// whatever the scene's; `Custom`, a colour and alpha of its own, as Bevy's `ClearColorConfig::Custom`; each the scene's
+// light, so scaled by the view's exposure as every material's light is; or `None`, keeping what an earlier view drew
+// where this one draws nothing, and drawing over it, opaque, its edges blended by their coverage, as Filament's
+// `TRANSLUCENT` view and Godot's transparent background are. A view's depth is always cleared. Layering with
+// transparency is screen layers'.
+type enum ViewClear { Background, Renderer, Custom(Color color, float32 alpha), None }
 
 // A view's rectangle, in fractions of its target from its bottom-left corner, y up (kyoten's rendering.md § Decided,
 // 2026-12-03, GFX-21's part 2, question 1): `at` its bottom-left corner, `span` its width and height, as kyoten's
@@ -1535,7 +1564,7 @@ type resource View {
     ToneMapping curve = ToneMapping::BlenderAgX;
     Optional<Shared<RenderTarget>> into = Optional::None;
     int32 rank = 0;
-    ViewClear clearing = ViewClear::Renderer;
+    ViewClear clearing = ViewClear::Background;
     ViewRect area = ViewRect.whole();
     Optional<ViewRect> refusedArea = Optional::None;   // the rectangle last refused and reported, until it changes
     ViewDrawn lastDrawn = ViewDrawn.nothing();
@@ -1591,7 +1620,7 @@ type resource View {
     // Where it is drawn among a frame's views: in ascending order, views of one order in the list's order. 0 by default.
     public const fn int32 order() { return this.rank; }
     public fn ref int32 orderMut() { return this.rank; }
-    // How its colour starts: `ViewClear::Renderer` by default.
+    // How its colour starts: `ViewClear::Background` by default, its scene's background.
     public const fn ViewClear clear() { return this.clearing; }
     public fn ref ViewClear clearMut() { return this.clearing; }
     // Where it is drawn in its target: `ViewRect.whole()` by default.

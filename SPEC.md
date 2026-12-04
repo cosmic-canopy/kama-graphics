@@ -462,6 +462,17 @@ beside the tree's meshes, and its lights; a view draws any flat scene (§ Views)
     kind, its direction or its colour × intensity differs, bit for bit, and `RenderInfo.lights` counts the directional
     lights a render wrote. A place equal to the last, bit for bit, does nothing at all.
   - **A place whose Z column is zero or not finite gives no direction** (§ Misuse): the light lights nothing.
+- **A flat scene holds its environment** (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part 3, question 3, (A)):
+  what surrounds everything in it, as Filament's `Skybox` and indirect light sit on its `Scene`, Godot's `Environment` on
+  its scenario and three.js's `scene.background` on its `Scene`. Each is read at every render, so a change shows at the
+  next.
+  - **Its ambient light,** `ambientColor()`/`ambientColorMut()`, white by default, and `ambientIntensity()`/
+    `ambientIntensityMut()`, 0 by default, so none: its linear colour × intensity lights every surface alike, added to a
+    `Scene`'s tree's `AmbientLight`s.
+  - **Its background,** `background()`/`backgroundMut()`, a `Background`: `None`, the default, so its views show the
+    renderer's clear colour, as three.js's `scene.background` of null does; or `Color(color:)`, opaque, the scene's
+    light, so scaled by each view's exposure as every material's light is. GFX-3's HDR background and GFX-12's sky join
+    as cases of their own, and every view of the scene draws them with no wiring a view.
 - **The records reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and
   otherwise where records changed, a `writeBuffer` each, until the scatter (GFX-21's part 4). A record is 192 bytes, as
   WGSL's `Object` reads it: the world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64; the
@@ -499,8 +510,10 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   pixel draws nothing and reports nothing, as a minimised window.
 - **`order()`/`orderMut()`,** an `int32`, 0 by default: a frame's views are drawn in ascending order, views of one order
   in the list's order, as Bevy sorts its cameras.
-- **`clear()`/`clearMut()`, a `ViewClear`** (question 2): `Renderer`, the default, the renderer's `clearColor()` and
-  `clearAlpha()`; `Custom(color:, alpha:)`, its own; each the scene's light, scaled by the view's exposure. Or `None`:
+- **`clear()`/`clearMut()`, a `ViewClear`** (question 2, and part 3's question 3): `Background`, the default, its flat
+  scene's background, or the renderer's `clearColor()` and `clearAlpha()` where it has none, as three.js's `Background.js`
+  reads `scene.background`; `Renderer`, the renderer's whatever the scene's; `Custom(color:, alpha:)`, its own; each the
+  scene's light, scaled by the view's exposure. Or `None`:
   what an earlier view drew stays where this one draws nothing, and it draws over it, opaque, its edges blended by their
   coverage. **A view's depth is always cleared,** so a far box a later view draws shows over a near one an earlier view
   drew. Layering with transparency is screen layers'.
@@ -1373,6 +1386,17 @@ Firefox's WebGPU does.
     and not again for an unchanged frame, the same place again or a new intensity;
   - a standard box lit by a light instance facing down is, byte for byte, the scene graph's lit by its default
     `DirectionalLight`, its top face lit and its front not; and the frames raise no WebGPU error.
+- **GFX-21's third part, a flat scene's environment** (`tests/src/environment.kama`): with no GPU, a flat scene's defaults,
+  what its property pairs hand back, and a view's default clear, `Background`; on each leg's GPU, four boxes with no
+  light, each showing what it reads, and the frame's top-left texel behind them:
+  - with no background the renderer's clear colour; a flat scene's ambient light on the boxes that read it, and not on the
+    one showing the lights' directions; a background behind everything, the renderer's colour under `ViewClear::Renderer`
+    and a view's own under `Custom`;
+  - under an exposure of its own, a view draws its scene's background byte for byte as a `Custom` clear of that colour;
+  - two views of one flat scene, side by side, each show its background;
+  - the background opaque whatever the renderer's clear alpha, which shows again with the background taken away;
+  - a `Scene` drawn by `render(scene:, camera:)` shows its flat scene's background, and its flat scene's ambient light
+    adds to its tree's `AmbientLight`; and the frames raise no WebGPU error.
 
   In the window (`tests/src/window.kama`): a `compileViews(views:)` asked before the renderer's GPU is `Pending`, then
   `Ready` once a render finds the GPU, and the view it names, of a material nothing else asked for, then draws with no

@@ -866,7 +866,10 @@ The parts, depth-first, each a case and a number:
    now, the slot GFX-3's HDR background and GFX-12's sky go into, which every view of it draws unless the view clears
    to its own, as Filament's `Skybox` on its `Scene`, Godot's `Environment` on its scenario and three.js's
    `scene.background` have it. Set aside: (B) a handle a kind, as Bevy and three.js; (B) a direction handed in; (B) the
-   background in each view's clear, as Bevy's `ClearColor`;
+   background in each view's clear, as Bevy's `ClearColor`. **Built** (kyoten's fifty-ninth session; SPEC § The flat
+   scene): `LightInstance` and `LightKind`, placed and written as an instance is, its slot written only when what the GPU
+   reads of it differs, `RenderInfo.lights`, and a place giving no direction reported; a flat scene's ambient light and
+   `Background`, a view's default clear its scene's background, every golden and the cube byte for byte;
 4. the scatter on `@kama/gpu`'s compute, the whole buffer above its share, the share measured;
 5. the numbers at 10⁴ against the scene graph's path.
 

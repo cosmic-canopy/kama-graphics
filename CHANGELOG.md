@@ -264,6 +264,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `RenderInfo.lights`, the directional lights a render wrote.
   - **Changed:** a light's slot, the scene graph's lights' too, is written only when its kind, direction or colour ×
     intensity differs, bit for bit, so a directional light moved without turning writes nothing.
+  - A flat scene's environment: `ambientColor()`/`ambientColorMut()` and `ambientIntensity()`/`ambientIntensityMut()`,
+    white at 0, so none, by default, added to its tree's ambient lights; and `background()`/`backgroundMut()`, a
+    `Background` (`None` or `Color(color:)`), `None` by default.
+  - **Changed:** a view's default clear is `ViewClear::Background`, its scene's background, or the renderer's clear colour
+    where it has none, so `render(scene:, camera:)` shows its scene's flat scene's background, as three.js's
+    `scene.background`; `ViewClear::Renderer` shows the renderer's whatever the scene's. Every golden and `examples/cube`
+    draw as before, byte for byte.
 - kama 0.9.1051 or later: whether two handles hold one object is `std::memory::sameObject` (kama's KR-464), where a
   material was told from another by the address of the state it compiled, kama having called no `deref()` on a `Shared`
   of a contract.

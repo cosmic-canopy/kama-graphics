@@ -180,7 +180,10 @@ looks for what brings the cube under the 150 KB gauge.
 2026-11-27, and on 2026-12-02 what holds the instances, a public `FlatRenderScene` that a `Scene` holds one of and each
 view names (kyoten's owner, (A)). `@kama/gpu`'s compute (its GPU-5, parts 1 to 3) is built for its scatter. Its first
 part is built (SPEC § The flat scene): `FlatRenderScene`, `Instance` and `Cell`, the 192-byte record with the previous
-frame's matrix, and the scene graph as its client. Next, its part 2, views as data.
+frame's matrix, and the scene graph as its client. Its part 2 is built (SPEC § Views): views as data, each with its
+rectangle, order and clear. Its part 3 is built: lights and the environment as data in a flat scene, a `LightInstance`
+each light and the flat scene's ambient light and background. Next, kyoten's hello cube draws through it; then its parts
+4 and 5, the scatter and the numbers at 10⁴.
 GFX-1 is built depth-first, and every example is a test: a headless readback and a golden image, on web and native. A
 feature a program does not use drops out at link time. [SPEC.md](SPEC.md) is what is built so far, and grows with each
 part.

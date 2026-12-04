@@ -87,6 +87,11 @@ a resource the program owns.
   says it once a render has found its device, and never when the device was refused; one made `withDevice` says its
   device's at once. A program held to a software GPU, as `examples/cube` under `--golden` is, checks it before trusting
   a frame, as Bevy's `RenderAdapterInfo` and Godot's `get_video_adapter_*` let a program.
+- **`gpuState()` says where its GPU is** (kyoten's rendering.md § Decided, 2026-12-03, the drawing part): a
+  `GpuState`, `Waiting` while a renderer made with a window has asked and nothing has answered, `Ready` once it has a
+  device, as one made `withDevice` has at once, and `Refused` once the request failed, which is reported once (§ Misuse)
+  and after which it draws nothing for good. An engine reads it to end a run that would draw nothing, as Bevy's
+  "Unable to find a GPU!" ends one and three.js r187's `init()` rejects; a render moves it from `Waiting`.
 - **A camera naming no target draws into the window** (part 1's question 4; part 6, step 1). At each such render:
   - **the window's surface is configured** at the window's `framebufferSize()`, as of the program's last `pump()`, and
     the present mode in effect, and again whenever either differs from what it was configured with, or an acquire says

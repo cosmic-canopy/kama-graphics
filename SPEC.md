@@ -1316,8 +1316,8 @@ Firefox's WebGPU does.
     once, drawing nothing;
   - a view of a lit `Scene`'s flat scene draws as `render(scene:, camera:)` draws it, byte for byte, lit; a camera with
     an aspect of its own, 2, draws as a view with that aspect draws, byte for byte, and not as one following its target;
-  - `compileViews(views:)` comes to `Ready`, and the first render after it misses nothing, where a renderer that did not
-    compile misses.
+  - `compileViews(views:)` of two flat scenes' views comes to `Ready`, and the first render after it misses nothing, where a
+    renderer that did not compile misses.
 
 - **Views over part of their target, on each leg's GPU** (`tests/src/rects.kama`, its cases named `viewports:`), the
   renderer's clear colour #336699, each view shown as it is:

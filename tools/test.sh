@@ -72,21 +72,23 @@ goldensHeld() {
 # only the run's output can show: the tests' renderer that prints refuses one render, the one told not to print refuses
 # 70 and must print none, the tree refuses five adds (tests/src/boxes.kama and parts.kama), a renderer refuses one
 # material, rendered twice (tests/src/shaders.kama), one directional light at its own target, drawn twice
-# (tests/src/lights.kama), and one material's pipeline the device refuses, found by a render of the renderer that prints
+# (tests/src/lights.kama), two light instances placed with no direction (tests/src/flatlights.kama), and one material's
+# pipeline the device refuses, found by a render of the renderer that prints
 # and never reads takeErrors() (tests/src/compiling.kama). Each refusal printed once, on every leg. A mesh's two
 # pipelines, shaded and depth-only, are refused as one, in the words of whichever is found first, since natively each
 # answers on its own: either counts, once.
 refusalsPrinted() {
-    local log="$1" leg="$2" renders adds materials lights pipelines
+    local log="$1" leg="$2" renders adds materials lights placed pipelines
     renders="$(grep -c '@kama/graphics: render drew nothing' "$log" || true)"
     adds="$(grep -c '@kama/graphics: add refused' "$log" || true)"
     materials="$(grep -c '@kama/graphics: a material was refused' "$log" || true)"
     lights="$(grep -c '@kama/graphics: a directional light sits at its own target' "$log" || true)"
+    placed="$(grep -c '@kama/graphics: a light was placed with a matrix whose Z column is zero or not finite' "$log" || true)"
     pipelines="$(grep -cE "@kama/graphics: a material's (depth-only )?pipeline was refused by the device" "$log" || true)"
-    if [ "$renders" = 1 ] && [ "$adds" = 5 ] && [ "$materials" = 1 ] && [ "$lights" = 1 ] && [ "$pipelines" = 1 ]; then
+    if [ "$renders" = 1 ] && [ "$adds" = 5 ] && [ "$materials" = 1 ] && [ "$lights" = 1 ] && [ "$placed" = 2 ] && [ "$pipelines" = 1 ]; then
         echo "ok   each refused misuse was printed once, and none by the renderer told not to print ($leg)"
     else
-        echo "FAIL ($leg) the refused misuses printed: ${renders} render line(s), not 1, ${adds} add line(s), not 5, ${materials} material line(s), not 1, ${lights} light line(s), not 1, and ${pipelines} pipeline line(s), not 1"
+        echo "FAIL ($leg) the refused misuses printed: ${renders} render line(s), not 1, ${adds} add line(s), not 5, ${materials} material line(s), not 1, ${lights} light line(s), not 1, ${placed} placed light line(s), not 2, and ${pipelines} pipeline line(s), not 1"
         failed=1
     fi
 }

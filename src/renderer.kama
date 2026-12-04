@@ -247,7 +247,8 @@ type resource RendererErrors {
 // resolving while the tone-mapped resolve compiles, the output pass left out), 0 when the render is the one asked for,
 // which a loading screen or a test waits for; `skipped`, the meshes skipped; `general`, the meshes drawn by their
 // material's general form; `standIn`, the meshes drawn by the stand-in; and `waited`, the pipelines it compiled itself,
-// each a hitch, under `WhileCompiling::Wait`. A refused material is no miss, since it never draws.
+// each a hitch, under `WhileCompiling::Wait`. A refused material is no miss, since it never draws. `lights`, the
+// directional lights its flat scenes' uploads wrote: none when no light changed.
 @generate(of)
 type value RenderInfo {
     public int32 calls;
@@ -255,6 +256,7 @@ type value RenderInfo {
     public int32 objects;
     public int32 matrices;
     public int32 records;
+    public int32 lights;
     public int32 misses;
     public int32 skipped;
     public int32 general;
@@ -506,6 +508,7 @@ type resource FlatDrawn {
     Vec3 ambient;
     uint32 directional;
     int32 uploaded;
+    int32 lightsUp;   // the directional lights its upload wrote
     DynamicArray<isize> chosen;
     DynamicArray<RenderPipeline> shadedWith;
     DynamicArray<RenderPipeline> depthWith;
@@ -521,15 +524,16 @@ type resource FlatDrawn {
     int32 byGeneral = 0;
     int32 byStandIn = 0;
 
-    friend Renderer[make, records, lights, ambient, directional, uploaded, chosen, shadedWith, depthWith, looks, positionsOf,
+    friend Renderer[make, records, lights, ambient, directional, uploaded, lightsUp, chosen, shadedWith, depthWith, looks, positionsOf,
                     normalsOf, indicesOf, formats, counts, drawn, triangles, skipped, byGeneral, byStandIn];
 
-    ctor make(Buffer records, Buffer lights, Vec3 ambient, uint32 directional, int32 uploaded) {
+    ctor make(Buffer records, Buffer lights, Vec3 ambient, uint32 directional, int32 uploaded, int32 lightsUp) {
         this.records = give records;
         this.lights = give lights;
         this.ambient = ambient;
         this.directional = directional;
         this.uploaded = uploaded;
+        this.lightsUp = lightsUp;
         this.chosen = DynamicArray.empty();
         this.shadedWith = DynamicArray.empty();
         this.depthWith = DynamicArray.empty();
@@ -936,7 +940,7 @@ type resource Renderer {
     Optional<RendererGpu> gpu = Optional::None;
     Color clearTo = Color.fromHex(hex: 0x000000);
     float32 alpha = 1.0;
-    RenderInfo last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, misses: 0, skipped: 0, general: 0, standIn: 0,
+    RenderInfo last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, lights: 0, misses: 0, skipped: 0, general: 0, standIn: 0,
                                     waited: 0);
     // How a render anti-aliases (antialiasing.kama; kyoten's rendering.md § Decided, part 4's question 1 and the owner's
     // (A) of 2026-11-18): 4x MSAA by default, the one count above 1 WebGPU guarantees on every device, resolved by the
@@ -1408,7 +1412,7 @@ type resource Renderer {
             case None: {
                 Shared<Scene> unused = give scene;
                 Shared<PerspectiveCamera> unseen = give camera;
-                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, misses: 0, skipped: 0, general: 0,
+                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, lights: 0, misses: 0, skipped: 0, general: 0,
                                           standIn: 0, waited: 0);
             }
         };
@@ -1435,7 +1439,7 @@ type resource Renderer {
                     Shared<View> v = copy views[i];
                     v.wasDrawn(what: ViewDrawn.nothing());
                 }
-                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, misses: 0, skipped: 0, general: 0,
+                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, lights: 0, misses: 0, skipped: 0, general: 0,
                                           standIn: 0, waited: 0);
             }
         };
@@ -2558,8 +2562,12 @@ type resource Renderer {
             keptSets = keptSets + 1;
         }
         int32 uploaded = 0;
-        for (isize j = 0; j < made.length(); j = j + 1) { uploaded = uploaded + made[j].uploaded; }
-        this.last = RenderInfo.of(calls: calls, triangles: triangles, objects: objects, matrices: matrices, records: uploaded,
+        int32 lightsUp = 0;
+        for (isize j = 0; j < made.length(); j = j + 1) {
+            uploaded = uploaded + made[j].uploaded;
+            lightsUp = lightsUp + made[j].lightsUp;
+        }
+        this.last = RenderInfo.of(calls: calls, triangles: triangles, objects: objects, matrices: matrices, records: uploaded, lights: lightsUp,
                                   misses: misses + skipped + byGeneral + byStandIn, skipped: skipped, general: byGeneral,
                                   standIn: byStandIn, waited: waited);
         this.reportRefusals(gpu: ref gpu);
@@ -2597,8 +2605,11 @@ type resource Renderer {
         Buffer records = flat.recordsOn(device: ref gpu.device, queue: ref gpu.queue);
         int32 uploaded = flat.recordsWritten();
         Buffer lights = flat.lightsOn(device: ref gpu.device, queue: ref gpu.queue);
+        DynamicArray<string> refusedLights = flat.lightRefusals();
+        for (isize i = 0; i < refusedLights.length(); i = i + 1) { this.refuse(kind: GraphicsErrorKind::Light, message: copy refusedLights[i]); }
         FlatDrawn d = FlatDrawn.make(records: give records, lights: give lights, ambient: flat.ambient(),
-                                     directional: cast<uint32>(flat.directionalCount()), uploaded: uploaded);
+                                     directional: cast<uint32>(flat.directionalCount()), uploaded: uploaded,
+                                     lightsUp: flat.lightsWritten());
         for (isize slot = 0; slot < flat.slots(); slot = slot + 1) {
             if (!flat.live(slot: slot)) { continue; }
             Shared<Material> material = flat.materialAt(slot: slot);

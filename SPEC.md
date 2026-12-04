@@ -240,8 +240,8 @@ a resource the program owns.
 - **`info()` says what the last render did,** as three.js's `renderer.info`: `calls` and `triangles`, every draw of the
   scene's meshes the GPU was asked for, both passes' (a mesh is two calls, as three.js counts a shadow pass's draws),
   `objects` (the meshes and instances the scene holds a record for), `matrices` (the world matrices its walk made: 0
-  when nothing in the scene changed) and `records` (the records it uploaded: 0 when nothing moved, every record when the
-  buffer was written whole, § The flat scene). The output pass is the frame's, not the scene's, so it is not counted. Then what its pipelines
+  when nothing in the scene changed), `records` (the records it uploaded: 0 when nothing moved, every record when the
+  buffer was written whole, § The flat scene) and `lights` (the directional lights it wrote: 0 when none changed). The output pass is the frame's, not the scene's, so it is not counted. Then what its pipelines
   compiling cost it: `misses`, what it drew other than as asked, each mesh skipped, drawn by its material's general
   form or drawn by the stand-in, and each frame pass not run as asked, 0 when the render is the one asked for, which a
   loading screen or a test waits for; `skipped`, the meshes skipped; `general`, the meshes drawn by their material's
@@ -323,6 +323,9 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
 - **A directional light at its own target lights nothing** (§ The scene graph): it has no direction, so its direction
   is the zero vector, never a NaN, and the renderer records the error, of kind `GraphicsErrorKind::Light`, when the light
   is written so. That is once each time it changes, never each frame.
+- **A `LightInstance` placed with a matrix whose Z column is zero or not finite lights nothing** (§ The flat scene): its
+  direction is the zero vector, and the renderer records the error, of kind `GraphicsErrorKind::Light`, at its next
+  render, once until it is placed again.
 
 ## Render targets
 
@@ -442,6 +445,23 @@ beside the tree's meshes, and its lights; a view draws any flat scene (§ Views)
   and the renderer's samples a texel. A render that changes nothing copies no WGSL and compares none, where each render
   did for every mesh. Each renderer keeps its own, so two drawing one scene keep theirs apart, and it holds the scene
   weakly, so a scene dropped is let go.
+- **`LightInstance`, a light in a flat scene, as an engine places one** (kyoten's rendering.md § Decided, 2026-12-03,
+  GFX-21's part 3, questions 1 and 2, (A)): `LightInstance.make(scene:, kind:)`, an owned handle holding a slot in its
+  scene's lights, freed when it is dropped, so a light is neither leaked nor freed twice; white, intensity 1, at the
+  identity in the cell at the origin. Each change is drawn at the next render.
+  - **`LightKind` carries each kind's own settings in its case,** so no setting a kind ignores can be written, as it can
+    under one light type with setters some kinds ignore (Filament's, Godot's, Unity's): `Directional`, light from far away
+    whose rays are parallel, as the sun's. Point and spot lights join as cases of their own with GFX-4.
+  - **`place(world:, cell:)`, as an `Instance` and a `View` are placed:** it shines along its −Z. A directional light reads
+    only the matrix's Z column, normalized in float64, so where it is and its scale change nothing, as Godot's
+    `basis.xform(Vector3(0, 0, 1)).normalized()` and Bevy's `transform.back()` read a light's transform. The cell is kept
+    for the kinds that have a place.
+  - `setColor(color:)` and `setIntensity(intensity:)`, lux for a directional light; read back with `kind()`, `world()`,
+    `cell()`, `color()` and `intensity()`.
+  - **A write that changes nothing marks nothing:** a light's slot, the scene graph's lights' too, is marked only when its
+    kind, its direction or its colour × intensity differs, bit for bit, and `RenderInfo.lights` counts the directional
+    lights a render wrote. A place equal to the last, bit for bit, does nothing at all.
+  - **A place whose Z column is zero or not finite gives no direction** (§ Misuse): the light lights nothing.
 - **The records reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and
   otherwise where records changed, a `writeBuffer` each, until the scatter (GFX-21's part 4). A record is 192 bytes, as
   WGSL's `Object` reads it: the world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64; the
@@ -515,8 +535,8 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   there. A window frame acquired for views that draw no pixel is filled too.
 - **`info()` sums the render's views:** `calls`, `triangles` and what compiling cost, over every view; `objects`, each
   flat scene's instances once; `records`, each flat scene's upload.
-- **A flat scene's lights are its own,** so a view of a `Scene`'s flat scene is lit by the scene's lights; an engine's
-  own lights in a flat scene are GFX-21's part 3.
+- **A flat scene's lights are its own:** its `LightInstance`s and, for a `Scene`'s, its tree's lights, so a view of a
+  `Scene`'s flat scene is lit by the scene's lights.
 - **`render(scene:, camera:)` is one view of the scene's flat scene:** the scene walked first, then the camera's settings
   and target, its world matrix in the cell at the origin, cleared to the renderer's colour; a camera with no aspect then
   follows what it drew. Every golden drawn before views draws the same, byte for byte.
@@ -1338,6 +1358,21 @@ Firefox's WebGPU does.
     error once the samples a texel change;
   - `compileViews(views:)` for a view under `None` and a float target's quarter comes to `Ready`, and the first render
     after it misses nothing.
+- **GFX-21's third part, lights in a flat scene** (`tests/src/flatlights.kama`): with no GPU, a `LightInstance`'s
+  defaults and what its writers hand back; on each leg's GPU, drawn through `renderViews(views:)`:
+  - four boxes lit only by a flat scene's `LightInstance`s, each a program's own model showing what it reads (the lights'
+    colours through the diffuse halves, their directions, the colours through the specular halves, and the colours lit
+    in the vertex stage), each box's centre within one 8-bit step of its want worked in float64: a light at the identity
+    shining along −Z; placed facing down in another cell, recoloured and dimmed; a second light along −X; the first
+    dropped; a direction off the axes, beside another flat scene's light; and a light with no direction;
+  - `RenderInfo.lights` frame by frame: one light written for three changes; none for the same place, colour and
+    intensity, for a directional light moved without turning, or scaled; two when a second is added; one left when one
+    is dropped; two again for a light made at the identity in a dropped light's slot holding the same values; a light
+    in another flat scene never drawn is not written, and a render of two flat scenes' views writes each one's, summed;
+  - a light placed with a Z column of zero, then one not finite, each reported once as `Light`, naming no direction,
+    and not again for an unchanged frame, the same place again or a new intensity;
+  - a standard box lit by a light instance facing down is, byte for byte, the scene graph's lit by its default
+    `DirectionalLight`, its top face lit and its front not; and the frames raise no WebGPU error.
 
   In the window (`tests/src/window.kama`): a `compileViews(views:)` asked before the renderer's GPU is `Pending`, then
   `Ready` once a render finds the GPU, and the view it names, of a material nothing else asked for, then draws with no
@@ -1348,5 +1383,5 @@ Firefox's WebGPU does.
   nodes, as it was with its WGSL by hand.
 - **Printed from outside the program:** the gate counts each leg's printed lines: one for the render refused by the
   renderer that prints, five for the refused adds, one for the refused material, one for the directional light at its
-  own target, one for the material's pipeline the device refuses, found by a render, in either twin's words, and none
+  own target, two for the light instances placed with no direction, one for the material's pipeline the device refuses, found by a render, in either twin's words, and none
   from the renderer told not to print.

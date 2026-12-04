@@ -255,6 +255,15 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     renderer's clear colour. `ViewClear::None` keeps what an earlier view drew, blending over it premultiplied. A float
     target takes a view's scene onto its rectangle as it is. `GraphicsErrorKind::View` covers a rectangle holding a number
     that is not finite or a span not above 0, refused once until it changes.
+- GFX-21's third part: lights and the environment as data in a flat scene (SPEC § The flat scene).
+  - `LightInstance.make(scene:, kind:)`, an owned handle holding a light's slot in its flat scene, freed when it is
+    dropped, and `LightKind` (`Directional`), each kind's own settings in its case: `place(world:, cell:)`, shining along
+    its −Z, its direction the matrix's Z column normalized; `setColor(color:)` and `setIntensity(intensity:)`; and
+    `kind()`, `world()`, `cell()`, `color()` and `intensity()`. A place giving no direction is reported as
+    `GraphicsErrorKind::Light`.
+  - `RenderInfo.lights`, the directional lights a render wrote.
+  - **Changed:** a light's slot, the scene graph's lights' too, is written only when its kind, direction or colour ×
+    intensity differs, bit for bit, so a directional light moved without turning writes nothing.
 - kama 0.9.1051 or later: whether two handles hold one object is `std::memory::sameObject` (kama's KR-464), where a
   material was told from another by the address of the state it compiled, kama having called no `deref()` on a `Shared`
   of a contract.

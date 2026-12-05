@@ -246,7 +246,8 @@ a resource the program owns.
   scene's meshes the GPU was asked for, both passes' (a mesh is two calls, as three.js counts a shadow pass's draws),
   `objects` (the meshes and instances the scene holds a record for), `matrices` (the world matrices its walk made: 0
   when nothing in the scene changed), `records` (the records it uploaded: 0 when nothing moved, every record when the
-  buffer was written whole, § The flat scene) and `lights` (the directional lights it wrote: 0 when none changed). The output pass is the frame's, not the scene's, so it is not counted. Then what its pipelines
+  buffer was written whole, § The flat scene), `scattered` (of those, the records its compute pass placed: 0 when the
+  buffer was written whole) and `lights` (the directional lights it wrote: 0 when none changed). The output pass is the frame's, not the scene's, so it is not counted. Then what its pipelines
   compiling cost it: `misses`, what it drew other than as asked, each mesh skipped, drawn by its material's general
   form or drawn by the stand-in, and each frame pass not run as asked, 0 when the render is the one asked for, which a
   loading screen or a test waits for; `skipped`, the meshes skipped; `general`, the meshes drawn by their material's
@@ -478,8 +479,27 @@ beside the tree's meshes, and its lights; a view draws any flat scene (§ Views)
     renderer's clear colour, as three.js's `scene.background` of null does; or `Color(color:)`, opaque, the scene's
     light, so scaled by each view's exposure as every material's light is. GFX-3's HDR background and GFX-12's sky join
     as cases of their own, and every view of the scene draws them with no wiring a view.
-- **The records reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and
-  otherwise where records changed, a `writeBuffer` each, until the scatter (GFX-21's part 4). A record is 192 bytes, as
+- **The records reach the GPU as one storage buffer,** the CPU keeping a copy of every record, as Bevy keeps its values
+  (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's question 2, (A), and its part 4):
+  - **written whole** when it is new, grown or another device's, and when more of its records changed than the
+    renderer's share of them (below);
+  - **otherwise the frame's changed records are scattered,** as Bevy's `sparse_buffer_update` and Unity's Entities
+    Graphics `SparseUploader` do: one write holds their count, their slots and the records, in the slots' order, and a
+    compute pass places them, one thread a word, 256 a workgroup, before any pass reads the records. A dispatch too large
+    for one row of 65,535 workgroups is split into rows, so no frame is too large to scatter, where Bevy's one row writes
+    the whole buffer instead;
+  - **while the scatter's pipeline is not ready they go whole,** so no frame waits for it. The first render that draws a
+    flat scene asks for it, off the frame, and so does `compileViews(views:)`, whose request is `Ready` only once it is
+    made, so a program that compiled first scatters at once. A device refusing it is reported once, of kind
+    `GraphicsErrorKind::Pipeline`, and every frame's records then go whole;
+  - **the share is the renderer's property pair, `scatterShare()`/`scatterShareMut()`, 0.35 by default,** the largest
+    share of a flat scene's records a frame scatters: above it, strictly, the whole buffer goes up. Bevy's is 0.15,
+    "obtained experimentally" on its own upload; 0.35 is where a scatter costs what the whole buffer does, measured
+    natively at 100,000 records, about 0.4 at 10,000 (kyoten's research/graphics.md § 11). 1 scatters every change, as
+    Unity's always does, 0 writes the whole buffer whenever a record changed, and a share that is not a number scatters,
+    as 1 does. Each draws the same frame.
+
+  A record is 192 bytes, as
   WGSL's `Object` reads it: the world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64; the
   normal matrix, a mat3x3f at 128, its three columns 16 bytes each (kyoten's rendering.md § Decided, GFX-1's part 3, its
   second part's question 1); the cell, a vec3i at 176; and the flags, a u32 at 188, bit 0 set when the matrix is
@@ -552,7 +572,7 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   a target or the window's frame in a render fills it, as Bevy's first camera clears its output; a later one keeps what is
   there. A window frame acquired for views that draw no pixel is filled too.
 - **`info()` sums the render's views:** `calls`, `triangles` and what compiling cost, over every view; `objects`, each
-  flat scene's instances once; `records`, each flat scene's upload.
+  flat scene's instances once; `records` and `scattered`, each flat scene's upload.
 - **A flat scene's lights are its own:** its `LightInstance`s and, for a `Scene`'s, its tree's lights, so a view of a
   `Scene`'s flat scene is lit by the scene's lights.
 - **`render(scene:, camera:)` is one view of the scene's flat scene:** the scene walked first, then the camera's settings
@@ -959,7 +979,7 @@ tick; Escape or the close button quits. It reaches the GPU only through the libr
 - **the gate's last word on itself:** it runs itself once more under `tee` and fails a run that printed a `FAIL` line,
   whatever its status said, so a check that prints FAIL and forgets the status cannot pass. A passing gate prints none.
 
-It is 475 cases natively and 476 in Firefox and in Chrome for Testing, each leg that names a software GPU, and 451
+It is 715 cases natively and 716 in Firefox and in Chrome for Testing, each leg that names a software GPU, and 691
 in Edge, whose leg names none: a web leg reads the page's canvas and holds that it offers `Fifo` alone, where natively a
 mode the surface offers is taken. Natively the window run opens a system window, so it needs a display. Natively on Windows the
 legs run with `@kama/gpu`'s `dxcompiler.dll` on the PATH (`tools/legs.sh`), so Direct3D 12 compiles with DXC, as
@@ -1330,7 +1350,8 @@ Firefox's WebGPU does.
     one never placed is drawn at the identity beside it, the flat scene holds the two, and each record goes up;
   - its material, its geometry (48 triangles a pass) and its own way written through the instance take effect at the
     next render and upload no record;
-  - a tree mesh and an instance draw together, and a tree mesh written where it was makes its matrix and uploads nothing;
+  - a tree mesh and an instance draw together, both records going up whole, since 1 of 2 changed is above the share,
+    and a tree mesh written where it was makes its matrix and uploads nothing;
   - each instance keeping its draw, found again when what it was found for changed, a program's own material showing
     its world normal as a colour: drawn with the material written last; an instance made in the record of one that
     drew with another material, drawn with its own; placed mirrored after it was drawn unmirrored,
@@ -1408,6 +1429,23 @@ Firefox's WebGPU does.
   miss; two views over the window's left half and top-right quarter fill their rectangles of the frame, the quarter no
   view covers the clear colour, as the window read shows; and a frame acquired for views that draw no pixel is still
   filled, all of it the clear colour.
+- **GFX-21's fourth part, the scatter** (`tests/src/scatter.kama`). With no GPU, the dispatch's shape,
+  `scatterGroups(records:, limit:)`: one workgroup for 1 record and for 5, 240 words, and two for 6; one row of 65,535
+  for 349,520 records and two rows for 349,525, past what Bevy's one row takes; under a limit of 1 a row, 6 records as
+  1 x 2, and of 2, 26 as 2 x 3; and none for none. On each leg's GPU, a grid of 100 boxes in a flat scene across
+  128 x 96, each frame of a scatter matched byte for byte with a fresh flat scene's of the same places, whose one upload
+  is the whole buffer, so a record placed nowhere or in another's slot shows:
+  - the share 0.35 until it is set; `compileViews(views:)` of a view of the scene comes to `Ready`;
+  - the first render writes the whole buffer, 100 records and none scattered; 5 changed, at slots out of order and at
+    both ends, are scattered and drawn where they were placed; the frame after, their previous matrices settling, they
+    are scattered again; a frame where nothing changed uploads and scatters nothing;
+  - under a share of 0.15, exactly 15 changed are scattered, as Bevy's test is strictly greater, and 16 go up whole; under
+    1 all 100 are scattered; under 0 one change goes up whole;
+  - grown to 130, the scene goes up whole into its new buffer, and 3 changed are scattered into it the frame after;
+  - a renderer whose scatter's pipeline is still compiling writes the whole buffer and draws the frame the scatter would;
+  - the shader alone, read back: 26 records into 40 slots, dispatched in rows as 2 x 3 workgroups, every slot named
+    holding its record and every other keeping its words;
+  - the renderer refuses nothing, and the frames and the dispatch raise no WebGPU error.
 - **Part 2's golden holds part 3's compiler:** `boxes/<gpu>.png` is matched byte for byte with `MeshBasicMaterial`'s
   nodes, as it was with its WGSL by hand.
 - **Printed from outside the program:** the gate counts each leg's printed lines: one for the render refused by the

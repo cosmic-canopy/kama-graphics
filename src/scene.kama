@@ -215,6 +215,8 @@ type resource TableGpu {
     UnsafePtr device;
     Buffer buffer;
     isize capacity;
+    Optional<Buffer> outgoing = Optional::None;   // the scatter's one write, kept and grown as the records' buffer is
+    isize outgoingRoom = 0;                       // ...its bytes
     public unsafe ctor make(UnsafePtr device, Buffer buffer, isize capacity) {
         this.device = device;
         this.buffer = give buffer;
@@ -223,6 +225,23 @@ type resource TableGpu {
     public unsafe const fn UnsafePtr on() { return this.device; }
     public const fn isize room() { return this.capacity; }
     public unsafe fn Buffer records() { return copy this.buffer; }
+    // The scatter's one write, as last written: read only after a scatter.
+    public unsafe fn Buffer outgoingNow() {
+        return match (this.outgoing) { case Some(value: b): copy b; case None: { panic(msg: "read only after a scatter"); } };
+    }
+    // The scatter's one write on its device, holding `bytes` at the least: made, or grown to twice its size until it
+    // does, the first 4 KiB.
+    public unsafe fn Buffer outgoingFor(ref Device device, isize bytes) {
+        if (this.outgoing.isNone() || this.outgoingRoom < bytes) {
+            isize room = this.outgoingRoom < 4096 ? 4096 : this.outgoingRoom;
+            while (room < bytes) { room = room * 2; }
+            BufferDescriptor described = BufferDescriptor.make(size: cast<uint64>(room), usage: BufferUsage::Storage | BufferUsage::CopyDst);
+            described.label(text: "a scene's changed records and their slots, scattered");
+            this.outgoing = Optional::Some(value: device.createBuffer(descriptor: give described));
+            this.outgoingRoom = room;
+        }
+        return match (this.outgoing) { case Some(value: b): copy b; case None: { panic(msg: "the scatter's write was just made"); } };
+    }
 }
 
 // A flat container of instances, for drawing alone (kyoten's rendering.md § Decided, 2026-12-02, GFX-21's container,
@@ -273,6 +292,10 @@ type resource FlatRenderScene {
     DynamicArray<isize> moving;   // records moved, whose previous matrix is still to settle
     uint64 frame = 0;             // the uploads made so far: the frame now being made
     int32 written = 0;            // the records the last upload wrote
+    int32 placed = 0;             // ...and those of them it scattered
+    DynamicArray<uint8> packed;   // every record as the GPU holds it, the CPU's copy, which the whole buffer is written from
+    DynamicArray<uint8> one;      // a record being packed
+    DynamicArray<uint8> outgoing; // the scatter's one write: the count, the slots, then the records
     bool rewrite = true;          // the GPU's copy is to be written whole
     Optional<TableGpu> gpu = Optional::None;
     Shared<LightTable> lighting;  // its lights, which every view of it reads
@@ -285,7 +308,7 @@ type resource FlatRenderScene {
     friend Walk[placeAt, setGeometryAt, setMaterialAt, setWayAt];
     friend Scene[lights];
     friend LightInstance[lights];
-    friend Renderer[recordsOn, recordsWritten, slots, live, geometryAt, materialAt, mirroredAt, wayAt, drawVersionAt, lightsOn,
+    friend Renderer[recordsOn, recordsWritten, recordsScattered, scatterFrom, slots, live, geometryAt, materialAt, mirroredAt, wayAt, drawVersionAt, lightsOn,
                     lightsWritten, lightRefusals, directionalCount, ambient, backdropOf];
 
     public ctor make(float32 cellSize) {
@@ -306,6 +329,9 @@ type resource FlatRenderScene {
         this.free = DynamicArray.empty();
         this.dirty = DynamicArray.empty();
         this.moving = DynamicArray.empty();
+        this.packed = DynamicArray.empty();
+        this.one = DynamicArray.empty();
+        this.outgoing = DynamicArray.empty();
         Shared<LightTable> l = new LightTable.make();
         this.lighting = give l;
     }
@@ -447,8 +473,16 @@ type resource FlatRenderScene {
     unsafe fn Shared<Material> materialAt(isize slot) {
         return match (this.materials[slot]) { case Some(value: m): copy m; case None: { panic(msg: "no material in a free slot"); } };
     }
-    // How many records the last upload wrote.
+    // How many records the last upload wrote, and how many of them it scattered.
     const fn int32 recordsWritten() { return this.written; }
+    const fn int32 recordsScattered() { return this.placed; }
+    // The scatter's one write, as the last upload wrote it: read only when it scattered.
+    unsafe fn Buffer scatterFrom() {
+        return match (this.gpu) {
+            case Some(value: g): g.outgoingNow();
+            case None: { panic(msg: "read only after a scatter"); }
+        };
+    }
     // Its lights' table, which a `Scene`'s walk writes its lights into.
     unsafe fn Shared<LightTable> lights() { return copy this.lighting; }
     // Its directional lights on `device`, how many there are, and its ambient lights' sum.
@@ -463,10 +497,12 @@ type resource FlatRenderScene {
     // Its background, as a render reads it.
     const fn Background backdropOf() { return this.backdrop; }
 
-    // The records on `device`, written where they changed: whole when the buffer is new, grown or another device's. The
-    // frame's moves are settled first: a record that moved in an earlier frame and not since has its previous matrix
-    // made its world, and goes up once more.
-    unsafe fn Buffer recordsOn(ref Device device, ref Queue queue) {
+    // The records on `device`, written where they changed (GFX-21's part 4): scattered, the changed records and their
+    // slots in one write that the renderer's compute pass places, while no more than `share` of the records changed and
+    // `scatters` says its pipeline is ready; else the whole buffer, from the CPU's copy, as Bevy's sparse buffer does
+    // above its share. Whole too when the buffer is new, grown or another device's. The frame's moves are settled first:
+    // a record that moved in an earlier frame and not since has its previous matrix made its world, and goes up once more.
+    unsafe fn Buffer recordsOn(ref Device device, ref Queue queue, float32 share, bool scatters) {
         isize kept = 0;
         for (isize i = 0; i < this.moving.length(); i = i + 1) {
             isize s = this.moving[i];
@@ -500,25 +536,43 @@ type resource FlatRenderScene {
             this.rewrite = true;
         }
         Buffer target = match (this.gpu) { case Some(value: g): g.records(); case None: { panic(msg: "the records were just made"); } };
-        if (this.rewrite) {
-            DynamicArray<uint8> all = DynamicArray.empty();
-            for (isize s = 0; s < this.worlds.length(); s = s + 1) {
-                putRecord(into: ref all, world: this.worlds[s], previous: this.befores[s], normal: this.normals[s],
-                          cell: this.cells[s], flags: this.flips[s] ? MIRRORED : 0);
-                this.shown[s] = true;
+        // each changed record packed into the CPU's copy, grown to every slot; a slot is changed from the frame it is
+        // taken, so every other is as the GPU last held it
+        isize count = this.worlds.length();
+        while (this.packed.length() < count * RECORD_BYTES) { this.packed.add(item: 0); }
+        for (isize i = 0; i < this.dirty.length(); i = i + 1) {
+            isize s = this.dirty[i];
+            this.one.clear();
+            putRecord(into: ref this.one, world: this.worlds[s], previous: this.befores[s], normal: this.normals[s],
+                      cell: this.cells[s], flags: this.flips[s] ? MIRRORED : 0);
+            borrow this.packed.viewMut() as all { all.slice(from: s * RECORD_BYTES, count: RECORD_BYTES).copyFrom(source: this.one.view()); }
+            this.shown[s] = true;
+        }
+        isize changed = this.dirty.length();
+        // above the share, strictly, as Bevy's test is; a share that is not a number never is
+        bool above = cast<float64>(changed) > cast<float64>(share) * cast<float64>(count);
+        this.placed = 0;
+        if (this.rewrite || (changed > 0 && (above || !scatters))) {
+            if (count > 0) {
+                queue.writeBuffer(buffer: target, offset: 0, data: this.packed.slice(from: 0, count: count * RECORD_BYTES));
             }
-            if (all.length() > 0) { queue.writeBuffer(buffer: target, offset: 0, data: all.view()); }
-            this.written = cast<int32>(this.worlds.length());
+            this.written = cast<int32>(count);
+        } else if (changed > 0) {
+            this.outgoing.clear();
+            putWord(into: ref this.outgoing, bits: cast<uint32>(changed));
+            for (isize i = 0; i < changed; i = i + 1) { putWord(into: ref this.outgoing, bits: cast<uint32>(this.dirty[i])); }
+            for (isize i = 0; i < changed; i = i + 1) {
+                this.outgoing.addAll(items: this.packed.slice(from: this.dirty[i] * RECORD_BYTES, count: RECORD_BYTES));
+            }
+            Buffer write = match (this.gpu) {
+                case Some(value: g): g.outgoingFor(device: ref device, bytes: this.outgoing.length());
+                case None: { panic(msg: "the records were just made"); }
+            };
+            queue.writeBuffer(buffer: write, offset: 0, data: this.outgoing.view());
+            this.written = cast<int32>(changed);
+            this.placed = cast<int32>(changed);
         } else {
-            for (isize i = 0; i < this.dirty.length(); i = i + 1) {
-                isize s = this.dirty[i];
-                DynamicArray<uint8> one = DynamicArray.empty();
-                putRecord(into: ref one, world: this.worlds[s], previous: this.befores[s], normal: this.normals[s],
-                          cell: this.cells[s], flags: this.flips[s] ? MIRRORED : 0);
-                queue.writeBuffer(buffer: target, offset: cast<uint64>(s * RECORD_BYTES), data: one.view());
-                this.shown[s] = true;
-            }
-            this.written = cast<int32>(this.dirty.length());
+            this.written = 0;
         }
         for (isize i = 0; i < this.dirty.length(); i = i + 1) { this.marked[this.dirty[i]] = false; }
         this.rewrite = false;

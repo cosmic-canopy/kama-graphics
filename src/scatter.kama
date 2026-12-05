@@ -1,0 +1,48 @@
+// GFX-21's part 4 (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's question 2, (A)): a frame's changed records go
+// up as the peers' compute scatter. The changed records and their slots go up in one write, and a compute pass places
+// each in the flat scene's record buffer, one thread a word, as Bevy's `sparse_buffer_update.wesl` and Unity's Entities
+// Graphics `SparseUploader` do. Above a share of the records the whole buffer goes up instead (`FlatRenderScene`'s
+// upload, the renderer's `scatterShare()`).
+//
+// The one write, as the shader reads it: word 0 the count of records, then each record's slot, then the records, 48
+// words each, in the slots' order. A dispatch too large for one row of workgroups is split into rows, which Bevy's one
+// row cannot take: it writes the whole buffer past 65,535 workgroups (its `should_perform_full_reupload`'s FIXME).
+
+export { scatterWgsl, scatterGroups, ScatterGroups, SCATTER_ROW };
+
+// The workgroups a dispatch's row holds: WebGPU's default maxComputeWorkgroupsPerDimension, which every device takes.
+comptime uint32 SCATTER_ROW = 65535;
+
+// How a scatter is dispatched: `x` workgroups a row, `y` rows.
+@generate(of)
+type value ScatterGroups {
+    public uint32 x;
+    public uint32 y;
+}
+
+// The scatter's compute shader, entry point `place`: binding 0 the record buffer, binding 1 the one write.
+fn string scatterWgsl() {
+    return "@group(0) @binding(0) var<storage, read_write> records: array<u32>;\n"
+        + "@group(0) @binding(1) var<storage, read> changed: array<u32>;\n"
+        + "@compute @workgroup_size(256)\n"
+        + "fn place(@builtin(global_invocation_id) id: vec3<u32>, @builtin(num_workgroups) groups: vec3<u32>) {\n"
+        + "    let count = changed[0];\n"
+        + "    let i = id.y * groups.x * 256u + id.x;\n"
+        + "    if (i >= count * 48u) { return; }\n"
+        + "    let at = changed[1u + i / 48u] * 48u + i % 48u;\n"
+        + "    if (at >= arrayLength(&records)) { return; }\n"
+        + "    records[at] = changed[1u + count + i];\n"
+        + "}\n";
+}
+
+// The workgroups that scatter `records` records, 48 words each, 256 threads a workgroup, at most `limit` a row: none for
+// none.
+fn ScatterGroups scatterGroups(isize records, uint32 limit) {
+    if (records <= 0 || limit == 0) { return ScatterGroups.of(x: 0, y: 0); }
+    int64 words = cast<int64>(records) * 48;
+    int64 groups = (words + 255) / 256;
+    int64 row = cast<int64>(limit);
+    int64 across = groups < row ? groups : row;
+    int64 rows = (groups + across - 1) / across;
+    return ScatterGroups.of(x: cast<uint32>(across), y: cast<uint32>(rows));
+}

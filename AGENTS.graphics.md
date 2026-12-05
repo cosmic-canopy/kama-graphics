@@ -176,14 +176,17 @@ Chrome for Testing's scale, against SwiftShader's, and both golden comparisons a
 14 rows built and 9 partial. Next, kyoten's join draws the hello cube through the library, which closes GFX-1; GFX-20
 looks for what brings the cube under the 150 KB gauge.
 
-**GFX-21, the flat core's engine surface, is decided and under way** (ROADMAP_DETAIL § GFX-21): its four questions on
+**GFX-21, the flat core's engine surface, is built** (ROADMAP_DETAIL § GFX-21): its four questions on
 2026-11-27, and on 2026-12-02 what holds the instances, a public `FlatRenderScene` that a `Scene` holds one of and each
 view names (kyoten's owner, (A)). `@kama/gpu`'s compute (its GPU-5, parts 1 to 3) is built for its scatter. Its first
 part is built (SPEC § The flat scene): `FlatRenderScene`, `Instance` and `Cell`, the 192-byte record with the previous
 frame's matrix, and the scene graph as its client. Its part 2 is built (SPEC § Views): views as data, each with its
 rectangle, order and clear. Its part 3 is built: lights and the environment as data in a flat scene, a `LightInstance`
-each light and the flat scene's ambient light and background. Next, kyoten's hello cube draws through it; then its parts
-4 and 5, the scatter and the numbers at 10⁴.
+each light and the flat scene's ambient light and background. kyoten's hello cube draws through it (kyoten's sixty-second
+session). Its part 4 is built (SPEC § The flat scene): a frame's changed records scattered by a compute pass, the whole
+buffer above the renderer's `scatterShare()`, 0.35, measured natively. Its part 5 is measured: at 10⁴, every instance
+moved, a frame takes 12 ms where it took 40, and what is left is the 20,000 draws, GFX-2's batching and `@kama/gpu`'s
+render bundles.
 GFX-1 is built depth-first, and every example is a test: a headless readback and a golden image, on web and native. A
 feature a program does not use drops out at link time. [SPEC.md](SPEC.md) is what is built so far, and grows with each
 part.

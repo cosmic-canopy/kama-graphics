@@ -49,7 +49,8 @@ import {
     gpu::BufferBindingType, gpu::BindGroup, gpu::BindGroupDescriptor, gpu::BindingResource,
     gpu::PipelineLayout, gpu::PipelineLayoutDescriptor, gpu::Layout,
     gpu::RenderPipeline, gpu::RenderPipelineDescriptor, gpu::RenderPipelineRequest, gpu::RenderPipelineStatus, gpu::PipelineError,
-    gpu::StageMessages,
+    gpu::StageMessages, gpu::ComputePipeline, gpu::ComputePipelineDescriptor, gpu::ComputePipelineRequest,
+    gpu::ComputePipelineStatus, gpu::ComputeState, gpu::ComputePass, gpu::ComputePassDescriptor,
     gpu::CompilationInfo, gpu::CompilationMessage, gpu::VertexState, gpu::VertexBufferLayout, gpu::VertexFormat,
     gpu::FragmentState, gpu::ColorTargetState, gpu::BlendState, gpu::BlendComponent, gpu::BlendFactor, gpu::CullMode, gpu::FrontFace, gpu::DepthStencilState, gpu::CompareFunction,
     gpu::TextureDescriptor, gpu::TextureUsage, gpu::TextureBindingLayout, gpu::SamplerBindingLayout, gpu::Sampler,
@@ -63,7 +64,7 @@ import {
     Color, RenderTarget, Scene, Walk, FlatRenderScene, PerspectiveCamera, Geometry, BufferGeometry, Material, MaterialSettings, NodeBuilder,
     MeshStandardMaterial, View, ViewClear, ViewDrawn, ViewRect, Cell, Background,
     dfgTable, ToneMapping, outputWgsl, readsTable, blenderAgxTable, blenderAgxSize, Antialiasing, samplesOf, resolveWgsl,
-    Quality,
+    Quality, scatterWgsl, scatterGroups, ScatterGroups, SCATTER_ROW,
 };
 export {
     Renderer, RendererOptions, RenderInfo, PixelRead, PixelStatus, GraphicsErrorKind, GraphicsErrorReport, RendererErrors,
@@ -263,6 +264,7 @@ type value RenderInfo {
     public int32 objects;
     public int32 matrices;
     public int32 records;
+    public int32 scattered;
     public int32 lights;
     public int32 misses;
     public int32 skipped;
@@ -373,13 +375,15 @@ fn string firstError(const ref CompilationInfo info) {
 type resource PipelineSlot {
     Optional<RenderPipeline> made = Optional::None;
     Optional<RenderPipelineRequest> asked = Optional::None;
+    Optional<ComputePipeline> computed = Optional::None;            // a compute pipeline's slot: the scatter's
+    Optional<ComputePipelineRequest> computing = Optional::None;
     bool refused = false;
     bool told = false;
     string why = "";
     string what;             // the words a refusal starts with: what was refused, and what follows from it
     GraphicsErrorKind sort;  // ...and the kind it is reported as
 
-    friend Renderer[make, ready, refusedNow, wanted, ask, makeNow, settle, untold, silence, kind, pipeline];
+    friend Renderer[make, ready, refusedNow, wanted, ask, askCompute, makeNow, settle, untold, silence, kind, pipeline, computePipeline];
     friend RendererGpu[make];
     friend CompileRequest[settle];
 
@@ -388,19 +392,28 @@ type resource PipelineSlot {
         this.sort = kind;
     }
 
-    const fn bool ready() { return this.made.isSome(); }
+    const fn bool ready() { return this.made.isSome() || this.computed.isSome(); }
     const fn bool refusedNow() { return this.refused; }
     // Neither made, asked for nor refused: still to be asked for.
-    const fn bool wanted() { return this.made.isNone() && this.asked.isNone() && !this.refused; }
+    const fn bool wanted() {
+        return this.made.isNone() && this.asked.isNone() && this.computed.isNone() && this.computing.isNone() && !this.refused;
+    }
     const fn GraphicsErrorKind kind() { return this.sort; }
     const fn RenderPipeline pipeline() {
         return match (this.made) { case Some(value: p): copy p; case None: { panic(msg: "a pipeline drawn with is made first"); } };
+    }
+    const fn ComputePipeline computePipeline() {
+        return match (this.computed) { case Some(value: p): copy p; case None: { panic(msg: "a pipeline dispatched with is made first"); } };
     }
 
     // Asked for off the frame (`@kama/gpu`'s `createRenderPipelineAsync`): on the web the browser compiles it, natively
     // @kama/gpu's own threads do.
     unsafe fn void ask(ref Device device, RenderPipelineDescriptor descriptor) {
         this.asked = Optional::Some(value: device.createRenderPipelineAsync(descriptor: give descriptor));
+    }
+    // A compute pipeline asked for off the frame, as a render pipeline is (`createComputePipelineAsync`).
+    unsafe fn void askCompute(ref Device device, ComputePipelineDescriptor descriptor) {
+        this.computing = Optional::Some(value: device.createComputePipelineAsync(descriptor: give descriptor));
     }
     // Made during the render (`WhileCompiling::Wait`), a request still compiling let go.
     unsafe fn void makeNow(ref Device device, RenderPipelineDescriptor descriptor) {
@@ -409,7 +422,19 @@ type resource PipelineSlot {
     }
     // Its request polled: made when it answered with a pipeline, refused when it failed. Whether it has answered.
     unsafe fn bool settle() {
-        if (this.made.isSome() || this.refused) { return true; }
+        if (this.made.isSome() || this.computed.isSome() || this.refused) { return true; }
+        if (this.computing.isSome()) {
+            ComputePipelineStatus c = match (this.computing) { case Some(value: q): q.poll(); case None: ComputePipelineStatus::Pending; };
+            bool still = match (c) { case Pending: true; case _: false; };
+            if (still) { return false; }
+            match (give c) {
+                case Ready(pipeline: p): { this.computed = Optional::Some(value: give p); }
+                case Failed(error: e): { this.refused = true; this.why = this.what + refusalWords(error: e); }
+                case Pending: { }
+            };
+            this.computing = Optional::None;
+            return true;
+        }
         if (this.asked.isNone()) { return false; }
         RenderPipelineStatus s = match (this.asked) { case Some(value: q): q.poll(); case None: RenderPipelineStatus::Pending; };
         bool pending = match (s) { case Pending: true; case _: false; };
@@ -515,6 +540,7 @@ type resource FlatDrawn {
     Vec3 ambient;
     uint32 directional;
     int32 uploaded;
+    int32 scattered;  // ...and of those, the records its upload scattered
     int32 lightsUp;   // the directional lights its upload wrote
     Background backdrop;   // its background, read once a render
     DynamicArray<isize> chosen;
@@ -532,15 +558,17 @@ type resource FlatDrawn {
     int32 byGeneral = 0;
     int32 byStandIn = 0;
 
-    friend Renderer[make, records, lights, ambient, directional, uploaded, lightsUp, backdrop, chosen, shadedWith, depthWith, looks, positionsOf,
+    friend Renderer[make, records, lights, ambient, directional, uploaded, scattered, lightsUp, backdrop, chosen, shadedWith, depthWith, looks, positionsOf,
                     normalsOf, indicesOf, formats, counts, drawn, triangles, skipped, byGeneral, byStandIn];
 
-    ctor make(Buffer records, Buffer lights, Vec3 ambient, uint32 directional, int32 uploaded, int32 lightsUp, Background backdrop) {
+    ctor make(Buffer records, Buffer lights, Vec3 ambient, uint32 directional, int32 uploaded, int32 scattered, int32 lightsUp,
+              Background backdrop) {
         this.records = give records;
         this.lights = give lights;
         this.ambient = ambient;
         this.directional = directional;
         this.uploaded = uploaded;
+        this.scattered = scattered;
         this.lightsUp = lightsUp;
         this.backdrop = backdrop;
         this.chosen = DynamicArray.empty();
@@ -787,6 +815,9 @@ type resource RendererGpu {
     PipelineLayout blitPipelineLayout;
     DynamicArray<TextureFormat> blitFormats;    // ...its pipelines, by the window's view format
     DynamicArray<Shared<PipelineSlot>> blits;
+    BindGroupLayout scatterLayout;              // the scatter's: a flat scene's records, written, and its one write, read
+    PipelineLayout scatterPipelineLayout;
+    Shared<PipelineSlot> scatter;               // the scatter's pipeline, asked for the first time a render draws a flat scene
     DynamicArray<KeptDraws> kept;     // what it kept of each flat scene's draws
     DynamicArray<Buffer> origins;     // where each view's output pass reads its scene from, a render's first view's first
     DynamicArray<PooledSet> pool;     // the textures of views over part of a target
@@ -796,7 +827,8 @@ type resource RendererGpu {
                     drawnAt, pipelines, prepasses, generalOf, generalSources, generalAt, generalShaded, generalDepth,
                     generalStandIn, outputLayout, outputPipelineLayout, tableLayout, tablePipelineLayout, agxTableView,
                     outputCurves, outputFormats, outputBlended, outputs, resolveLayout, resolvePipelineLayout, resolving,
-                    windowTarget, blitLayout, blitPipelineLayout, blitFormats, blits, kept, origins, pool, renders];
+                    windowTarget, blitLayout, blitPipelineLayout, blitFormats, blits, scatterLayout, scatterPipelineLayout,
+                    scatter, kept, origins, pool, renders];
 
     unsafe ctor make(Device device, Queue queue) {
         BindGroupLayoutDescriptor g0 = BindGroupLayoutDescriptor.make();
@@ -911,6 +943,22 @@ type resource RendererGpu {
         this.outputBlended = DynamicArray.empty();
         this.blitFormats = DynamicArray.empty();
         this.blits = DynamicArray.empty();
+        BindGroupLayoutDescriptor scattering = BindGroupLayoutDescriptor.make();
+        BufferBindingLayout written = BufferBindingLayout.make();
+        written.kind = BufferBindingType::Storage;
+        scattering.entry(binding: 0, visibility: ShaderStage::Compute, layout: BindingLayout::Buffer(layout: written));
+        BufferBindingLayout changes = BufferBindingLayout.make();
+        changes.kind = BufferBindingType::ReadOnlyStorage;
+        scattering.entry(binding: 1, visibility: ShaderStage::Compute, layout: BindingLayout::Buffer(layout: changes));
+        scattering.label(text: "the scatter's records and its one write");
+        this.scatterLayout = device.createBindGroupLayout(descriptor: give scattering);
+        PipelineLayoutDescriptor scatterGroup = PipelineLayoutDescriptor.make();
+        scatterGroup.group(layout: copy this.scatterLayout);
+        scatterGroup.label(text: "the scatter's group");
+        this.scatterPipelineLayout = device.createPipelineLayout(descriptor: give scatterGroup);
+        Shared<PipelineSlot> scatterSlot = new PipelineSlot.make(what: "the scatter's pipeline was refused by the device, so a frame's changed records go up in the whole buffer: ",
+                                                                kind: GraphicsErrorKind::Pipeline);
+        this.scatter = give scatterSlot;
         this.kept = DynamicArray.empty();
         this.origins = DynamicArray.empty();
         this.pool = DynamicArray.empty();
@@ -949,7 +997,7 @@ type resource Renderer {
     Optional<RendererGpu> gpu = Optional::None;
     Color clearTo = Color.fromHex(hex: 0x000000);
     float32 alpha = 1.0;
-    RenderInfo last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, lights: 0, misses: 0, skipped: 0, general: 0, standIn: 0,
+    RenderInfo last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0, standIn: 0,
                                     waited: 0);
     // How a render anti-aliases (antialiasing.kama; kyoten's rendering.md § Decided, part 4's question 1 and the owner's
     // (A) of 2026-11-18): 4x MSAA by default, the one count above 1 WebGPU guarantees on every device, resolved by the
@@ -960,6 +1008,11 @@ type resource Renderer {
     // What a draw does while its pipelines compile (`WhileCompiling`; kyoten's rendering.md § Decided, GFX-1's part 5,
     // question 1): the material's general form by default, a draw never waiting.
     WhileCompiling way = WhileCompiling::General;
+    // The largest share of a flat scene's records a frame's upload scatters (kyoten's rendering.md § Decided, 2026-11-27,
+    // GFX-21's question 2, (A)): above it the whole buffer goes up instead, as Bevy's `SPARSE_UPLOAD_THRESHOLD` has it.
+    // 0.35 by default, where the scatter cost what the whole buffer does, measured natively at 100,000 records (about 0.4
+    // at 10,000; kyoten's research/graphics.md § 11), where Bevy's 0.15 was measured on its own upload.
+    float32 share = 0.35;
     // What a draw under `WhileCompiling::StandIn` is drawn with (kyoten's rendering.md § Decided, GFX-1's part 5, step 3's
     // question 2): the library's lit grey by default, which a program replaces.
     Shared<Material> standing;
@@ -1421,7 +1474,7 @@ type resource Renderer {
             case None: {
                 Shared<Scene> unused = give scene;
                 Shared<PerspectiveCamera> unseen = give camera;
-                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, lights: 0, misses: 0, skipped: 0, general: 0,
+                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0,
                                           standIn: 0, waited: 0);
             }
         };
@@ -1448,7 +1501,7 @@ type resource Renderer {
                     Shared<View> v = copy views[i];
                     v.wasDrawn(what: ViewDrawn.nothing());
                 }
-                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, lights: 0, misses: 0, skipped: 0, general: 0,
+                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0,
                                           standIn: 0, waited: 0);
             }
         };
@@ -1529,6 +1582,14 @@ type resource Renderer {
     public const fn WhileCompiling whileCompiling() { return this.way; }
     public fn ref WhileCompiling whileCompilingMut() { return this.way; }
 
+    // The largest share of a flat scene's records a frame's upload scatters (GFX-21's part 4): above it, strictly, the
+    // whole buffer goes up, as Bevy's does above its 0.15. 0.35 by default, measured; 1 scatters every change, as Unity's
+    // Entities Graphics always does, and 0 writes the whole buffer whenever a record changed. A share that is not a
+    // number scatters, as 1 does. Either way draws the same frame. A property pair, as `clearColor`; a change takes effect
+    // at the next render.
+    public const fn float32 scatterShare() { return this.share; }
+    public fn ref float32 scatterShareMut() { return this.share; }
+
     // What a draw under `WhileCompiling::StandIn` is drawn with while its own pipelines compile: a `MeshStandardMaterial`
     // of #808080, roughness 1 and metalness 0, lit by the scene. A property pair, as `clearColor`; a change takes effect
     // at the next render.
@@ -1564,6 +1625,9 @@ type resource Renderer {
             }
             if (again) { continue; }
             seen.add(item: copy flat);
+            // its records' scatter
+            this.askScatter(gpu: ref gpu);
+            if (seen.length() == 1) { asked.add(item: copy gpu.scatter); }
             isize k = this.keptFor(gpu: ref gpu, flat: copy flat);
             for (isize slot = 0; slot < flat.slots(); slot = slot + 1) {
                 if (!flat.live(slot: slot)) { continue; }
@@ -1665,6 +1729,20 @@ type resource Renderer {
             bool answered = slot.settle();
         }
         bool resolveAnswered = gpu.resolving.settle();
+        bool scatterAnswered = gpu.scatter.settle();
+    }
+
+    // The scatter's pipeline, asked for off the frame: until it is made a frame's changed records go up in the whole
+    // buffer, as Bevy's do in a program's first frames, which draws the same frame.
+    unsafe fn void askScatter(ref RendererGpu gpu) {
+        if (!gpu.scatter.wanted()) { return; }
+        ShaderModuleDescriptor md = ShaderModuleDescriptor.make(wgsl: scatterWgsl());
+        md.label(text: "the scatter");
+        ShaderModule m = gpu.device.createShaderModule(descriptor: give md);
+        ComputePipelineDescriptor d = ComputePipelineDescriptor.make(layout: Layout::Explicit(layout: copy gpu.scatterPipelineLayout),
+                                                                    compute: ComputeState.make(module: give m, entryPoint: "place"));
+        d.label(text: "the scatter");
+        gpu.scatter.askCompute(device: ref gpu.device, descriptor: give d);
     }
 
     // A pair's refusal, the shaded pipeline's and the depth-only one's, reported once, as the first of the two found, and
@@ -1717,6 +1795,8 @@ type resource Renderer {
         }
         string resolveWords = gpu.resolving.untold();
         if (!resolveWords.isEmpty()) { this.refuse(kind: gpu.resolving.kind(), message: copy resolveWords); }
+        string scatterWords = gpu.scatter.untold();
+        if (!scatterWords.isEmpty()) { this.refuse(kind: gpu.scatter.kind(), message: copy scatterWords); }
     }
 
     // What the last render did.
@@ -2297,7 +2377,7 @@ type resource Renderer {
             isize f = flatOf[i];
             if (madeAt[f] < 0) {
                 made.add(item: this.gatherFlat(gpu: ref gpu, flat: copy viewed, k: k, perTexel: perTexel, standInAt: ref standInAt,
-                                               waited: ref waited));
+                                               waited: ref waited, pending: ref pending));
                 madeAt[f] = made.length() - 1;
             }
             isize m = madeAt[f];
@@ -2584,11 +2664,13 @@ type resource Renderer {
         }
         int32 uploaded = 0;
         int32 lightsUp = 0;
+        int32 placed = 0;
         for (isize j = 0; j < made.length(); j = j + 1) {
             uploaded = uploaded + made[j].uploaded;
+            placed = placed + made[j].scattered;
             lightsUp = lightsUp + made[j].lightsUp;
         }
-        this.last = RenderInfo.of(calls: calls, triangles: triangles, objects: objects, matrices: matrices, records: uploaded, lights: lightsUp,
+        this.last = RenderInfo.of(calls: calls, triangles: triangles, objects: objects, matrices: matrices, records: uploaded, scattered: placed, lights: lightsUp,
                                   misses: misses + skipped + byGeneral + byStandIn, skipped: skipped, general: byGeneral,
                                   standIn: byStandIn, waited: waited);
         this.reportRefusals(gpu: ref gpu);
@@ -2622,14 +2704,39 @@ type resource Renderer {
     // they changed, and each instance's draw gathered once, its material compiled the first time, its pipelines ready or
     // asked for, its settings and buffers written when they changed. Every view of it then draws the same list.
     unsafe fn FlatDrawn gatherFlat(ref RendererGpu gpu, Shared<FlatRenderScene> flat, isize k, uint32 perTexel, ref isize standInAt,
-                                   ref int32 waited) {
-        Buffer records = flat.recordsOn(device: ref gpu.device, queue: ref gpu.queue);
+                                   ref int32 waited, ref Optional<CommandEncoder> pending) {
+        // its changed records scattered by a compute pass, the frame's first commands for them, once the scatter's
+        // pipeline is made; asked for here the first time, so made at a later render
+        this.askScatter(gpu: ref gpu);
+        Buffer records = flat.recordsOn(device: ref gpu.device, queue: ref gpu.queue, share: this.share, scatters: gpu.scatter.ready());
         int32 uploaded = flat.recordsWritten();
+        int32 scattered = flat.recordsScattered();
+        if (scattered > 0) {
+            BindGroupDescriptor gd = BindGroupDescriptor.make(layout: copy gpu.scatterLayout);
+            gd.entry(binding: 0, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy records)));
+            gd.entry(binding: 1, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: flat.scatterFrom())));
+            gd.label(text: "a scene's scatter");
+            BindGroup group = gpu.device.createBindGroup(descriptor: give gd);
+            ScatterGroups shape = scatterGroups(records: cast<isize>(scattered), limit: SCATTER_ROW);
+            Optional<CommandEncoder> begun = replace(place: pending, with: Optional::None);
+            CommandEncoder encoder = match (give begun) {
+                case Some(value: e): give e;
+                case None: gpu.device.createCommandEncoder();
+            };
+            ComputePassDescriptor described = ComputePassDescriptor.make();
+            described.label(text: "a scene's changed records scattered");
+            ComputePass pass = give encoder.beginComputePass(descriptor: give described);
+            pass.setPipeline(pipeline: gpu.scatter.computePipeline());
+            pass.setBindGroup(index: 0, group: group);
+            pass.dispatchWorkgroups(workgroupCountX: shape.x, workgroupCountY: shape.y, workgroupCountZ: 1);
+            CommandEncoder after = give pass.end();
+            pending = Optional::Some(value: give after);
+        }
         Buffer lights = flat.lightsOn(device: ref gpu.device, queue: ref gpu.queue);
         DynamicArray<string> refusedLights = flat.lightRefusals();
         for (isize i = 0; i < refusedLights.length(); i = i + 1) { this.refuse(kind: GraphicsErrorKind::Light, message: copy refusedLights[i]); }
         FlatDrawn d = FlatDrawn.make(records: give records, lights: give lights, ambient: flat.ambient(),
-                                     directional: cast<uint32>(flat.directionalCount()), uploaded: uploaded,
+                                     directional: cast<uint32>(flat.directionalCount()), uploaded: uploaded, scattered: scattered,
                                      lightsUp: flat.lightsWritten(), backdrop: flat.backdropOf());
         for (isize slot = 0; slot < flat.slots(); slot = slot + 1) {
             if (!flat.live(slot: slot)) { continue; }

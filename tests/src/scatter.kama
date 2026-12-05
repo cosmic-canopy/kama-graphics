@@ -1,0 +1,589 @@
+// GFX-21's part 4 on the GPU: a frame's changed records go up as the peers' compute scatter (kyoten's rendering.md §
+// Decided, 2026-11-27, GFX-21's question 2, (A)), the changed records and their slots in one write, placed by a compute
+// pass, and above a share of a flat scene's records the whole buffer goes up instead, as Bevy's `SPARSE_UPLOAD_THRESHOLD`
+// has it. A step a tick on the device the check opened.
+//
+// Each frame is compared, byte for byte, with a fresh flat scene's of the same placements, whose one upload is the whole
+// buffer: a record the scatter placed nowhere, or in another's slot, draws a box where the fresh scene draws none.
+// - **Five records of 100 changed, at slots out of order and at both ends,** are scattered, `RenderInfo.scattered` 5, and
+//   drawn where they were placed; the frame after, their previous matrices settling, they are scattered again; a frame
+//   where nothing changed uploads nothing.
+// - **The share:** at exactly `scatterShare()` of the records the scatter still runs, as Bevy's test is strictly greater;
+//   one record above it the whole buffer goes up; a share of 1 scatters every record, as Unity's Entities Graphics always
+//   does; a share of 0 writes the whole buffer for one record changed.
+// - **A flat scene grown past its buffer** goes up whole into the new one, and scatters into it the frame after.
+// - **A renderer whose scatter's pipeline is still compiling** writes the whole buffer instead, as Bevy's does in a
+//   program's first frames, and draws the same frame; `compileViews(views:)` asks for it, so a program that compiled
+//   first scatters at once.
+// - **The shader** places a dispatch's records in rows of workgroups, as one past 65,535 workgroups is dispatched: 26
+//   records, 1,248 words, in 5 workgroups split 2 a row by `scatterGroups`, so 2 x 3, the last row needed, and every
+//   slot named holds its record and every other keeps its words.
+
+import {
+    std::collections::DynamicArray,
+    std::math::Vec3, std::math::Mat4, std::math::radians,
+    std::time::Instant, std::time::monotonicNow, std::memory::replace,
+    gpu::Device, gpu::Queue, gpu::DeviceErrors, gpu::GpuError, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage,
+    gpu::BufferRead, gpu::ReadStatus, gpu::ShaderModule, gpu::ShaderModuleDescriptor, gpu::ComputePipeline,
+    gpu::ComputePipelineDescriptor, gpu::ComputeState, gpu::Layout, gpu::BindGroup, gpu::BindGroupDescriptor,
+    gpu::BindingResource, gpu::BufferBinding, gpu::CommandEncoder, gpu::CommandBuffer, gpu::ComputePass,
+    gpu::ComputePassDescriptor,
+    graphics::Color, graphics::Renderer, graphics::RenderInfo, graphics::RenderTarget, graphics::ToneMapping,
+    graphics::BoxGeometry, graphics::MeshBasicMaterial, graphics::FlatRenderScene, graphics::Instance, graphics::Cell,
+    graphics::View, graphics::PixelRead, graphics::PixelStatus, graphics::CompileRequest, graphics::CompileStatus,
+    graphics::RendererErrors, graphics::scatterWgsl, graphics::scatterGroups, graphics::ScatterGroups,
+    gpuResolved, Verdicts,
+};
+export { ScatterRun, scatterCases };
+
+comptime int64 SETTLE_MS = 10000;
+comptime int32 SETTLE_TICKS = 60;
+comptime uint32 WIDE = 128;
+comptime uint32 HIGH = 96;
+comptime isize ROW = 10;          // a grid of boxes 10 a row, 0.3 apart, rising from y = -1.8
+comptime float32 LIFT = 0.15;     // how far a moved box is raised: half the grid's spacing
+comptime uint32 TEAL = 0x33aa99;
+// The texels the grid's boxes cover at the least: 100 boxes of about 3 x 3 texels.
+comptime isize COVERS = 400;
+// The shader's case: 26 records of 48 words into 40 slots, 1,248 words, so 5 workgroups of 256 threads, dispatched 2 a
+// row as 2 x 3: a row's stride wrong leaves the last row's words unplaced.
+comptime uint32 WORDS = 48;
+comptime uint32 SHADER_SLOTS = 40;
+comptime uint32 SHADER_RECORDS = 26;
+
+// Where box `n` of the grid sits, raised by `lift`.
+fn Mat4 gridAt(isize n, float32 lift) {
+    float32 x = cast<float32>(n % ROW) * 0.3 - 1.35;
+    float32 y = cast<float32>(n / ROW) * 0.3 - 1.8 + lift;
+    return Mat4.translation(t: Vec3.of(x: x, y: y, z: 0.0));
+}
+
+// "" when `got` is `want`, x by y.
+fn string groupsAre(ScatterGroups got, uint32 x, uint32 y) {
+    return got.x == x && got.y == y ? "" : "${got.x} x ${got.y}, not ${x} x ${y}";
+}
+
+// How a scatter is dispatched: one thread a word, 256 a workgroup, split into rows of at most `limit` workgroups.
+fn void scatterCases(ref Verdicts found) {
+    found.add(name: "scatter: one record of 48 words is one workgroup", why: groupsAre(got: scatterGroups(records: 1, limit: 65535), x: 1, y: 1));
+    found.add(name: "scatter: 5 records, 240 words, are one workgroup, and 6, 288 words, two",
+              why: groupsAre(got: scatterGroups(records: 5, limit: 65535), x: 1, y: 1)
+                   + groupsAre(got: scatterGroups(records: 6, limit: 65535), x: 2, y: 1));
+    found.add(name: "scatter: 349,520 records fill 65,535 workgroups, one row",
+              why: groupsAre(got: scatterGroups(records: 349520, limit: 65535), x: 65535, y: 1));
+    found.add(name: "scatter: 349,525 records need 65,536 workgroups, so two rows of 65,535, past what Bevy's one row takes",
+              why: groupsAre(got: scatterGroups(records: 349525, limit: 65535), x: 65535, y: 2));
+    found.add(name: "scatter: with a limit of 1 a row, 6 records are dispatched as 1 x 2",
+              why: groupsAre(got: scatterGroups(records: 6, limit: 1), x: 1, y: 2));
+    found.add(name: "scatter: with a limit of 2 a row, 26 records, 5 workgroups, are dispatched as 2 x 3",
+              why: groupsAre(got: scatterGroups(records: 26, limit: 2), x: 2, y: 3));
+    found.add(name: "scatter: no record is no workgroup",
+              why: groupsAre(got: scatterGroups(records: 0, limit: 65535), x: 0, y: 0));
+}
+
+// The shader case's instance buffer before the scatter: word i is 0xdead0000 + i.
+fn DynamicArray<uint32> oldWords() {
+    DynamicArray<uint32> w = DynamicArray.empty();
+    for (uint32 i = 0; i < SHADER_SLOTS * WORDS; i = i + 1) { w.add(item: 0xdead0000 + i); }
+    return w;
+}
+
+// The slots the shader case's records go to, out of order and at both ends: 39, then 0, then 7 k mod 40 for k from 1,
+// skipping those taken, 26 in all.
+fn DynamicArray<uint32> shaderSlots() {
+    DynamicArray<uint32> s = DynamicArray.empty();
+    s.add(item: 39);
+    s.add(item: 0);
+    uint32 k = 1;
+    while (cast<uint32>(s.length()) < SHADER_RECORDS) {
+        uint32 slot = (7 * k) % SHADER_SLOTS;
+        bool taken = false;
+        for (isize i = 0; i < s.length(); i = i + 1) { if (s[i] == slot) { taken = true; } }
+        if (!taken) { s.add(item: slot); }
+        k = k + 1;
+    }
+    return s;
+}
+
+// What the scatter reads, in its one write: the count, the slots, then the records, record r's word w 1000 r + w + 1.
+fn DynamicArray<uint32> outgoingWords() {
+    DynamicArray<uint32> slots = shaderSlots();
+    DynamicArray<uint32> w = DynamicArray.empty();
+    w.add(item: SHADER_RECORDS);
+    for (isize i = 0; i < slots.length(); i = i + 1) { w.add(item: slots[i]); }
+    for (uint32 r = 0; r < SHADER_RECORDS; r = r + 1) {
+        for (uint32 k = 0; k < WORDS; k = k + 1) { w.add(item: 1000 * r + k + 1); }
+    }
+    return w;
+}
+
+// What the instance buffer holds after the scatter.
+fn DynamicArray<uint32> scatteredWords() {
+    DynamicArray<uint32> w = oldWords();
+    DynamicArray<uint32> slots = shaderSlots();
+    for (isize r = 0; r < slots.length(); r = r + 1) {
+        for (uint32 k = 0; k < WORDS; k = k + 1) {
+            w[cast<isize>(slots[r] * WORDS + k)] = 1000 * cast<uint32>(r) + k + 1;
+        }
+    }
+    return w;
+}
+
+fn DynamicArray<uint8> bytesOf(const ref DynamicArray<uint32> words) {
+    DynamicArray<uint8> list = DynamicArray.empty();
+    for (isize i = 0; i < words.length(); i = i + 1) {
+        uint32 v = words[i];
+        list.add(item: truncate<uint8>(v));
+        list.add(item: truncate<uint8>(v >> 8));
+        list.add(item: truncate<uint8>(v >> 16));
+        list.add(item: truncate<uint8>(v >> 24));
+    }
+    return list;
+}
+
+// "" when `got` holds `want`'s words; else the first that differs, and how many do.
+fn string sameWords(const ref DynamicArray<uint8> got, const ref DynamicArray<uint32> want) {
+    if (got.length() != want.length() * 4) {
+        isize g = got.length();
+        isize w = want.length() * 4;
+        return "the read holds ${g} bytes, not ${w}";
+    }
+    isize wrong = 0;
+    string first = "";
+    for (isize i = 0; i < want.length(); i = i + 1) {
+        uint32 v = cast<uint32>(got[i * 4]) | (cast<uint32>(got[i * 4 + 1]) << 8) | (cast<uint32>(got[i * 4 + 2]) << 16)
+            | (cast<uint32>(got[i * 4 + 3]) << 24);
+        uint32 w = want[i];
+        if (v != w) {
+            if (wrong == 0) { first = "word ${i} is ${v}, not ${w}"; }
+            wrong = wrong + 1;
+        }
+    }
+    if (wrong == 0) { return ""; }
+    return "${wrong} word(s) wrong; " + first;
+}
+
+// How many texels of `frame` are not the black backdrop.
+fn isize lit(const ref DynamicArray<uint8> frame) {
+    isize n = 0;
+    for (isize i = 0; i + 3 < frame.length(); i = i + 4) {
+        if (frame[i] != 0 || frame[i + 1] != 0 || frame[i + 2] != 0) { n = n + 1; }
+    }
+    return n;
+}
+
+// "" when `a` and `b` are the same frame, byte for byte, with the grid drawn in it.
+fn string sameFrame(const ref DynamicArray<uint8> a, const ref DynamicArray<uint8> b) {
+    isize want = cast<isize>(WIDE * HIGH * 4);
+    if (a.length() != want || b.length() != want) {
+        isize al = a.length();
+        isize bl = b.length();
+        return "the frames hold ${al} and ${bl} bytes, not ${want}";
+    }
+    isize shown = lit(frame: a);
+    if (shown < COVERS) { return "the frame shows ${shown} texels of boxes, where the grid covers ${COVERS} or more"; }
+    isize differ = 0;
+    isize firstAt = -1;
+    for (isize i = 0; i < want; i = i + 1) {
+        if (a[i] != b[i]) {
+            if (firstAt < 0) { firstAt = i / 4; }
+            differ = differ + 1;
+        }
+    }
+    if (differ == 0) { return ""; }
+    isize x = firstAt % cast<isize>(WIDE);
+    isize y = firstAt / cast<isize>(WIDE);
+    return "${differ} byte(s) differ from the fresh scene's frame, the first at texel (${x}, ${y})";
+}
+
+// "" when a render said it uploaded `records` and scattered `scattered` of them.
+fn string uploaded(RenderInfo said, int32 records, int32 scattered) {
+    return said.records == records && said.scattered == scattered
+           ? "" : "records ${said.records}, scattered ${said.scattered}, where ${records} and ${scattered} were wanted";
+}
+
+// One read polled into `into`, a failure's words into `why`: whether it has answered.
+unsafe fn bool pollOne(ref Optional<PixelRead> read, ref DynamicArray<uint8> into, ref string why) {
+    PixelStatus s = match (read) { case Some(value: r): r.poll(); case None: PixelStatus::Failed(error: GpuError::Taken); };
+    bool done = true;
+    match (give s) {
+        case Ready(image: img): {
+            borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { into.add(item: px[i]); } }
+        }
+        case Failed(error: e): { why = "a read failed: " + e.message(); }
+        case Pending: { done = false; }
+    };
+    return done;
+}
+
+unsafe fn Shared<View> viewInto(Shared<FlatRenderScene> scene, Shared<RenderTarget> target) {
+    Shared<View> v = new View.make(scene: give scene, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+    v.toneMappingMut() = ToneMapping::None;
+    v.targetMut() = Optional::Some(value: give target);
+    v.place(world: Mat4.translation(t: Vec3.of(x: 0.0, y: 0.0, z: 6.5)), cell: Cell.origin());
+    return v;
+}
+
+type resource ScatterRun {
+    int32 stage = 0;
+    int32 ticks = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Renderer> cold = Optional::None;      // a renderer that compiled nothing first
+    Optional<CompileRequest> compiling = Optional::None;
+    Shared<FlatRenderScene> flat;
+    Shared<BoxGeometry> box;
+    Shared<MeshBasicMaterial> look;
+    DynamicArray<Instance> placed;
+    DynamicArray<float32> lifts;                   // each instance's lift, which a fresh scene copies
+    Optional<Shared<View>> view = Optional::None;
+    Shared<RenderTarget> target;
+    Shared<RenderTarget> freshTarget;
+    DynamicArray<Instance> freshOnes;              // the fresh scene's instances, held until its frame is read
+    Optional<PixelRead> reading = Optional::None;
+    Optional<PixelRead> freshReading = Optional::None;
+    DynamicArray<uint8> got;
+    DynamicArray<uint8> freshGot;
+    bool answered = false;
+    bool freshAnswered = false;
+    string why = "";
+    Optional<Buffer> instances = Optional::None;
+    Optional<Buffer> readable = Optional::None;
+    Optional<BufferRead> mapped = Optional::None;
+
+    public unsafe ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        Shared<FlatRenderScene> f = new FlatRenderScene.make(cellSize: 64.0);
+        this.flat = give f;
+        Shared<BoxGeometry> b = new BoxGeometry.make(width: 0.2, height: 0.2, depth: 0.2);
+        this.box = give b;
+        Shared<MeshBasicMaterial> m = new MeshBasicMaterial.make();
+        m.colorMut() = Color.fromHex(hex: TEAL);
+        this.look = give m;
+        this.placed = DynamicArray.empty();
+        this.lifts = DynamicArray.empty();
+        Shared<RenderTarget> t = new RenderTarget.make(width: WIDE, height: HIGH);
+        this.target = give t;
+        Shared<RenderTarget> ft = new RenderTarget.make(width: WIDE, height: HIGH);
+        this.freshTarget = give ft;
+        this.freshOnes = DynamicArray.empty();
+        this.got = DynamicArray.empty();
+        this.freshGot = DynamicArray.empty();
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    unsafe fn Shared<View> theView() {
+        return match (this.view) { case Some(value: v): copy v; case None: { panic(msg: "made at the first stage"); } };
+    }
+
+    // Grown to `count` instances, each new one at its place in the grid.
+    unsafe fn void growTo(isize count) {
+        while (this.placed.length() < count) {
+            isize n = this.placed.length();
+            Instance made = Instance.make(scene: copy this.flat, geometry: copy this.box, material: copy this.look);
+            made.place(world: gridAt(n: n, lift: 0.0), cell: Cell.origin());
+            this.placed.add(item: give made);
+            this.lifts.add(item: 0.0);
+        }
+    }
+
+    // Instance `n` raised, or lowered back when it was raised.
+    unsafe fn void toggle(isize n) {
+        this.lifts[n] = this.lifts[n] > 0.0 ? 0.0 : LIFT;
+        this.placed[n].place(world: gridAt(n: n, lift: this.lifts[n]), cell: Cell.origin());
+    }
+
+    unsafe fn void setShare(float32 share) {
+        match (this.renderer) { case Some(value: r): { r.scatterShareMut() = share; } case None: { } };
+    }
+
+    // The flat scene drawn by `r`: what the render said.
+    unsafe fn RenderInfo drawBy(ref Renderer r) {
+        DynamicArray<Shared<View>> views = DynamicArray.empty();
+        views.add(item: this.theView());
+        r.renderViews(views: views);
+        return r.info();
+    }
+
+    unsafe fn RenderInfo draw() {
+        RenderInfo said = RenderInfo.of(calls: -1, triangles: -1, objects: -1, matrices: -1, records: -1, scattered: -1, lights: -1,
+                                        misses: -1, skipped: -1, general: -1, standIn: -1, waited: -1);
+        Optional<Renderer> taken = replace(place: this.renderer, with: Optional::None);
+        match (give taken) {
+            case Some(value: r): {
+                Renderer held = give r;
+                said = this.drawBy(r: ref held);
+                this.renderer = Optional::Some(value: give held);
+            }
+            case None: { }
+        };
+        return said;
+    }
+
+    // A fresh flat scene of the same placements drawn by `r`, its one upload whole, and both frames' reads started.
+    unsafe fn void readBoth(ref Renderer r) {
+        Shared<FlatRenderScene> fresh = new FlatRenderScene.make(cellSize: 64.0);
+        this.freshOnes.clear();
+        for (isize n = 0; n < this.placed.length(); n = n + 1) {
+            Instance made = Instance.make(scene: copy fresh, geometry: copy this.box, material: copy this.look);
+            made.place(world: gridAt(n: n, lift: this.lifts[n]), cell: Cell.origin());
+            this.freshOnes.add(item: give made);
+        }
+        DynamicArray<Shared<View>> views = DynamicArray.empty();
+        views.add(item: viewInto(scene: give fresh, target: copy this.freshTarget));
+        r.renderViews(views: views);
+        this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy this.target));
+        this.freshReading = Optional::Some(value: r.readRenderTargetPixels(target: copy this.freshTarget));
+        this.got.clear();
+        this.freshGot.clear();
+        this.answered = false;
+        this.freshAnswered = false;
+        this.why = "";
+        this.began = monotonicNow();
+    }
+
+    unsafe fn void readWith() {
+        Optional<Renderer> taken = replace(place: this.renderer, with: Optional::None);
+        match (give taken) {
+            case Some(value: r): {
+                Renderer held = give r;
+                this.readBoth(r: ref held);
+                this.renderer = Optional::Some(value: give held);
+            }
+            case None: { }
+        };
+    }
+
+    // Both frames read and held the same, as the case named `name`; false while a read is pending.
+    unsafe fn bool compared(string name) {
+        if (!this.answered) { this.answered = pollOne(read: ref this.reading, into: ref this.got, why: ref this.why); }
+        if (!this.freshAnswered) { this.freshAnswered = pollOne(read: ref this.freshReading, into: ref this.freshGot, why: ref this.why); }
+        if ((!this.answered || !this.freshAnswered) && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+        string verdict = copy this.why;
+        if (!this.answered || !this.freshAnswered) { verdict = "a read was still pending after ${SETTLE_MS} ms"; }
+        if (verdict.isEmpty()) { verdict = sameFrame(a: this.got, b: this.freshGot); }
+        this.found.add(name: give name, why: give verdict);
+        this.reading = Optional::None;
+        this.freshReading = Optional::None;
+        this.freshOnes.clear();
+        return true;
+    }
+
+    public unsafe fn bool step() {
+        if (this.stage == 0) {
+            Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+            r.clearColorMut() = Color.fromHex(hex: 0x000000);
+            float32 share = r.scatterShare();
+            this.found.add(name: "scatter: a renderer's scatter share is 0.35 until it is set, the share measured natively where the scatter costs what the whole buffer does",
+                           why: share == 0.35 ? "" : "it is ${share}");
+            this.growTo(count: 100);
+            this.view = Optional::Some(value: viewInto(scene: copy this.flat, target: copy this.target));
+            DynamicArray<Shared<View>> asked = DynamicArray.empty();
+            asked.add(item: this.theView());
+            this.compiling = Optional::Some(value: r.compileViews(views: asked));
+            this.renderer = Optional::Some(value: give r);
+            this.began = monotonicNow();
+            this.stage = 1;
+            return false;
+        }
+        if (this.stage == 1) {
+            CompileStatus status = match (this.compiling) { case Some(value: q): q.poll(); case None: CompileStatus::Ready; };
+            bool ready = match (status) { case Ready: true; case _: false; };
+            if (!ready && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+            this.found.add(name: "scatter: compileViews(views:) of a flat scene's view comes to Ready",
+                           why: ready ? "" : "it is still pending after ${SETTLE_MS} ms");
+            this.compiling = Optional::None;
+            RenderInfo first = this.draw();
+            this.found.add(name: "scatter: a flat scene's first render writes its buffer whole: 100 records, none scattered",
+                           why: uploaded(said: first, records: 100, scattered: 0));
+            this.toggle(n: 97);
+            this.toggle(n: 3);
+            this.toggle(n: 50);
+            this.toggle(n: 0);
+            this.toggle(n: 99);
+            RenderInfo five = this.draw();
+            this.found.add(name: "scatter: 5 of 100 records changed, at slots out of order and at both ends, are scattered, after compileViews(views:) asked for its pipeline",
+                           why: uploaded(said: five, records: 5, scattered: 5));
+            this.readWith();
+            this.stage = 2;
+            return false;
+        }
+        if (this.stage == 2) {
+            if (!this.compared(name: "scatter: the 5 scattered records are drawn where they were placed, the frame a fresh scene's, byte for byte")) { return false; }
+            RenderInfo settled = this.draw();
+            this.found.add(name: "scatter: the frame after, their previous matrices settling, the 5 are scattered again",
+                           why: uploaded(said: settled, records: 5, scattered: 5));
+            RenderInfo still = this.draw();
+            this.found.add(name: "scatter: a frame where nothing changed uploads nothing and scatters nothing",
+                           why: uploaded(said: still, records: 0, scattered: 0));
+            this.setShare(share: 0.15);
+            for (isize n = 10; n < 25; n = n + 1) { this.toggle(n: n); }
+            RenderInfo atShare = this.draw();
+            this.found.add(name: "scatter: at exactly the share, 15 of 100 records, they are scattered, as Bevy's test is strictly greater",
+                           why: uploaded(said: atShare, records: 15, scattered: 15));
+            this.readWith();
+            this.stage = 3;
+            return false;
+        }
+        if (this.stage == 3) {
+            if (!this.compared(name: "scatter: 15 scattered at the share are drawn where they were placed, byte for byte")) { return false; }
+            RenderInfo settled = this.draw();
+            for (isize n = 30; n < 46; n = n + 1) { this.toggle(n: n); }
+            RenderInfo above = this.draw();
+            this.found.add(name: "scatter: above the share, 16 of 100 records, the whole buffer goes up instead: 100 records, none scattered",
+                           why: uploaded(said: above, records: 100, scattered: 0));
+            this.readWith();
+            this.stage = 4;
+            return false;
+        }
+        if (this.stage == 4) {
+            if (!this.compared(name: "scatter: above the share, the whole buffer draws every record where it was placed, byte for byte")) { return false; }
+            this.setShare(share: 1.0);
+            RenderInfo settled = this.draw();
+            for (isize n = 0; n < 100; n = n + 1) { this.toggle(n: n); }
+            RenderInfo every = this.draw();
+            this.found.add(name: "scatter: a share of 1 scatters every record changed, as Unity's Entities Graphics always does: 100 scattered",
+                           why: uploaded(said: every, records: 100, scattered: 100));
+            this.readWith();
+            this.stage = 5;
+            return false;
+        }
+        if (this.stage == 5) {
+            if (!this.compared(name: "scatter: every record scattered is drawn where it was placed, byte for byte")) { return false; }
+            this.setShare(share: 0.0);
+            RenderInfo settled = this.draw();
+            RenderInfo still = this.draw();
+            this.toggle(n: 42);
+            RenderInfo one = this.draw();
+            this.found.add(name: "scatter: a share of 0 writes the whole buffer for one record changed: 100 records, none scattered",
+                           why: uploaded(said: one, records: 100, scattered: 0));
+            this.readWith();
+            this.stage = 6;
+            return false;
+        }
+        if (this.stage == 6) {
+            if (!this.compared(name: "scatter: under a share of 0, the whole buffer draws the record where it was placed, byte for byte")) { return false; }
+            this.setShare(share: 0.15);
+            RenderInfo settled = this.draw();
+            this.growTo(count: 130);
+            RenderInfo grown = this.draw();
+            this.found.add(name: "scatter: a flat scene grown past its buffer goes up whole into a new one: 130 records, none scattered",
+                           why: uploaded(said: grown, records: 130, scattered: 0));
+            this.toggle(n: 129);
+            this.toggle(n: 101);
+            this.toggle(n: 64);
+            RenderInfo three = this.draw();
+            this.found.add(name: "scatter: the frame after, 3 changed are scattered into the new buffer",
+                           why: uploaded(said: three, records: 3, scattered: 3));
+            this.readWith();
+            this.stage = 7;
+            return false;
+        }
+        if (this.stage == 7) {
+            if (!this.compared(name: "scatter: records scattered into a grown buffer are drawn where they were placed, byte for byte")) { return false; }
+            // a renderer that compiled nothing first: the 3 settling would scatter, but its pipeline is only asked for now
+            Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+            r.clearColorMut() = Color.fromHex(hex: 0x000000);
+            RenderInfo coldSaid = this.drawBy(r: ref r);
+            this.found.add(name: "scatter: a renderer whose scatter's pipeline is still compiling writes the whole buffer instead: 130 records, none scattered",
+                           why: uploaded(said: coldSaid, records: 130, scattered: 0));
+            this.readBoth(r: ref r);
+            this.cold = Optional::Some(value: give r);
+            this.stage = 8;
+            return false;
+        }
+        if (this.stage == 8) {
+            if (!this.compared(name: "scatter: while its pipeline compiles, the whole buffer draws the frame the scatter would, byte for byte")) { return false; }
+            this.cold = Optional::None;
+            this.shaderCase();
+            this.ticks = 0;
+            this.stage = 9;
+            return false;
+        }
+        if (this.stage == 9) {
+            this.device.poll(wait: true);
+            this.ticks = this.ticks + 1;
+            ReadStatus s = match (this.mapped) { case Some(value: m): m.poll(); case None: ReadStatus::Failed(error: GpuError::Taken); };
+            bool pending = match (s) { case Pending: true; case _: false; };
+            if (pending && this.ticks < SETTLE_TICKS) { return false; }
+            string verdict = match (s) {
+                case Pending: "the map did not finish";
+                case Failed(error: e): e.message();
+                case Ready: "";
+            };
+            if (verdict.isEmpty()) {
+                DynamicArray<uint8> bytes = match (this.mapped) { case Some(value: m): m.bytes(); case None: DynamicArray.empty(); };
+                verdict = sameWords(got: bytes, want: scatteredWords());
+            }
+            this.found.add(name: "scatter: its shader places 26 records dispatched in rows, 2 x 3 workgroups: every slot named holds its record, every other its words",
+                           why: give verdict);
+            this.mapped = Optional::None;
+            this.readable = Optional::None;
+            this.instances = Optional::None;
+            RendererErrors refused = match (this.renderer) { case Some(value: r): r.takeErrors(); case None: { panic(msg: "made at the first stage"); } };
+            isize nRefused = refused.reports().length();
+            this.found.add(name: "scatter: the renderer refused nothing", why: nRefused == 0 ? "" : "it refused ${nRefused}");
+            DeviceErrors errs = this.device.takeErrors();
+            isize nerr = errs.reports().length();
+            string firstError = nerr > 0 ? errs.reports()[0].message() : "";
+            this.found.add(name: "scatter: its frames and its dispatch raise no WebGPU error",
+                           why: errs.isEmpty() ? "" : "the channel holds ${nerr} error(s), the first: " + firstError);
+            this.stage = 10;
+        }
+        return true;
+    }
+
+    // The package's scatter shader, dispatched over 26 records as `scatterGroups` splits them 2 a row, its instance
+    // buffer read back.
+    unsafe fn void shaderCase() {
+        DynamicArray<uint32> old = oldWords();
+        DynamicArray<uint32> outgoing = outgoingWords();
+        uint64 instanceBytes = cast<uint64>(SHADER_SLOTS * WORDS * 4);
+        BufferDescriptor id = BufferDescriptor.make(size: instanceBytes, usage: BufferUsage::Storage | BufferUsage::CopyDst | BufferUsage::CopySrc);
+        id.label(text: "the shader case's instances");
+        Buffer into = this.device.createBuffer(descriptor: give id);
+        DynamicArray<uint8> oldBytes = bytesOf(words: old);
+        this.queue.writeBuffer(buffer: into, offset: 0, data: oldBytes.view());
+        BufferDescriptor sd = BufferDescriptor.make(size: cast<uint64>(outgoing.length() * 4), usage: BufferUsage::Storage | BufferUsage::CopyDst);
+        sd.label(text: "the shader case's one write");
+        Buffer from = this.device.createBuffer(descriptor: give sd);
+        DynamicArray<uint8> outgoingBytes = bytesOf(words: outgoing);
+        this.queue.writeBuffer(buffer: from, offset: 0, data: outgoingBytes.view());
+        ShaderModuleDescriptor md = ShaderModuleDescriptor.make(wgsl: scatterWgsl());
+        md.label(text: "the scatter");
+        ShaderModule m = this.device.createShaderModule(descriptor: give md);
+        ComputePipelineDescriptor cd = ComputePipelineDescriptor.make(layout: Layout::Auto,
+                                                                     compute: ComputeState.make(module: give m, entryPoint: "place"));
+        cd.label(text: "the shader case's scatter");
+        ComputePipeline p = this.device.createComputePipeline(descriptor: give cd);
+        BindGroupDescriptor gd = BindGroupDescriptor.make(layout: p.getBindGroupLayout(index: 0));
+        gd.entry(binding: 0, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy into)));
+        gd.entry(binding: 1, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy from)));
+        gd.label(text: "the shader case's buffers");
+        BindGroup g = this.device.createBindGroup(descriptor: give gd);
+        CommandEncoder enc = this.device.createCommandEncoder();
+        ComputePassDescriptor pd = ComputePassDescriptor.make();
+        pd.label(text: "the shader case's pass");
+        ComputePass pass = give enc.beginComputePass(descriptor: give pd);
+        pass.setPipeline(pipeline: p);
+        pass.setBindGroup(index: 0, group: g);
+        ScatterGroups shape = scatterGroups(records: cast<isize>(SHADER_RECORDS), limit: 2);
+        pass.dispatchWorkgroups(workgroupCountX: shape.x, workgroupCountY: shape.y, workgroupCountZ: 1);
+        CommandEncoder after = give pass.end();
+        BufferDescriptor rd = BufferDescriptor.make(size: instanceBytes, usage: BufferUsage::MapRead | BufferUsage::CopyDst);
+        rd.label(text: "the shader case's read back");
+        Buffer back = this.device.createBuffer(descriptor: give rd);
+        after.copyBufferToBuffer(source: into, sourceOffset: 0, destination: back, destinationOffset: 0, size: instanceBytes);
+        CommandBuffer cb = give after.finish();
+        this.queue.submit(commands: give cb);
+        this.mapped = Optional::Some(value: back.mapRead(offset: 0, size: instanceBytes));
+        this.readable = Optional::Some(value: give back);
+        this.instances = Optional::Some(value: give into);
+    }
+}

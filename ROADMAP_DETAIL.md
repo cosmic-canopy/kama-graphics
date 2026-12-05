@@ -870,8 +870,47 @@ The parts, depth-first, each a case and a number:
    scene): `LightInstance` and `LightKind`, placed and written as an instance is, its slot written only when what the GPU
    reads of it differs, `RenderInfo.lights`, and a place giving no direction reported; a flat scene's ambient light and
    `Background`, a view's default clear its scene's background, every golden and the cube byte for byte;
-4. the scatter on `@kama/gpu`'s compute, the whole buffer above its share, the share measured;
-5. the numbers at 10⁴ against the scene graph's path.
+4. the scatter on `@kama/gpu`'s compute, the whole buffer above its share, the share measured. **Built** (kyoten's
+   sixty-second session; SPEC § The flat scene): the CPU keeps a copy of every record, as Bevy keeps its values; a
+   frame's changed records, their count and their slots go up in one write, and a compute pass placing them, one thread
+   a word, runs before any pass reads them, in rows of at most 65,535 workgroups, so no frame is too large to scatter,
+   which Bevy's one row cannot take; the whole buffer goes up when it is new, grown or another device's, above the
+   renderer's `scatterShare()`, strictly, and while the scatter's pipeline is not ready, which the first render drawing a
+   flat scene and `compileViews(views:)` ask for, the compile waiting for it; a refusal of it is reported once as
+   `Pipeline`, and every frame then goes whole; `RenderInfo.scattered`. The share, 0.35 by default, is where the scatter
+   costs what the whole buffer does, measured natively on the AMD Radeon 880M at 100,000 records, about 0.42 at 10,000
+   (kyoten's `docs/research/graphics.md` § 11): at 10⁵, 0.07 ms for 0.1 % changed, 0.52 ms for 10 % and 0.79 ms for
+   15 %, against the whole buffer's 2.2 to 2.7 ms and the 26 to 40 ms that one `writeBuffer` a record took. The web
+   takes the native share until a frame's GPU time can be read there (`@kama/gpu`'s GPU-6 or GPU-8). Every golden and
+   the cube byte for byte; the cube's player build 4,984 B more, 188,951 B, since every renderer drawing a flat scene
+   can scatter (its record's reason attributes it). The gate green: 715 cases natively, debug and release, 716 in
+   Firefox and Chrome for Testing, 691 in Edge, debug and release, and the cube on every leg, its native runs on a
+   display (23 min 26 s; a first run lost the display at 04:21, its native cube legs failing as GPU-18 records, and
+   was stopped). 16 of 17 mutations caught (kyoten's `.scratch/s62/gfx21/mutate.sh`); the one left, `compileViews`
+   not waiting for the scatter's pipeline, changes only whether a program's first frames after it upload whole,
+   drawing the same frame, and only when the scatter's
+   12-line compute pipeline compiles after every render pipeline the same request waits for, which natively it never
+   does. One mutation, the compile never asking for it, ran 26 cases to their 10-second deadline, each a compile
+   request never answered. **Found, not yet handled:** a flat scene's records are bound whole, and WebGPU's default
+   `maxStorageBufferBindingSize`, 128 MiB, holds 699,050 of them, past which the bind group is refused; the renderer asks
+   for the default limits. A scene that large is the level's and beyond (GFX-2), where the answer is asked for: the
+   adapter's own limit asked for, or the records split across bindings;
+5. the numbers at 10⁴ against the scene graph's path. **Measured** (kyoten's sixty-second session, kyoten's
+   `.scratch/s62/gfx21/tenk/`, natively on the AMD Radeon 880M, release, two runs each, the same probe on the commit
+   before part 4 and on part 4): 10,000 instances on one box and one unlit material, 20,000 draws a frame, the median
+   frame with the queue drained:
+
+   | moved a frame | the scene graph, before | the scene graph, part 4 | a flat scene, before | a flat scene, part 4 |
+   |---|---|---|---|---|
+   | none | 11.8 to 12.0 ms | 12.0 ms | 11.0 ms | 11.0 ms |
+   | 1 % | 11.8 to 12.1 ms | 12.0 to 12.1 ms | 11.1 to 11.3 ms | 11.0 ms |
+   | 15 % | 16.2 to 16.8 ms | 12.3 to 12.8 ms | 15.5 ms | 11.1 ms |
+   | all | 43.1 to 43.5 ms | 13.9 to 14.3 ms | 40.0 to 40.3 ms | 11.9 to 12.0 ms |
+
+   So at 10⁴ an upload no longer costs more than the draws: what is left is the 20,000 draws, about 10 ms of the
+   render's CPU whatever moved, which batching a geometry and material in common (GFX-2) and render bundles (`@kama/gpu`'s
+   GPU-7) address. An engine's flat scene costs about a millisecond less than the scene graph's tree with nothing moved,
+   its walk, and two less with every one moved, its world matrices.
 
 **Parts 4 and 5 follow kyoten's hello cube** (kyoten's owner, 2026-12-03, (A)): parts 2 and 3, then kyoten's drawing
 part and its default prefabs, so the hello cube draws, then parts 4 and 5 before the level (GFX-2), whose 10⁴ instances

@@ -44,7 +44,7 @@ by any of them.
 - **Budget:** `—` until the first measurement sets it: the web code the feature adds (KB of 1,000 bytes, brotli) and
   its GPU time on each reference machine at that machine's default preset (GPU time waits on `@kama/gpu`'s timestamp
   queries, GPU-6).
-  - **GFX-1's rows share the cube's measurement,** `189.0 KB, the cube's`: its player build's wasm plus JS,
+  - **The cube's rows share its measurement,** `189.0 KB, the cube's`: its player build's wasm plus JS,
     `examples/cube/web-size.json`, which the gate holds as a ratchet. None of them can be left out of a cube, and the
     compiler inlines them together, so a split between them would be false (kyoten's rendering.md § Decided,
     2026-11-20). `tools/check-features.sh` holds that number to the record.
@@ -68,7 +68,7 @@ that kind needs.
 
 | Example | What it is | Row |
 |---|---|---|
-| cube | a lit, spinning cube on the web and natively | GFX-1 |
+| cube | a lit, spinning cube on the web and natively | shipped |
 | level | a level loaded from glTF, about 10⁴ draws a frame | GFX-2 |
 | viewer | a product viewer, as faithful to glTF as it can be | GFX-3 |
 | shooter | a shooter's level: lights, shadows, post-processing, particles and a HUD | GFX-4 |

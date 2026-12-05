@@ -17,18 +17,16 @@ decided design are [AGENTS.graphics.md](AGENTS.graphics.md), and the history is 
 examples needs, built depth-first on the web and natively, and every example is a test. The state of the art follows as
 programs ask, each technique a ladder of methods, best first.
 
-## NOW: the first slice
+## NOW: a level
 
 | id | item | why |
 |---|---|---|
-| GFX-1 | **A lit cube**, the first slice through every part: the renderer on the web and natively, the scene graph on the flat core, a box, the standard material, a camera, a sun and ambient light, the depth prepass, 4× MSAA, HDR with AgX, pipelines compiled off the frame, and the first golden image | [detail](ROADMAP_DETAIL.md#cube) |
-| GFX-21 | **The flat core's engine surface**, what kyoten's render module drives: instances by id, each a world matrix written straight from an engine's transform, a geometry and a material; the changed records uploaded together; lights and cameras as data. Designed, measured and asked before kyoten's hello cube draws | [detail](ROADMAP_DETAIL.md#engine-surface) |
+| GFX-2 | **A level**: glTF with KTX2 textures, about 10⁴ draws by automatic instancing, frustum culling, and GPU time per pass | [detail](ROADMAP_DETAIL.md#level) |
 
 ## NEXT: a slice per example
 
 | id | item | why |
 |---|---|---|
-| GFX-2 | **A level**: glTF with KTX2 textures, about 10⁴ draws by automatic instancing, frustum culling, and GPU time per pass | [detail](ROADMAP_DETAIL.md#level) |
 | GFX-3 | **A product viewer**: glTF's full material, lighting from an HDR image, Neutral tone mapping, orbit controls, picking, skins and clips, transmission, and screenshots | [detail](ROADMAP_DETAIL.md#viewer) |
 | GFX-4 | **A shooter's level**: sun, spot and point shadows, many clustered lights, bloom, ambient occlusion, TAA with the library's upscaler, auto exposure, LODs, decals, GPU particles, sprites and text | [detail](ROADMAP_DETAIL.md#shooter) |
 | GFX-5 | **Stereo on a standalone headset, natively** (Meta Quest 3): multiview, foveated rendering, motion vectors for space warp, and a mobile GPU's budget | [detail](ROADMAP_DETAIL.md#headset) |

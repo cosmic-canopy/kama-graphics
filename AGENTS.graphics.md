@@ -101,7 +101,7 @@ need to be able to do the state of the art in graphics."
     are elsewhere.
 
 **The design pass is done** (kyoten's KYR-68, 2026-11-11). Next is GFX-1, a lit cube; `@kama/gpu`'s render pipeline
-set (GPU-4) is built, and GFX-1's four questions are decided (2026-11-14, [ROADMAP_DETAIL.md](ROADMAP_DETAIL.md#cube)):
+set (GPU-4) is built, and GFX-1's four questions are decided (2026-11-14, kyoten's rendering.md § Decided):
 reversed depth, typed nodes with a public node contract, byte-for-byte software goldens, and FLIP on the reference
 machines. Its first part's three are decided too (the same day): a `Renderer` gets its GPU both ways, the goldens are
 PNGs through `@kama/image` (`../kama-image`, a package of its own, its design pass first), and each leg names its
@@ -115,13 +115,13 @@ software GPU while only `tools/update-goldens.sh` writes a golden. `@kama/gpu`'s
   - a target's format decides what it holds, the default 8-bit sRGB target what the window would show;
   - a read hands back an `@kama/image` `Image`.
 
-**Part 2 is built** (2026-11-15), its three questions decided that day ([ROADMAP_DETAIL.md](ROADMAP_DETAIL.md#cube)):
+**Part 2 is built** (2026-11-15), its three questions decided that day (kyoten's rendering.md § Decided):
 rotation held both ways, as an `Euler` with five safeguards and a `Quat`; `MeshBasicMaterial` with its WGSL by hand until
 part 3; every shared object a `Shared<T>` made with `new`. Its question 4 was decided the same day: a misuse the types
 cannot refuse is refused and reported, never ending the program, as `@kama/gpu`'s decision 9, built the next session
 (SPEC § Misuse).
 Then part 3, typed nodes compiled to WGSL and the lit box. Its question, how the library's shader functions reach a
-material compiled at run time, was decided on 2026-11-15 ([ROADMAP_DETAIL.md](ROADMAP_DETAIL.md#cube)): typed-node
+material compiled at run time, was decided on 2026-11-15 (kyoten's rendering.md § Decided): typed-node
 functions in kama, a WGSL function as text the escape, and no WESL linker at run time. **Part 3's first part is built**
 (2026-11-15, SPEC § Typed nodes and § The compiler):
 - typed nodes and typed functions;
@@ -133,7 +133,7 @@ functions in kama, a WGSL function as text the escape, and no WESL linker at run
 - `MeshStandardMaterial`'s values and `emissiveNode`;
 - a material compiled again when its nodes change (`graphVersion()`).
 
-Its third part, the lights, is built, its three questions decided (2026-11-16, ROADMAP_DETAIL § GFX-1): the lights
+Its third part, the lights, is built, its three questions decided (2026-11-16, kyoten's rendering.md § Decided): the lights
 reach a shader as data, a storage buffer of any length, so a light's change compiles nothing; the direct light reads
 three.js's DFG table through a texture node; a directional light points at `target()`, a world-space point. In four
 steps (SPEC § The renderer, § Materials, § The scene graph, § Typed nodes, § The compiler and § Tests):
@@ -144,7 +144,7 @@ steps (SPEC § The renderer, § Materials, § The scene graph, § Typed nodes, �
 - the lit goldens, one for each feature the part built, named as FEATURES.md names its test.
 
 **Part 4, the frame, is built** (2026-11-18): the depth prepass, 4x MSAA, the 16-bit float target and AgX. Its three
-questions were decided on 2026-11-17 (ROADMAP_DETAIL § GFX-1): a ladder of MSAA resolves, the tone-mapped one best;
+questions were decided on 2026-11-17 (kyoten's rendering.md § Decided): a ladder of MSAA resolves, the tone-mapped one best;
 both AgXs, Blender's the default; exposure on each camera in EV100; and tone mapping, the owner added, on each camera
 too. Its steps (SPEC § The renderer and § The camera): the depth prepass; the HDR frame with each camera's exposure;
 tone mapping, Blender's AgX by default through a table the renderer makes, and r187's AgX, each with its golden;
@@ -152,7 +152,7 @@ natively on Windows the legs compile with `@kama/gpu`'s DXC, as Firefox does (20
 and the anti-aliasing method on the renderer, one list of whole methods as the owner decided (2026-11-18), the
 tone-mapped resolve the default.
 
-**Part 5 is built** (2026-11-18 to 2026-11-19): its three questions were decided as revised (ROADMAP_DETAIL § GFX-1):
+**Part 5 is built** (2026-11-18 to 2026-11-19): its three questions were decided as revised (kyoten's rendering.md § Decided):
 every way a draw takes while its pipeline compiles, the program's choice, the material's general form by default;
 presets the game owns; shaders built ahead left to kyoten's question 11. Step 1 (SPEC § The renderer): pipelines
 compiled off the frame, `General`, `Skip` and `Wait`, and `compile(scene:, camera:)`. Step 2 (SPEC § The renderer and §
@@ -163,7 +163,7 @@ The renderer): `Quality`, a value the game owns with the library's four presets 
 handing back the quality in effect, `quality()`, and `supportsAntialiasing(method:)`; the step-down comes with the
 first method a device may lack (GFX-19).
 
-**Part 6 is built** (2026-11-19 and 20): its first step's three questions were decided (ROADMAP_DETAIL § GFX-1), and step 1
+**Part 6 is built** (2026-11-19 and 20): its first step's three questions were decided (kyoten's rendering.md § Decided), and step 1
 is built (SPEC § The renderer, § The camera and § Reading the window back): `Renderer.make(window:, options:)`, a
 renderer in a window requesting its own GPU, a camera's aspect following what it draws into, vsync as a property pair,
 and `readWindowPixels()`, a read of the window by Bevy's way. Step 2 is built (SPEC § The example): `examples/cube`, a
@@ -178,7 +178,7 @@ holds the cube beside the same cube on three.js, 172.8 KB by three.js's own tool
 2026-12-05, when kyoten's owner retired the 150 KB gauge: three.js is a graphics library, this package's peer, never
 an engine's.
 
-**GFX-21, the flat core's engine surface, is built** (ROADMAP_DETAIL § GFX-21): its four questions on
+**GFX-21, the flat core's engine surface, is built** (kyoten's rendering.md § Decided): its four questions on
 2026-11-27, and on 2026-12-02 what holds the instances, a public `FlatRenderScene` that a `Scene` holds one of and each
 view names (kyoten's owner, (A)). `@kama/gpu`'s compute (its GPU-5, parts 1 to 3) is built for its scatter. Its first
 part is built (SPEC § The flat scene): `FlatRenderScene`, `Instance` and `Cell`, the 192-byte record with the previous
@@ -189,6 +189,10 @@ session). Its part 4 is built (SPEC § The flat scene): a frame's changed record
 buffer above the renderer's `scatterShare()`, 0.35, measured natively. Its part 5 is measured: at 10⁴, every instance
 moved, a frame takes 12 ms where it took 40, and what is left is the 20,000 draws, GFX-2's batching and `@kama/gpu`'s
 render bundles.
+
+**GFX-1 and GFX-21 have left the ROADMAP** (kyoten's owner, 2026-12-05, (A)): what they built is the SPEC, how each part
+was decided is kyoten's rendering.md § Decided and the git log, and the cube's row in FEATURES.md is `shipped`. The
+level, GFX-2, is NOW, and takes what GFX-21 found and left: the flat scene's binding limit, and the 20,000 draws.
 GFX-1 is built depth-first, and every example is a test: a headless readback and a golden image, on web and native. A
 feature a program does not use drops out at link time. [SPEC.md](SPEC.md) is what is built so far, and grows with each
 part.

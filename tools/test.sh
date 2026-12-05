@@ -394,7 +394,7 @@ else
     # frame, or held to one number alone, would fail here.
     flip="$(nativeFlip)"
     if [ -n "$flip" ] && [ -x "tests/out/cube-native-debug/cube$EXE" ]; then
-        "tests/out/cube-native-debug/cube$EXE" --frames $((CUBE_FRAMES / 2)) --flip-against "$flip" < /dev/null 2>&1 | tr -d '\r' \
+        boundedCube "tests/out/cube-native-debug/cube$EXE" --frames $((CUBE_FRAMES / 2)) --flip-against "$flip" < /dev/null 2>&1 | tr -d '\r' \
             > tests/out/cube-flip-other.log && code=0 || code=$?
         if [ "$code" != 0 ] \
                 && grep -q "^FAIL flip cube against $flip: its mean error, [0-9.e-]*, is above 0.005; and [0-9]* of its [0-9]* pixels, a share of [0-9.e-]*, err above 0.1, more than " tests/out/cube-flip-other.log \

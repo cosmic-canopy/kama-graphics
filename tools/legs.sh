@@ -60,7 +60,8 @@ mkdir -p tests/out
 
 # A browser run, bounded where `timeout` exists: `kama run` has no time limit, and a browser that never asks for the page
 # waits for ever (kyoten's KY-53).
-bounded() { if command -v timeout >/dev/null 2>&1; then timeout 300 "$@"; else "$@"; fi; }
+bounded() { boundedFor 300 "$@"; }
+boundedFor() { local secs="$1"; shift; if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"; else "$@"; fi; }
 
 # What a browser is (firefox, chrome-for-testing, edge or chrome), and what `kama run` starts it with, one word a line
 # and nothing for most (tools/browsers.mjs).
@@ -155,7 +156,21 @@ runCube() {
     local mode="$1" gpu="$2" log="$3" flip="${4:-}" args=(--frames "$CUBE_FRAMES")
     [ -n "$gpu" ] && args+=(--golden "$gpu")
     [ -n "$flip" ] && args+=(--flip-against "$flip")
-    "tests/out/cube-native-$mode/cube$EXE" "${args[@]}" < /dev/null 2>&1 | tr -d '\r' | tee "$log"
+    boundedCube "tests/out/cube-native-$mode/cube$EXE" "${args[@]}" < /dev/null 2>&1 | tr -d '\r' | tee "$log"
+}
+
+# A native run of examples/cube, in a window, bounded as a browser run is (kyoten's docs/design/rendering.md § Decided,
+# 2026-12-05, its owner's word): a window whose display goes away waits for frames that never come (GPU-18's machine
+# with no display; one gate stalled 2 h 20 min on it), so a run still going after CUBE_BOUND seconds is stopped and fails
+# its leg, saying why. A run takes seconds, WARP's the longest.
+CUBE_BOUND="${CUBE_BOUND:-300}"
+boundedCube() {
+    local code=0
+    boundedFor "$CUBE_BOUND" "$@" || code=$?
+    if [ "$code" = 124 ]; then
+        echo "FAIL examples/cube natively: still running after $CUBE_BOUND s, so stopped: a native window waits for frames for ever once its display is lost"
+    fi
+    return "$code"
 }
 
 runCubeKama() {

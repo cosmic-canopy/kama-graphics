@@ -1124,9 +1124,22 @@ kama's floor for a first publish is `tests/` green on every target the library c
 When, among the slices, is the owner's call when the row comes up.
 
 <a id="web-size"></a>
-## GFX-20: the cube's web code against its gauge
+## GFX-20: the cube's web code beside three.js's
 
-**What drives it:** kyoten's hello cube has a gauge of 150 KB of code on the web (wasm plus JS, release, brotli;
+**Its comparison since 2026-12-05 is the same cube on three.js** (kyoten's `docs/design/web-and-native.md` question 4,
+its owner: "Three.js is NOT an engine", "it is a general purpose web graphics library", "our fair comparison would be
+kama graphics which is our kama analog to Three.js"). The 150 KB below was kyoten's hello cube's gauge, an engine and
+its game held to three.js's whole WebGL library, and is retired. Measured that day (kyoten's
+`docs/research/web-baseline.md` § 1): `examples/cube`'s scene on three.js r187's `WebGPURenderer`, bundled by
+three.js's own tools (Rollup and terser), tree-shaken and minified, is **172,827 B** at brotli 11, the cube keeping 69%
+of the library; 182,115 B by esbuild, and 103,605 B on `WebGLRenderer`. The cube's player build is **188,951 B**, 9%
+more, a whole program: this library's code the cube reaches, `@kama/gpu`, `@kama/window`, kama's runtime, libc,
+emscripten's loader, the goldens' file packager (KY-63) and its frame read, "all required to run kama graphics so I'd
+say that is fair to compare to what is required to run Three.js in full" (the owner). The row: the gate reports the
+three.js cube beside the ratchet, never failing on it, and each saving below is measured, taken only when it drops no
+feature and costs no speed, a frame's or a load's ("I don't want to nerf features or negatively impact performance").
+
+**What drove it first:** kyoten's hello cube has a gauge of 150 KB of code on the web (wasm plus JS, release, brotli;
 kyoten's `docs/design/web-and-native.md` question 4), and a player's build of `examples/cube` is its ratchet: 169.1 KB
 on 2026-11-20 (`examples/cube/web-size.json`; kama 0.9.978, emcc 6.0.13), with `ENVIRONMENT=web`. The stand-in measured
 before it, with no assets and emmalloc, was 158.7 KB (kyoten's `.scratch/s42/size/`); the ratchet's build holds 6.8 KB

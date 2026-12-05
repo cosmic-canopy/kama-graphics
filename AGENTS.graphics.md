@@ -173,8 +173,10 @@ to its software golden by FLIP, from `@kama/imagediff` (`../kama-imagediff`), na
 Chrome for Testing's scale, against SwiftShader's, and both golden comparisons are that package's. Step 4 is built
 (SPEC § The example and § Tests): the cube's web code as a player gets it (`--define CUBE_PLAYER`) held by a ratchet,
 169.1 KB, a golden for each feature GFX-1 built that draws something of its own, and FEATURES.md saying what is built,
-14 rows built and 9 partial. Next, kyoten's join draws the hello cube through the library, which closes GFX-1; GFX-20
-looks for what brings the cube under the 150 KB gauge.
+14 rows built and 9 partial. Next, kyoten's join draws the hello cube through the library, which closes GFX-1. GFX-20
+holds the cube beside the same cube on three.js, 172.8 KB by three.js's own tools against its 189.0 KB, since
+2026-12-05, when kyoten's owner retired the 150 KB gauge: three.js is a graphics library, this package's peer, never
+an engine's.
 
 **GFX-21, the flat core's engine surface, is built** (ROADMAP_DETAIL § GFX-21): its four questions on
 2026-11-27, and on 2026-12-02 what holds the instances, a public `FlatRenderScene` that a `Scene` holds one of and each

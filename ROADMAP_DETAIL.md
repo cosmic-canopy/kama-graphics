@@ -42,6 +42,24 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
     across bindings.
 - **Done:** the level renders at about 10⁴ draws on the reference machines, and the loader's corpus matches its goldens.
 
+<a id="frames-in-flight"></a>
+## GFX-22: frames in flight bounded with no window
+
+**What drives it:** kyoten's sixty-third session (its `docs/design/rendering.md` § Decided, 2026-12-05, question 10,
+(A); its owner: "sounds good"). Natively with no surface nothing waits for the GPU outside a pixel read, so a program
+drawing flat out runs ahead of it without limit, each submission holding its memory until the GPU reaches it.
+kyoten's hello cube, 20,000 frames with no window, grew to 7.7 GB in 12 s, and wgpu refused a submit. A probe's wait
+for the queue after each render held the same run at 335 MB: a queue, not a leak.
+
+- **What it builds:** with no surface, the renderer counts the frames it has submitted and the GPU has not finished.
+  Before it submits one past the bound, it waits for the oldest. The bound is `framesInFlight`, a getter and setter, 2
+  by default, as Godot's `frame_queue_size` and Unity's `maxQueuedFrames` are and as wgpu's surface bounds a window's
+  (`desired_maximum_frame_latency`, 2). Nothing changes with a surface, which bounds it already, or on the web, where
+  the browser paces each frame.
+- **What it needs:** `@kama/gpu`'s `onSubmittedWorkDone`, brought forward from its GPU-8, natively and on the web.
+- **Done:** 10,000 frames drawn with no surface, natively, debug and release, at memory that stops growing, red first
+  without the bound; and kyoten's long `--no-window` run ending with 0.
+
 <a id="viewer"></a>
 ## GFX-3: a product viewer
 

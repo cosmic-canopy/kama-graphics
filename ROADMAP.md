@@ -11,7 +11,7 @@ decided design are [AGENTS.graphics.md](AGENTS.graphics.md), and the history is 
 > **`GFX-<n>` is a permanent id, not a position.** It is assigned once, from the counter below, which the same edit
 > bumps; it is never reused or renumbered, and a shipped row's id retires with it.
 
-**Next id: GFX-22**
+**Next id: GFX-23**
 
 **The order is by example** (the design pass, 2026-11-11, "and may change"). Each slice is what one of the library's
 examples needs, built depth-first on the web and natively, and every example is a test. The state of the art follows as
@@ -22,6 +22,7 @@ programs ask, each technique a ladder of methods, best first.
 | id | item | why |
 |---|---|---|
 | GFX-2 | **A level**: glTF with KTX2 textures, about 10⁴ draws by automatic instancing, frustum culling, and GPU time per pass | [detail](ROADMAP_DETAIL.md#level) |
+| GFX-22 | **Frames in flight bounded with no window**: natively, drawing with no surface waits for the oldest frame past `framesInFlight`, 2 by default, as a surface bounds them with one; on `@kama/gpu`'s `onSubmittedWorkDone`, brought forward from its GPU-8 | [detail](ROADMAP_DETAIL.md#frames-in-flight) |
 
 ## NEXT: a slice per example
 

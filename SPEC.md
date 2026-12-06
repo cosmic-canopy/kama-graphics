@@ -19,9 +19,10 @@ Not published.
 ## Using it
 
 A program sets `"webgpu": true` in its own `kama.json` (kama reads that key from the root manifest only) and, until they
-are published, names `@kama/gpu`, `@kama/window` and `@kama/image` beside `@kama/graphics`, since kama allows a path
-dependency only at the top level. Natively kama finds wgpu-native's SDK at `$KAMA_WGPU_DIR`. Everything is
-`import { graphics::… }`.
+are published, names `@kama/gpu` and `@kama/window` beside `@kama/graphics`, since kama allows a path dependency only at
+the top level. `@kama/image` comes from the registry, `^0.1.0`, and a program that names it too names that range, since
+kama refuses one package named by a path and by a range in one program. Natively kama finds wgpu-native's SDK at
+`$KAMA_WGPU_DIR`. Everything is `import { graphics::… }`.
 
 ```kama
 Window window = …;   // @kama/window's, opened by the program, natively or on the page's canvas

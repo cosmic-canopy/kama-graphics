@@ -294,9 +294,9 @@ on every run, and compared byte for byte.
   architecture, `swiftshader-arm64.png` beside `swiftshader.png` (`tools/legs.sh`' `cubeGolden`, arm64 for Linux's
   aarch64 too, any other as `uname -m` names it), every comparison staying exact, as Chromium's and Skia's pixel tests
   keep a baseline per configuration. The tests' goldens stay one per GPU, and FLIP's reference is the GPU's own, its
-  tolerance wider than a step. The Mac writes `swiftshader-arm64.png` with `tools/update-goldens.sh`, whose records keep
-  a golden's name whole (`collect`, now in `tools/legs.sh`); until then the cube's SwiftShader legs there fail on "no
-  golden yet". Held by 13 crafted cases (the golden each leg names on x86-64, arm64 and another architecture, and
+  tolerance wider than a step. The Mac wrote `swiftshader-arm64.png` with `tools/update-goldens.sh`, whose records keep
+  a golden's name whole (`collect`, now in `tools/legs.sh`), on 2026-12-09: x86-64's golden but for that one texel.
+  Held by 13 crafted cases (the golden each leg names on x86-64, arm64 and another architecture, and
   `collect`'s records), red first on the committed `tools/legs.sh` (11 of them, the other two guards), and natively on
   WARP by `--golden swiftshader-arm64` refused on its adapter, `--golden warp-arm64` looked for as
   `goldens/warp-arm64.png` and its frame printed as that golden's, and six names refused (`warp-`, `warp-ARM64`,

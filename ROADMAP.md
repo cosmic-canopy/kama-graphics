@@ -13,6 +13,11 @@ decided design are [AGENTS.graphics.md](AGENTS.graphics.md), and the history is 
 
 **Next id: GFX-23**
 
+**Several machines work this list,** as kama's and kyoten's (the owner, 2026-12-08: "claiming tasks before
+pushing. We have been doing that on kama"). A row one of them is building starts with *Claimed: <machine>,
+<date>*, pushed before the work starts; the others leave it alone, and the claim goes when the row ships or is
+released.
+
 **The order is by example** (the design pass, 2026-11-11, "and may change"). Each slice is what one of the library's
 examples needs, built depth-first on the web and natively, and every example is a test. The state of the art follows as
 programs ask, each technique a ladder of methods, best first.

@@ -1,7 +1,7 @@
 // tools/browsers.mjs: the browsers the web leg runs in under `kama run --target WASM`, and what each is started with.
 // Copied from @kama/gpu (its AGENTS.gpu.md item 11, with @kama/window's WIN-18), since each package keeps its own, and
 // changed in one place: kamaRunFlags gives Edge and an installed Chrome a scale of 1.5, as Chrome for Testing has
-// (kyoten's rendering.md § Decided, 2026-11-20). node 22 or later; no npm packages.
+// (kyoten's rendering.md § Decided, 2026-11-20), and Firefox off Windows too. node 22 or later; no npm packages.
 //
 //   node tools/browsers.mjs run              # one path a line: Edge and Chrome as installed, then the newest Firefox and
 //                                            # the newest Chrome for Testing pinned under $KAMA_BROWSERS (~/browsers)
@@ -129,9 +129,13 @@ export function runBrowsers() {
 //   --scale 1.5: a device scale that is not 1, so pixel sizes are not CSS sizes, as the retired driver ran it. Edge and an
 //     installed Chrome take it too (kyoten's rendering.md § Decided, 2026-11-20), so every Chromium leg runs at one
 //     scale, and a frame drawn on its own GPU is the size of SwiftShader's, which @kama/graphics holds it to by FLIP.
-export function kamaRunFlags(browser) {
+//     So does Firefox off Windows, which runs on its machine's GPU there, held to SwiftShader's golden the same way
+//     (tools/legs.sh' runFlip); on Windows it draws on WARP, held to WARP's golden, the native leg's, at a scale of 1.
+// `platform` is node's name for a system, this one's unless a crafted case names another.
+export function kamaRunFlags(browser, platform = process.platform) {
     const k = kind(browser);
     if (k === 'edge' || k === 'chrome') return ['--scale', '1.5'];
+    if (k === 'firefox') return platform === 'win32' ? [] : ['--scale', '1.5'];
     if (k !== 'chrome-for-testing') return [];
     return ['--scale', '1.5',
             '--chromium-arg', '--enable-unsafe-webgpu',

@@ -243,6 +243,17 @@ if command -v node >/dev/null 2>&1; then
     gateCase "on macOS, the pinned Chrome for Testing names SwiftShader" "swiftshader/" "$(goldenOn Darwin "$cftPath")"
     gateCase "Edge names no software GPU, and is held by FLIP to SwiftShader's golden" "/swiftshader" \
         "$(goldenOn MINGW64_NT-10.0 "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")"
+    # ...and each runs at its golden's scale: SwiftShader's 1.5 where FLIP holds a frame to it, WARP's 1 where a leg
+    # names WARP (tools/browsers.mjs' kamaRunFlags, on each platform node names).
+    flagsOn() {
+        node --input-type=module -e "import { kamaRunFlags } from './tools/browsers.mjs';
+            console.log(kamaRunFlags(process.argv[1], process.argv[2]).join(' '));" "$2" "$1" | tr -d '\r'
+    }
+    gateCase "on Windows, Firefox runs at a scale of 1, WARP's golden's" "" "$(flagsOn win32 "$ffPath")"
+    gateCase "on macOS, Firefox runs at a scale of 1.5, SwiftShader's golden's" "--scale 1.5" "$(flagsOn darwin "$ffPath")"
+    gateCase "on Linux, Firefox runs at a scale of 1.5, SwiftShader's golden's" "--scale 1.5" "$(flagsOn linux "$ffPath")"
+    gateCase "Edge runs at a scale of 1.5, SwiftShader's golden's" "--scale 1.5" \
+        "$(flagsOn win32 "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")"
 fi
 
 step "the roadmap"

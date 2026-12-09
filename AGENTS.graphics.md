@@ -244,18 +244,26 @@ running nothing. It builds the kama `.kama-version` pins, and no other, cached b
 commit of this package's); fetches wgpu-native and DXC into `@kama/gpu`'s checkout, as on a machine; and draws natively
 on a software adapter, as wgpu's own CI does: Mesa's lavapipe on Linux, WARP on Windows, Metal on macOS's runners. The
 pinned browsers are fetched by `tools/fetch-browsers.sh` (kyoten's), and Edge and Chrome as installed are left out
-(`KAMA_BROWSERS_INSTALLED=0`), since they run on a real GPU, which a hosted runner has none of. On Linux the gate runs
-under Xvfb, so a window opens. Each FAIL line is an annotation carrying the output after it (`.github/annotate.awk`,
-kyoten's). A bump is a commit of its own, made with the gate green on the new compiler, that moves the pin and raises
-every manifest's `"kama"` minimum to it (kyoten's web-and-native.md § Decided, 2026-12-08).
+(`KAMA_BROWSERS_INSTALLED=0`), since they run on a real GPU, which a hosted runner has none of. The browser legs run on
+macOS's runner alone (`KAMA_BROWSER_LEGS`: `0` on Linux's and Windows', each skip printed, `1` on macOS's, which fails
+a leg it would skip; kyoten's web-and-native.md § Decided, 2026-12-08, question 14), and only there are the browsers
+fetched. On Linux the gate runs under Xvfb, so a window opens; off Win32 a window has no surface yet (`@kama/window`'s
+WIN-12, `@kama/gpu`'s GPU-11), so the window cases and the cube's native run are held to saying so, and GPU-11 turns
+those holds red. Firefox names WARP on Windows alone, its fallback adapter there; elsewhere it runs on its GPU, held by
+FLIP as Edge is. Every failure is a FAIL line, a crashed run's and a refused build's included, and each is an annotation
+carrying the output after it (`.github/annotate.awk`, kyoten's). A line is looked for in a log by reading the file itself
+(`hasLine`), never through a pipe into `grep -q`: that stops at its first match and cuts the writer off, which
+`pipefail` read as a failure on macOS's runner once a log outgrew the pipe. A bump is a commit of its own, made with the
+gate green on the new compiler, that moves the pin and raises every manifest's `"kama"` minimum to it (kyoten's
+web-and-native.md § Decided, 2026-12-08).
 
 **The tests are one program, `tests/`, and every frame in them is held to a golden** (kyoten's rendering.md § Decided,
 GFX-1's part 1, question 3): a saved picture of what a test draws, rendered on a software GPU, which draws the same bytes
 on every run, and compared byte for byte.
-- **Each leg names its software GPU** (tools/legs.sh): `--golden warp` natively on Windows and in Firefox,
-  `--golden swiftshader` in the pinned Chrome for Testing. Edge and an installed Chrome, macOS natively and Linux
-  natively until lavapipe is measured name none and compare no golden. The adapter is held to what it can say: its kind
-  is CPU, and SwiftShader's architecture names it.
+- **Each leg names its software GPU** (tools/legs.sh): `--golden warp` natively on Windows and in Firefox there,
+  `--golden swiftshader` in the pinned Chrome for Testing. Edge and an installed Chrome, Firefox off Windows, macOS
+  natively and Linux natively until lavapipe is measured name none and compare no golden. The adapter is held to what
+  it can say: its kind is CPU, and SwiftShader's architecture names it.
 - **Every browser runs under `kama run`, started as `tools/browsers.mjs` says** (decided with the owner on 2026-11-14,
   kyoten's rendering.md § Decided). The pinned Chrome for Testing alone takes flags, on its own command line:
   `--enable-unsafe-webgpu` and `--enable-unsafe-swiftshader`, which offer WebGPU SwiftShader,

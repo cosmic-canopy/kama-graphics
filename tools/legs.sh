@@ -2,11 +2,13 @@
 # golden is written from exactly the runs the gate then holds it to.
 #
 # Each leg names its software GPU (kyoten's rendering.md § Decided, GFX-1's part 1, question 3), since the adapter cannot
-# say which it is: WARP natively on Windows and as Firefox's fallback adapter (`--golden warp`), SwiftShader in the pinned
+# say which it is: WARP natively on Windows and as Firefox's fallback adapter there (`--golden warp`), SwiftShader in the pinned
 # Chrome for Testing (`--golden swiftshader`), which Chromium offers WebGPU only when its command line asks: every browser
 # runs under `kama run`, and tools/browsers.mjs says what each is started with (decided with the owner on 2026-11-14).
 # A leg with no software GPU names none, and compares no golden:
 #   - Edge and an installed Chrome, which run as a player's do, on their real GPU: the web's hardware leg;
+#   - Firefox off Windows: WARP is Direct3D 12's, and Firefox has offered no other fallback adapter, so it runs on the
+#     machine's GPU there, held by FLIP as Edge and Chrome are;
 #   - natively on macOS, where Metal has none;
 #   - natively on Linux, until lavapipe is measured.
 #
@@ -70,25 +72,27 @@ browserFlags() { node tools/browsers.mjs flags "$1" | tr -d '\r'; }
 
 # The software GPU each leg names, "" for none. The pinned Chrome for Testing names SwiftShader, which its flags offer;
 # a run whose flags do not offer it fails on the adapter, never comparing a hardware frame.
-nativeGolden() { case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) echo warp ;; *) echo "" ;; esac; }
+onWindows() { case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) return 0 ;; *) return 1 ;; esac; }
+nativeGolden() { if onWindows; then echo warp; fi; }
 runGolden() {
     case "$(browserKind "$1")" in
-        firefox) echo warp ;;
+        firefox) if onWindows; then echo warp; fi ;;
         chrome-for-testing) echo swiftshader ;;
-        *) echo "" ;;
+        *) ;;
     esac
 }
 
 # The software golden a leg on a player's GPU holds examples/cube's frame to by FLIP (GFX-1's part 6, step 3; kyoten's
 # rendering.md § Decided, 2026-11-20): natively on Windows, WARP's, at the same 640 x 400; a Chromium on its own GPU
-# (Edge, an installed Chrome), at Chrome for Testing's scale of 1.5, SwiftShader's, the web's, so every web leg on every
-# operating system can be held to it. "" for a leg with none: natively off Windows until its software GPU's golden is
-# measured (lavapipe on Linux), and every leg already on a software GPU.
+# (Edge, an installed Chrome, Firefox off Windows), at Chrome for Testing's scale of 1.5, SwiftShader's, the web's, so
+# every web leg on every operating system can be held to it. "" for a leg with none: natively off Windows until its
+# software GPU's golden is measured (lavapipe on Linux), and every leg already on a software GPU.
 nativeFlip() { nativeGolden; }
 runFlip() {
     case "$(browserKind "$1")" in
         edge|chrome) echo swiftshader ;;
-        *) echo "" ;;
+        firefox) if ! onWindows; then echo swiftshader; fi ;;
+        *) ;;
     esac
 }
 

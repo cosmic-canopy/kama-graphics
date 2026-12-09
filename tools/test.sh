@@ -9,7 +9,9 @@
 # Run it from msys2 UCRT64 on Windows (bash -lic, so emcc and node are on PATH for the web leg), or any shell elsewhere.
 # The web leg is built when `emcc` is on PATH and run, headless, under `kama run --target WASM` in every browser
 # tools/browsers.mjs finds: Edge and Chrome as installed, the pinned Firefox and the pinned Chrome for Testing
-# (KAMA_BROWSER names one). Each part is skipped, and says so, without what it needs.
+# (KAMA_BROWSER names one). KAMA_BROWSER_LEGS=0 leaves the browser runs out, saying so, and =1 fails one it would skip, as
+# CI's runners differ (kyoten's web-and-native.md § Decided, 2026-12-08, question 14). Each part is skipped, and says so,
+# without what it needs. Every failure is a FAIL line.
 #
 # The goldens (tests/goldens/<test>/<gpu>.png, and the cube's examples/cube/goldens/<gpu>.png) are never written here. A
 # frame that differs from its golden, or has none,
@@ -35,6 +37,38 @@ fi
 failed=0
 step() { echo; echo "== $*"; }
 rm -f tests/out/run-*.log   # this run's logs only, for the goldens' last word below
+
+# Every failure the gate meets is a FAIL line, which CI annotates as it is printed (.github/annotate.awk): kama's own
+# errors, a build's log and a program's crash print none. `must` runs a command the gate holds to pass and names it when
+# it does not, a program's run included (tools/legs.sh's runners keep its output in a log as it comes); `quiet` drops a
+# command's output but not must's FAIL line; `buildFailed` names a failed build after tools/legs.sh's builder has shown
+# its log's last lines. From kyoten's tools/test.sh.
+must() {
+    local what="$1"; shift
+    "$@" && return 0
+    echo "FAIL $what: exit $?"
+    failed=1
+}
+quiet() { "$@" > /dev/null; }
+buildFailed() {
+    echo "FAIL $1 did not build: its log is $2"
+    failed=1
+}
+gateCase() {
+    local name="$1" want="$2" got="$3"
+    if [ "$got" = "$want" ]; then echo "ok   gate: $name"
+    else echo "FAIL gate: $name: said '$got', where '$want'"; failed=1; fi
+}
+# Whether a log holds a line, as written or ending in a carriage return (Windows' programs print one), read from the file
+# itself: through a pipe, `grep -q` stops at its first match and the writer is cut off, which pipefail reads as a failure
+# where the log outgrows the pipe (macOS's runner; kyoten's KYR-13).
+hasLine() { grep -qxF -e "$2" -e "$2"$'\r' "$1"; }
+wasm=0
+if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then wasm=1; fi
+# Natively @kama/window gives only Win32's window a native handle so far (its WIN-12), so elsewhere a window has no
+# surface (@kama/gpu's GPU-11): the cube's is held refused there, in its words, so GPU-11 turns the hold red.
+onWin32=0
+case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) onWin32=1 ;; esac
 
 # A leg that names a software GPU compares every golden tests/goldens/ has for it, and each matches: the run's last word
 # on its goldens must count exactly that many declared and matched, so a run that skipped one, or a golden no case
@@ -102,7 +136,7 @@ refusalsPrinted() {
 # `--release` fails here rather than passing as the leg it names.
 builtAs() {
     local log="$1" mode="$2" leg="$3"
-    if tr -d '\r' < "$log" | grep -qx "build: $mode"; then
+    if hasLine "$log" "build: $mode"; then
         echo "ok   $leg ran a $mode build"
     else
         echo "FAIL $leg: its program never said \"build: $mode\", so the leg ran another build"
@@ -144,8 +178,75 @@ cubeHeld() {
     fi
 }
 
+# Off Win32, examples/cube natively: its window has no surface yet, and the run says so in @kama/gpu's words.
+CUBE_NO_SURFACE="cube: the first: the renderer draws nothing: no surface on its window: no surface for this window on this system"
+cubeRefused() {
+    local log="$1" leg="$2"
+    if grep -qx "$CUBE_NO_SURFACE" "$log"; then
+        echo "ok   off Win32, examples/cube's window has no surface yet, refused in its words, until GPU-11 ($leg)"
+    else
+        echo "FAIL off Win32, examples/cube ($leg) was not refused a surface as it is until GPU-11: its log is $log"
+        failed=1
+    fi
+}
+
+step "the gate's own verdicts, crafted"
+mkdir -p tests/out
+gateCase "a command that passes says nothing" "failed=0" "$(failed=0; must "a pass" true; echo "failed=$failed")"
+gateCase "a command that fails is named with its exit status, and the gate goes on" \
+    "FAIL a refusal: exit 3"$'\n'"failed=1" "$(failed=0; must "a refusal" sh -c 'exit 3'; echo "failed=$failed")"
+gateCase "a quiet command's output is dropped, and its failure still named" \
+    "FAIL a quiet refusal: exit 4"$'\n'"failed=1" \
+    "$(failed=0; must "a quiet refusal" quiet sh -c 'echo said; exit 4'; echo "failed=$failed")"
+gateCase "a program's run that crashes is named with its own exit status, after its output" \
+    "said"$'\n'"FAIL a crash: exit 134"$'\n'"failed=1" \
+    "$(failed=0; crashed() { sh -c 'echo said; exit 134' | tr -d x | tee tests/out/crafted-run.log; }
+       must "a crash" crashed; echo "failed=$failed")"
+gateCase "a failed build is named with its log, and the gate goes on" \
+    "FAIL the crafted program did not build: its log is tests/out/crafted-build.log"$'\n'"failed=1" \
+    "$(failed=0; buildFailed "the crafted program" tests/out/crafted-build.log; echo "failed=$failed")"
+printf '%s\n' "build: debug" "cube: 0 frames drawn, 1 misuses reported" "$CUBE_NO_SURFACE" > tests/out/crafted-cube.log
+gateCase "off Win32, the cube refused a surface in its words is held" \
+    "ok   off Win32, examples/cube's window has no surface yet, refused in its words, until GPU-11 (crafted)"$'\n'"failed=0" \
+    "$(failed=0; cubeRefused tests/out/crafted-cube.log crafted; echo "failed=$failed")"
+printf '%s\n' "build: debug" "cube: $CUBE_FRAMES frames drawn, 0 misuses reported" > tests/out/crafted-cube.log
+gateCase "off Win32, a cube that drew fails the hold, GPU-11's to change" \
+    "FAIL off Win32, examples/cube (crafted) was not refused a surface as it is until GPU-11: its log is tests/out/crafted-cube.log"$'\n'"failed=1" \
+    "$(failed=0; cubeRefused tests/out/crafted-cube.log crafted; echo "failed=$failed")"
+# A log far past any pipe's size, its build line first, as a run's is: read through a pipe, `grep -q` cut the writer
+# off and pipefail failed the line found (macOS's runner).
+{ echo "build: debug"; head -c 2000000 /dev/zero | tr '\0' x | fold -w 100; } > tests/out/crafted-long.log
+gateCase "a long log's first line is found in it" "ok   crafted ran a debug build"$'\n'"failed=0" \
+    "$(failed=0; builtAs tests/out/crafted-long.log debug crafted; echo "failed=$failed")"
+printf 'build: release\r\n' > tests/out/crafted-cr.log
+gateCase "a line a Windows program ends in a carriage return is found" "ok   crafted ran a release build"$'\n'"failed=0" \
+    "$(failed=0; builtAs tests/out/crafted-cr.log release crafted; echo "failed=$failed")"
+printf 'build: debugger\n' > tests/out/crafted-more.log
+gateCase "a line holding the one wanted and more is not it" \
+    "FAIL crafted: its program never said \"build: debug\", so the leg ran another build"$'\n'"failed=1" \
+    "$(failed=0; builtAs tests/out/crafted-more.log debug crafted; echo "failed=$failed")"
+gateCase "a line the log does not hold is not found" \
+    "FAIL crafted: its program never said \"build: debug\", so the leg ran another build"$'\n'"failed=1" \
+    "$(failed=0; builtAs tests/out/crafted-cr.log debug crafted; echo "failed=$failed")"
+# The golden each browser's leg names, and the one a leg on its own GPU is held to by FLIP (tools/legs.sh), on each
+# system: `uname` is a crafted function here, which runGolden and runFlip call in its place.
+if command -v node >/dev/null 2>&1; then
+    goldenOn() { local sys="$1" browser="$2"; (uname() { echo "$sys"; }; echo "$(runGolden "$browser")/$(runFlip "$browser")"); }
+    ffPath=tests/out/browsers-fake/firefox-160.0/core/firefox.exe
+    cftPath=tests/out/browsers-fake/chrome-157.0.8103.50/chrome-win64/chrome.exe
+    gateCase "on Windows, Firefox's leg names WARP, its fallback adapter there" "warp/" "$(goldenOn MINGW64_NT-10.0 "$ffPath")"
+    gateCase "on Linux, Firefox's names no software GPU, and is held by FLIP to SwiftShader's golden" "/swiftshader" \
+        "$(goldenOn Linux "$ffPath")"
+    gateCase "on macOS, Firefox's names no software GPU, and is held by FLIP to SwiftShader's golden" "/swiftshader" \
+        "$(goldenOn Darwin "$ffPath")"
+    gateCase "on Windows, the pinned Chrome for Testing names SwiftShader" "swiftshader/" "$(goldenOn MINGW64_NT-10.0 "$cftPath")"
+    gateCase "on macOS, the pinned Chrome for Testing names SwiftShader" "swiftshader/" "$(goldenOn Darwin "$cftPath")"
+    gateCase "Edge names no software GPU, and is held by FLIP to SwiftShader's golden" "/swiftshader" \
+        "$(goldenOn MINGW64_NT-10.0 "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")"
+fi
+
 step "the roadmap"
-tools/check-roadmap.sh || failed=1
+must "tools/check-roadmap.sh" tools/check-roadmap.sh
 
 # The repositories the package builds beside, at the commits .siblings records (kyoten's web-and-native.md § Decided,
 # 2026-12-08): CI checks each out where the gate finds it, and here the gate warns when one is not the commit recorded.
@@ -209,7 +310,7 @@ sibCase "checkout: a path already there is refused, left as it was" \
 "$ROOT/tools/siblings.sh" check
 
 step "the feature map"
-tools/check-features.sh || failed=1
+must "tools/check-features.sh" tools/check-features.sh
 
 step "update-goldens refuses when the legs of one software GPU disagree (tools/goldens-agree.sh, on crafted records)"
 # One case: its name, what goldens-agree.sh must say and its status, then the records (ran, verdicts, lines; \n between).
@@ -340,23 +441,21 @@ else
 fi
 
 step "kama check"
-"$KAMA" pkg install kama.json > /dev/null
-"$KAMA" check kama.json || failed=1
-"$KAMA" pkg install tests/kama.json > /dev/null
-"$KAMA" check tests/kama.json || failed=1
-"$KAMA" pkg install examples/cube/kama.json > /dev/null
-"$KAMA" check examples/cube/kama.json || failed=1
+for manifest in kama.json tests/kama.json examples/cube/kama.json; do
+    must "kama pkg install $manifest" quiet "$KAMA" pkg install "$manifest"
+    must "kama check $manifest" "$KAMA" check "$manifest"
+done
 
 gpu="$(nativeGolden)"
 for mode in debug release; do
     step "native, $mode${gpu:+, --golden $gpu}"
     if buildNative "$mode"; then
-        runNative "$mode" "$gpu" "tests/out/run-$mode.log" || failed=1
+        must "the tests program, native, $mode" runNative "$mode" "$gpu" "tests/out/run-$mode.log"
         goldensHeld "tests/out/run-$mode.log" "$gpu" "native, $mode"
         refusalsPrinted "tests/out/run-$mode.log" "native, $mode"
         builtAs "tests/out/run-$mode.log" "$mode" "native, $mode"
     else
-        failed=1
+        buildFailed "the tests program, native, $mode," "tests/out/build-$mode.log"
     fi
 done
 
@@ -420,20 +519,25 @@ else
         failed=1
     fi
     for mode in debug release; do
-        if buildCube "$mode"; then
+        if ! buildCube "$mode"; then
+            buildFailed "examples/cube, native, $mode," "tests/out/build-cube-$mode.log"
+        elif [ "$onWin32" = 0 ]; then
+            echo "-- examples/cube, native, $mode: off Win32 its window has no surface yet (GPU-11)"
+            runCube "$mode" "" "tests/out/run-cube-$mode.log" || true
+            cubeRefused "tests/out/run-cube-$mode.log" "native, $mode"
+            builtAs "tests/out/run-cube-$mode.log" "$mode" "examples/cube, native, $mode"
+        else
             flip="$(nativeFlip)"
             echo "-- examples/cube, native, $mode, on the GPU${flip:+, --flip-against $flip}"
-            runCube "$mode" "" "tests/out/run-cube-$mode.log" "$flip" || failed=1
+            must "examples/cube, native on the GPU, $mode" runCube "$mode" "" "tests/out/run-cube-$mode.log" "$flip"
             cubeHeld "tests/out/run-cube-$mode.log" "" "native on the GPU, $mode" "$flip"
             builtAs "tests/out/run-cube-$mode.log" "$mode" "examples/cube, native on the GPU, $mode"
             if [ -n "$gpu" ]; then
                 echo "-- examples/cube, native, $mode, --golden $gpu"
-                runCube "$mode" "$gpu" "tests/out/run-cube-$gpu-$mode.log" || failed=1
+                must "examples/cube, native, $mode, --golden $gpu" runCube "$mode" "$gpu" "tests/out/run-cube-$gpu-$mode.log"
                 cubeHeld "tests/out/run-cube-$gpu-$mode.log" "$gpu" "native, $mode"
                 builtAs "tests/out/run-cube-$gpu-$mode.log" "$mode" "examples/cube, native, $mode, --golden $gpu"
             fi
-        else
-            failed=1
         fi
     done
     # Natively on Windows the fallback adapter is WARP, so the cube naming SwiftShader must fail on what its renderer
@@ -501,7 +605,7 @@ if buildCubePlayerNative; then
         failed=1
     fi
 else
-    failed=1
+    buildFailed "examples/cube's player build, native," tests/out/build-cube-player-native.log
 fi
 
 # The browsers the leg names (tools/browsers.mjs): KAMA_BROWSERS_INSTALLED=0 leaves Edge and Chrome as installed out,
@@ -510,7 +614,8 @@ fi
 step "the browsers the leg names (tools/browsers.mjs)"
 if command -v node >/dev/null 2>&1; then
     mkdir -p tests/out/browsers-none
-    said="$(KAMA_BROWSERS_INSTALLED=0 KAMA_BROWSERS=tests/out/browsers-none node tools/browsers.mjs run 2>/dev/null; echo "exit $?")"
+    said="$(unset KAMA_BROWSER KAMA_BROWSER_LEGS
+            KAMA_BROWSERS_INSTALLED=0 KAMA_BROWSERS=tests/out/browsers-none node tools/browsers.mjs run 2>/dev/null; echo "exit $?")"
     if [ "$said" = "exit 3" ]; then
         echo "ok   browsers: KAMA_BROWSERS_INSTALLED=0 names no browser as installed, so with none pinned it names none"
     else
@@ -520,19 +625,107 @@ if command -v node >/dev/null 2>&1; then
     if [ "${KAMA_BROWSERS_INSTALLED:-}" = 0 ]; then
         echo "skip Edge and Chrome as installed: KAMA_BROWSERS_INSTALLED=0, a runner with no GPU (kyoten's web-and-native.md § Decided, 2026-12-08)"
     fi
+    # tools/fetch-browsers.sh fills the folder tools/browsers.mjs reads, $KAMA_BROWSERS unset: under msys2 its $HOME
+    # is msys2's own, not the Windows profile node reads, and a fetch there was never found. $HOME is a crafted folder
+    # here, so the case holds whatever home the shell was started with; elsewhere node reads $HOME too.
+    samePath() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s\n' "$1"; fi; }
+    pinned="$(unset KAMA_BROWSERS; HOME="$ROOT/tests/out/home" node tools/browsers.mjs dir 2>/dev/null | tr -d '\r' || true)"
+    gateCase "tools/browsers.mjs names the folder it reads the pinned browsers from" "a folder" "${pinned:+a folder}"
+    gateCase "tools/fetch-browsers.sh fills the folder tools/browsers.mjs reads" "$(samePath "$pinned")" \
+        "$(samePath "$(unset KAMA_BROWSERS; HOME="$ROOT/tests/out/home" tools/fetch-browsers.sh --dir 2>&1)")"
+    if command -v cygpath >/dev/null 2>&1; then
+        gateCase "under msys2, tools/fetch-browsers.sh writes that folder as msys2's tools take it" "/" \
+            "$(unset KAMA_BROWSERS; tools/fetch-browsers.sh --dir 2>&1 | cut -c1)"
+    fi
+else
+    echo "skip no node on PATH"
+fi
+
+# The browser legs, and what the gate says when they do not run (browserLegs, below): KAMA_BROWSER_LEGS=0 leaves them
+# out, saying so, as CI's Linux and Windows runners run; =1 fails a leg that would be skipped, as CI's macOS runner runs,
+# which holds them (kyoten's web-and-native.md § Decided, 2026-12-08, question 14); unset, each machine runs the
+# browsers it has. From kyoten's tools/test.sh. Held on a crafted folder with one pinned Firefox in it, and on an empty
+# one.
+step "the browser legs switch (KAMA_BROWSER_LEGS, browserLegs), crafted"
+LEGS_LEFT_OUT="KAMA_BROWSER_LEGS=0, left out on this runner (kyoten's web-and-native.md § Decided, 2026-12-08)"
+# $browsers is what tools/browsers.mjs names, else empty, the gate saying why.
+browserLegs() {
+    local said status=0
+    browsers=""
+    if ! command -v node >/dev/null 2>&1; then
+        if [ "${KAMA_BROWSER_LEGS:-}" = 1 ]; then echo "FAIL the browser legs: KAMA_BROWSER_LEGS=1, and there is no node on PATH"; failed=1
+        else echo "skip the browser legs: no node on PATH"; fi
+        return 0
+    fi
+    said="$(node tools/browsers.mjs run 2> tests/out/browsers-run.err)" || status=$?
+    case "$status" in
+        0)  if [ "$wasm" = 1 ]; then browsers="$(tr -d '\r' <<< "$said")"
+            elif [ "${KAMA_BROWSER_LEGS:-}" = 1 ]; then
+                echo "FAIL the browser legs: KAMA_BROWSER_LEGS=1, and there is no emcc on PATH to build their pages"; failed=1
+            else echo "skip the browser legs: no emcc or node on PATH (run from an interactive UCRT64 shell, bash -lic)"; fi ;;
+        3)  echo "skip the browser legs: tools/browsers.mjs finds no browser (pin one under ~/browsers, or set KAMA_BROWSER)" ;;
+        4)  echo "skip the tests and examples/cube in a browser: $LEGS_LEFT_OUT" ;;
+        5)  echo "FAIL the browser legs: KAMA_BROWSER_LEGS=1, and tools/browsers.mjs finds no browser"; failed=1 ;;
+        *)  echo "FAIL tools/browsers.mjs run: exit $status: $(head -n 1 tests/out/browsers-run.err | tr -d '\r')"; failed=1 ;;
+    esac
+}
+if command -v node >/dev/null 2>&1; then
+    ff=tests/out/browsers-fake/firefox-160.0
+    mkdir -p "$ff/core" "$ff/firefox" "$ff/Firefox.app/Contents/MacOS" tests/out/browsers-none
+    : > "$ff/core/firefox.exe"; : > "$ff/firefox/firefox"; : > "$ff/Firefox.app/Contents/MacOS/firefox"
+    # A case: its name, what the gate must say, then KAMA_BROWSER_LEGS (or "unset"), the pinned folder, $wasm, and the
+    # browser KAMA_BROWSER names, if any.
+    legsCase() {
+        local name="$1" want="$2" legs="$3" pinned="$4" haswasm="$5" named="${6:-}"
+        gateCase "$name" "$want" "$(failed=0; wasm="$haswasm"
+            if [ -n "$named" ]; then export KAMA_BROWSER="$named"; else unset KAMA_BROWSER; fi
+            export KAMA_BROWSERS_INSTALLED=0 KAMA_BROWSERS="$pinned"
+            if [ "$legs" = unset ]; then unset KAMA_BROWSER_LEGS; else export KAMA_BROWSER_LEGS="$legs"; fi
+            browserLegs > tests/out/legs-said.txt
+            cat tests/out/legs-said.txt; echo "failed=$failed named=$(grep -c . <<< "$browsers" || true)")"
+    }
+    fake=tests/out/browsers-fake none=tests/out/browsers-none
+    leftOut="skip the tests and examples/cube in a browser: $LEGS_LEFT_OUT"$'\n'"failed=0 named=0"
+    legsCase "unset, a pinned browser is named" "failed=0 named=1" unset "$fake" 1
+    legsCase "unset, none pinned: the legs are skipped, saying so" \
+        "skip the browser legs: tools/browsers.mjs finds no browser (pin one under ~/browsers, or set KAMA_BROWSER)"$'\n'"failed=0 named=0" \
+        unset "$none" 1
+    legsCase "0 leaves every browser leg out though one is pinned, saying so" "$leftOut" 0 "$fake" 1
+    legsCase "0 leaves them out with no emcc too, saying why" "$leftOut" 0 "$fake" 0
+    legsCase "0 leaves out a browser KAMA_BROWSER names" "$leftOut" 0 "$none" 1 "$ff/core/firefox.exe"
+    legsCase "unset, KAMA_BROWSER alone is named" "failed=0 named=1" unset "$none" 1 "$ff/core/firefox.exe"
+    legsCase "1 with a pinned browser names it" "failed=0 named=1" 1 "$fake" 1
+    legsCase "1 with none pinned fails" \
+        "FAIL the browser legs: KAMA_BROWSER_LEGS=1, and tools/browsers.mjs finds no browser"$'\n'"failed=1 named=0" 1 "$none" 1
+    legsCase "1 with no emcc fails, a skipped leg" \
+        "FAIL the browser legs: KAMA_BROWSER_LEGS=1, and there is no emcc on PATH to build their pages"$'\n'"failed=1 named=0" \
+        1 "$fake" 0
+    legsCase "unset with no emcc skips, saying so" \
+        "skip the browser legs: no emcc or node on PATH (run from an interactive UCRT64 shell, bash -lic)"$'\n'"failed=0 named=0" \
+        unset "$fake" 0
+    legsCase "another value is refused, never read as unset" \
+        "FAIL tools/browsers.mjs run: exit 2: browsers: KAMA_BROWSER_LEGS is '2', where 0, 1 or unset"$'\n'"failed=1 named=0" \
+        2 "$fake" 1
 else
     echo "skip no node on PATH"
 fi
 
 step "the web leg: built debug and release, and run in every headless browser present"
+browserLegs
+webBuilt=0
 if ! command -v emcc >/dev/null 2>&1; then
     echo "skip no emcc on PATH (run from an interactive UCRT64 shell, bash -lic)"
-elif ! buildWeb debug || ! buildWeb release || ! buildCubeWeb debug || ! buildCubeWeb release; then
-    failed=1
-elif ! command -v node >/dev/null 2>&1; then
+else
+    webBuilt=1
+    buildWeb debug || { buildFailed "the tests program for the web, debug," tests/out/build-web-debug.log; webBuilt=0; }
+    buildWeb release || { buildFailed "the tests program for the web, release," tests/out/build-web-release.log; webBuilt=0; }
+    buildCubeWeb debug || { buildFailed "examples/cube for the web, debug," tests/out/build-cube-web-debug.log; webBuilt=0; }
+    buildCubeWeb release || { buildFailed "examples/cube for the web, release," tests/out/build-cube-web-release.log; webBuilt=0; }
+fi
+if [ "$webBuilt" = 1 ] && ! command -v node >/dev/null 2>&1; then
     echo "ok   built the tests and examples/cube for the web, debug and release"
     echo "skip no node on PATH, so no browser run"
-else
+elif [ "$webBuilt" = 1 ]; then
     # A release build's JS that still names emscripten's `UTF8ToString` was never run through Closure: a root manifest's
     # `"release": { "closure": false }` would do that, and the release legs would test nothing of what a game ships.
     for js in tests/out/web-release/graphicstests.js tests/out/cube-web-release/cube.js; do
@@ -543,7 +736,7 @@ else
             echo "ok   Closure ran over $js"
         fi
     done
-    if browsers="$(node tools/browsers.mjs run 2>/dev/null)"; then
+    if [ -n "$browsers" ]; then
         n=0
         cft=0
         while IFS= read -r browser; do
@@ -560,12 +753,12 @@ else
             # Each browser runs a debug build, then a release build, each held to the same goldens.
             for mode in debug release; do
                 echo "-- kama run, $browser, $mode${flags:+ ${flags% }}${gpu:+, --golden $gpu}"
-                runKama "$browser" "$gpu" "tests/out/run-web-$n-$mode.log" "$mode" || failed=1
+                must "kama run, $name, $mode" runKama "$browser" "$gpu" "tests/out/run-web-$n-$mode.log" "$mode"
                 goldensHeld "tests/out/run-web-$n-$mode.log" "$gpu" "$name, $mode"
                 refusalsPrinted "tests/out/run-web-$n-$mode.log" "$name, $mode"
                 builtAs "tests/out/run-web-$n-$mode.log" "$mode" "kama run, $name, $mode"
                 echo "-- kama run, $browser, $mode: examples/cube on #canvas for $CUBE_FRAMES frames${gpu:+, --golden $gpu}${flip:+, --flip-against $flip}"
-                runCubeKama "$browser" "$gpu" "tests/out/run-cube-web-$n-$mode.log" "$mode" "$flip" || failed=1
+                must "examples/cube, kama run, $name, $mode" runCubeKama "$browser" "$gpu" "tests/out/run-cube-web-$n-$mode.log" "$mode" "$flip"
                 cubeHeld "tests/out/run-cube-web-$n-$mode.log" "$gpu" "$name, $mode" "$flip"
                 builtAs "tests/out/run-cube-web-$n-$mode.log" "$mode" "examples/cube, kama run, $name, $mode"
             done
@@ -581,7 +774,11 @@ else
                 fi
             fi
         done <<< "$browsers"
-        [ "$cft" = 1 ] || echo "skip no Chrome for Testing pinned under ~/browsers, so no leg compared SwiftShader's goldens"
+        if [ "$cft" = 1 ]; then :
+        elif [ "${KAMA_BROWSER_LEGS:-}" = 1 ]; then
+            echo "FAIL no Chrome for Testing pinned under ~/browsers, so no leg compared SwiftShader's goldens, which KAMA_BROWSER_LEGS=1 holds to run"
+            failed=1
+        else echo "skip no Chrome for Testing pinned under ~/browsers, so no leg compared SwiftShader's goldens"; fi
 
         # A leg whose device never opens ends as a failed run that says why, with its last lines, never a panic: a browser
         # that offers no fallback adapter (Edge, an installed Chrome) asked for WARP refuses the adapter, so no device opens.
@@ -609,8 +806,6 @@ else
                 failed=1
             fi
         fi
-    else
-        echo "skip no browser for kama run (Edge or Chrome installed, Firefox or Chrome for Testing pinned under ~/browsers; or set KAMA_BROWSER)"
     fi
 fi
 
@@ -622,7 +817,7 @@ step "examples/cube as a player gets it: its harness left out (--define CUBE_PLA
 if ! command -v emcc >/dev/null 2>&1 || ! command -v node >/dev/null 2>&1; then
     echo "skip no emcc or node on PATH, so the player's build is neither built nor measured"
 elif ! buildCubePlayerWeb; then
-    failed=1
+    buildFailed "examples/cube's player build for the web" tests/out/build-cube-player-web.log
 else
     if grep -q 'UTF8ToString' tests/out/cube-player-web/cube.js; then
         echo "FAIL tests/out/cube-player-web/cube.js still names UTF8ToString, so Closure never ran over it"
@@ -634,14 +829,17 @@ else
         read -r wasmBytes jsBytes <<< "$sizes"
         said="$(node tools/web-size.mjs check "$CUBE_RECORD" "$wasmBytes" "$jsBytes" "$(emccVersion)")" && code=0 || code=$?
         echo "${said:0:5}examples/cube as a player gets it: ${said:5}"
-        [ "$code" = 0 ] || failed=1
+        if [ "$code" != 0 ]; then
+            [ "${said:0:4}" = FAIL ] || echo "FAIL tools/web-size.mjs check: exit $code"
+            failed=1
+        fi
     else
         echo "FAIL examples/cube's player build could not be measured: $sizes"
         failed=1
     fi
-    # A player's browser: Edge or Chrome as installed, else the first browser there is.
+    # A player's browser: Edge or Chrome as installed, else the first browser the web leg named (browserLegs).
     player=""
-    if browsers="$(node tools/browsers.mjs run 2>/dev/null)"; then
+    if [ -n "$browsers" ]; then
         while IFS= read -r browser; do
             case "$(browserKind "$browser")" in edge|chrome) player="$browser"; break ;; esac
         done <<< "$browsers"
@@ -651,7 +849,7 @@ else
         echo "skip no browser for kama run, so the player's build is measured and not run"
     else
         echo "-- kama run, $player, release, --define CUBE_PLAYER: examples/cube on #canvas for $CUBE_FRAMES frames"
-        runCubePlayerKama "$player" tests/out/run-cube-player.log || failed=1
+        must "examples/cube's player build, kama run, ${player##*[/\\]}" runCubePlayerKama "$player" tests/out/run-cube-player.log
         cubeHeld tests/out/run-cube-player.log "" "the player's build, ${player##*[/\\]}" ""
         builtAs tests/out/run-cube-player.log release "examples/cube's player build, ${player##*[/\\]}"
         if grep -qx 'harness: out' tests/out/run-cube-player.log; then

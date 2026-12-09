@@ -4,7 +4,7 @@
 # msys2 is the Windows profile's): Chrome for Testing and Firefox at the versions below, never auto-updated, so a red
 # run can be reproduced. From kyoten's tools/fetch-browsers.sh, since each package keeps its own. CI runs it (kyoten's
 # web-and-native.md § Decided, 2026-12-08); on a machine it makes the folders ~/browsers/README.md describes. A version
-# already there is left as it is.
+# already there is left as it is, but for Firefox's policy against updating itself, which is written there too.
 #
 #   tools/fetch-browsers.sh
 #   tools/fetch-browsers.sh --dir   # the folder it fills, fetching nothing
@@ -73,5 +73,23 @@ if [ ! -d "$firefox" ]; then
             MSYS2_ARG_CONV_EXCL='*' "$work/firefox-setup.exe" "/ExtractDir=$(cygpath -w "$firefox")" ;;
     esac
     echo "fetch-browsers: Firefox $FIREFOX -> $firefox"
+fi
+# Firefox updates itself unless a policy says not to, and an update ends the run it is applied in: on macOS's runner a
+# fresh 160.0 downloaded 162.0 during the tests' first Firefox run, then applied it on the next launch, the cube's, and
+# relaunched itself, so `kama run` saw the browser it started end, having said only "*** You are running in headless
+# mode." (exit 129). The policy goes beside the browser, where Firefox reads its enterprise policies (Mozilla's
+# policy-templates README), written before Firefox's first launch, and for a Firefox already here too. It stops the
+# download, not an update already downloaded; and macOS lets no program change an app that has run unless it is granted
+# App Management. Either way, remove that Firefox's folder and run this again.
+case "$cft" in
+    linux64) dist="$firefox/firefox/distribution" ;;
+    mac-arm64) dist="$firefox/Firefox.app/Contents/Resources/distribution" ;;
+    win64) dist="$firefox/core/distribution" ;;
+esac
+policy='{ "policies": { "DisableAppUpdate": true } }'
+if [ "$(cat "$dist/policies.json" 2>/dev/null)" != "$policy" ]; then
+    { mkdir -p "$dist" && printf '%s\n' "$policy" > "$dist/policies.json"; } 2> /dev/null \
+        || fail "could not write $dist/policies.json, which keeps Firefox $FIREFOX from updating itself: remove $firefox and run this again"
+    echo "fetch-browsers: Firefox $FIREFOX never updates itself ($dist/policies.json)"
 fi
 node "$(dirname "$0")/browsers.mjs" run

@@ -243,7 +243,10 @@ running nothing. It builds the kama `.kama-version` pins, and no other, cached b
 `@kama/window` and `@kama/imagediff` at the commits `.siblings` records (`tools/siblings.sh`, kyoten's: moving one is a
 commit of this package's); fetches wgpu-native and DXC into `@kama/gpu`'s checkout, as on a machine; and draws natively
 on a software adapter, as wgpu's own CI does: Mesa's lavapipe on Linux, WARP on Windows, Metal on macOS's runners. The
-pinned browsers are fetched by `tools/fetch-browsers.sh` (kyoten's), and Edge and Chrome as installed are left out
+pinned browsers are fetched by `tools/fetch-browsers.sh` (kyoten's), the pinned Firefox with a policy against updating
+itself, written before its first launch: on macOS's runner a fresh 160.0 downloaded 162.0 during the tests' first
+Firefox run and applied it at the cube's launch, relaunching itself, so on every run the cube's first Firefox leg
+ended at exit 129 (2026-12-09). Edge and Chrome as installed are left out
 (`KAMA_BROWSERS_INSTALLED=0`), since they run on a real GPU, which a hosted runner has none of. The browser legs run on
 macOS's runner alone (`KAMA_BROWSER_LEGS`: `0` on Linux's and Windows', each skip printed, `1` on macOS's, which fails
 a leg it would skip; kyoten's web-and-native.md § Decided, 2026-12-08, question 14), and only there are the browsers

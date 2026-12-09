@@ -88,6 +88,27 @@ runGolden() {
 # every web leg on every operating system can be held to it. "" for a leg with none: natively off Windows until its
 # software GPU's golden is measured (lavapipe on Linux), and every leg already on a software GPU.
 nativeFlip() { nativeGolden; }
+
+# The architecture a software GPU's frame is drawn on, as a golden's name carries it: "" on x86-64, whose goldens are
+# named for their GPU alone, having been written there first; arm64 on arm64, which Linux's uname calls aarch64; and any
+# other as uname names it. SwiftShader and WARP draw on the CPU, and on macOS's arm64 runner SwiftShader drew one of
+# examples/cube's texels a step from x86-64's golden (kyoten's sixty-seventh session, question 4).
+goldenArch() {
+    case "$(uname -m)" in
+        x86_64) ;;
+        arm64|aarch64) echo arm64 ;;
+        *) uname -m ;;
+    esac
+}
+
+# examples/cube's golden on a leg naming software GPU `$1`: one per architecture, `swiftshader-arm64` beside `swiftshader`
+# (decided by kyoten's owner on 2026-12-08, its sixty-seventh session, question 4: "4 A"), "" for none. The tests' goldens
+# each matched on arm64, so they stay one per GPU; FLIP's reference is the GPU's own, its tolerance wider than a step.
+cubeGolden() {
+    local gpu="$1" arch
+    arch="$(goldenArch)"
+    if [ -n "$gpu" ] && [ -n "$arch" ]; then echo "$gpu-$arch"; else echo "$gpu"; fi
+}
 runFlip() {
     case "$(browserKind "$1")" in
         edge|chrome) echo swiftshader ;;
@@ -134,7 +155,8 @@ runKama() {
 }
 
 # examples/cube (GFX-1's part 6, step 2): a lit cube in a window, its last frame read back after CUBE_FRAMES frames and,
-# on a leg naming a software GPU, held to its golden, examples/cube/goldens/<gpu>.png. It names its GPU as the tests do.
+# on a leg naming a software GPU, held to its golden, examples/cube/goldens/<golden>.png, which cubeGolden names: the
+# GPU's, as the tests name it, and off x86-64 its architecture's.
 CUBE_FRAMES=60
 
 buildCube() {
@@ -224,3 +246,15 @@ runCubePlayerKama() {
 # The emcc a web build is made with: a build's bytes are its toolchain's as much as its source's, so the record keeps an
 # entry per emcc.
 emccVersion() { emcc -dumpversion 2>/dev/null | tr -d '\r'; }
+
+# tools/update-goldens.sh's records, from one leg's run into `records`: what it printed and what its golden cases said,
+# a golden's name kept whole, a GPU's alone or with its architecture (`swiftshader-arm64`). A leg whose run fails is
+# expected here (a frame that differs fails), so its status is not this script's.
+collect() {
+    local records="$1" leg="$2" gpu="$3" log="$4"
+    echo "$leg $gpu" >> "$records/ran"
+    grep '^golden-png ' "$log" | awk -v leg="$leg" '{ print leg, $2, $3, $4 }' >> "$records/lines" || true
+    grep -E '^(ok   |FAIL )golden [a-z0-9-]+ on [a-z0-9]+' "$log" \
+        | sed -E 's/^(ok|FAIL) +golden ([a-z0-9-]+) on ([a-z0-9]+(-[a-z0-9]+)*).*/\1 \2 \3/' | awk -v leg="$leg" '{ print leg, $0 }' \
+        >> "$records/verdicts" || true
+}

@@ -919,11 +919,15 @@ tick; Escape or the close button quits. It reaches the GPU only through the libr
   and the cube turns a degree a frame, so the last frame is the same on every run. That frame is read back from the
   window with `readWindowPixels()`. Its exit status is 1 when the frame was never read or was not as it should be, a
   counted frame missed, or the renderer reported a misuse.
-- **`--golden <gpu>`** (`warp` or `swiftshader`) asks for the fallback adapter, holds the renderer's `adapterInfo()` to
-  the GPU named as the tests hold theirs (its kind CPU, and SwiftShader's architecture exactly where the run names it),
-  and holds the last frame byte for byte to `examples/cube/goldens/<gpu>.png`, read through `std::asset`. A frame that
-  differs, or has no golden yet, fails and is printed as `golden-png cube <gpu> <base64>`; one from another GPU is
-  neither compared nor printed. The comparison is `@kama/imagediff`'s exact one, as the tests' is.
+- **`--golden <golden>`** names a software GPU's golden: `warp` or `swiftshader`, or either followed by the
+  architecture the frame is drawn on, in lower-case letters and digits, `swiftshader-arm64`. A software GPU draws on the
+  CPU, and on another architecture may round a texel differently, so the gate names the cube's golden for the machine's
+  architecture off x86-64, whose goldens are named for their GPU alone (`tools/legs.sh`' `cubeGolden`). The run asks for
+  the fallback adapter, holds the renderer's `adapterInfo()` to the GPU named as the tests hold theirs (its kind CPU,
+  and SwiftShader's architecture exactly where the run names it), and holds the last frame byte for byte to
+  `examples/cube/goldens/<golden>.png`, read through `std::asset`. A frame that differs, or has no golden yet, fails and
+  is printed as `golden-png cube <golden> <base64>`; one from another GPU is neither compared nor printed. Any other
+  name is refused before anything is drawn. The comparison is `@kama/imagediff`'s exact one, as the tests' is.
 - **`--flip-against <gpu>`** (`warp` or `swiftshader`, never beside `--golden`) draws on a player's GPU and holds the last
   frame to that software GPU's golden by NVIDIA's FLIP (`@kama/imagediff`), on two numbers: the mean error at most
   0.005, and at most 0.005 % of pixels (5e-5 of them) with an error above 0.1, so one missing highlight is not averaged

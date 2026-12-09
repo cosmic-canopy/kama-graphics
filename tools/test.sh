@@ -243,6 +243,30 @@ if command -v node >/dev/null 2>&1; then
     gateCase "on macOS, the pinned Chrome for Testing names SwiftShader" "swiftshader/" "$(goldenOn Darwin "$cftPath")"
     gateCase "Edge names no software GPU, and is held by FLIP to SwiftShader's golden" "/swiftshader" \
         "$(goldenOn MINGW64_NT-10.0 "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")"
+    # examples/cube's golden is one per architecture, x86-64's named for its GPU alone (tools/legs.sh' cubeGolden):
+    # `uname` answers the system here and, under -m, the machine. A browser's leg, or natively ("" for the browser).
+    cubeGoldenOn() {
+        local sys="$1" machine="$2" browser="$3"
+        (uname() { if [ "${1:-}" = -m ]; then echo "$machine"; else echo "$sys"; fi; }
+         if [ -n "$browser" ]; then cubeGolden "$(runGolden "$browser")"; else cubeGolden "$(nativeGolden)"; fi)
+    }
+    gateCase "on x86-64 Windows, the pinned Chrome for Testing holds the cube to SwiftShader's golden" "swiftshader" \
+        "$(cubeGoldenOn MINGW64_NT-10.0 x86_64 "$cftPath")"
+    gateCase "on x86-64 Linux, the pinned Chrome for Testing holds the cube to SwiftShader's golden" "swiftshader" \
+        "$(cubeGoldenOn Linux x86_64 "$cftPath")"
+    gateCase "on Apple silicon, the pinned Chrome for Testing holds the cube to SwiftShader's arm64 golden" "swiftshader-arm64" \
+        "$(cubeGoldenOn Darwin arm64 "$cftPath")"
+    gateCase "on arm64 Linux, which uname calls aarch64, the cube is held to SwiftShader's arm64 golden" "swiftshader-arm64" \
+        "$(cubeGoldenOn Linux aarch64 "$cftPath")"
+    gateCase "on another architecture, the cube's SwiftShader golden is named for it as uname names it" "swiftshader-riscv64" \
+        "$(cubeGoldenOn Linux riscv64 "$cftPath")"
+    gateCase "on x86-64 Windows, Firefox holds the cube to WARP's golden" "warp" "$(cubeGoldenOn MINGW64_NT-10.0 x86_64 "$ffPath")"
+    gateCase "on Apple silicon, Firefox names no software GPU, so the cube has no golden there" "" \
+        "$(cubeGoldenOn Darwin arm64 "$ffPath")"
+    gateCase "natively on x86-64 Windows, the cube is held to WARP's golden" "warp" "$(cubeGoldenOn MINGW64_NT-10.0 x86_64 "")"
+    gateCase "natively on arm64 Windows, the cube is held to WARP's arm64 golden" "warp-arm64" \
+        "$(cubeGoldenOn MINGW64_NT-10.0 aarch64 "")"
+    gateCase "natively on Apple silicon, the cube names no software GPU" "" "$(cubeGoldenOn Darwin arm64 "")"
     # ...and each runs at its golden's scale: SwiftShader's 1.5 where FLIP holds a frame to it, WARP's 1 where a leg
     # names WARP (tools/browsers.mjs' kamaRunFlags, on each platform node names).
     flagsOn() {
@@ -357,6 +381,33 @@ agreeCase "a frame printed on one leg of WARP while another never reached the ca
     'native harness warp AAAA\n'
 agreeCase "a line naming no golden's file is refused" \
     $'a line names "../x warp", not a golden\nexit 1' "$ran" '' 'native ../x warp AAAA\n'
+agreeCase "two legs of SwiftShader's arm64 golden printing the same frame agree, and it is written" 'exit 0' \
+    'chrome swiftshader-arm64\nchrome2 swiftshader-arm64\n' \
+    'chrome FAIL cube swiftshader-arm64\nchrome2 FAIL cube swiftshader-arm64\n' \
+    'chrome cube swiftshader-arm64 AAAA\nchrome2 cube swiftshader-arm64 AAAA\n'
+
+# update-goldens' collect (tools/legs.sh) reads one leg's log into the records above: each frame printed and each golden
+# case's verdict, a golden named for its architecture (`swiftshader-arm64`) kept whole, as one named for its GPU alone.
+collectCases=0
+collectCase() {
+    local name="$1" want="$2" dir="tests/out/collect/$((++collectCases))" got
+    rm -rf "$dir" && mkdir -p "$dir"
+    : > "$dir/ran"; : > "$dir/verdicts"; : > "$dir/lines"
+    printf '%b' "$3" > "$dir/log"
+    collect "$dir" leg "$4" "$dir/log"
+    got="$(cat "$dir/ran" "$dir/verdicts" "$dir/lines")"
+    gateCase "update-goldens collects $name" "$want" "$got"
+}
+collectCase "a frame and its verdict on SwiftShader's golden" \
+    $'leg swiftshader\nleg FAIL cube swiftshader\nleg cube swiftshader AAAA' \
+    $'FAIL golden cube on swiftshader: 1 of its texels differ from the golden\'s\ngolden-png cube swiftshader AAAA\n' swiftshader
+collectCase "a frame and its verdict on SwiftShader's arm64 golden, its name whole" \
+    $'leg swiftshader-arm64\nleg FAIL cube swiftshader-arm64\nleg cube swiftshader-arm64 AAAA' \
+    'FAIL golden cube on swiftshader-arm64: no golden yet\ngolden-png cube swiftshader-arm64 AAAA\n' swiftshader-arm64
+collectCase "a match on SwiftShader's arm64 golden, a test's name holding a dash" \
+    $'leg swiftshader-arm64\nleg ok cube swiftshader-arm64\nleg ok two-boxes swiftshader-arm64' \
+    $'ok   golden cube on swiftshader-arm64: its golden\'s bytes\nok   golden two-boxes on swiftshader-arm64: its bytes\n' \
+    swiftshader-arm64
 
 step "the web-size ratchet holds a measurement to its record (tools/web-size.mjs, on crafted records)"
 # examples/cube's web code as a player gets it is held to its record, examples/cube/web-size.json (GFX-1's part 6, step 4;
@@ -544,26 +595,55 @@ else
             cubeHeld "tests/out/run-cube-$mode.log" "" "native on the GPU, $mode" "$flip"
             builtAs "tests/out/run-cube-$mode.log" "$mode" "examples/cube, native on the GPU, $mode"
             if [ -n "$gpu" ]; then
-                echo "-- examples/cube, native, $mode, --golden $gpu"
-                must "examples/cube, native, $mode, --golden $gpu" runCube "$mode" "$gpu" "tests/out/run-cube-$gpu-$mode.log"
-                cubeHeld "tests/out/run-cube-$gpu-$mode.log" "$gpu" "native, $mode"
-                builtAs "tests/out/run-cube-$gpu-$mode.log" "$mode" "examples/cube, native, $mode, --golden $gpu"
+                cg="$(cubeGolden "$gpu")"
+                echo "-- examples/cube, native, $mode, --golden $cg"
+                must "examples/cube, native, $mode, --golden $cg" runCube "$mode" "$cg" "tests/out/run-cube-$cg-$mode.log"
+                cubeHeld "tests/out/run-cube-$cg-$mode.log" "$cg" "native, $mode"
+                builtAs "tests/out/run-cube-$cg-$mode.log" "$mode" "examples/cube, native, $mode, --golden $cg"
             fi
         fi
     done
-    # Natively on Windows the fallback adapter is WARP, so the cube naming SwiftShader must fail on what its renderer
-    # says it draws with (renderer.adapterInfo()), and neither hold WARP's frame to SwiftShader's golden nor print it.
+    # Natively on Windows the fallback adapter is WARP, so the cube naming SwiftShader, or SwiftShader's golden on
+    # another architecture, must fail on what its renderer says it draws with (renderer.adapterInfo()), and neither hold
+    # WARP's frame to SwiftShader's golden nor print it.
     if [ "$(nativeGolden)" = warp ] && [ -x "tests/out/cube-native-debug/cube$EXE" ]; then
-        runCube debug swiftshader tests/out/cube-wrong-gpu.log > /dev/null && code=0 || code=$?
-        if [ "$code" != 0 ] \
-                && grep -q '^FAIL golden cube on swiftshader: the run names swiftshader, and the adapter says kind CPU' tests/out/cube-wrong-gpu.log \
-                && ! grep -q '^golden-png ' tests/out/cube-wrong-gpu.log && ! grep -q '^ok   golden cube' tests/out/cube-wrong-gpu.log; then
-            echo "ok   examples/cube --golden swiftshader on WARP fails on its adapter, and compares and prints no frame"
+        for named in swiftshader swiftshader-arm64; do
+            runCube debug "$named" tests/out/cube-wrong-gpu.log > /dev/null && code=0 || code=$?
+            if [ "$code" != 0 ] \
+                    && grep -q "^FAIL golden cube on $named: the run names $named, and the adapter says kind CPU" tests/out/cube-wrong-gpu.log \
+                    && ! grep -q '^golden-png ' tests/out/cube-wrong-gpu.log && ! grep -q '^ok   golden cube' tests/out/cube-wrong-gpu.log; then
+                echo "ok   examples/cube --golden $named on WARP fails on its adapter, and compares and prints no frame"
+            else
+                grep -E '^FAIL|^golden-png|^ok   golden|^cube: ' tests/out/cube-wrong-gpu.log | cut -c1-160
+                echo "FAIL examples/cube --golden $named on WARP: the run's status is $code, or it compared or printed a frame"
+                failed=1
+            fi
+        done
+        # A golden named for an architecture is read by that name (tools/legs.sh' cubeGolden): WARP's arm64 golden,
+        # which this machine has none of, is looked for as goldens/warp-arm64.png, not found, and the frame printed as
+        # its, for tools/update-goldens.sh to write there.
+        runCube debug warp-arm64 tests/out/cube-arch-golden.log > /dev/null && code=0 || code=$?
+        if [ "$code" != 0 ] && grep -q '^FAIL golden cube on warp-arm64: no golden yet' tests/out/cube-arch-golden.log \
+                && grep -q '^golden-png cube warp-arm64 ' tests/out/cube-arch-golden.log; then
+            echo "ok   examples/cube --golden warp-arm64 looks for goldens/warp-arm64.png, finds none, and prints its frame as that golden's"
         else
-            grep -E '^FAIL|^golden-png|^ok   golden|^cube: ' tests/out/cube-wrong-gpu.log | cut -c1-160
-            echo "FAIL examples/cube --golden swiftshader on WARP: the run's status is $code, or it compared or printed a frame"
+            grep -E '^FAIL|^ok   golden|^cube: ' tests/out/cube-arch-golden.log | cut -c1-160
+            echo "FAIL examples/cube --golden warp-arm64: the run's status is $code, or it did not look for that golden and print its frame as it"
             failed=1
         fi
+        # ...and a name that is no software GPU's golden, on any architecture, is refused before anything is drawn.
+        for named in warp- warp-ARM64 warp-arm64-2 warpy arm64 -arm64; do
+            runCube debug "$named" tests/out/cube-bad-golden.log > /dev/null && code=0 || code=$?
+            if [ "$code" != 0 ] \
+                    && grep -qF "FAIL --golden names a software GPU's golden this example knows (warp or swiftshader, alone or with an architecture, as swiftshader-arm64): it names '$named'" tests/out/cube-bad-golden.log \
+                    && ! grep -q '^golden-png ' tests/out/cube-bad-golden.log; then
+                echo "ok   examples/cube --golden $named is refused, as no software GPU's golden"
+            else
+                grep -E '^FAIL|^golden-png|^cube: ' tests/out/cube-bad-golden.log | cut -c1-160
+                echo "FAIL examples/cube --golden $named: the run's status is $code, or it was not refused as no software GPU's golden"
+                failed=1
+            fi
+        done
     fi
     # FLIP's hold itself: the cube on the GPU stopped at half its frames, turned 30 degrees from its golden's, must fail
     # both of FLIP's limits, its mean and its share above the threshold, and print its frame, so a hold that passed every
@@ -768,9 +848,10 @@ elif [ "$webBuilt" = 1 ]; then
                 goldensHeld "tests/out/run-web-$n-$mode.log" "$gpu" "$name, $mode"
                 refusalsPrinted "tests/out/run-web-$n-$mode.log" "$name, $mode"
                 builtAs "tests/out/run-web-$n-$mode.log" "$mode" "kama run, $name, $mode"
-                echo "-- kama run, $browser, $mode: examples/cube on #canvas for $CUBE_FRAMES frames${gpu:+, --golden $gpu}${flip:+, --flip-against $flip}"
-                must "examples/cube, kama run, $name, $mode" runCubeKama "$browser" "$gpu" "tests/out/run-cube-web-$n-$mode.log" "$mode" "$flip"
-                cubeHeld "tests/out/run-cube-web-$n-$mode.log" "$gpu" "$name, $mode" "$flip"
+                cg="$(cubeGolden "$gpu")"
+                echo "-- kama run, $browser, $mode: examples/cube on #canvas for $CUBE_FRAMES frames${cg:+, --golden $cg}${flip:+, --flip-against $flip}"
+                must "examples/cube, kama run, $name, $mode" runCubeKama "$browser" "$cg" "tests/out/run-cube-web-$n-$mode.log" "$mode" "$flip"
+                cubeHeld "tests/out/run-cube-web-$n-$mode.log" "$cg" "$name, $mode" "$flip"
                 builtAs "tests/out/run-cube-web-$n-$mode.log" "$mode" "examples/cube, kama run, $name, $mode"
             done
             # The pinned Chrome for Testing is the web's SwiftShader leg (decided with the owner on 2026-11-14): one that

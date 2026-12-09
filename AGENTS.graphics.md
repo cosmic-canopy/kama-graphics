@@ -287,6 +287,26 @@ on every run, and compared byte for byte.
   in a release build.
 - **A golden is `tests/goldens/<test>/<gpu>.png`,** read through std::asset, preloaded beside the page on the web, and
   left out of the published package.
+- **`examples/cube`'s golden is one per architecture** (decided by kyoten's owner on 2026-12-08, its sixty-seventh
+  session, question 4: "4 A"). On macOS's arm64 runner, SwiftShader drew one texel of the lit cube a step from the
+  golden written on x86-64, (446, 332) as 102 49 15 where the golden says 102 49 14, while every test's golden matched:
+  SwiftShader compiles shaders for the CPU it runs on. So off x86-64 the cube's legs name its golden for the machine's
+  architecture, `swiftshader-arm64.png` beside `swiftshader.png` (`tools/legs.sh`' `cubeGolden`, arm64 for Linux's
+  aarch64 too, any other as `uname -m` names it), every comparison staying exact, as Chromium's and Skia's pixel tests
+  keep a baseline per configuration. The tests' goldens stay one per GPU, and FLIP's reference is the GPU's own, its
+  tolerance wider than a step. The Mac writes `swiftshader-arm64.png` with `tools/update-goldens.sh`, whose records keep
+  a golden's name whole (`collect`, now in `tools/legs.sh`); until then the cube's SwiftShader legs there fail on "no
+  golden yet". Held by 13 crafted cases (the golden each leg names on x86-64, arm64 and another architecture, and
+  `collect`'s records), red first on the committed `tools/legs.sh` (11 of them, the other two guards), and natively on
+  WARP by `--golden swiftshader-arm64` refused on its adapter, `--golden warp-arm64` looked for as
+  `goldens/warp-arm64.png` and its frame printed as that golden's, and six names refused (`warp-`, `warp-ARM64`,
+  `warp-arm64-2`, `warpy`, `arm64`, `-arm64`). 8 of the 9 native ones were red on the committed cube, which refused
+  every name but a GPU's own. Mutations: 13 of 13 caught, in `tools/legs.sh` the architecture dropped, a leg naming no
+  GPU named for its architecture, aarch64 not read as arm64, x86-64 named, another architecture not, and `collect`
+  cutting a golden's name at its dash; in the cube an empty architecture, an upper-case one, digits refused, a dash
+  taken in one, the name before the dash not held to a GPU, the adapter held to the whole name, and a GPU's bare name
+  alone known. The gate's cube legs taking `cubeGolden`'s name is equivalent on x86-64, where it is the GPU's own, and
+  held by macOS's runner, where the plain golden fails by a texel.
 - **The tests never write a golden.** A frame that differs, or has none, fails and is printed as one line,
   `golden-png <test> <gpu> <base64 PNG>`, at `@kama/image`'s `archival()`. `tools/update-goldens.sh` runs the legs that
   name a GPU, writes those lines, and refuses when the legs of one GPU disagree (`tools/goldens-agree.sh`, held by the

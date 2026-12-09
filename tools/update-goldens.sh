@@ -3,7 +3,8 @@
 # Decided, GFX-1's part 1, question 3). Neither ever writes a golden: a frame that differs from its golden, or has none,
 # is printed as one line, `golden-png <test> <gpu> <base64 PNG>`, because a page in a browser cannot write a file. This
 # runs every leg that names a software GPU (tools/legs.sh), as tools/test.sh does, collects those lines, and writes each
-# frame: the tests' to tests/goldens/<test>/<gpu>.png, and examples/cube's to examples/cube/goldens/<gpu>.png. Then
+# frame: the tests' to tests/goldens/<test>/<gpu>.png, and examples/cube's to examples/cube/goldens/<gpu>.png, its
+# golden named for the machine's architecture off x86-64 (`swiftshader-arm64.png`, tools/legs.sh' cubeGolden). Then
 # review the change in its diff, look at each image, and run tools/test.sh, which must pass, before committing.
 #
 #   tools/update-goldens.sh
@@ -24,28 +25,17 @@ for records in "$work/tests" "$work/cube"; do
     : > "$records/verdicts"  # <leg> ok|FAIL <test> <gpu>, one a golden case's verdict
 done
 
-# One leg's run into `records`: what it printed and what its golden cases said. A leg whose run fails is expected here (a
-# frame that differs fails), so its status is not this script's.
-collect() {
-    local records="$1" leg="$2" gpu="$3" log="$4"
-    echo "$leg $gpu" >> "$records/ran"
-    grep '^golden-png ' "$log" | awk -v leg="$leg" '{ print leg, $2, $3, $4 }' >> "$records/lines" || true
-    grep -E '^(ok   |FAIL )golden [a-z0-9-]+ on [a-z0-9]+' "$log" \
-        | sed -E 's/^(ok|FAIL) +golden ([a-z0-9-]+) on ([a-z0-9]+).*/\1 \2 \3/' | awk -v leg="$leg" '{ print leg, $0 }' \
-        >> "$records/verdicts" || true
-}
-
 gpu="$(nativeGolden)"
 if [ -n "$gpu" ]; then
     echo "== native, debug, --golden $gpu"
     buildNative debug
     runNative debug "$gpu" "$work/native.log" > /dev/null || true
     collect "$work/tests" native "$gpu" "$work/native.log"
-    echo "== examples/cube, native, debug, --golden $gpu"
+    echo "== examples/cube, native, debug, --golden $(cubeGolden "$gpu")"
     "$KAMA" pkg install examples/cube/kama.json > /dev/null
     buildCube debug
-    runCube debug "$gpu" "$work/cube-native.log" > /dev/null || true
-    collect "$work/cube" native "$gpu" "$work/cube-native.log"
+    runCube debug "$(cubeGolden "$gpu")" "$work/cube-native.log" > /dev/null || true
+    collect "$work/cube" native "$(cubeGolden "$gpu")" "$work/cube-native.log"
 else
     echo "skip natively: this platform names no software GPU yet"
 fi
@@ -62,9 +52,9 @@ if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then
             echo "== kama run, $browser, --golden $gpu"
             runKama "$browser" "$gpu" "$work/run-$n.log" > /dev/null || true
             collect "$work/tests" "kama-run-$n" "$gpu" "$work/run-$n.log"
-            echo "== examples/cube, kama run, $browser, --golden $gpu"
-            runCubeKama "$browser" "$gpu" "$work/cube-run-$n.log" > /dev/null || true
-            collect "$work/cube" "kama-run-$n" "$gpu" "$work/cube-run-$n.log"
+            echo "== examples/cube, kama run, $browser, --golden $(cubeGolden "$gpu")"
+            runCubeKama "$browser" "$(cubeGolden "$gpu")" "$work/cube-run-$n.log" > /dev/null || true
+            collect "$work/cube" "kama-run-$n" "$(cubeGolden "$gpu")" "$work/cube-run-$n.log"
         done <<< "$browsers"
     fi
 else

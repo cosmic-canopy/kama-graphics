@@ -372,7 +372,7 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   is `parent` or `child.isAncestorOf(object: parent)`, so a program that must not print, such as an editor refusing a
   drag, asks first.
 - **The transform is three.js's, through property pairs** (area 2, item 3): `position()`/`positionMut()` and
-  `scale()`/`scaleMut()` are std::math `Vec3`s, Y up, right-handed, metres. A write marks the node changed, so a program
+  `scale()`/`scaleMut()` are std::math `F32Vec3`s, Y up, right-handed, metres. A write marks the node changed, so a program
   never sets a needs-update flag. `matrixWorld()` is the node's world matrix as of the last render.
 - **Change marks:** a write marks the node and each ancestor up to the first already marked, and the render walk enters
   only a subtree that moved or holds a mark, so an unchanged scene costs nothing to walk. A node is made again where it,
@@ -389,7 +389,7 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
 - **Lights are scene nodes** (kyoten's rendering.md § Decided, part 3's third part, questions 1 and 3), as three.js's,
   each made with `new …make()` and added where any node is:
   - **`DirectionalLight`** is light from far away, its rays parallel, as the sun's. It points from its world position to
-    `target()`/`targetMut()`, a `Vec3` in world space: there is no target object to add to the scene, as three.js's
+    `target()`/`targetMut()`, a `F32Vec3` in world space: there is no target object to add to the scene, as three.js's
     needs. Its defaults are three.js r187's: `color()` white, `intensity()` 1, its position (0, 1, 0) and its target the
     origin, so it shines straight down. A program that tracks an object writes the object's world position to
     `targetMut()`.
@@ -589,7 +589,7 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
 ## Rotation
 
 - **A node holds its rotation both ways, under three.js's names** (GFX-1's part 2, question 1): `rotation()` and
-  `rotationMut()` an `Euler`, `quaternion()` and `quaternionMut()` a std::math `Quat`. The last written wins, and the
+  `rotationMut()` an `Euler`, `quaternion()` and `quaternionMut()` a std::math `F32Quat`. The last written wins, and the
   other is made from it when it is next read or handed out.
 - **`Euler` is three angles in radians and an order** (`EulerOrder`: `XYZ`, `YXZ`, `ZXY`, `ZYX`, `YZX`, `XZY`). An order
   names the axes as three.js's do: `XYZ` is the matrix Rx Ry Rz. A node's starts at `XYZ`. Its safeguards:

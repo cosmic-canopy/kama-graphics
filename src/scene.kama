@@ -8,7 +8,7 @@
 //   links to its parent's anchor. `add` stays a method; `parent()` waits on KY-58.
 // - **The transform is inline in the node,** since a `ref` handed out must point into `this`: `positionMut()` and the
 //   rest mark the node changed, so a program never sets a needs-update flag (area 2, item 3).
-// - **Rotation both ways** (part 2, question 1): `rotation` an `Euler`, `quaternion` a std::math `Quat`, the last written
+// - **Rotation both ways** (part 2, question 1): `rotation` an `Euler`, `quaternion` a std::math `F32Quat`, the last written
 //   winning; the Euler made from a quaternion is the one nearest the node's last (`Euler.nearest`), and every turn goes
 //   through the quaternion.
 // - **Change marks:** a write marks the node and each ancestor's anchor up to the first already marked, and the render
@@ -32,7 +32,7 @@
 import {
     std::collections::DynamicArray,
     std::io::stderr, std::io::StdErr,
-    std::math::Vec2, std::math::Vec3, std::math::Vec4, std::math::Quat, std::math::Mat3, std::math::Mat4, std::math::sqrt, std::math::tan,
+    std::math::F32Vec2, std::math::F32Vec3, std::math::F32Vec4, std::math::F32Quat, std::math::F32Mat3, std::math::F32Mat4, std::math::sqrt, std::math::tan,
     std::math::pow, std::math::log2, std::memory::sameObject, std::memory::replace,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage,
     Euler, EulerOrder, Geometry, Material, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
@@ -66,31 +66,31 @@ fn void putFloat(ref DynamicArray<uint8> into, float32 value) {
     into.add(item: truncate<uint8>(bits >> 24));
 }
 
-fn void putMatrix(ref DynamicArray<uint8> into, const ref Mat4 m) {
+fn void putMatrix(ref DynamicArray<uint8> into, const ref F32Mat4 m) {
     for (int32 c = 0; c < 4; c = c + 1) {
         for (int32 r = 0; r < 4; r = r + 1) { putFloat(into: ref into, value: m.get(c: c, r: r)); }
     }
 }
 
 // A matrix's upper-left 3x3: its rotation and scale, without its translation.
-fn Mat3 upperLeft(const ref Mat4 m) {
-    return Mat3.fromCols(c0: Vec3.of(x: m.get(c: 0, r: 0), y: m.get(c: 0, r: 1), z: m.get(c: 0, r: 2)),
-                         c1: Vec3.of(x: m.get(c: 1, r: 0), y: m.get(c: 1, r: 1), z: m.get(c: 1, r: 2)),
-                         c2: Vec3.of(x: m.get(c: 2, r: 0), y: m.get(c: 2, r: 1), z: m.get(c: 2, r: 2)));
+fn F32Mat3 upperLeft(const ref F32Mat4 m) {
+    return F32Mat3.fromCols(c0: F32Vec3.of(x: m.get(c: 0, r: 0), y: m.get(c: 0, r: 1), z: m.get(c: 0, r: 2)),
+                         c1: F32Vec3.of(x: m.get(c: 1, r: 0), y: m.get(c: 1, r: 1), z: m.get(c: 1, r: 2)),
+                         c2: F32Vec3.of(x: m.get(c: 2, r: 0), y: m.get(c: 2, r: 1), z: m.get(c: 2, r: 2)));
 }
 
 // The normal matrix of a world matrix, as three.js's `getNormalMatrix`: the inverse transpose of its 3x3, which keeps a
 // normal at right angles to its surface under any scale, shear or mirror. A matrix with no inverse (a scale of 0) gives
 // zeros, as three.js's `invert` does.
-fn Mat3 normalMatrixOf(const ref Mat4 world) {
-    Mat3 m = upperLeft(m: world);
-    if (m.determinant() == 0.0) { return Mat3.fromCols(c0: Vec3.zero(), c1: Vec3.zero(), c2: Vec3.zero()); }
+fn F32Mat3 normalMatrixOf(const ref F32Mat4 world) {
+    F32Mat3 m = upperLeft(m: world);
+    if (m.determinant() == 0.0) { return F32Mat3.fromCols(c0: F32Vec3.zero(), c1: F32Vec3.zero(), c2: F32Vec3.zero()); }
     return m.inverse().transpose();
 }
 
 // A record as WGSL's `Object` reads it: the world matrix, the previous frame's, the normal matrix's columns, each padded
 // to 16 bytes, the cell and the flags.
-fn void putRecord(ref DynamicArray<uint8> into, const ref Mat4 world, const ref Mat4 previous, const ref Mat3 normal,
+fn void putRecord(ref DynamicArray<uint8> into, const ref F32Mat4 world, const ref F32Mat4 previous, const ref F32Mat3 normal,
                   Cell cell, uint32 flags) {
     putMatrix(into: ref into, m: world);
     putMatrix(into: ref into, m: previous);
@@ -106,7 +106,7 @@ fn void putRecord(ref DynamicArray<uint8> into, const ref Mat4 world, const ref 
 
 // Whether two matrices hold the same 16 floats, bit for bit: a write that changes nothing marks nothing, and a matrix
 // holding a NaN is never equal to itself under `==`, so the bits are compared, as a record holds them.
-fn bool sameBits(const ref Mat4 a, const ref Mat4 b) {
+fn bool sameBits(const ref F32Mat4 a, const ref F32Mat4 b) {
     for (int32 c = 0; c < 4; c = c + 1) {
         for (int32 r = 0; r < 4; r = r + 1) {
             if (bitcast<uint32>(a.get(c: c, r: r)) != bitcast<uint32>(b.get(c: c, r: r))) { return false; }
@@ -117,61 +117,61 @@ fn bool sameBits(const ref Mat4 a, const ref Mat4 b) {
 
 // `m` with `by` added to its translation, its other columns as they are, bit for bit: a matrix within one cell
 // re-expressed within another.
-fn Mat4 shifted(const ref Mat4 m, Vec3 by) {
-    Vec4 t = m.cols[3];
-    return Mat4.fromCols(c0: m.cols[0], c1: m.cols[1], c2: m.cols[2],
-                         c3: Vec4.of(x: t.x + by.x, y: t.y + by.y, z: t.z + by.z, w: t.w));
+fn F32Mat4 shifted(const ref F32Mat4 m, F32Vec3 by) {
+    F32Vec4 t = m.cols[3];
+    return F32Mat4.fromCols(c0: m.cols[0], c1: m.cols[1], c2: m.cols[2],
+                         c3: F32Vec4.of(x: t.x + by.x, y: t.y + by.y, z: t.z + by.z, w: t.w));
 }
 
 // How far cell `from`'s origin is from cell `to`'s, `edge` a cell's size: worked in float64, so a difference of cells
 // far from the origin neither overflows an int32 nor loses its digits before it is rounded once to float32.
-fn Vec3 cellOffset(Cell from, Cell to, float32 edge) {
+fn F32Vec3 cellOffset(Cell from, Cell to, float32 edge) {
     float64 e = cast<float64>(edge);
     float64 dx = cast<float64>(cast<int64>(from.x) - cast<int64>(to.x)) * e;
     float64 dy = cast<float64>(cast<int64>(from.y) - cast<int64>(to.y)) * e;
     float64 dz = cast<float64>(cast<int64>(from.z) - cast<int64>(to.z)) * e;
-    return Vec3.of(x: cast<float32>(dx), y: cast<float32>(dy), z: cast<float32>(dz));
+    return F32Vec3.of(x: cast<float32>(dx), y: cast<float32>(dy), z: cast<float32>(dz));
 }
 
 // The local matrix of a position, a rotation and a scale, as three.js's `compose`.
-fn Mat4 composed(Vec3 position, Quat rotation, Vec3 scale) {
-    return Mat4.translation(t: position) * rotation.toMat4() * Mat4.scale(s: scale);
+fn F32Mat4 composed(F32Vec3 position, F32Quat rotation, F32Vec3 scale) {
+    return F32Mat4.translation(t: position) * rotation.toMat4() * F32Mat4.scale(s: scale);
 }
 
 // A rotation from three orthonormal axes, as three.js's `setFromRotationMatrix`.
-fn Quat fromAxes(Vec3 x, Vec3 y, Vec3 z) {
+fn F32Quat fromAxes(F32Vec3 x, F32Vec3 y, F32Vec3 z) {
     float32 m11 = x.x; float32 m12 = y.x; float32 m13 = z.x;
     float32 m21 = x.y; float32 m22 = y.y; float32 m23 = z.y;
     float32 m31 = x.z; float32 m32 = y.z; float32 m33 = z.z;
     float32 trace = m11 + m22 + m33;
     if (trace > 0.0) {
         float32 s = 0.5 / sqrt(x: trace + 1.0);
-        return Quat.of(x: (m32 - m23) * s, y: (m13 - m31) * s, z: (m21 - m12) * s, w: 0.25 / s);
+        return F32Quat.of(x: (m32 - m23) * s, y: (m13 - m31) * s, z: (m21 - m12) * s, w: 0.25 / s);
     }
     if (m11 > m22 && m11 > m33) {
         float32 s = 2.0 * sqrt(x: 1.0 + m11 - m22 - m33);
-        return Quat.of(x: 0.25 * s, y: (m12 + m21) / s, z: (m13 + m31) / s, w: (m32 - m23) / s);
+        return F32Quat.of(x: 0.25 * s, y: (m12 + m21) / s, z: (m13 + m31) / s, w: (m32 - m23) / s);
     }
     if (m22 > m33) {
         float32 s = 2.0 * sqrt(x: 1.0 + m22 - m11 - m33);
-        return Quat.of(x: (m12 + m21) / s, y: 0.25 * s, z: (m23 + m32) / s, w: (m13 - m31) / s);
+        return F32Quat.of(x: (m12 + m21) / s, y: 0.25 * s, z: (m23 + m32) / s, w: (m13 - m31) / s);
     }
     float32 s = 2.0 * sqrt(x: 1.0 + m33 - m11 - m22);
-    return Quat.of(x: (m13 + m31) / s, y: (m23 + m32) / s, z: 0.25 * s, w: (m21 - m12) / s);
+    return F32Quat.of(x: (m13 + m31) / s, y: (m23 + m32) / s, z: 0.25 * s, w: (m21 - m12) / s);
 }
 
 // A matrix's rotation as a quaternion, its scale taken out.
-fn Quat rotationOf(const ref Mat4 m) {
-    Vec3 x = Vec3.of(x: m.get(c: 0, r: 0), y: m.get(c: 0, r: 1), z: m.get(c: 0, r: 2)).normalized();
-    Vec3 y = Vec3.of(x: m.get(c: 1, r: 0), y: m.get(c: 1, r: 1), z: m.get(c: 1, r: 2)).normalized();
-    Vec3 z = Vec3.of(x: m.get(c: 2, r: 0), y: m.get(c: 2, r: 1), z: m.get(c: 2, r: 2)).normalized();
+fn F32Quat rotationOf(const ref F32Mat4 m) {
+    F32Vec3 x = F32Vec3.of(x: m.get(c: 0, r: 0), y: m.get(c: 0, r: 1), z: m.get(c: 0, r: 2)).normalized();
+    F32Vec3 y = F32Vec3.of(x: m.get(c: 1, r: 0), y: m.get(c: 1, r: 1), z: m.get(c: 1, r: 2)).normalized();
+    F32Vec3 z = F32Vec3.of(x: m.get(c: 2, r: 0), y: m.get(c: 2, r: 1), z: m.get(c: 2, r: 2)).normalized();
     return fromAxes(x: x, y: y, z: z);
 }
 
 // A perspective projection with reversed depth, as three.js r187's `makePerspective` with `reversedDepth`: the vertical
 // field of view in radians, the near plane mapped to 1 and the far to 0, a far of +infinity taking the limit, and
 // `aspect` width over height. A camera's and a view's.
-fn Mat4 perspectiveMatrix(float32 fovRad, float32 near, float32 far, float32 aspect) {
+fn F32Mat4 perspectiveMatrix(float32 fovRad, float32 near, float32 far, float32 aspect) {
     float32 f = 1.0 / tan(x: fovRad / 2.0);
     float32 c = 0.0;
     float32 d = near;
@@ -179,16 +179,16 @@ fn Mat4 perspectiveMatrix(float32 fovRad, float32 near, float32 far, float32 asp
         c = near / (far - near);
         d = far * near / (far - near);
     }
-    return Mat4.fromCols(c0: Vec4.of(x: f / aspect, y: 0.0, z: 0.0, w: 0.0),
-                         c1: Vec4.of(x: 0.0, y: f, z: 0.0, w: 0.0),
-                         c2: Vec4.of(x: 0.0, y: 0.0, z: c, w: -1.0),
-                         c3: Vec4.of(x: 0.0, y: 0.0, z: d, w: 0.0));
+    return F32Mat4.fromCols(c0: F32Vec4.of(x: f / aspect, y: 0.0, z: 0.0, w: 0.0),
+                         c1: F32Vec4.of(x: 0.0, y: f, z: 0.0, w: 0.0),
+                         c2: F32Vec4.of(x: 0.0, y: 0.0, z: c, w: -1.0),
+                         c3: F32Vec4.of(x: 0.0, y: 0.0, z: d, w: 0.0));
 }
 
 // The view of a camera at world matrix `w`: its inverse, its scale taken out, as three.js's.
-fn Mat4 viewOf(const ref Mat4 w) {
-    Vec3 at = Vec3.of(x: w.get(c: 3, r: 0), y: w.get(c: 3, r: 1), z: w.get(c: 3, r: 2));
-    return composed(position: at, rotation: rotationOf(m: w), scale: Vec3.one()).inverse();
+fn F32Mat4 viewOf(const ref F32Mat4 w) {
+    F32Vec3 at = F32Vec3.of(x: w.get(c: 3, r: 0), y: w.get(c: 3, r: 1), z: w.get(c: 3, r: 2));
+    return composed(position: at, rotation: rotationOf(m: w), scale: F32Vec3.one()).inverse();
 }
 
 // ---- the flat core ----
@@ -274,9 +274,9 @@ type resource TableGpu {
 //   is read at every render, so a change shows at the next.
 type resource FlatRenderScene {
     float32 edge;
-    DynamicArray<Mat4> worlds;
-    DynamicArray<Mat4> befores;   // each record's previous frame's matrix, within its cell
-    DynamicArray<Mat3> normals;   // each world matrix's normal matrix, made when it is written
+    DynamicArray<F32Mat4> worlds;
+    DynamicArray<F32Mat4> befores;   // each record's previous frame's matrix, within its cell
+    DynamicArray<F32Mat3> normals;   // each world matrix's normal matrix, made when it is written
     DynamicArray<Cell> cells;
     DynamicArray<bool> flips;     // each world matrix mirrored, found when it is written
     DynamicArray<uint64> drawVersions;   // each record's draw version: a new instance in it, another material, a mirror
@@ -356,9 +356,9 @@ type resource FlatRenderScene {
         Optional<isize> reused = this.free.pop();
         isize slot = match (reused) { case Some(value: s): s; case None: -1; };
         if (slot < 0) {
-            this.worlds.add(item: Mat4.identity());
-            this.befores.add(item: Mat4.identity());
-            this.normals.add(item: Mat3.identity());
+            this.worlds.add(item: F32Mat4.identity());
+            this.befores.add(item: F32Mat4.identity());
+            this.normals.add(item: F32Mat3.identity());
             this.cells.add(item: Cell.origin());
             this.flips.add(item: false);
             this.drawVersions.add(item: 0);
@@ -371,9 +371,9 @@ type resource FlatRenderScene {
             this.movedAt.add(item: 0);
             slot = this.worlds.length() - 1;
         } else {
-            this.worlds[slot] = Mat4.identity();
-            this.befores[slot] = Mat4.identity();
-            this.normals[slot] = Mat3.identity();
+            this.worlds[slot] = F32Mat4.identity();
+            this.befores[slot] = F32Mat4.identity();
+            this.normals[slot] = F32Mat3.identity();
             this.cells[slot] = Cell.origin();
             this.flips[slot] = false;
             this.drawVersions[slot] = this.drawVersions[slot] + 1;
@@ -405,7 +405,7 @@ type resource FlatRenderScene {
         this.dirty.add(item: slot);
     }
 
-    unsafe fn void placeAt(isize slot, Mat4 world, Cell cell) {
+    unsafe fn void placeAt(isize slot, F32Mat4 world, Cell cell) {
         Cell held = this.cells[slot];
         bool sameCell = held.equals(other: cell);
         if (sameCell && sameBits(a: this.worlds[slot], b: world)) { return; }
@@ -428,7 +428,7 @@ type resource FlatRenderScene {
         this.worlds[slot] = world;
         this.cells[slot] = cell;
         this.normals[slot] = normalMatrixOf(world: world);
-        Mat3 turn = upperLeft(m: world);
+        F32Mat3 turn = upperLeft(m: world);
         bool mirrored = turn.determinant() < 0.0;
         if (mirrored != this.flips[slot]) {
             this.flips[slot] = mirrored;
@@ -456,8 +456,8 @@ type resource FlatRenderScene {
     }
     unsafe fn void setWayAt(isize slot, Optional<WhileCompiling> way) { this.ways[slot] = way; }
 
-    const fn Mat4 worldAt(isize slot) { return this.worlds[slot]; }
-    const fn Mat4 previousAt(isize slot) { return this.befores[slot]; }
+    const fn F32Mat4 worldAt(isize slot) { return this.worlds[slot]; }
+    const fn F32Mat4 previousAt(isize slot) { return this.befores[slot]; }
     const fn Cell cellAt(isize slot) { return this.cells[slot]; }
     const fn isize slots() { return this.worlds.length(); }
     const fn uint64 drawVersionAt(isize slot) { return this.drawVersions[slot]; }
@@ -493,7 +493,7 @@ type resource FlatRenderScene {
     unsafe fn DynamicArray<string> lightRefusals() { return this.lighting.takeRefusals(); }
     const fn isize directionalCount() { return this.lighting.directionalCount(); }
     // Its ambient light: its own, linear colour × intensity, and its tree's ambient lights' sum.
-    const fn Vec3 ambient() { return this.lighting.ambient() + radiance(colour: this.ambientTint, intensity: this.ambientStrength); }
+    const fn F32Vec3 ambient() { return this.lighting.ambient() + radiance(colour: this.ambientTint, intensity: this.ambientStrength); }
     // Its background, as a render reads it.
     const fn Background backdropOf() { return this.backdrop; }
 
@@ -600,7 +600,7 @@ type resource Instance {
 
     // Placed at `world`, a matrix within `cell`. Its record is marked only when either differs, bit for bit, from what
     // it holds.
-    public unsafe fn void place(Mat4 world, Cell cell) { this.table.placeAt(slot: this.slot, world: world, cell: cell); }
+    public unsafe fn void place(F32Mat4 world, Cell cell) { this.table.placeAt(slot: this.slot, world: world, cell: cell); }
     // Drawn where it is with no motion: its previous matrix made its world, as Godot's `instance_teleport`, for a move
     // that is a cut, such as a teleport or a respawn. Called after the `place` that moved it.
     public unsafe fn void teleport() { this.table.teleportAt(slot: this.slot); }
@@ -610,10 +610,10 @@ type resource Instance {
     // renderer's.
     public unsafe fn void setWhileCompiling(Optional<WhileCompiling> way) { this.table.setWayAt(slot: this.slot, way: way); }
 
-    public unsafe const fn Mat4 world() { return this.table.worldAt(slot: this.slot); }
+    public unsafe const fn F32Mat4 world() { return this.table.worldAt(slot: this.slot); }
     public unsafe const fn Cell cell() { return this.table.cellAt(slot: this.slot); }
     // The matrix its record holds as the previous frame's, within its cell.
-    public unsafe const fn Mat4 previousWorld() { return this.table.previousAt(slot: this.slot); }
+    public unsafe const fn F32Mat4 previousWorld() { return this.table.previousAt(slot: this.slot); }
     public unsafe fn Shared<Geometry> geometry() { return this.table.geometryAt(slot: this.slot); }
     public unsafe fn Shared<Material> material() { return this.table.materialAt(slot: this.slot); }
     public unsafe const fn Optional<WhileCompiling> whileCompiling() { return this.table.wayAt(slot: this.slot); }
@@ -660,8 +660,8 @@ type resource LightsGpu {
 // and its linear colour × intensity; an ambient light's its linear colour × intensity, which the table sums.
 type resource LightTable {
     DynamicArray<SlotKind> kinds;
-    DynamicArray<Vec3> directions;
-    DynamicArray<Vec3> colours;
+    DynamicArray<F32Vec3> directions;
+    DynamicArray<F32Vec3> colours;
     DynamicArray<isize> free;
     bool changed = true;   // the GPU's copy is to be written again
     Optional<LightsGpu> gpu = Optional::None;
@@ -681,8 +681,8 @@ type resource LightTable {
         isize slot = match (reused) { case Some(value: s): s; case None: -1; };
         if (slot >= 0) { return slot; }
         this.kinds.add(item: SlotKind::Free);
-        this.directions.add(item: Vec3.zero());
-        this.colours.add(item: Vec3.zero());
+        this.directions.add(item: F32Vec3.zero());
+        this.colours.add(item: F32Vec3.zero());
         return this.kinds.length() - 1;
     }
     public unsafe fn void release(isize slot) {
@@ -691,7 +691,7 @@ type resource LightTable {
         this.changed = true;
     }
     // A slot written: marked only when its kind, direction or colour differs, bit for bit, from what it holds.
-    public unsafe fn void write(isize slot, SlotKind kind, Vec3 direction, Vec3 colour) {
+    public unsafe fn void write(isize slot, SlotKind kind, F32Vec3 direction, F32Vec3 colour) {
         if (this.kinds[slot] == kind && sameVec(a: this.directions[slot], b: direction) && sameVec(a: this.colours[slot], b: colour)) {
             return;
         }
@@ -717,8 +717,8 @@ type resource LightTable {
         return n;
     }
     // The ambient lights' sum, linear.
-    public const fn Vec3 ambient() {
-        Vec3 sum = Vec3.zero();
+    public const fn F32Vec3 ambient() {
+        F32Vec3 sum = F32Vec3.zero();
         for (isize s = 0; s < this.kinds.length(); s = s + 1) {
             if (this.kinds[s] == SlotKind::Ambient) { sum = sum + this.colours[s]; }
         }
@@ -750,8 +750,8 @@ type resource LightTable {
             DynamicArray<uint8> all = DynamicArray.empty();
             for (isize s = 0; s < this.kinds.length(); s = s + 1) {
                 if (this.kinds[s] != SlotKind::Directional) { continue; }
-                Vec3 d = this.directions[s];
-                Vec3 c = this.colours[s];
+                F32Vec3 d = this.directions[s];
+                F32Vec3 c = this.colours[s];
                 putFloat(into: ref all, value: d.x); putFloat(into: ref all, value: d.y); putFloat(into: ref all, value: d.z);
                 putFloat(into: ref all, value: 0.0);
                 putFloat(into: ref all, value: c.x); putFloat(into: ref all, value: c.y); putFloat(into: ref all, value: c.z);
@@ -777,14 +777,14 @@ type resource LightSlot {
     ~LightSlot() { this.table.release(slot: this.slot); }
     public const fn isize at() { return this.slot; }
     public unsafe const fn bool inTable(const ref LightTable other) { return addr(of: this.table.deref()) == addr(of: other); }
-    public unsafe fn void write(SlotKind kind, Vec3 direction, Vec3 colour) {
+    public unsafe fn void write(SlotKind kind, F32Vec3 direction, F32Vec3 colour) {
         this.table.write(slot: this.slot, kind: kind, direction: direction, colour: colour);
     }
     public unsafe fn void refuse(string words) { this.table.refuse(words: give words); }
 }
 
 // Whether two vectors hold the same three floats, bit for bit.
-fn bool sameVec(Vec3 a, Vec3 b) {
+fn bool sameVec(F32Vec3 a, F32Vec3 b) {
     return bitcast<uint32>(a.x) == bitcast<uint32>(b.x) && bitcast<uint32>(a.y) == bitcast<uint32>(b.y)
         && bitcast<uint32>(a.z) == bitcast<uint32>(b.z);
 }
@@ -792,14 +792,14 @@ fn bool sameVec(Vec3 a, Vec3 b) {
 // The way towards a light that shines along the −Z of `world`: its Z column normalized, worked in float64, so a scale
 // changes nothing, as Godot's `basis.xform(Vector3(0, 0, 1)).normalized()` and Bevy's `transform.back()` read it. None
 // when the column is zero or not finite.
-fn Optional<Vec3> towardsAlong(const ref Mat4 world) {
+fn Optional<F32Vec3> towardsAlong(const ref F32Mat4 world) {
     float64 x = cast<float64>(world.get(c: 2, r: 0));
     float64 y = cast<float64>(world.get(c: 2, r: 1));
     float64 z = cast<float64>(world.get(c: 2, r: 2));
     float64 lengthSq = x * x + y * y + z * z;
     if (lengthSq - lengthSq != 0.0 || lengthSq == 0.0) { return Optional::None; }
     float64 length = sqrt(x: lengthSq);
-    return Optional::Some(value: Vec3.of(x: cast<float32>(x / length), y: cast<float32>(y / length), z: cast<float32>(z / length)));
+    return Optional::Some(value: F32Vec3.of(x: cast<float32>(x / length), y: cast<float32>(y / length), z: cast<float32>(z / length)));
 }
 
 // A light in a `FlatRenderScene`, as an engine places one (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part 3,
@@ -819,7 +819,7 @@ fn Optional<Vec3> towardsAlong(const ref Mat4 world) {
 type resource LightInstance {
     LightSlot held;
     LightKind sort;
-    Mat4 placedWorld = Mat4.identity();
+    F32Mat4 placedWorld = F32Mat4.identity();
     Cell placedCell = Cell.origin();
     Color tint = Color.fromHex(hex: 0xffffff);
     float32 strength = 1.0;
@@ -827,12 +827,12 @@ type resource LightInstance {
     public unsafe ctor make(Shared<FlatRenderScene> scene, LightKind kind) {
         this.held = LightSlot.make(table: scene.lights());
         this.sort = kind;
-        this.held.write(kind: SlotKind::Directional, direction: Vec3.of(x: 0.0, y: 0.0, z: 1.0),
+        this.held.write(kind: SlotKind::Directional, direction: F32Vec3.of(x: 0.0, y: 0.0, z: 1.0),
                         colour: radiance(colour: this.tint, intensity: this.strength));
     }
 
     // Placed at `world`, a matrix within `cell`, shining along its −Z.
-    public unsafe fn void place(Mat4 world, Cell cell) {
+    public unsafe fn void place(F32Mat4 world, Cell cell) {
         if (sameBits(a: this.placedWorld, b: world) && this.placedCell.equals(other: cell)) { return; }
         this.placedWorld = world;
         this.placedCell = cell;
@@ -850,18 +850,18 @@ type resource LightInstance {
     }
 
     public const fn LightKind kind() { return this.sort; }
-    public const fn Mat4 world() { return this.placedWorld; }
+    public const fn F32Mat4 world() { return this.placedWorld; }
     public const fn Cell cell() { return this.placedCell; }
     public const fn Color color() { return this.tint; }
     public const fn float32 intensity() { return this.strength; }
 
     // Its slot written from what it holds; a place giving no direction refused, which only a place can do.
     unsafe fn void push(bool placed) {
-        Vec3 colour = radiance(colour: this.tint, intensity: this.strength);
+        F32Vec3 colour = radiance(colour: this.tint, intensity: this.strength);
         match (this.sort) {
             case Directional: {
-                Optional<Vec3> towards = towardsAlong(world: this.placedWorld);
-                Vec3 direction = match (towards) { case Some(value: d): d; case None: Vec3.zero(); };
+                Optional<F32Vec3> towards = towardsAlong(world: this.placedWorld);
+                F32Vec3 direction = match (towards) { case Some(value: d): d; case None: F32Vec3.zero(); };
                 if (placed && towards.isNone()) {
                     this.held.refuse(words: "a light was placed with a matrix whose Z column is zero or not finite, so it has no direction and lights nothing (place it with a turn)");
                 }
@@ -873,15 +873,15 @@ type resource LightInstance {
 
 // A directional light's direction, towards the light: from `target` to its world position `at`, of length 1. A light at
 // its own target has none, and gives the zero vector, so it lights nothing, where normalizing would give NaN.
-fn Vec3 towardsLight(Vec3 at, Vec3 target) {
-    Vec3 d = at - target;
-    if (d.lengthSq() == 0.0) { return Vec3.zero(); }
+fn F32Vec3 towardsLight(F32Vec3 at, F32Vec3 target) {
+    F32Vec3 d = at - target;
+    if (d.lengthSq() == 0.0) { return F32Vec3.zero(); }
     return d.normalized();
 }
 
 // A colour × intensity, linear, as a light's slot holds it.
-fn Vec3 radiance(Color colour, float32 intensity) {
-    return Vec3.of(x: colour.linearR() * intensity, y: colour.linearG() * intensity, z: colour.linearB() * intensity);
+fn F32Vec3 radiance(Color colour, float32 intensity) {
+    return F32Vec3.of(x: colour.linearR() * intensity, y: colour.linearG() * intensity, z: colour.linearB() * intensity);
 }
 
 // What one render's walk carries: the scene's tables, how many world matrices it made, and the misuses it found. Only a
@@ -912,7 +912,7 @@ type resource Walk {
     const fn DynamicArray<string> refusals() { return copy this.found; }
 
     // A light's slot written: in its slot, taken the first time and again when the light came from another scene.
-    unsafe fn void pushLight(ref Optional<LightSlot> slot, SlotKind kind, Vec3 direction, Vec3 colour) {
+    unsafe fn void pushLight(ref Optional<LightSlot> slot, SlotKind kind, F32Vec3 direction, F32Vec3 colour) {
         bool fresh = match (slot) {
             case Some(value: s): !s.inTable(other: this.lightTable.deref());
             case None: true;
@@ -928,7 +928,7 @@ type resource Walk {
     // A mesh's record written: in its instance, made the first time and again when the mesh came from another scene,
     // placed in the cell at the origin through the calls an `Instance` makes, so the scene graph is a client of its flat
     // scene, and a mesh that moved back where it was marks nothing.
-    unsafe fn void push(ref Optional<Instance> instance, Mat4 world, Shared<Geometry> geometry, Shared<Material> material,
+    unsafe fn void push(ref Optional<Instance> instance, F32Mat4 world, Shared<Geometry> geometry, Shared<Material> material,
                         Optional<WhileCompiling> way) {
         bool fresh = match (instance) {
             case Some(value: i): !i.inTable(other: this.table.deref());
@@ -953,13 +953,13 @@ type resource Walk {
 type resource Anchor {
     DynamicArray<Shared<Object3D>> kids;
     Optional<Weak<Anchor>> up;
-    Mat4 world;
+    F32Mat4 world;
     bool below = false;
 
     public ctor make() {
         this.kids = DynamicArray.empty();
         this.up = Optional::None;
-        this.world = Mat4.identity();
+        this.world = F32Mat4.identity();
     }
     public const fn isize count() { return this.kids.length(); }
     public unsafe const fn Shared<Object3D> at(isize i) { return copy this.kids[i]; }
@@ -970,8 +970,8 @@ type resource Anchor {
     public const fn bool linked() { return this.up.isSome(); }
     public const fn bool hasBelow() { return this.below; }
     public fn void setBelow(bool on) { this.below = on; }
-    public const fn Mat4 worldMatrix() { return this.world; }
-    public fn void setWorld(Mat4 m) { this.world = m; }
+    public const fn F32Mat4 worldMatrix() { return this.world; }
+    public fn void setWorld(F32Mat4 m) { this.world = m; }
 }
 
 // A refused misuse, printed to stderr as one line, as @kama/gpu prints a device's errors (`@kama/gpu: …`). A write
@@ -1006,8 +1006,8 @@ unsafe fn void markAbove(Optional<Weak<Anchor>> start) {
 }
 
 // The parent's world matrix as of the last render, or the identity with no parent.
-unsafe fn Mat4 parentWorldOf(Optional<Weak<Anchor>> up) {
-    Mat4 world = Mat4.identity();
+unsafe fn F32Mat4 parentWorldOf(Optional<Weak<Anchor>> up) {
+    F32Mat4 world = F32Mat4.identity();
     match (up) {
         case Some(value: w): {
             Weak<Anchor> mine = copy w;
@@ -1023,15 +1023,15 @@ unsafe fn Mat4 parentWorldOf(Optional<Weak<Anchor>> up) {
 type contract Object3D for resource {
     const fn const ref NodePart node();
     fn ref NodePart nodeMut();
-    fn void place(ref Walk walk, Mat4 parentWorld, bool parentMoved);
+    fn void place(ref Walk walk, F32Mat4 parentWorld, bool parentMoved);
 }
 
 // What every kind of node embeds: its transform, three.js's API over it, and its place in the tree.
 type resource NodePart {
-    Vec3 pos;
+    F32Vec3 pos;
     Euler rot;
-    Quat quat;
-    Vec3 scl;
+    F32Quat quat;
+    F32Vec3 scl;
     int8 written = 0;            // 0 rotation and quaternion agree, 1 the Euler was handed out last, 2 the quaternion
     bool changed = true;         // the local transform changed since the world matrix was last made
     bool looksBack = false;      // a camera: `lookAt` aims its -Z at the target, as three.js's cameras do
@@ -1048,20 +1048,20 @@ type resource NodePart {
     friend Renderer::renderSceneOn[...];
 
     unsafe ctor make() {
-        this.pos = Vec3.zero();
+        this.pos = F32Vec3.zero();
         this.rot = Euler.make(xRad: 0.0, yRad: 0.0, zRad: 0.0, order: EulerOrder::XYZ);
-        this.quat = Quat.identity();
-        this.scl = Vec3.one();
+        this.quat = F32Quat.identity();
+        this.scl = F32Vec3.one();
         Shared<Anchor> a = new Anchor.make();
         this.anch = give a;
     }
 
     // ---- three.js's API ----
 
-    public const fn Vec3 position() { return this.pos; }
-    public unsafe fn ref Vec3 positionMut() { this.touched(); return this.pos; }
-    public const fn Vec3 scale() { return this.scl; }
-    public unsafe fn ref Vec3 scaleMut() { this.touched(); return this.scl; }
+    public const fn F32Vec3 position() { return this.pos; }
+    public unsafe fn ref F32Vec3 positionMut() { this.touched(); return this.pos; }
+    public const fn F32Vec3 scale() { return this.scl; }
+    public unsafe fn ref F32Vec3 scaleMut() { this.touched(); return this.scl; }
 
     // The Euler, nearest the node's last when it is made from a quaternion written since.
     public const fn Euler rotation() {
@@ -1074,11 +1074,11 @@ type resource NodePart {
         this.touched();
         return this.rot;
     }
-    public const fn Quat quaternion() {
+    public const fn F32Quat quaternion() {
         if (this.written == 1) { return this.rot.quaternion(); }
         return this.quat;
     }
-    public unsafe fn ref Quat quaternionMut() {
+    public unsafe fn ref F32Quat quaternionMut() {
         if (this.written == 1) { this.quat = this.rot.quaternion(); }
         this.written = 2;
         this.touched();
@@ -1086,41 +1086,41 @@ type resource NodePart {
     }
 
     // Turns about the node's own axes, through the quaternion.
-    public unsafe fn void rotateOnAxis(Vec3 axis, float32 rad) {
-        Quat now = this.quaternion();
-        this.quaternionMut() = now * Quat.fromAxisAngle(axis: axis.normalized(), rad: rad);
+    public unsafe fn void rotateOnAxis(F32Vec3 axis, float32 rad) {
+        F32Quat now = this.quaternion();
+        this.quaternionMut() = now * F32Quat.fromAxisAngle(axis: axis.normalized(), rad: rad);
     }
-    public unsafe fn void rotateX(float32 rad) { this.rotateOnAxis(axis: Vec3.unitX(), rad: rad); }
-    public unsafe fn void rotateY(float32 rad) { this.rotateOnAxis(axis: Vec3.unitY(), rad: rad); }
-    public unsafe fn void rotateZ(float32 rad) { this.rotateOnAxis(axis: Vec3.unitZ(), rad: rad); }
+    public unsafe fn void rotateX(float32 rad) { this.rotateOnAxis(axis: F32Vec3.unitX(), rad: rad); }
+    public unsafe fn void rotateY(float32 rad) { this.rotateOnAxis(axis: F32Vec3.unitY(), rad: rad); }
+    public unsafe fn void rotateZ(float32 rad) { this.rotateOnAxis(axis: F32Vec3.unitZ(), rad: rad); }
 
     // A turn about an axis in world space, through the parent's world rotation as of the last render.
-    public unsafe fn void rotateOnWorldAxis(Vec3 axis, float32 rad) {
-        Mat4 parent = parentWorldOf(up: this.anch.upLink());
-        Quat inParent = rotationOf(m: parent);
-        Vec3 local = inParent.conjugate().rotate(v: axis.normalized());
-        Quat now = this.quaternion();
-        this.quaternionMut() = Quat.fromAxisAngle(axis: local, rad: rad) * now;
+    public unsafe fn void rotateOnWorldAxis(F32Vec3 axis, float32 rad) {
+        F32Mat4 parent = parentWorldOf(up: this.anch.upLink());
+        F32Quat inParent = rotationOf(m: parent);
+        F32Vec3 local = inParent.conjugate().rotate(v: axis.normalized());
+        F32Quat now = this.quaternion();
+        this.quaternionMut() = F32Quat.fromAxisAngle(axis: local, rad: rad) * now;
     }
 
     // Turns the node to face `target`, a point in world space, as three.js's `lookAt`: its +Z at the target, or a
     // camera's -Z, with world +Y up.
-    public unsafe fn void lookAt(Vec3 target) {
-        Mat4 parent = parentWorldOf(up: this.anch.upLink());
-        Vec3 here = parent.transformPoint(p: this.pos);
-        Vec3 z = this.looksBack ? here - target : target - here;
-        if (z.lengthSq() == 0.0) { z = Vec3.unitZ(); }
+    public unsafe fn void lookAt(F32Vec3 target) {
+        F32Mat4 parent = parentWorldOf(up: this.anch.upLink());
+        F32Vec3 here = parent.transformPoint(p: this.pos);
+        F32Vec3 z = this.looksBack ? here - target : target - here;
+        if (z.lengthSq() == 0.0) { z = F32Vec3.unitZ(); }
         z = z.normalized();
-        Vec3 up = Vec3.unitY();
-        Vec3 x = up.cross(r: z);
+        F32Vec3 up = F32Vec3.unitY();
+        F32Vec3 x = up.cross(r: z);
         if (x.lengthSq() == 0.0) {
             // looking straight up or down: nudge, as three.js does
-            z = Vec3.of(x: z.x + 0.0001, y: z.y, z: z.z).normalized();
+            z = F32Vec3.of(x: z.x + 0.0001, y: z.y, z: z.z).normalized();
             x = up.cross(r: z);
         }
         x = x.normalized();
-        Vec3 y = z.cross(r: x);
-        Quat world = fromAxes(x: x, y: y, z: z);
+        F32Vec3 y = z.cross(r: x);
+        F32Quat world = fromAxes(x: x, y: y, z: z);
         this.quaternionMut() = rotationOf(m: parent).conjugate() * world;
     }
 
@@ -1163,7 +1163,7 @@ type resource NodePart {
     public unsafe const fn Shared<Object3D> child(isize index) { return this.anch.at(i: index); }
 
     // The world matrix as of the last render.
-    public const fn Mat4 matrixWorld() { return this.anch.worldMatrix(); }
+    public const fn F32Mat4 matrixWorld() { return this.anch.worldMatrix(); }
 
     // ---- the walk ----
 
@@ -1239,7 +1239,7 @@ type resource NodePart {
     }
 
     // The world matrix made again where this node or one above it changed: true when it was.
-    unsafe fn bool placeSelf(ref Walk walk, Mat4 parentWorld, bool parentMoved) {
+    unsafe fn bool placeSelf(ref Walk walk, F32Mat4 parentWorld, bool parentMoved) {
         bool moved = parentMoved || this.changed;
         if (moved) {
             this.anch.setWorld(m: parentWorld * composed(position: this.pos, rotation: this.quaternion(), scale: this.scl));
@@ -1253,7 +1253,7 @@ type resource NodePart {
     unsafe fn void placeKids(ref Walk walk, bool moved) {
         if (!moved && !this.anch.hasBelow()) { return; }
         this.anch.setBelow(on: false);
-        Mat4 w = this.anch.worldMatrix();
+        F32Mat4 w = this.anch.worldMatrix();
         for (isize i = 0; i < this.anch.count(); i = i + 1) {
             Shared<Object3D> k = this.anch.at(i: i);
             k.place(walk: ref walk, parentWorld: w, parentMoved: moved);
@@ -1288,7 +1288,7 @@ type resource Scene implements Object3D {
 
     public const fn const ref NodePart node() { return this.part; }
     public fn ref NodePart nodeMut() { return this.part; }
-    public unsafe fn void place(ref Walk walk, Mat4 parentWorld, bool parentMoved) {
+    public unsafe fn void place(ref Walk walk, F32Mat4 parentWorld, bool parentMoved) {
         bool moved = this.part.placeSelf(walk: ref walk, parentWorld: parentWorld, parentMoved: parentMoved);
         this.part.placeKids(walk: ref walk, moved: moved);
     }
@@ -1297,32 +1297,32 @@ type resource Scene implements Object3D {
     // they changed. It hands back how many matrices it made and the misuses it found.
     unsafe fn Walk walkAll() {
         Walk walk = Walk.make(table: copy this.table, lights: copy this.lightTable);
-        this.place(walk: ref walk, parentWorld: Mat4.identity(), parentMoved: false);
+        this.place(walk: ref walk, parentWorld: F32Mat4.identity(), parentMoved: false);
         return walk;
     }
     // The flat scene its meshes' records and its lights are in, which an engine may fill with instances of its own.
     public unsafe fn Shared<FlatRenderScene> flat() { return copy this.table; }
 
-    public const fn Vec3 position() { return this.part.position(); }
-    public unsafe fn ref Vec3 positionMut() { return this.part.positionMut(); }
+    public const fn F32Vec3 position() { return this.part.position(); }
+    public unsafe fn ref F32Vec3 positionMut() { return this.part.positionMut(); }
     public const fn Euler rotation() { return this.part.rotation(); }
     public unsafe fn ref Euler rotationMut() { return this.part.rotationMut(); }
-    public const fn Quat quaternion() { return this.part.quaternion(); }
-    public unsafe fn ref Quat quaternionMut() { return this.part.quaternionMut(); }
-    public const fn Vec3 scale() { return this.part.scale(); }
-    public unsafe fn ref Vec3 scaleMut() { return this.part.scaleMut(); }
+    public const fn F32Quat quaternion() { return this.part.quaternion(); }
+    public unsafe fn ref F32Quat quaternionMut() { return this.part.quaternionMut(); }
+    public const fn F32Vec3 scale() { return this.part.scale(); }
+    public unsafe fn ref F32Vec3 scaleMut() { return this.part.scaleMut(); }
     public unsafe fn void rotateX(float32 rad) { this.part.rotateX(rad: rad); }
     public unsafe fn void rotateY(float32 rad) { this.part.rotateY(rad: rad); }
     public unsafe fn void rotateZ(float32 rad) { this.part.rotateZ(rad: rad); }
-    public unsafe fn void rotateOnAxis(Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
-    public unsafe fn void rotateOnWorldAxis(Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
-    public unsafe fn void lookAt(Vec3 target) { this.part.lookAt(target: target); }
+    public unsafe fn void rotateOnAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
+    public unsafe fn void rotateOnWorldAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
+    public unsafe fn void lookAt(F32Vec3 target) { this.part.lookAt(target: target); }
     public unsafe fn bool add(Shared<Object3D> object) { return this.part.add(object: object); }
     public unsafe const fn bool isAncestorOf(Shared<Object3D> object) { return this.part.isAncestorOf(object: object); }
     public unsafe fn void remove(Shared<Object3D> object) { this.part.remove(object: object); }
     public const fn isize childCount() { return this.part.childCount(); }
     public unsafe const fn Shared<Object3D> child(isize index) { return this.part.child(index: index); }
-    public const fn Mat4 matrixWorld() { return this.part.matrixWorld(); }
+    public const fn F32Mat4 matrixWorld() { return this.part.matrixWorld(); }
 }
 
 // A node that only holds others, as three.js's `Group`.
@@ -1333,31 +1333,31 @@ type resource Group implements Object3D {
 
     public const fn const ref NodePart node() { return this.part; }
     public fn ref NodePart nodeMut() { return this.part; }
-    public unsafe fn void place(ref Walk walk, Mat4 parentWorld, bool parentMoved) {
+    public unsafe fn void place(ref Walk walk, F32Mat4 parentWorld, bool parentMoved) {
         bool moved = this.part.placeSelf(walk: ref walk, parentWorld: parentWorld, parentMoved: parentMoved);
         this.part.placeKids(walk: ref walk, moved: moved);
     }
 
-    public const fn Vec3 position() { return this.part.position(); }
-    public unsafe fn ref Vec3 positionMut() { return this.part.positionMut(); }
+    public const fn F32Vec3 position() { return this.part.position(); }
+    public unsafe fn ref F32Vec3 positionMut() { return this.part.positionMut(); }
     public const fn Euler rotation() { return this.part.rotation(); }
     public unsafe fn ref Euler rotationMut() { return this.part.rotationMut(); }
-    public const fn Quat quaternion() { return this.part.quaternion(); }
-    public unsafe fn ref Quat quaternionMut() { return this.part.quaternionMut(); }
-    public const fn Vec3 scale() { return this.part.scale(); }
-    public unsafe fn ref Vec3 scaleMut() { return this.part.scaleMut(); }
+    public const fn F32Quat quaternion() { return this.part.quaternion(); }
+    public unsafe fn ref F32Quat quaternionMut() { return this.part.quaternionMut(); }
+    public const fn F32Vec3 scale() { return this.part.scale(); }
+    public unsafe fn ref F32Vec3 scaleMut() { return this.part.scaleMut(); }
     public unsafe fn void rotateX(float32 rad) { this.part.rotateX(rad: rad); }
     public unsafe fn void rotateY(float32 rad) { this.part.rotateY(rad: rad); }
     public unsafe fn void rotateZ(float32 rad) { this.part.rotateZ(rad: rad); }
-    public unsafe fn void rotateOnAxis(Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
-    public unsafe fn void rotateOnWorldAxis(Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
-    public unsafe fn void lookAt(Vec3 target) { this.part.lookAt(target: target); }
+    public unsafe fn void rotateOnAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
+    public unsafe fn void rotateOnWorldAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
+    public unsafe fn void lookAt(F32Vec3 target) { this.part.lookAt(target: target); }
     public unsafe fn bool add(Shared<Object3D> object) { return this.part.add(object: object); }
     public unsafe const fn bool isAncestorOf(Shared<Object3D> object) { return this.part.isAncestorOf(object: object); }
     public unsafe fn void remove(Shared<Object3D> object) { this.part.remove(object: object); }
     public const fn isize childCount() { return this.part.childCount(); }
     public unsafe const fn Shared<Object3D> child(isize index) { return this.part.child(index: index); }
-    public const fn Mat4 matrixWorld() { return this.part.matrixWorld(); }
+    public const fn F32Mat4 matrixWorld() { return this.part.matrixWorld(); }
 }
 
 // A geometry drawn with a material, as three.js's `Mesh`. Its record in a scene is written whenever it moved or its
@@ -1386,7 +1386,7 @@ type resource Mesh implements Object3D {
 
     public const fn const ref NodePart node() { return this.part; }
     public fn ref NodePart nodeMut() { return this.part; }
-    public unsafe fn void place(ref Walk walk, Mat4 parentWorld, bool parentMoved) {
+    public unsafe fn void place(ref Walk walk, F32Mat4 parentWorld, bool parentMoved) {
         bool moved = this.part.placeSelf(walk: ref walk, parentWorld: parentWorld, parentMoved: parentMoved);
         if (moved) {
             walk.push(instance: ref this.part.drawn, world: this.part.anch.worldMatrix(), geometry: copy this.shape,
@@ -1395,26 +1395,26 @@ type resource Mesh implements Object3D {
         this.part.placeKids(walk: ref walk, moved: moved);
     }
 
-    public const fn Vec3 position() { return this.part.position(); }
-    public unsafe fn ref Vec3 positionMut() { return this.part.positionMut(); }
+    public const fn F32Vec3 position() { return this.part.position(); }
+    public unsafe fn ref F32Vec3 positionMut() { return this.part.positionMut(); }
     public const fn Euler rotation() { return this.part.rotation(); }
     public unsafe fn ref Euler rotationMut() { return this.part.rotationMut(); }
-    public const fn Quat quaternion() { return this.part.quaternion(); }
-    public unsafe fn ref Quat quaternionMut() { return this.part.quaternionMut(); }
-    public const fn Vec3 scale() { return this.part.scale(); }
-    public unsafe fn ref Vec3 scaleMut() { return this.part.scaleMut(); }
+    public const fn F32Quat quaternion() { return this.part.quaternion(); }
+    public unsafe fn ref F32Quat quaternionMut() { return this.part.quaternionMut(); }
+    public const fn F32Vec3 scale() { return this.part.scale(); }
+    public unsafe fn ref F32Vec3 scaleMut() { return this.part.scaleMut(); }
     public unsafe fn void rotateX(float32 rad) { this.part.rotateX(rad: rad); }
     public unsafe fn void rotateY(float32 rad) { this.part.rotateY(rad: rad); }
     public unsafe fn void rotateZ(float32 rad) { this.part.rotateZ(rad: rad); }
-    public unsafe fn void rotateOnAxis(Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
-    public unsafe fn void rotateOnWorldAxis(Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
-    public unsafe fn void lookAt(Vec3 target) { this.part.lookAt(target: target); }
+    public unsafe fn void rotateOnAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
+    public unsafe fn void rotateOnWorldAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
+    public unsafe fn void lookAt(F32Vec3 target) { this.part.lookAt(target: target); }
     public unsafe fn bool add(Shared<Object3D> object) { return this.part.add(object: object); }
     public unsafe const fn bool isAncestorOf(Shared<Object3D> object) { return this.part.isAncestorOf(object: object); }
     public unsafe fn void remove(Shared<Object3D> object) { this.part.remove(object: object); }
     public const fn isize childCount() { return this.part.childCount(); }
     public unsafe const fn Shared<Object3D> child(isize index) { return this.part.child(index: index); }
-    public const fn Mat4 matrixWorld() { return this.part.matrixWorld(); }
+    public const fn F32Mat4 matrixWorld() { return this.part.matrixWorld(); }
 }
 
 // A camera's exposure in EV100 (kyoten's rendering.md § Decided, GFX-1's part 4, question 3), as Filament, Bevy, Unreal
@@ -1494,7 +1494,7 @@ type resource PerspectiveCamera implements Object3D {
 
     // The projection, remade from the camera's settings whenever it is asked for, so there is no
     // `updateProjectionMatrix()`.
-    public const fn Mat4 projectionMatrix() {
+    public const fn F32Mat4 projectionMatrix() {
         float32 aspect = match (this.fixedAspect) { case Some(value: a): a; case None: this.followed; };
         return perspectiveMatrix(fovRad: this.fovValue, near: this.nearValue, far: this.farValue, aspect: aspect);
     }
@@ -1509,31 +1509,31 @@ type resource PerspectiveCamera implements Object3D {
 
     public const fn const ref NodePart node() { return this.part; }
     public fn ref NodePart nodeMut() { return this.part; }
-    public unsafe fn void place(ref Walk walk, Mat4 parentWorld, bool parentMoved) {
+    public unsafe fn void place(ref Walk walk, F32Mat4 parentWorld, bool parentMoved) {
         bool moved = this.part.placeSelf(walk: ref walk, parentWorld: parentWorld, parentMoved: parentMoved);
         this.part.placeKids(walk: ref walk, moved: moved);
     }
 
-    public const fn Vec3 position() { return this.part.position(); }
-    public unsafe fn ref Vec3 positionMut() { return this.part.positionMut(); }
+    public const fn F32Vec3 position() { return this.part.position(); }
+    public unsafe fn ref F32Vec3 positionMut() { return this.part.positionMut(); }
     public const fn Euler rotation() { return this.part.rotation(); }
     public unsafe fn ref Euler rotationMut() { return this.part.rotationMut(); }
-    public const fn Quat quaternion() { return this.part.quaternion(); }
-    public unsafe fn ref Quat quaternionMut() { return this.part.quaternionMut(); }
-    public const fn Vec3 scale() { return this.part.scale(); }
-    public unsafe fn ref Vec3 scaleMut() { return this.part.scaleMut(); }
+    public const fn F32Quat quaternion() { return this.part.quaternion(); }
+    public unsafe fn ref F32Quat quaternionMut() { return this.part.quaternionMut(); }
+    public const fn F32Vec3 scale() { return this.part.scale(); }
+    public unsafe fn ref F32Vec3 scaleMut() { return this.part.scaleMut(); }
     public unsafe fn void rotateX(float32 rad) { this.part.rotateX(rad: rad); }
     public unsafe fn void rotateY(float32 rad) { this.part.rotateY(rad: rad); }
     public unsafe fn void rotateZ(float32 rad) { this.part.rotateZ(rad: rad); }
-    public unsafe fn void rotateOnAxis(Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
-    public unsafe fn void rotateOnWorldAxis(Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
-    public unsafe fn void lookAt(Vec3 target) { this.part.lookAt(target: target); }
+    public unsafe fn void rotateOnAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
+    public unsafe fn void rotateOnWorldAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
+    public unsafe fn void lookAt(F32Vec3 target) { this.part.lookAt(target: target); }
     public unsafe fn bool add(Shared<Object3D> object) { return this.part.add(object: object); }
     public unsafe const fn bool isAncestorOf(Shared<Object3D> object) { return this.part.isAncestorOf(object: object); }
     public unsafe fn void remove(Shared<Object3D> object) { this.part.remove(object: object); }
     public const fn isize childCount() { return this.part.childCount(); }
     public unsafe const fn Shared<Object3D> child(isize index) { return this.part.child(index: index); }
-    public const fn Mat4 matrixWorld() { return this.part.matrixWorld(); }
+    public const fn F32Mat4 matrixWorld() { return this.part.matrixWorld(); }
 }
 
 // What a flat scene shows behind everything (kyoten's rendering.md § Decided, 2026-12-03, GFX-21's part 3, question 3,
@@ -1561,11 +1561,11 @@ type enum ViewClear { Background, Renderer, Custom(Color color, float32 alpha), 
 // no overlap, and clamped to the target.
 @generate(of)
 type value ViewRect {
-    public Vec2 at;
-    public Vec2 span;
+    public F32Vec2 at;
+    public F32Vec2 span;
 
     // All of the target.
-    public default ctor whole() { return ViewRect.of(at: Vec2.zero(), span: Vec2.one()); }
+    public default ctor whole() { return ViewRect.of(at: F32Vec2.zero(), span: F32Vec2.one()); }
 
     // Whether `other` holds the same four numbers, bit for bit, so a NaN is the same as itself.
     public const fn bool sameAs(const ref ViewRect other) {
@@ -1586,10 +1586,10 @@ type value ViewRect {
 type value ViewDrawn {
     public uint32 width;
     public uint32 height;
-    public Mat4 projection;
+    public F32Mat4 projection;
 
     // Nothing drawn.
-    public default ctor nothing() { return ViewDrawn.of(width: 0, height: 0, projection: Mat4.identity()); }
+    public default ctor nothing() { return ViewDrawn.of(width: 0, height: 0, projection: F32Mat4.identity()); }
 }
 
 // A view of a flat scene, the one thing a renderer draws (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's question 3,
@@ -1607,7 +1607,7 @@ type value ViewDrawn {
 // - **What it drew** comes back as `drawn()`, written by each render.
 type resource View {
     Shared<FlatRenderScene> source;
-    Mat4 placedWorld = Mat4.identity();
+    F32Mat4 placedWorld = F32Mat4.identity();
     Cell placedCell = Cell.origin();
     float32 fovValue;
     float32 nearValue;
@@ -1645,11 +1645,11 @@ type resource View {
     public unsafe const fn Shared<FlatRenderScene> scene() { return copy this.source; }
 
     // Its camera placed at `world`, a matrix within `cell`, looking down its -Z.
-    public fn void place(Mat4 world, Cell cell) {
+    public fn void place(F32Mat4 world, Cell cell) {
         this.placedWorld = world;
         this.placedCell = cell;
     }
-    public const fn Mat4 world() { return this.placedWorld; }
+    public const fn F32Mat4 world() { return this.placedWorld; }
     public const fn Cell cell() { return this.placedCell; }
 
     public const fn float32 fovRad() { return this.fovValue; }
@@ -1684,7 +1684,7 @@ type resource View {
     public const fn ViewDrawn drawn() { return this.lastDrawn; }
 
     // The projection, remade from its settings whenever it is asked for.
-    public const fn Mat4 projectionMatrix() {
+    public const fn F32Mat4 projectionMatrix() {
         float32 aspect = match (this.fixedAspect) { case Some(value: a): a; case None: this.followed; };
         return perspectiveMatrix(fovRad: this.fovValue, near: this.nearValue, far: this.farValue, aspect: aspect);
     }
@@ -1701,7 +1701,7 @@ type resource View {
         return cast<float32>(pow(x: two, y: -stops) / 1.2);
     }
     // The projection times the view.
-    const fn Mat4 viewProjection() { return this.projectionMatrix() * viewOf(w: this.placedWorld); }
+    const fn F32Mat4 viewProjection() { return this.projectionMatrix() * viewOf(w: this.placedWorld); }
     fn void wasDrawn(ViewDrawn what) { this.lastDrawn = what; }
     // Whether its rectangle, refused, was reported already: it is reported once until it changes.
     const fn bool refusedRectangle() {
@@ -1724,12 +1724,12 @@ type resource DirectionalLight implements Object3D {
     NodePart part;
     Color tint = Color.fromHex(hex: 0xffffff);
     float32 strength = 1.0;
-    Vec3 aim;
+    F32Vec3 aim;
 
     public unsafe ctor make() {
         this.part = NodePart.make();
-        this.part.pos = Vec3.of(x: 0.0, y: 1.0, z: 0.0);
-        this.aim = Vec3.zero();
+        this.part.pos = F32Vec3.of(x: 0.0, y: 1.0, z: 0.0);
+        this.aim = F32Vec3.zero();
     }
 
     // Its colour, written in sRGB and held linear, as every colour is.
@@ -1739,17 +1739,17 @@ type resource DirectionalLight implements Object3D {
     public const fn float32 intensity() { return this.strength; }
     public unsafe fn ref float32 intensityMut() { this.part.touched(); return this.strength; }
     // The point in world space it points at: the origin, as three.js's.
-    public const fn Vec3 target() { return this.aim; }
-    public unsafe fn ref Vec3 targetMut() { this.part.touched(); return this.aim; }
+    public const fn F32Vec3 target() { return this.aim; }
+    public unsafe fn ref F32Vec3 targetMut() { this.part.touched(); return this.aim; }
 
     public const fn const ref NodePart node() { return this.part; }
     public fn ref NodePart nodeMut() { return this.part; }
-    public unsafe fn void place(ref Walk walk, Mat4 parentWorld, bool parentMoved) {
+    public unsafe fn void place(ref Walk walk, F32Mat4 parentWorld, bool parentMoved) {
         bool moved = this.part.placeSelf(walk: ref walk, parentWorld: parentWorld, parentMoved: parentMoved);
         if (moved) {
-            Mat4 w = this.part.anch.worldMatrix();
-            Vec3 at = Vec3.of(x: w.get(c: 3, r: 0), y: w.get(c: 3, r: 1), z: w.get(c: 3, r: 2));
-            Vec3 direction = towardsLight(at: at, target: this.aim);
+            F32Mat4 w = this.part.anch.worldMatrix();
+            F32Vec3 at = F32Vec3.of(x: w.get(c: 3, r: 0), y: w.get(c: 3, r: 1), z: w.get(c: 3, r: 2));
+            F32Vec3 direction = towardsLight(at: at, target: this.aim);
             if (direction.lengthSq() == 0.0) {
                 walk.refuse(words: "a directional light sits at its own target, so it has no direction and lights nothing (move it, or its targetMut())");
             }
@@ -1759,26 +1759,26 @@ type resource DirectionalLight implements Object3D {
         this.part.placeKids(walk: ref walk, moved: moved);
     }
 
-    public const fn Vec3 position() { return this.part.position(); }
-    public unsafe fn ref Vec3 positionMut() { return this.part.positionMut(); }
+    public const fn F32Vec3 position() { return this.part.position(); }
+    public unsafe fn ref F32Vec3 positionMut() { return this.part.positionMut(); }
     public const fn Euler rotation() { return this.part.rotation(); }
     public unsafe fn ref Euler rotationMut() { return this.part.rotationMut(); }
-    public const fn Quat quaternion() { return this.part.quaternion(); }
-    public unsafe fn ref Quat quaternionMut() { return this.part.quaternionMut(); }
-    public const fn Vec3 scale() { return this.part.scale(); }
-    public unsafe fn ref Vec3 scaleMut() { return this.part.scaleMut(); }
+    public const fn F32Quat quaternion() { return this.part.quaternion(); }
+    public unsafe fn ref F32Quat quaternionMut() { return this.part.quaternionMut(); }
+    public const fn F32Vec3 scale() { return this.part.scale(); }
+    public unsafe fn ref F32Vec3 scaleMut() { return this.part.scaleMut(); }
     public unsafe fn void rotateX(float32 rad) { this.part.rotateX(rad: rad); }
     public unsafe fn void rotateY(float32 rad) { this.part.rotateY(rad: rad); }
     public unsafe fn void rotateZ(float32 rad) { this.part.rotateZ(rad: rad); }
-    public unsafe fn void rotateOnAxis(Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
-    public unsafe fn void rotateOnWorldAxis(Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
-    public unsafe fn void lookAt(Vec3 target) { this.part.lookAt(target: target); }
+    public unsafe fn void rotateOnAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
+    public unsafe fn void rotateOnWorldAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
+    public unsafe fn void lookAt(F32Vec3 target) { this.part.lookAt(target: target); }
     public unsafe fn bool add(Shared<Object3D> object) { return this.part.add(object: object); }
     public unsafe const fn bool isAncestorOf(Shared<Object3D> object) { return this.part.isAncestorOf(object: object); }
     public unsafe fn void remove(Shared<Object3D> object) { this.part.remove(object: object); }
     public const fn isize childCount() { return this.part.childCount(); }
     public unsafe const fn Shared<Object3D> child(isize index) { return this.part.child(index: index); }
-    public const fn Mat4 matrixWorld() { return this.part.matrixWorld(); }
+    public const fn F32Mat4 matrixWorld() { return this.part.matrixWorld(); }
 }
 
 // Light from everywhere at once, lighting every surface alike, as three.js's `AmbientLight`: white, intensity 1. Where it
@@ -1799,33 +1799,33 @@ type resource AmbientLight implements Object3D {
 
     public const fn const ref NodePart node() { return this.part; }
     public fn ref NodePart nodeMut() { return this.part; }
-    public unsafe fn void place(ref Walk walk, Mat4 parentWorld, bool parentMoved) {
+    public unsafe fn void place(ref Walk walk, F32Mat4 parentWorld, bool parentMoved) {
         bool moved = this.part.placeSelf(walk: ref walk, parentWorld: parentWorld, parentMoved: parentMoved);
         if (moved) {
-            walk.pushLight(slot: ref this.part.lit, kind: SlotKind::Ambient, direction: Vec3.zero(),
+            walk.pushLight(slot: ref this.part.lit, kind: SlotKind::Ambient, direction: F32Vec3.zero(),
                            colour: radiance(colour: this.tint, intensity: this.strength));
         }
         this.part.placeKids(walk: ref walk, moved: moved);
     }
 
-    public const fn Vec3 position() { return this.part.position(); }
-    public unsafe fn ref Vec3 positionMut() { return this.part.positionMut(); }
+    public const fn F32Vec3 position() { return this.part.position(); }
+    public unsafe fn ref F32Vec3 positionMut() { return this.part.positionMut(); }
     public const fn Euler rotation() { return this.part.rotation(); }
     public unsafe fn ref Euler rotationMut() { return this.part.rotationMut(); }
-    public const fn Quat quaternion() { return this.part.quaternion(); }
-    public unsafe fn ref Quat quaternionMut() { return this.part.quaternionMut(); }
-    public const fn Vec3 scale() { return this.part.scale(); }
-    public unsafe fn ref Vec3 scaleMut() { return this.part.scaleMut(); }
+    public const fn F32Quat quaternion() { return this.part.quaternion(); }
+    public unsafe fn ref F32Quat quaternionMut() { return this.part.quaternionMut(); }
+    public const fn F32Vec3 scale() { return this.part.scale(); }
+    public unsafe fn ref F32Vec3 scaleMut() { return this.part.scaleMut(); }
     public unsafe fn void rotateX(float32 rad) { this.part.rotateX(rad: rad); }
     public unsafe fn void rotateY(float32 rad) { this.part.rotateY(rad: rad); }
     public unsafe fn void rotateZ(float32 rad) { this.part.rotateZ(rad: rad); }
-    public unsafe fn void rotateOnAxis(Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
-    public unsafe fn void rotateOnWorldAxis(Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
-    public unsafe fn void lookAt(Vec3 target) { this.part.lookAt(target: target); }
+    public unsafe fn void rotateOnAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
+    public unsafe fn void rotateOnWorldAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
+    public unsafe fn void lookAt(F32Vec3 target) { this.part.lookAt(target: target); }
     public unsafe fn bool add(Shared<Object3D> object) { return this.part.add(object: object); }
     public unsafe const fn bool isAncestorOf(Shared<Object3D> object) { return this.part.isAncestorOf(object: object); }
     public unsafe fn void remove(Shared<Object3D> object) { this.part.remove(object: object); }
     public const fn isize childCount() { return this.part.childCount(); }
     public unsafe const fn Shared<Object3D> child(isize index) { return this.part.child(index: index); }
-    public const fn Mat4 matrixWorld() { return this.part.matrixWorld(); }
+    public const fn F32Mat4 matrixWorld() { return this.part.matrixWorld(); }
 }

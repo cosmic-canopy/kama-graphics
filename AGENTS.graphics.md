@@ -237,11 +237,20 @@ On Windows, drive kama from msys2 UCRT64 (kama's `docs/platforms/windows.md`), a
 shell (`bash -lic`) so the web leg finds emcc and node. Where `kama` is not on the `PATH`, set `KAMA`. The native leg
 needs wgpu-native's SDK: `$KAMA_WGPU_DIR`, else `third_party/wgpu/<platform>`, else `@kama/gpu`'s beside this one.
 
+**`@kama/gpu`, `@kama/window`, `@kama/image` and `@kama/imagediff` come from the registry** (gpu and window since their
+0.1.0, 2026-12-12), named by their versions in every manifest here, as a consumer names them, and pinned by each
+`kama.lock`. To build against a change in a checkout of one, put a `kama.local.json` beside each manifest that needs
+it, which never ships and is not locked, `{ "overrides": { "@kama/gpu": { "path": "<the checkout>" } } }`, and run
+`kama pkg install` on that manifest; a version of this library that needs the change is published after the version
+of the dependency that has it.
+
 **CI runs the gate** (`.github/workflows/ci.yml`) on GitHub's hosted runners, Linux, Windows and macOS, on `main`'s
 newest commit, a newer push cancelling the run before it, and a change to docs alone, but the roadmap and `FEATURES.md`,
-running nothing. It builds the kama `.kama-version` pins, and no other, cached by its commit; checks out `@kama/gpu`,
-`@kama/window` and `@kama/imagediff` at the commits `.siblings` records (`tools/siblings.sh`, kyoten's: moving one is a
-commit of this package's); fetches wgpu-native and DXC into `@kama/gpu`'s checkout, as on a machine; and draws natively
+running nothing. It builds the kama `.kama-version` pins, and no other, cached by its commit; installs `@kama/gpu`,
+`@kama/window` and `@kama/imagediff` from the registry at the versions `kama.lock` records, as a consumer does
+(`.siblings` and `tools/siblings.sh` checked out commits of them until they were published, 2026-12-12); fetches
+wgpu-native into this package's `third_party/`, and on Windows DXC by `@kama/gpu`'s `tools/fetch-dxc.sh`, from its
+repository at the version named, which its package leaves out; and draws natively
 on a software adapter, as wgpu's own CI does: Mesa's lavapipe on Linux, WARP on Windows, Metal on macOS's runners. The
 pinned browsers are fetched by `tools/fetch-browsers.sh` (kyoten's), the pinned Firefox with a policy against updating
 itself, written before its first launch: on macOS's runner a fresh 160.0 downloaded 162.0 during the tests' first

@@ -13,7 +13,7 @@
 #   - natively on Linux, until lavapipe is measured.
 #
 # It needs kama ($KAMA, else `kama` on PATH, else ../kama's build) and, natively, wgpu-native's SDK: $KAMA_WGPU_DIR, else
-# this package's third_party/wgpu/<platform>, else @kama/gpu's beside it (../kama-gpu, which the tests depend on by path).
+# this package's third_party/wgpu/<platform>, else @kama/gpu's beside it (../kama-gpu, a checkout of its repository).
 # On Windows it also needs DXC's dxcompiler.dll, found the same way ($KAMA_DXC_DIR, else third_party/dxc/<platform> here
 # or in ../kama-gpu, which @kama/gpu's tools/fetch-dxc.sh fills): with it Direct3D 12 compiles shaders with DXC, as
 # Firefox's WebGPU does, so WARP draws one picture on both its legs (kyoten's rendering.md § Decided, DXC; @kama/gpu's

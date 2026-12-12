@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.1.0] — 2026-12-12
+
+The first version, which needs kama 0.9.1126 or later, `@kama/gpu` 0.1.0 and `@kama/window` 0.1.0. What it is is
+[SPEC.md](SPEC.md); each entry below is a piece as it landed, oldest first, with its date and the kama it was built on,
+and names of its day.
+
 - Seeded with `kama seed` on kama 0.9.831 (2026-11-03).
 - The tests program and its gate, `tools/test.sh`, natively debug and release and in every headless browser present,
   with the golden harness: each leg names its software GPU (`--golden warp`, `--golden swiftshader`), every frame is held
@@ -274,3 +280,7 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - kama 0.9.1051 or later: whether two handles hold one object is `std::memory::sameObject` (kama's KR-464), where a
   material was told from another by the address of the state it compiled, kama having called no `deref()` on a `Shared`
   of a contract.
+- **`@kama/gpu` and `@kama/window` from the registry** (2026-12-12, kama 0.9.1126): the library names each `^0.1.0`, its
+  first published version, where it named a checkout beside it by path, and the tests and `examples/cube` name
+  `@kama/imagediff` `^0.1.0` too, so a program names `@kama/graphics` by its version, and the others beside it only when
+  it names their types itself.

@@ -236,16 +236,6 @@ addition, by the path PR #630 takes (`@kama/gpu`'s GPU-10).
 Output to HDR displays (extended-range or PQ swapchains, where each leg offers them) and Display P3, after tone
 mapping, which kyoten's area 3, item 5 left for the feature map.
 
-<a id="publish"></a>
-## GFX-18: the first publish
-
-kama's floor for a first publish is `tests/` green on every target the library claims (`AGENTS.package.md`). Before it:
-- `@kama/gpu` and `@kama/window` published first, so this depends on their versions;
-- the README and the manifest's description rewritten for the registry, which cannot be changed after, describing the
-  library on its own terms (AGENTS.graphics.md § Rules).
-
-When, among the slices, is the owner's call when the row comes up.
-
 <a id="web-size"></a>
 ## GFX-20: the cube's web code beside three.js's
 

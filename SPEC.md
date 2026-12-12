@@ -5,24 +5,24 @@ tested. What comes next is [ROADMAP.md](ROADMAP.md), every feature it will have 
 decided design and the library's departures from kama's are [AGENTS.graphics.md](AGENTS.graphics.md), and its history
 is the git log and [CHANGELOG.md](CHANGELOG.md).
 
-**Where it stands** (2026-11-20, kama 0.9.978): GFX-1's six parts. A `Renderer` draws a
-scene of boxes through a perspective camera into a window or a render target, with reversed depth, and reads either back
-as an `@kama/image` `Image`, natively on Windows on wgpu-native v29.0.1.1 and on the web in headless Edge 157, Chrome for
-Testing 157 and Firefox 160. `examples/cube`, a lit cube spun in a window, draws from one source on both legs, its last
-frame held to its golden on each software GPU byte for byte, and on the GPU natively and in Edge by FLIP. Its web code
-as a player gets it is held by a ratchet: 183.3 KB of wasm and JS after brotli (`examples/cube/web-size.json`).
-A box is lit by directional and ambient lights through three.js r187's physical model (`MeshStandardMaterial`), or drawn
-unlit (`MeshBasicMaterial`). A material's shader is typed nodes compiled to WGSL at run time. A misuse the types cannot
-refuse is refused and reported, never ending the program. Every frame in the tests is held to its software GPU's golden.
-Not published.
+**Where it stands** (0.1.0, kama 0.9.1126): GFX-1's six parts, and GFX-21's first three, the flat scene, views, and
+lights and the environment as data. A `Renderer` draws a scene of boxes through a perspective camera into a window or a
+render target, with reversed depth, and reads either back as an `@kama/image` `Image`: natively on wgpu-native v29.0.1.1,
+into a window on Windows and into a render target on Linux and macOS, which have no surface until `@kama/window`
+answers their handles; and on the web, in headless Edge, Chrome for Testing and Firefox. `examples/cube`, a lit cube
+spun in a window, draws from one source on both legs, its last frame held to its golden on each software GPU byte for
+byte, and on the GPU natively and in Edge by FLIP. Its web code as a player gets it is held by a ratchet
+(`examples/cube/web-size.json`). A box is lit by directional and ambient lights through three.js r187's physical model
+(`MeshStandardMaterial`), or drawn unlit (`MeshBasicMaterial`). A material's shader is typed nodes compiled to WGSL at
+run time. A misuse the types cannot refuse is refused and reported, never ending the program. Every frame in the tests
+is held to its software GPU's golden.
 
 ## Using it
 
-A program sets `"webgpu": true` in its own `kama.json` (kama reads that key from the root manifest only) and, until they
-are published, names `@kama/gpu` and `@kama/window` beside `@kama/graphics`, since kama allows a path dependency only at
-the top level. `@kama/image` comes from the registry, `^0.1.0`, and a program that names it too names that range, since
-kama refuses one package named by a path and by a range in one program. Natively kama finds wgpu-native's SDK at
-`$KAMA_WGPU_DIR`. Everything is `import { graphics::… }`.
+A program sets `"webgpu": true` in its own `kama.json` (kama reads that key from the root manifest only) and names
+`@kama/graphics` by its version, with `@kama/window`, `@kama/gpu` and `@kama/image` beside it when it names their types
+itself, each by its version too. Natively kama finds wgpu-native's SDK at `$KAMA_WGPU_DIR` (`@kama/gpu`'s README says
+which). Everything is `import { graphics::… }`.
 
 ```kama
 Window window = …;   // @kama/window's, opened by the program, natively or on the page's canvas

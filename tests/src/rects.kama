@@ -37,7 +37,7 @@ import {
     graphics::WhileCompiling, graphics::Antialiasing, graphics::ev100For, graphics::depthTexture,
     gpuResolved, Verdicts, encoded, halfValue,
 };
-export { RectsRun };
+export { RectsRun, layoutCases };
 
 comptime int64 SETTLE_MS = 10000;
 comptime uint32 RED = 0xcc3333;
@@ -145,6 +145,98 @@ fn string aspectIs(F32Mat4 p, float32 want) {
     float32 got = ys / xs;
     float32 off = got > want ? got - want : want - got;
     return off <= want * 0.000001 ? "" : "its aspect is ${got}, not ${want}";
+}
+
+// "" when `got` is `want`: the same width and height, and the same projection bit for bit.
+fn string sameDrawn(ViewDrawn got, ViewDrawn want) {
+    if (got.width != want.width || got.height != want.height) {
+        return "${got.width} by ${got.height}, not ${want.width} by ${want.height}";
+    }
+    for (int32 c = 0; c < 4; c = c + 1) {
+        for (int32 r = 0; r < 4; r = r + 1) {
+            float32 g = got.projection.get(c: c, r: r);
+            float32 w = want.projection.get(c: c, r: r);
+            if (bitcast<uint32>(g) != bitcast<uint32>(w)) { return "its projection's column ${c} row ${r} is ${g}, not ${w}"; }
+        }
+    }
+    return "";
+}
+
+// A view of `scene` over `rect`, naming no target: what `Renderer::layout` is asked about.
+unsafe fn Shared<View> laidView(Shared<FlatRenderScene> scene, ViewRect rect) {
+    Shared<View> v = new View.make(scene: give scene, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+    v.rectangleMut() = rect;
+    return v;
+}
+
+// What `Renderer::layout` says of `rect` on a target `width` by `height`, of a scene a view can draw.
+unsafe fn ViewDrawn layoutOf(ViewRect rect, uint32 width, uint32 height) {
+    Shared<FlatRenderScene> flat = new FlatRenderScene.make(cellSize: 64.0);
+    Shared<View> v = laidView(scene: give flat, rect: rect);
+    return Renderer::layout(view: v.deref(), width: width, height: height);
+}
+
+// `Renderer::layout(view:, width:, height:)` (kyoten's rendering.md § Decided, 2026-12-12): what a render would say a
+// view drew, with nothing drawn, no renderer and no GPU, so on every leg. `RectsRun`'s first stage holds it to what a
+// render says, `drawn()`, bit for bit.
+unsafe fn void layoutCases(ref Verdicts found) {
+    Shared<FlatRenderScene> flat = new FlatRenderScene.make(cellSize: 64.0);
+    // a view with the aspect fixed at the one a size gives: its projection is the one a layout of that size answers
+    Shared<View> wide = new View.make(scene: copy flat, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+    wide.aspectMut() = Optional::Some(value: cast<float32>(64) / cast<float32>(48));
+    ViewDrawn whole = layoutOf(rect: ViewRect.whole(), width: 64, height: 48);
+    found.add(name: "layout: a view over the whole of a 64 by 48 target is 64 by 48, its projection an aspect of 64 / 48",
+              why: sameDrawn(got: whole, want: ViewDrawn.of(width: 64, height: 48, projection: wide.projectionMatrix())));
+    Shared<View> tall = new View.make(scene: copy flat, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+    tall.aspectMut() = Optional::Some(value: cast<float32>(32) / cast<float32>(48));
+    ViewDrawn half = layoutOf(rect: rectOf(x: 0.0, y: 0.0, w: 0.5, h: 1.0), width: 64, height: 48);
+    found.add(name: "layout: a view over the left half is 32 by 48, its projection its rectangle's aspect, in pixels: 32 / 48",
+              why: sameDrawn(got: half, want: ViewDrawn.of(width: 32, height: 48, projection: tall.projectionMatrix())));
+    ViewDrawn quarter = layoutOf(rect: rectOf(x: 0.0, y: 0.0, w: 0.5, h: 0.5), width: 64, height: 48);
+    found.add(name: "layout: a quarter of 64 by 48 is 32 by 24",
+              why: quarter.width == 32 && quarter.height == 24 ? "" : "${quarter.width} by ${quarter.height}");
+    ViewDrawn left = layoutOf(rect: rectOf(x: 0.0, y: 0.0, w: 0.5, h: 1.0), width: 63, height: 48);
+    ViewDrawn right = layoutOf(rect: rectOf(x: 0.5, y: 0.0, w: 0.5, h: 1.0), width: 63, height: 48);
+    found.add(name: "layout: the halves of a 63-wide target round each edge on its own: 32 and 31 wide",
+              why: left.width == 32 && right.width == 31 && left.height == 48 && right.height == 48
+                   ? "" : "${left.width} by ${left.height} and ${right.width} by ${right.height}");
+    // an aspect of the view's own is kept, whatever its rectangle's
+    Shared<View> fixed = laidView(scene: copy flat, rect: rectOf(x: 0.0, y: 0.0, w: 0.5, h: 1.0));
+    fixed.aspectMut() = Optional::Some(value: 2.0);
+    ViewDrawn kept = Renderer::layout(view: fixed.deref(), width: 64, height: 48);
+    found.add(name: "layout: a view with an aspect of its own keeps it: 32 by 48, its projection an aspect of 2",
+              why: sameDrawn(got: kept, want: ViewDrawn.of(width: 32, height: 48, projection: fixed.projectionMatrix())));
+    // the view is left as it is: it drew nothing, and the aspect it follows is the one it had
+    Shared<View> asked = laidView(scene: copy flat, rect: rectOf(x: 0.0, y: 0.0, w: 0.5, h: 1.0));
+    F32Mat4 before = asked.projectionMatrix();
+    ViewDrawn answer = Renderer::layout(view: asked.deref(), width: 64, height: 48);
+    ViewDrawn after = asked.drawn();
+    string untouched = sameDrawn(got: ViewDrawn.of(width: 0, height: 0, projection: asked.projectionMatrix()),
+                                 want: ViewDrawn.of(width: 0, height: 0, projection: before));
+    if (after.width != 0 || after.height != 0) { untouched = "its drawn() is ${after.width} by ${after.height}"; }
+    if (answer.width != 32) { untouched = "the layout was ${answer.width} wide"; }
+    found.add(name: "layout: the view asked about is left as it is, its drawn() 0 by 0 and its own projection unchanged", why: give untouched);
+    // where a render draws nothing, 0 by 0
+    ViewDrawn spanless = layoutOf(rect: rectOf(x: 0.0, y: 0.0, w: 0.0, h: 0.5), width: 64, height: 48);
+    found.add(name: "layout: a rectangle with a span of 0 is 0 by 0", why: spanless.width == 0 && spanless.height == 0 ? "" : "${spanless.width} by ${spanless.height}");
+    ViewDrawn backwards = layoutOf(rect: rectOf(x: 0.5, y: 0.0, w: -0.5, h: 0.5), width: 64, height: 48);
+    found.add(name: "layout: a rectangle with a span below 0 is 0 by 0", why: backwards.width == 0 && backwards.height == 0 ? "" : "${backwards.width} by ${backwards.height}");
+    ViewDrawn nan = layoutOf(rect: rectOf(x: bitcast<float32>(0x7fc00000), y: 0.0, w: 0.5, h: 0.5), width: 64, height: 48);
+    found.add(name: "layout: a rectangle holding a NaN is 0 by 0", why: nan.width == 0 && nan.height == 0 ? "" : "${nan.width} by ${nan.height}");
+    ViewDrawn tiny = layoutOf(rect: rectOf(x: 0.25, y: 0.25, w: 0.001, h: 0.5), width: 64, height: 48);
+    found.add(name: "layout: a rectangle that rounds to no pixel is 0 by 0", why: tiny.width == 0 && tiny.height == 0 ? "" : "${tiny.width} by ${tiny.height}");
+    ViewDrawn clamped = layoutOf(rect: rectOf(x: -0.25, y: 0.0, w: 0.5, h: 1.0), width: 64, height: 48);
+    found.add(name: "layout: a rectangle partly off its target's left is clamped to it: 16 by 48",
+              why: clamped.width == 16 && clamped.height == 48 ? "" : "${clamped.width} by ${clamped.height}");
+    ViewDrawn past = layoutOf(rect: rectOf(x: 0.75, y: 0.5, w: 0.5, h: 1.0), width: 64, height: 48);
+    found.add(name: "layout: a rectangle past its target's top-right corner is clamped to it: 16 by 24",
+              why: past.width == 16 && past.height == 24 ? "" : "${past.width} by ${past.height}");
+    ViewDrawn flatTarget = layoutOf(rect: ViewRect.whole(), width: 0, height: 48);
+    found.add(name: "layout: a target of no width is 0 by 0", why: flatTarget.width == 0 && flatTarget.height == 0 ? "" : "${flatTarget.width} by ${flatTarget.height}");
+    Shared<FlatRenderScene> unsized = new FlatRenderScene.make(cellSize: 0.0);
+    Shared<View> nowhere = laidView(scene: give unsized, rect: ViewRect.whole());
+    ViewDrawn refused = Renderer::layout(view: nowhere.deref(), width: 64, height: 48);
+    found.add(name: "layout: a view of a flat scene whose cell size is 0 is 0 by 0", why: refused.width == 0 && refused.height == 0 ? "" : "${refused.width} by ${refused.height}");
 }
 
 // `colour` at `times` its light, each channel clamped to 1, as an 8-bit target holds it, 0xRRGGBB.
@@ -329,6 +421,18 @@ type resource RectsRun {
                                 ? "" : "${left.width} by ${left.height} and ${right.width} by ${right.height}");
             this.found.add(name: "viewports: a view with no aspect of its own takes its rectangle's, in pixels: 32 / 48",
                            why: aspectIs(p: left.projection, want: 32.0 / 48.0));
+            // what `Renderer::layout` says of each of the five, with nothing drawn, is what this render said it drew
+            DynamicArray<uint32> widths = DynamicArray.empty();
+            widths.add(item: 64); widths.add(item: 63); widths.add(item: 63); widths.add(item: 64); widths.add(item: 64);
+            string laid = "";
+            for (isize i = 0; i < this.drawn.length() && i < widths.length(); i = i + 1) {
+                Shared<View> each = copy this.drawn[i];
+                string differs = sameDrawn(got: Renderer::layout(view: each.deref(), width: widths[i], height: 48), want: each.drawn());
+                if (!differs.isEmpty() && laid.isEmpty()) { laid = "view ${i}'s layout is " + differs; }
+            }
+            if (this.drawn.length() != 5) { laid = "the render drew other than five views"; }
+            this.found.add(name: "viewports: layout(view:, width:, height:) is what the render said each of the five drew, drawn(), bit for bit",
+                           why: give laid);
             DynamicArray<Shared<RenderTarget>> all = DynamicArray.empty();
             all.add(item: give quarter);
             all.add(item: give odd);

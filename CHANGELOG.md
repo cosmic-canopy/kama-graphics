@@ -5,6 +5,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- `Renderer::layout(view:, width:, height:)`: what a render of a view into a target that size would say it drew, its
+  `drawn()`, with nothing drawn, no renderer and no GPU, bit for bit, for a program with no frame to show that still
+  turns a pointer through its views (kyoten's rendering.md § Decided, 2026-12-12). A render's own `drawn()` is made by
+  the same function, so every golden draws as before.
+
 ## [0.1.0] — 2026-12-12
 
 The first version, which needs kama 0.9.1126 or later, `@kama/gpu` 0.1.0 and `@kama/window` 0.1.0. What it is is

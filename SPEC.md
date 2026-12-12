@@ -545,6 +545,12 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   drew. Layering with transparency is screen layers'.
 - **`drawn()`, a `ViewDrawn`,** what it drew at the last render: `width` and `height`, its rectangle's pixels, and
   `projection`, its aspect resolved, which kyoten's `DrawnView` inverts. 0 by 0, with the identity, when it drew nothing.
+- **`Renderer::layout(view:, width:, height:)`, a `ViewDrawn`,** what a render of the view into a target `width` by
+  `height` would say it drew, with nothing drawn, no renderer and no GPU: the same pixels and the same projection, bit
+  for bit, an aspect of the view's own kept. 0 by 0 where a render would draw nothing of it: a rectangle no view can
+  draw by, one that rounds to no pixel, or a flat scene whose cell size no view can draw by. It reports nothing and
+  leaves the view as it is, its `drawn()` too. For a program with no frame to show that still turns a pointer through
+  its views.
 
 **`renderer.renderViews(views:)` draws a frame's views, every one in one render:**
 - **One upload a frame:** each flat scene the views name has its records and its lights uploaded once, whatever views

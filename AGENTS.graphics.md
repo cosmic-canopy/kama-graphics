@@ -244,6 +244,12 @@ it, which never ships and is not locked, `{ "overrides": { "@kama/gpu": { "path"
 `kama pkg install` on that manifest; a version of this library that needs the change is published after the version
 of the dependency that has it.
 
+**This library's own version runs ahead of the registry when a consumer builds on a change before it is published**
+(kyoten's web-and-native.md § Decided, 2026-12-13, the Cargo book's "Working with an unpublished minor version"): the
+manifest says the version `CHANGELOG.md`'s `[Unreleased]` is published as, and the consumer names that version and
+builds on a checkout through kama's overrides until it is. Since 2026-12-13 it says 0.1.1: kyoten's engine calls
+`Renderer::layout`, which 0.1.0 lacks, and names `^0.1.1`.
+
 **CI runs the gate** (`.github/workflows/ci.yml`) on GitHub's hosted runners, Linux, Windows and macOS, on `main`'s
 newest commit, a newer push cancelling the run before it, and a change to docs alone, but the roadmap and `FEATURES.md`,
 running nothing. It builds the kama `.kama-version` pins, and no other, cached by its commit; installs `@kama/gpu`,

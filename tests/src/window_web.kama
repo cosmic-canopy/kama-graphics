@@ -1,18 +1,21 @@
 file @compileFor(ARCH_WASM32);
 // The window cases' reach into the page, on the web (tests/src/window.kama): the window's canvas read back as the page
-// shows it, through tests/js/graphicstests.js, so a case holds what reached the window and not only what a window read
-// handed back. A page can read a WebGPU canvas exactly while the task that drew it runs, so the case reads in the tick
+// shows it, a PNG file through tests/js/graphicstests.js decoded by @kama/image, so a case holds what reached the window
+// and not only what a window read handed back. A page can read a WebGPU canvas exactly while the task that drew it runs, so the case reads in the tick
 // that rendered. On the web a posted Resize moves the window's record but leaves the canvas its own pixels, which the
 // frame then has (measured on every browser, kyoten's .scratch/s40/probe-resize).
 
-import { std::collections::DynamicArray, std::collections::FixedArray };
+import {
+    std::collections::DynamicArray, std::collections::FixedArray,
+    image::Image, image::ImageError, image::PixelFormat, image::DecodeOptions, image::png::decode as pngDecode,
+};
 export { canvasReadable, readCanvas, postedSizeTaken, noSurfaceYet };
 
 extern "graphicstests.h";
 extern fn int32 graphicstests_canvas_read(UnsafeConstPtr<cchar> sel, UnsafePtr<uint8> dst, int32 capacity, UnsafePtr<int32> width,
                                           UnsafePtr<int32> height);
 
-comptime int32 CANVAS_BYTES = 4194304;   // a canvas of a million texels at most
+comptime int32 CANVAS_BYTES = 8388608;   // the PNG of a canvas of a million texels at most: twice their RGBA
 
 fn bool canvasReadable() { return true; }
 
@@ -24,7 +27,7 @@ fn bool postedSizeTaken() { return false; }
 fn bool noSurfaceYet() { return false; }
 
 // The canvas `#canvas` into `into`, 8-bit RGBA, top row first, its size into `width` and `height`: "" when read, else why
-// not.
+// not. The page hands it over as a PNG file, which @kama/image decodes.
 unsafe fn string readCanvas(ref DynamicArray<uint8> into, ref isize width, ref isize height) {
     FixedArray<uint8> held = FixedArray.make(size: cast<isize>(CANVAS_BYTES));
     int32 w = 0;
@@ -33,10 +36,29 @@ unsafe fn string readCanvas(ref DynamicArray<uint8> into, ref isize width, ref i
     int32 n = graphicstests_canvas_read(sel: sel.cstr(), dst: held.dataPtrMut(), capacity: CANVAS_BYTES, width: addr(of: w),
                                         height: addr(of: h));
     if (n == -1) { return "no canvas on the page matches #canvas"; }
-    if (n == -2) { return "the canvas is larger than the read's buffer"; }
-    width = cast<isize>(w);
-    height = cast<isize>(h);
+    if (n == -2) { return "the canvas's PNG is larger than the read's buffer"; }
+    if (n == -3) { return "the browser encodes no PNG of the canvas"; }
+    DynamicArray<uint8> png = DynamicArray.empty();
+    for (isize i = 0; i < cast<isize>(n); i = i + 1) { png.add(item: held[i]); }
+    Result<Image, ImageError> decoded = pngDecode(bytes: png.view(), options: DecodeOptions.defaults());
+    Image img = match (give decoded) {
+        case Ok(value: x): give x;
+        case Err(error: e): { return "the canvas's PNG does not decode: " + e.message(); }
+    };
+    if (img.format() != PixelFormat::Rgba8Unorm) {
+        Result<Image, ImageError> eight = img.convert(to: PixelFormat::Rgba8Unorm);
+        img = match (give eight) {
+            case Ok(value: x): give x;
+            case Err(error: e): { return "the canvas's PNG is not RGBA8: " + e.message(); }
+        };
+    }
+    isize iw = img.width();
+    isize ih = img.height();
+    if (iw != cast<isize>(w) || ih != cast<isize>(h)) { return "the canvas's PNG is ${iw} x ${ih}, the canvas ${w} x ${h}"; }
+    width = iw;
+    height = ih;
     into.clear();
-    for (isize i = 0; i < cast<isize>(n) * 4; i = i + 1) { into.add(item: held[i]); }
+    isize count = iw * ih * 4;
+    for (isize i = 0; i < count; i = i + 1) { into.add(item: img.samples8()[i]); }
     return "";
 }

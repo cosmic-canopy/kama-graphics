@@ -1306,9 +1306,9 @@ Firefox's WebGPU does.
   - **the window read:** a read is pending through a render into a window of no area (a posted `Resize` to 0 x 0),
     which draws nothing and reports nothing; two reads asked before one render each hand back that frame, the window's
     size in pixels; the frame reads as the same scene drawn into a target of its size, byte for byte, on every leg,
-    hardware included, through the BGRA frames of Direct3D 12 and the web; on the web the page's canvas, read through a
-    2D canvas in the tick that rendered (`tests/js/graphicstests.js`), reads as the window read, so the pass onto the
-    window changed no byte; a read dropped before its frame leaves the render whole;
+    hardware included, through the BGRA frames of Direct3D 12 and the web; on the web the page's canvas, read as a PNG
+    through `toDataURL` in the tick that rendered (`tests/js/graphicstests.js`), reads as the window read, so the pass
+    onto the window changed no byte; a read dropped before its frame leaves the render whole;
   - **a posted `Resize`** configures the surface again at the next render: natively the frame, and so the read, takes
     the posted size, and on the web the canvas keeps its own pixels; a camera with no aspect takes the frame's, there
     and before;

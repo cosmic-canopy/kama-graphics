@@ -131,16 +131,26 @@ export function runBrowsers() {
 //     scale, and a frame drawn on its own GPU is the size of SwiftShader's, which @kama/graphics holds it to by FLIP.
 //     So does Firefox off Windows, which runs on its machine's GPU there, held to SwiftShader's golden the same way
 //     (tools/legs.sh' runFlip); on Windows it draws on WARP, held to WARP's golden, the native leg's, at a scale of 1.
+// On Linux two more, each measured on kyoten's Linux box (kyoten's rendering.md § Decided, 2026-12-13):
+//   dom.webgpu.enabled, for Firefox: Firefox 160 ships its WebGPU off on Linux, where a page gets no navigator.gpu, so the
+//     leg turns it on, ahead of what a player's Firefox has there, and draws on the machine's GPU;
+//   --enable-features=Vulkan --use-angle=vulkan, for Chrome for Testing, Chrome's own recipe for WebGPU headless on
+//     Linux: its compositor otherwise runs on GL, which has no shared image for a WebGPU canvas, so every page that
+//     draws loses its device ("Could not find SharedImageBackingFactory … WebgpuSwapChainTexture").
 // `platform` is node's name for a system, this one's unless a crafted case names another.
 export function kamaRunFlags(browser, platform = process.platform) {
     const k = kind(browser);
     if (k === 'edge' || k === 'chrome') return ['--scale', '1.5'];
-    if (k === 'firefox') return platform === 'win32' ? [] : ['--scale', '1.5'];
+    if (k === 'firefox') {
+        if (platform === 'win32') return [];
+        return platform === 'linux' ? ['--scale', '1.5', '--firefox-pref', 'dom.webgpu.enabled=true'] : ['--scale', '1.5'];
+    }
     if (k !== 'chrome-for-testing') return [];
     return ['--scale', '1.5',
             '--chromium-arg', '--enable-unsafe-webgpu',
             '--chromium-arg', '--enable-unsafe-swiftshader',
-            '--chromium-arg', '--disable-features=NetworkServiceSandbox'];
+            '--chromium-arg', '--disable-features=NetworkServiceSandbox',
+            ...(platform === 'linux' ? ['--chromium-arg', '--enable-features=Vulkan', '--chromium-arg', '--use-angle=vulkan'] : [])];
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

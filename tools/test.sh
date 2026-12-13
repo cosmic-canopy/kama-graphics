@@ -337,7 +337,15 @@ if command -v node >/dev/null 2>&1; then
     }
     gateCase "on Windows, Firefox runs at a scale of 1, WARP's golden's" "" "$(flagsOn win32 "$ffPath")"
     gateCase "on macOS, Firefox runs at a scale of 1.5, SwiftShader's golden's" "--scale 1.5" "$(flagsOn darwin "$ffPath")"
-    gateCase "on Linux, Firefox runs at a scale of 1.5, SwiftShader's golden's" "--scale 1.5" "$(flagsOn linux "$ffPath")"
+    # On Linux, Firefox ships its WebGPU off, so it is turned on by pref; and Chrome for Testing's compositor runs on
+    # Vulkan, without which its canvas gets no WebGPU (kyoten's rendering.md § Decided, 2026-12-13, the Linux box).
+    gateCase "on Linux, Firefox runs at a scale of 1.5, SwiftShader's golden's, its WebGPU turned on" \
+        "--scale 1.5 --firefox-pref dom.webgpu.enabled=true" "$(flagsOn linux "$ffPath")"
+    cftFlags="--scale 1.5 --chromium-arg --enable-unsafe-webgpu --chromium-arg --enable-unsafe-swiftshader --chromium-arg --disable-features=NetworkServiceSandbox"
+    gateCase "on Linux, the pinned Chrome for Testing composites on Vulkan, so its canvas gets WebGPU" \
+        "$cftFlags --chromium-arg --enable-features=Vulkan --chromium-arg --use-angle=vulkan" "$(flagsOn linux "$cftPath")"
+    gateCase "on Windows, the pinned Chrome for Testing takes no Vulkan flag" "$cftFlags" "$(flagsOn win32 "$cftPath")"
+    gateCase "on macOS, the pinned Chrome for Testing takes no Vulkan flag" "$cftFlags" "$(flagsOn darwin "$cftPath")"
     gateCase "Edge runs at a scale of 1.5, SwiftShader's golden's" "--scale 1.5" \
         "$(flagsOn win32 "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")"
 fi

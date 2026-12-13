@@ -117,6 +117,19 @@ runFlip() {
     esac
 }
 
+# Whether a browser's leg offers WebGPU no fallback adapter, so a run on it asked for WARP opens no device: Edge and an
+# installed Chrome, on their own GPU, and Firefox on macOS, as Metal offers none natively. Firefox falls back to WARP on
+# Windows and to Mesa's lavapipe on Linux (kyoten's rendering.md § Decided, 2026-12-13: with NVIDIA's Vulkan driver
+# alone it offers no fallback adapter, and with lavapipe's alone it offers lavapipe), and the pinned Chrome for Testing
+# to SwiftShader, which its flags offer.
+offersNoFallback() {
+    case "$(browserKind "$1")" in
+        edge|chrome) return 0 ;;
+        firefox) [ "$(uname -s)" = Darwin ] ;;
+        *) return 1 ;;
+    esac
+}
+
 buildNative() {
     local mode="$1" flag=""
     [ "$mode" = release ] && flag="--release"

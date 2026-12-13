@@ -305,6 +305,17 @@ if command -v node >/dev/null 2>&1; then
     gateCase "on macOS, the pinned Chrome for Testing names SwiftShader" "swiftshader/" "$(goldenOn Darwin "$cftPath")"
     gateCase "Edge names no software GPU, and is held by FLIP to SwiftShader's golden" "/swiftshader" \
         "$(goldenOn MINGW64_NT-10.0 "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")"
+    # Which browser's leg offers no fallback adapter (offersNoFallback, tools/legs.sh), on each system: the one a leg whose
+    # device never opens is run on.
+    fallbackOn() { local sys="$1" browser="$2"; (uname() { echo "$sys"; }; if offersNoFallback "$browser"; then echo none; else echo fallback; fi); }
+    gateCase "on Windows, Firefox falls back to WARP" fallback "$(fallbackOn MINGW64_NT-10.0 "$ffPath")"
+    gateCase "on Linux, Firefox falls back to Mesa's lavapipe" fallback "$(fallbackOn Linux "$ffPath")"
+    gateCase "on macOS, Firefox offers no fallback adapter" none "$(fallbackOn Darwin "$ffPath")"
+    gateCase "on Linux, the pinned Chrome for Testing falls back to SwiftShader" fallback "$(fallbackOn Linux "$cftPath")"
+    gateCase "Edge, on its own GPU, offers no fallback adapter" none \
+        "$(fallbackOn MINGW64_NT-10.0 "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")"
+    gateCase "on Linux, an installed Chrome, on its own GPU, offers no fallback adapter" none \
+        "$(fallbackOn Linux /usr/bin/google-chrome)"
     # examples/cube's golden is one per architecture, x86-64's named for its GPU alone (tools/legs.sh' cubeGolden):
     # `uname` answers the system here and, under -m, the machine. A browser's leg, or natively ("" for the browser).
     cubeGoldenOn() {
@@ -883,15 +894,16 @@ elif [ "$webBuilt" = 1 ]; then
         else echo "skip no Chrome for Testing pinned under ~/browsers, so no leg compared SwiftShader's goldens"; fi
 
         # A leg whose device never opens ends as a failed run that says why, with its last lines, never a panic: a browser
-        # that offers no fallback adapter (Edge, an installed Chrome) asked for WARP refuses the adapter, so no device opens.
+        # that offers no fallback adapter (offersNoFallback: Edge, an installed Chrome, Firefox on macOS) asked for WARP
+        # refuses the adapter, so no device opens.
         echo
         echo "== a leg whose device never opens fails cleanly, saying why"
         bare=""
         while IFS= read -r browser; do
-            if [ -z "$(runGolden "$browser")" ]; then bare="$browser"; break; fi
+            if offersNoFallback "$browser"; then bare="$browser"; break; fi
         done <<< "$browsers"
         if [ -z "$bare" ]; then
-            echo "skip no browser that offers no fallback adapter (Edge or Chrome installed)"
+            echo "skip no browser here offers no fallback adapter: Firefox falls back to WARP on Windows and to lavapipe on Linux, Chrome for Testing to SwiftShader, and neither Edge nor Chrome is installed"
         else
             runKama "$bare" warp tests/out/no-device.log debug > /dev/null && code=0 || code=$?
             if [ "$code" != 0 ] \

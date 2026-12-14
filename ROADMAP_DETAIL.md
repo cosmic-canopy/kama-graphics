@@ -34,8 +34,11 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
 - **It needs** `@kama/gpu`'s timestamps (GPU-6), indirect draws and render bundles (GPU-7), and texture uploads (GPU-8).
 - **Its first part, the loader core** (kyoten's rendering.md § Decided, 2026-12-13): `GLTFLoader.parse(bytes:, resolver:)`
   and `load(path:)` over it, with no textures: `.gltf` and `.glb`, buffers, accessors, meshes, nodes and scenes,
-  metal-roughness factors and alpha modes, cameras and punctual lights, held to Khronos' sample models under CC0-1.0 or
-  CC-BY-4.0 alone, vendored in `tests/`. Textures, images and the material maps are the second part.
+  metal-roughness factors, cameras and punctual lights, held to Khronos' sample models under CC0-1.0 or CC-BY-4.0 alone,
+  vendored in `tests/`. It builds `BufferGeometry` from a program's attributes, double-sided materials and vertex
+  colours. What the library does not draw yet (point and spot lights, orthographic cameras, point and line primitives,
+  alpha modes) is read whole, kept on the result and reported once, naming its row, until that row builds it. Textures,
+  images and the material maps are the second part; alpha modes and bounds are parts of their own.
 - **Questions for when it comes up:**
   - the native image decoder, given that it reads untrusted files, and its license;
   - Basis Universal's transcoder and meshoptimizer's decoder as vendored C;

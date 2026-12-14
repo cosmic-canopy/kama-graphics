@@ -673,7 +673,8 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
       (i, i + 1, i + 2), and for an odd i (i + 2, i + 1, i), so each keeps the winding of the first and none is culled.
     - Its groups are cleared, since they named the strip's or the fan's vertices, and its `version()` moves.
     - Fewer than three vertices leave an empty index, and no triangle. `Triangles` leaves the geometry as it is, and
-      so does a geometry with no position and no index, which r187 returns with an error logged.
+      so does a geometry with no position and no index, which r187 returns with an error logged. One with an index
+      and no position is converted through its index, as r187's.
     - An index keeps the type it came in, every value being one it held, where three.js's becomes uint16 or uint32 by
       its largest value. One made here is uint16, or uint32 where a vertex's number is 65,535 or more, as r187's
       `setIndex` of an array (`arrayNeedsUint32`).
@@ -1605,7 +1606,8 @@ Firefox's WebGPU does.
   no normal, moved by a position set after a render, which the next render draws, and made of normalized int16
   positions with a uint8 index; and `toTrianglesDrawMode`: a strip's and a fan's index, of five vertices, six and
   three, through a uint8, a uint16 and a uint32 index, each kept in its type, of 65,535 vertices and of 65,536, of
-  fewer than three, its groups cleared, `Triangles` and a geometry with no position left as they are, then a strip
+  fewer than three, its groups cleared, `Triangles` and a geometry with no position left as they are, one with an
+  index and no position converted, then a strip
   and a fan of four triangles each drawn under `Side::Front` and read inside every triangle) and `gltf:` (the loader's document, `tests/src/gltf_document.kama`: a `.gltf`
   and a `.glb` read, buffers from each source, and each way a file can be wrong refused with its kind and pointer; and
   its accessors, `tests/src/gltf_accessors.kama`: each component type, normalized, each type's item size, a byte or

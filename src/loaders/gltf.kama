@@ -3,14 +3,16 @@
 // `.glb`, and gives a `GLTF` or the `GLTFError` that says why not. It never fetches: a file the model names is read
 // through the caller's `Resolver`. Step 1b reads the document: a .glb's chunks, the JSON into the typed schema, the
 // asset's version, the extensions it requires, and its buffers, from the BIN chunk, a data URI or a file. Step 1c reads
-// an accessor into a `BufferAttribute` of its own component type, as three.js's `loadAccessor`. An error
+// an accessor into a `BufferAttribute` of its own component type, as three.js's `loadAccessor`. Step 1d builds the
+// scenes: each a `Group` of its nodes, each node a `Group` placed and named as three.js's `loadNode` and
+// `createUniqueName` make it, with which node each object came from. An error
 // names its kind and the JSON pointer of the value at fault (RFC 6901), so a broken export is fixed where it is broken.
 // The rules that keep a hostile file harmless are the-mallow-man's: every length and index the document gives is held
 // to what it points into before anything is read through it, and a wrong one is refused, never a trap.
 
 import {
     std::collections::DynamicArray, std::collections::ConstView,
-    std::memory::Owned, std::memory::AllocError,
+    std::memory::Owned, std::memory::AllocError, std::memory::sameObject,
     std::io::IoError,
     std::encoding::utf8::decode as utf8Decode, std::encoding::utf8::Utf8Error,
     std::encoding::base64::decode as base64Decode, std::encoding::base64::DecodeError as Base64Error,
@@ -19,7 +21,9 @@ import {
     graphics::loaders::gltf::GltfJson, graphics::loaders::gltf::GltfAssetJson, graphics::loaders::gltf::GltfBufferJson,
     graphics::loaders::gltf::GltfBufferViewJson, graphics::loaders::gltf::GltfAccessorJson,
     graphics::loaders::gltf::GltfSparseJson,
-    graphics::BufferAttribute, graphics::AttributeArray, graphics::GeometryError,
+    graphics::BufferAttribute, graphics::AttributeArray, graphics::GeometryError, graphics::Group, graphics::Object3D,
+    graphics::loaders::gltf::NodeRefusal, graphics::loaders::gltf::parentsOf, graphics::loaders::gltf::scenesRefusal,
+    graphics::loaders::gltf::NodeTransform, graphics::loaders::gltf::transformOf, graphics::loaders::gltf::UniqueNames,
     graphics::loaders::gltf::GLB_MAGIC, graphics::loaders::gltf::GlbLayout, graphics::loaders::gltf::GlbRefusal,
     graphics::loaders::gltf::readU32, graphics::loaders::gltf::readGlb,
     Resolver,
@@ -514,26 +518,159 @@ type resource GLTFParser {
     }
 }
 
-// What `parse` gives, as three.js's: the asset, and the parser that read it.
+// The scenes a file's nodes are built into, and which node each object came from.
+type resource BuiltScenes {
+    DynamicArray<Shared<Group>> all;
+    Optional<isize> chosen;
+    DynamicArray<Shared<Object3D>> objects;
+    DynamicArray<isize> from;
+
+    friend scenesOf[holding];
+    friend GLTF[chosenScene, every, nodeOf];
+
+    ctor holding(DynamicArray<Shared<Group>> all, Optional<isize> chosen, DynamicArray<Shared<Object3D>> objects,
+                 DynamicArray<isize> from) {
+        this.all = give all;
+        this.chosen = chosen;
+        this.objects = give objects;
+        this.from = give from;
+    }
+
+    const fn Optional<Shared<Group>> chosenScene() {
+        return match (this.chosen) {
+            case Some(value: i): Optional::Some(value: copy this.all[i]);
+            case None: Optional::None;
+        };
+    }
+    const fn const ref DynamicArray<Shared<Group>> every() { return this.all; }
+    const fn Optional<isize> nodeOf(Shared<Object3D> object) {
+        for (isize i = 0; i < this.objects.length(); i = i + 1) {
+            if (sameObject(a: copy this.objects[i], b: copy object)) { return Optional::Some(value: this.from[i]); }
+        }
+        return Optional::None;
+    }
+}
+
+// A copy of `s`, as a call's result: a named `string` assigned through a `ref`-returning method is copied bit for bit
+// and then dropped, leaving the node a freed name (kyoten's KY-85), where a call's result is moved in.
+fn string copied(const ref string s) { return copy s; }
+
+// The file's scenes, each a `Group` holding its root nodes, as three.js's `loadScene` makes it, and each node a `Group`
+// holding its children, as `loadNode` makes one with nothing to draw. Each is named and placed as three.js names and
+// places it: a scene's name first, then its nodes, each before its children, through one `UniqueNames`, so a repeat
+// reads `_1`, `_2` as in three.js. A node in two scenes is built in each under the name it was first given, as three.js
+// clones it into the second. Without recursion, so a deep file is never a stack overflow. For a file `parentsOf` and
+// `scenesRefusal` have held to glTF's rules.
+unsafe fn BuiltScenes scenesOf(const ref GltfJson json) {
+    UniqueNames names = UniqueNames.make();
+    isize n = json.nodeCount();
+    DynamicArray<string> nodeNames = DynamicArray.empty();
+    DynamicArray<bool> named = DynamicArray.empty();
+    for (isize i = 0; i < n; i = i + 1) {
+        nodeNames.add(item: "");
+        named.add(item: false);
+    }
+    DynamicArray<Shared<Group>> all = DynamicArray.empty();
+    DynamicArray<Shared<Object3D>> objects = DynamicArray.empty();
+    DynamicArray<isize> from = DynamicArray.empty();
+    for (isize si = 0; si < json.sceneCount(); si = si + 1) {
+        Shared<Group> scene = new Group.make();
+        Optional<string> sceneName = json.sceneAt(at: si).nameText();
+        match (sceneName) {
+            case Some(value: t): { if (!t.isEmpty()) { scene.nameMut() = names.unique(original: t); } }
+            case None: { }
+        };
+        // depth-first, each node before its children and they in the file's order: a stack, its top the next node
+        DynamicArray<isize> todo = DynamicArray.empty();
+        DynamicArray<Shared<Object3D>> under = DynamicArray.empty();
+        isize roots = json.sceneAt(at: si).roots().length();
+        for (isize k = roots - 1; k >= 0; k = k - 1) {
+            todo.add(item: cast<isize>(json.sceneAt(at: si).roots()[k]));
+            under.add(item: copy scene);
+        }
+        while (todo.length() > 0) {
+            isize i = match (todo.pop()) { case Some(value: v): v; case None: -1; };
+            Optional<Shared<Object3D>> above = under.pop();
+            Shared<Group> node = new Group.make();
+            if (!named[i]) {
+                named[i] = true;
+                Optional<string> given = json.nodeAt(at: i).nameText();
+                match (given) {
+                    case Some(value: t): { if (!t.isEmpty()) { nodeNames[i] = names.unique(original: t); } }
+                    case None: { }
+                };
+            }
+            node.nameMut() = copied(s: nodeNames[i]);
+            NodeTransform placed = transformOf(node: json.nodeAt(at: i));
+            node.positionMut() = placed.position;
+            node.quaternionMut() = placed.quaternion;
+            node.scaleMut() = placed.scale;
+            match (give above) {
+                case Some(value: parent): { parent.nodeMut().add(object: copy node); }
+                case None: { }
+            };
+            objects.add(item: copy node);
+            from.add(item: i);
+            isize kids = json.nodeAt(at: i).kids().length();
+            for (isize k = kids - 1; k >= 0; k = k - 1) {
+                todo.add(item: cast<isize>(json.nodeAt(at: i).kids()[k]));
+                under.add(item: copy node);
+            }
+        }
+        all.add(item: give scene);
+    }
+    Optional<isize> chosen = Optional::None;
+    match (json.sceneIndex()) {
+        case Some(value: s): { chosen = Optional::Some(value: cast<isize>(s)); }
+        case None: { if (json.sceneCount() > 0) { chosen = Optional::Some(value: 0); } }
+    };
+    return BuiltScenes.holding(all: give all, chosen: chosen, objects: give objects, from: give from);
+}
+
+// What `parse` gives, as three.js's: the asset, the parser that read it, and the scenes.
 type resource GLTF {
     GLTFAsset a;
     GLTFParser p;
+    BuiltScenes s;
 
     friend built[made];
 
-    ctor made(GLTFAsset asset, GLTFParser parser) {
+    ctor made(GLTFAsset asset, GLTFParser parser, BuiltScenes scenes) {
         this.a = give asset;
         this.p = give parser;
+        this.s = give scenes;
     }
 
     public const fn const ref GLTFAsset asset() { return this.a; }
     public const fn const ref GLTFParser parser() { return this.p; }
+
+    // The scene the file's `scene` names, or with none its first, as three.js's `gltf.scene`; None for a file with no
+    // scenes.
+    public const fn Optional<Shared<Group>> scene() { return this.s.chosenScene(); }
+    // Every scene, in the file's order, as three.js's `gltf.scenes`.
+    public const fn const ref DynamicArray<Shared<Group>> scenes() { return this.s.every(); }
+    // The glTF node `object` was built from, as three.js's `parser.associations` give it, in every scene: None for a
+    // scene's own `Group` or an object the file did not make. three.js keeps the last scene's alone, and none for a
+    // node it cloned into a second scene. A search of the objects built, as kama has no key by a handle's identity.
+    public const fn Optional<isize> nodeIndexOf(Shared<Object3D> object) { return this.s.nodeOf(object: object); }
 }
 
-fn GLTF built(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths) {
+// The file as a `GLTF`, once its nodes and scenes are held to glTF's rules: a refusal is `Invalid` at its pointer.
+unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths) {
+    Result<DynamicArray<isize>, NodeRefusal> held = parentsOf(json: json);
+    DynamicArray<isize> parents = match (give held) {
+        case Ok(value: p): give p;
+        case Err(error: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
+    };
+    Optional<NodeRefusal> bad = scenesRefusal(json: json, parents: parents);
+    match (give bad) {
+        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
+        case None: { }
+    };
+    BuiltScenes scenes = scenesOf(json: json);
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
     GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
-    return GLTF.made(asset: give asset, parser: give parser);
+    return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes));
 }
 
 // Why a URI was refused, in words, which the loader gives with the URI's pointer.
@@ -719,6 +856,6 @@ type resource GLTFLoader {
             buffers.add(item: give data);
             lengths.add(item: cast<isize>(declared));
         }
-        return Result::Ok(value: built(json: give json, buffers: give buffers, lengths: give lengths));
+        return built(json: give json, buffers: give buffers, lengths: give lengths);
     }
 }

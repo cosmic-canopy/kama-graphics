@@ -999,6 +999,43 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - a sparse `count` outside 1 to the accessor's;
   - sparse indices that are not unsigned, or that do not increase, or that reach past the accessor's count;
   - sparse indices or values that run past their bufferView's end.
+- **`GLTF` gives the file's scenes, as three.js's `gltf.scene` and `gltf.scenes`.** `scenes()` gives each scene in the
+  file's order as a `Group` holding its root nodes, since three.js's `loadScene` gives a `Group`, not a `Scene`.
+  `scene()` gives the scene the file's `scene` names, or with none the first, and `None` for a file with no scenes. A
+  program adds one to its own `Scene`. Only nodes a scene reaches are built, as in three.js. Each node is a `Group`
+  holding its children in the file's order; a node's mesh, camera and light join in GFX-2's next steps. Each node is:
+  - **placed as three.js places it:** by its `translation`, `rotation` and `scale`, with glTF's defaults where it gives
+    none; or by its `matrix`, taken apart as three.js's `Matrix4.decompose` takes it, a negative determinant negating
+    the x scale, and the rotation taken as its `Quaternion.setFromRotationMatrix` takes it, sign and all. A rotation is
+    made unit, where three.js keeps one within the validator's slack as written;
+  - **named as three.js names it,** through its `createUniqueName`. The name is sanitized as
+    `PropertyBinding.sanitizeNodeName` does: each whitespace character, as JavaScript's `\s` matches it, becomes `_`,
+    and each of `[`, `]`, `.`, `:` and `/` is dropped. A repeat gains `_1`, `_2` and on, counted for each sanitized
+    name. A scene is named before its nodes, and a node before its children. A node or scene with no name, or the name
+    "", is named "" and takes nothing from the count;
+  - **built in each scene that lists it,** under the name it was first given, as three.js clones a node into a second
+    scene.
+- **`GLTF.nodeIndexOf(object:)` gives the glTF node an object was built from,** as three.js's `parser.associations`
+  give its `nodes`. It gives `None` for a scene's own `Group` or an object the file did not make. **Departure:** it
+  answers for every scene's objects, clones included. three.js keeps the last scene's alone, since each `loadScene`
+  replaces `parser.associations` with its own scene's, and keeps none for a node it cloned. It searches the objects
+  built, since kama has no map key for a handle's identity.
+- **The nodes and scenes are held to glTF's rules as glTF-Validator holds them** (its `main` at 40a561d). Every node is
+  checked, whether a scene reaches it or not, and each refusal is `Invalid` at its pointer:
+  - a child or a scene's node that is not a node of the file, or that is listed twice;
+  - a node with a second parent, refused at the later parent's `children`, and a scene's node that is not a root;
+  - a loop, refused at its first node in the file's order;
+  - a `scene` that is not one of the file's;
+  - a `matrix` beside a `translation`, `rotation` or `scale`, or a transform with the wrong count of numbers;
+  - a rotation value outside -1 to 1, or a rotation off unit by more than 0.00769;
+  - a transform value past float32's range, in which it is drawn, refused rather than made infinite;
+  - a matrix that does not decompose: its last row is not (0, 0, 0, 1), its determinant is 0, or, taken apart and
+    composed back as the validator's `isTrsDecomposable` does, its largest column sum is off by 0.00005 or more. That
+    test compares column sums alone, so a shear they do not show is read, as the validator passes it, and loses its
+    shear, as three.js's decompose loses it. The loader is neither stricter nor looser than the validator.
+
+  Every check walks the file without recursion, in time linear in its nodes, so a deep hierarchy is read and never
+  overflows the stack.
 - **A `GLTFError` names its kind and the JSON pointer of the value at fault** (RFC 6901), "" for the file as a whole.
   `message()` gives both: `glTF, at /buffers/0/byteLength: …`. The kinds are:
   - `Container`: a `.glb`'s framing;

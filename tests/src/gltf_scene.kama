@@ -1,0 +1,532 @@
+// GFX-2's first part, step 1d's first part: a glTF file's scenes and nodes, as three.js's `GLTFLoader` builds them
+// (kyoten's rendering.md § Decided, 2026-12-13 and 2026-12-14). With no GPU: each scene a `Group`, `scene()` the one
+// the file names or the first; each node a `Group` in its place in the hierarchy, its translation, rotation and scale or
+// its matrix decomposed as three.js's `Matrix4.decompose`; nodes and scenes named through three.js's
+// `createUniqueName`; which glTF node each object came from; and each way a hierarchy or a transform can break glTF's
+// rules refused at its JSON pointer, with glTF-Validator's thresholds (its `main` at 40a561d): a rotation unit within
+// 0.00769, a matrix that composes back from its parts within 0.00005.
+
+import {
+    std::collections::DynamicArray,
+    std::math::F32Vec3, std::math::F32Quat, std::math::abs, std::math::sqrt,
+    std::memory::sameObject,
+    graphics::Object3D, graphics::Group,
+    graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::NoFiles,
+    Verdicts, textBytes, kindName,
+};
+export { gltfSceneCases };
+
+// A .gltf of these scenes and nodes, `scene` the root's `scene` member as written; an empty one is left out, since
+// glTF gives each array at least one item.
+fn string sceneDoc(const ref string scene, const ref string scenes, const ref string nodes) {
+    string doc = "{\"asset\": {\"version\": \"2.0\"}";
+    if (!scene.isEmpty()) { doc = doc + ", \"scene\": " + scene; }
+    if (!scenes.isEmpty()) { doc = doc + ", \"scenes\": [" + scenes + "]"; }
+    if (!nodes.isEmpty()) { doc = doc + ", \"nodes\": [" + nodes + "]"; }
+    return doc + "}";
+}
+
+// "" when `json` is read, else why not.
+fn string readOf(const ref string json) {
+    Result<GLTF, GLTFError> r = parsed(json: json);
+    return match (r) { case Ok(value: _): ""; case Err(error: e): e.message(); };
+}
+
+// A node with this matrix, in a scene, and how it was read: "" when read, else why not.
+fn string matrixRead(const ref string matrix) {
+    Result<GLTF, GLTFError> r = parsed(json: sceneDoc(scene: "0", scenes: "{\"nodes\": [0]}", nodes: "{\"matrix\": [" + matrix + "]}"));
+    return match (r) { case Ok(value: _): ""; case Err(error: e): e.message(); };
+}
+
+fn Result<GLTF, GLTFError> parsed(const ref string json) {
+    GLTFLoader loader = GLTFLoader.make();
+    NoFiles none = NoFiles.make();
+    DynamicArray<uint8> file = textBytes(s: json);
+    return loader.parse(bytes: file.view(), resolver: none);
+}
+
+// "" when `json` is refused as Invalid at `pointer` with `word` in its message; else what happened.
+fn string refused(const ref string json, string pointer, string word) {
+    Result<GLTF, GLTFError> r = parsed(json: json);
+    match (give r) {
+        case Ok(value: _): { return "the file wanted refused at ${pointer} was read; "; }
+        case Err(error: e): {
+            string said = e.message();
+            string at = e.pointer();
+            string got = kindName(k: e.kind());
+            if (got != "Invalid" || at != pointer || !said.contains(substring: word)) {
+                return "refused as ${got} at '${at}', not Invalid at '${pointer}' naming '${word}': ${said}; ";
+            }
+            return "";
+        }
+    };
+}
+
+fn bool near(float32 a, float32 b) { return abs(x: a - b) < 0.00001; }
+fn bool nearVec(F32Vec3 a, float32 x, float32 y, float32 z) { return near(a: a.x, b: x) && near(a: a.y, b: y) && near(a: a.z, b: z); }
+// The same turn: q or -q.
+fn bool nearQuat(F32Quat q, float32 x, float32 y, float32 z, float32 w) {
+    bool plus = near(a: q.x, b: x) && near(a: q.y, b: y) && near(a: q.z, b: z) && near(a: q.w, b: w);
+    bool minus = near(a: q.x, b: 0.0 - x) && near(a: q.y, b: 0.0 - y) && near(a: q.z, b: 0.0 - z) && near(a: q.w, b: 0.0 - w);
+    return plus || minus;
+}
+
+// Child `index` of scene `scene`'s `Group`.
+unsafe fn Shared<Object3D> rootOf(const ref GLTF g, isize scene, isize index) {
+    Shared<Object3D> s = copy g.scenes()[scene];
+    return s.node().child(index: index);
+}
+
+// The names of a node's children, comma-separated.
+unsafe fn string childNames(Shared<Object3D> o) {
+    string names = "";
+    for (isize i = 0; i < o.node().childCount(); i = i + 1) {
+        Shared<Object3D> kid = o.node().child(index: i);
+        if (i > 0) { names = names + ","; }
+        names = names + kid.node().name();
+    }
+    return names;
+}
+
+unsafe fn void sceneCases(ref Verdicts found) {
+    // two scenes, the file naming the second
+    string two = sceneDoc(scene: "1", scenes: "{\"name\": \"first\", \"nodes\": [0]}, {\"name\": \"second\", \"nodes\": [1]}",
+                          nodes: "{\"name\": \"a\"}, {\"name\": \"b\"}");
+    Result<GLTF, GLTFError> r = parsed(json: two);
+    string why = "";
+    match (r) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            isize n = g.scenes().length();
+            if (n != 2) { why = why + "it has ${n} scenes; "; }
+            else {
+                string first = copy g.scenes()[0].name();
+                string second = copy g.scenes()[1].name();
+                if (first != "first" || second != "second") { why = why + "its scenes are named ${first} and ${second}; "; }
+            }
+            Optional<Shared<Group>> chosen = g.scene();
+            match (chosen) {
+                case Some(value: s): {
+                    string named = copy s.name();
+                    if (named != "second") { why = why + "scene() is ${named}, not the second; "; }
+                }
+                case None: { why = why + "it has no scene(); "; }
+            };
+        }
+    };
+    found.add(name: "glTF scenes: each scene a Group named as the file names it, and scene() the one the file's `scene` names",
+              why: give why);
+
+    string unnamed = sceneDoc(scene: "", scenes: "{\"name\": \"first\", \"nodes\": [0]}, {\"nodes\": [1]}",
+                              nodes: "{}, {}");
+    Result<GLTF, GLTFError> r2 = parsed(json: unnamed);
+    string why2 = "";
+    match (r2) {
+        case Err(error: e): { why2 = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            Optional<Shared<Group>> chosen = g.scene();
+            match (chosen) {
+                case Some(value: s): { string named = copy s.name(); if (named != "first") { why2 = "scene() is '${named}'"; } }
+                case None: { why2 = "it has no scene()"; }
+            };
+            string second = copy g.scenes()[1].name();
+            if (!second.isEmpty()) { why2 = why2 + " the unnamed scene is named '${second}'"; }
+        }
+    };
+    found.add(name: "glTF scenes: with no `scene`, scene() is the first, as three.js's, and an unnamed scene is named \"\"",
+              why: give why2);
+
+    string none = "{\"asset\": {\"version\": \"2.0\"}, \"nodes\": [{}]}";
+    Result<GLTF, GLTFError> r3 = parsed(json: none);
+    string why3 = "";
+    match (r3) {
+        case Err(error: e): { why3 = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            isize n = g.scenes().length();
+            if (n != 0) { why3 = "it has ${n} scenes"; }
+            Optional<Shared<Group>> chosen = g.scene();
+            if (chosen.isSome()) { why3 = why3 + " it has a scene()"; }
+        }
+    };
+    found.add(name: "glTF scenes: a file with no scenes has an empty scenes() and no scene()", why: give why3);
+}
+
+unsafe fn void hierarchyCases(ref Verdicts found) {
+    // scene 0: roots 0 and 3; node 0 holds 1 and 2, node 2 holds 4
+    string doc = sceneDoc(scene: "0", scenes: "{\"nodes\": [0, 3]}",
+        nodes: "{\"name\": \"body\", \"children\": [1, 2]}, {\"name\": \"left\"}, {\"name\": \"right\", \"children\": [4]}, {\"name\": \"lamp\"}, {\"name\": \"finger\"}");
+    Result<GLTF, GLTFError> r = parsed(json: doc);
+    string why = "";
+    match (r) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            Shared<Object3D> s = copy g.scenes()[0];
+            string roots = childNames(o: copy s);
+            if (roots != "body,lamp") { why = why + "the scene holds ${roots}; "; }
+            else {
+                Shared<Object3D> body = s.node().child(index: 0);
+                string kids = childNames(o: copy body);
+                if (kids != "left,right") { why = why + "body holds ${kids}; "; }
+                else {
+                    Shared<Object3D> right = body.node().child(index: 1);
+                    string grand = childNames(o: copy right);
+                    if (grand != "finger") { why = why + "right holds ${grand}; "; }
+                }
+                Shared<Object3D> lamp = s.node().child(index: 1);
+                isize lampKids = lamp.node().childCount();
+                if (lampKids != 0) { why = why + "lamp holds ${lampKids}; "; }
+            }
+        }
+    };
+    found.add(name: "glTF nodes: a scene holds its root nodes and each node its children, in the file's order",
+              why: give why);
+
+    // one root in two scenes: built in each, the same name, two objects
+    string shared = sceneDoc(scene: "0", scenes: "{\"nodes\": [0]}, {\"nodes\": [0]}", nodes: "{\"name\": \"both\"}");
+    Result<GLTF, GLTFError> r2 = parsed(json: shared);
+    string why2 = "";
+    match (r2) {
+        case Err(error: e): { why2 = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            Shared<Object3D> s0 = copy g.scenes()[0];
+            Shared<Object3D> s1 = copy g.scenes()[1];
+            isize k0 = s0.node().childCount();
+            isize k1 = s1.node().childCount();
+            if (k0 != 1 || k1 != 1) { why2 = "the scenes hold ${k0} and ${k1}"; }
+            else {
+                Shared<Object3D> a = s0.node().child(index: 0);
+                Shared<Object3D> b = s1.node().child(index: 0);
+                string an = copy a.node().name();
+                string bn = copy b.node().name();
+                if (an != "both" || bn != "both") { why2 = "they are named ${an} and ${bn}"; }
+                if (sameObject::<Shared<Object3D>>(a: copy a, b: copy b)) { why2 = why2 + " both scenes hold one object"; }
+            }
+        }
+    };
+    found.add(name: "glTF nodes: a node in two scenes is built in each, under one name, as three.js clones it",
+              why: give why2);
+}
+
+// "" when a node of this matrix reads back at (0.1, 0.2, 0.3), turned exactly `q`, sign and all, and scaled `s`.
+unsafe fn string decomposed(const ref string matrix, F32Quat q, F32Vec3 scale) {
+    Result<GLTF, GLTFError> r = parsed(json: sceneDoc(scene: "0", scenes: "{\"nodes\": [0]}", nodes: "{\"matrix\": [" + matrix + "]}"));
+    match (r) {
+        case Err(error: e): { return "it was refused: " + e.message() + "; "; }
+        case Ok(value: g): {
+            Shared<Object3D> n = rootOf(g: g, scene: 0, index: 0);
+            F32Vec3 p = n.node().position();
+            F32Quat got = n.node().quaternion();
+            F32Vec3 s = n.node().scale();
+            string why = "";
+            if (!nearVec(a: p, x: 0.1, y: 0.2, z: 0.3)) { why = why + "position (${p.x}, ${p.y}, ${p.z}); "; }
+            bool same = near(a: got.x, b: q.x) && near(a: got.y, b: q.y) && near(a: got.z, b: q.z) && near(a: got.w, b: q.w);
+            if (!same) { why = why + "quaternion (${got.x}, ${got.y}, ${got.z}, ${got.w}), not (${q.x}, ${q.y}, ${q.z}, ${q.w}); "; }
+            if (!nearVec(a: s, x: scale.x, y: scale.y, z: scale.z)) { why = why + "scale (${s.x}, ${s.y}, ${s.z}); "; }
+            return why;
+        }
+    };
+}
+
+unsafe fn void transformCases(ref Verdicts found) {
+    // translation, rotation (90 degrees about y) and scale
+    float32 h = cast<float32>(sqrt(x: 0.5));
+    string trs = sceneDoc(scene: "0", scenes: "{\"nodes\": [0, 1]}",
+        nodes: "{\"translation\": [1, 2, 3], \"rotation\": [0, 0.7071067811865476, 0, 0.7071067811865476], \"scale\": [2, 3, 4]}, {}");
+    Result<GLTF, GLTFError> r = parsed(json: trs);
+    string why = "";
+    string why0 = "";
+    match (r) {
+        case Err(error: e): { why = "it was refused: " + e.message(); why0 = "it was refused"; }
+        case Ok(value: g): {
+            Shared<Object3D> n = rootOf(g: g, scene: 0, index: 0);
+            F32Vec3 p = n.node().position();
+            F32Quat q = n.node().quaternion();
+            F32Vec3 s = n.node().scale();
+            if (!nearVec(a: p, x: 1.0, y: 2.0, z: 3.0)) { why = why + "position (${p.x}, ${p.y}, ${p.z}); "; }
+            if (!nearQuat(q: q, x: 0.0, y: h, z: 0.0, w: h)) { why = why + "quaternion (${q.x}, ${q.y}, ${q.z}, ${q.w}); "; }
+            if (!nearVec(a: s, x: 2.0, y: 3.0, z: 4.0)) { why = why + "scale (${s.x}, ${s.y}, ${s.z}); "; }
+            Shared<Object3D> plain = rootOf(g: g, scene: 0, index: 1);
+            F32Vec3 p0 = plain.node().position();
+            F32Quat q0 = plain.node().quaternion();
+            F32Vec3 s0 = plain.node().scale();
+            if (!nearVec(a: p0, x: 0.0, y: 0.0, z: 0.0) || !nearQuat(q: q0, x: 0.0, y: 0.0, z: 0.0, w: 1.0) || !nearVec(a: s0, x: 1.0, y: 1.0, z: 1.0)) {
+                why0 = "it is at (${p0.x}, ${p0.y}, ${p0.z}), turned (${q0.x}, ${q0.y}, ${q0.z}, ${q0.w}), scaled (${s0.x}, ${s0.y}, ${s0.z})";
+            }
+        }
+    };
+    found.add(name: "glTF nodes: a node's translation, rotation and scale are its position, quaternion and scale", why: give why);
+    found.add(name: "glTF nodes: a node with no transform sits at the identity", why: give why0);
+
+    // the same transform as a matrix, column-major: T(1, 2, 3) R(90 degrees about y) S(2, 3, 4); then mirrored in x
+    string matrix = sceneDoc(scene: "0", scenes: "{\"nodes\": [0, 1]}",
+        nodes: "{\"matrix\": [0, 0, -2, 0,  0, 3, 0, 0,  4, 0, 0, 0,  1, 2, 3, 1]}, {\"matrix\": [-2, 0, 0, 0,  0, 3, 0, 0,  0, 0, 4, 0,  5, 6, 7, 1]}");
+    Result<GLTF, GLTFError> rm = parsed(json: matrix);
+    string whyM = "";
+    string whyMirror = "";
+    match (rm) {
+        case Err(error: e): { whyM = "it was refused: " + e.message(); whyMirror = "it was refused"; }
+        case Ok(value: g): {
+            Shared<Object3D> n = rootOf(g: g, scene: 0, index: 0);
+            F32Vec3 p = n.node().position();
+            F32Quat q = n.node().quaternion();
+            F32Vec3 s = n.node().scale();
+            if (!nearVec(a: p, x: 1.0, y: 2.0, z: 3.0)) { whyM = whyM + "position (${p.x}, ${p.y}, ${p.z}); "; }
+            if (!nearQuat(q: q, x: 0.0, y: h, z: 0.0, w: h)) { whyM = whyM + "quaternion (${q.x}, ${q.y}, ${q.z}, ${q.w}); "; }
+            if (!nearVec(a: s, x: 2.0, y: 3.0, z: 4.0)) { whyM = whyM + "scale (${s.x}, ${s.y}, ${s.z}); "; }
+            Shared<Object3D> m = rootOf(g: g, scene: 0, index: 1);
+            F32Vec3 pm = m.node().position();
+            F32Quat qm = m.node().quaternion();
+            F32Vec3 sm = m.node().scale();
+            if (!nearVec(a: pm, x: 5.0, y: 6.0, z: 7.0) || !nearQuat(q: qm, x: 0.0, y: 0.0, z: 0.0, w: 1.0) || !nearVec(a: sm, x: -2.0, y: 3.0, z: 4.0)) {
+                whyMirror = "it is at (${pm.x}, ${pm.y}, ${pm.z}), turned (${qm.x}, ${qm.y}, ${qm.z}, ${qm.w}), scaled (${sm.x}, ${sm.y}, ${sm.z})";
+            }
+        }
+    };
+    found.add(name: "glTF nodes: a matrix is decomposed into position, quaternion and scale, as three.js's decompose", why: give whyM);
+    found.add(name: "glTF nodes: a mirrored matrix decomposes with its x scale negative, as three.js's decompose", why: give whyMirror);
+
+    // each of three.js's four ways to take a rotation from a matrix, and glTF-Validator's matching three past its first:
+    // T(0.1, 0.2, 0.3) R S(2, 3, 4), R 60 degrees about (1, 2, 3), then 160 degrees about (1, -0.3, -0.2), (0.3, 1, -0.2)
+    // and (-0.3, -0.2, 1), nearest x, y and z, signed so a branch taken in another's place gives the negation; then the
+    // first mirrored in x, and a mirror whose determinant's sign turns on its every term, 98 degrees about
+    // (-0.68, 0.409, 0.356) and scaled (-2.94, 2.08, 2.24). Each quaternion as three.js gives it, its sign too
+    F32Vec3 s234 = F32Vec3.of(x: 2.0, y: 3.0, z: 4.0);
+    found.add(name: "glTF nodes: a matrix's rotation taken as three.js's setFromRotationMatrix takes it, in each of its four branches, sign and all",
+              why: decomposed(matrix: "1.0714285714285716, 1.53158729251597, -0.7115343854868372, 0, -1.8688095102025266, 1.928571428571429, 1.337222217686556, 0, 2.280211628116531, -0.06867724262969455, 3.285714285714286, 0, 0.1, 0.2, 0.3, 1",
+                              q: F32Quat.of(x: 0.13363062, y: 0.26726124, z: 0.40089186, w: 0.86602540), scale: s234)
+                 + decomposed(matrix: "1.5536990430050124, -1.1586234798666508, -0.4935695651749624, 0, -1.3518406363191693, -2.3556114839398523, 1.2742140443139311, 0, -1.7593282973115383, -0.8750118307868029, -3.484123740377486, 0, 0.1, 0.2, 0.3, 1",
+                              q: F32Quat.of(x: 0.92642920, y: -0.27792876, z: -0.18528584, w: 0.17364818), scale: s234)
+                 + decomposed(matrix: "-1.5704076559599014, 0.9012270908794462, -0.8494760295426208, 0, 1.7379352197999762, 2.3305485645075183, -0.7403543477624437, 0, 0.8750118307868029, -1.7593282973115383, -3.484123740377486, 0, 0.1, 0.2, 0.3, 1",
+                              q: F32Quat.of(x: 0.27792876, y: 0.92642920, z: -0.18528584, w: 0.17364818), scale: s234)
+                 + decomposed(matrix: "-1.5704076559599023, 0.849476029542621, -0.9012270908794464, 0, -0.6562588730901022, -2.6130928052831157, -1.3194962229836538, 0, -2.317246959733302, -0.9871391303499248, 3.1073980860100243, 0, 0.1, 0.2, 0.3, 1",
+                              q: F32Quat.of(x: -0.27792876, y: -0.18528584, z: 0.92642920, w: 0.17364818), scale: s234)
+                 + decomposed(matrix: "-1.0714285714285716, -1.53158729251597, 0.7115343854868372, 0, -1.8688095102025266, 1.928571428571429, 1.337222217686556, 0, 2.280211628116531, -0.06867724262969455, 3.285714285714286, 0, 0.1, 0.2, 0.3, 1",
+                              q: F32Quat.of(x: 0.13363062, y: 0.26726124, z: 0.40089186, w: 0.86602540), scale: F32Vec3.of(x: -2.0, y: 3.0, z: 4.0))
+                 + decomposed(matrix: "-1.638188172109527, 0.039718146557854515, 2.4409756208521323, 0, -1.7143246793223466, 0.23452852231640087, -1.1543341223781005, 0, 0.22649319312020347, 2.225509616993859, 0.11579196059339972, 0, 0.1, 0.2, 0.3, 1",
+                              q: F32Quat.of(x: -0.59007625, y: 0.35491351, z: 0.30892227, w: 0.65605903), scale: F32Vec3.of(x: -2.94, y: 2.08, z: 2.24)));
+
+    // a rotation off unit by less than glTF-Validator's 0.00769 is read, made unit: (0.04, 0.06, 0.07, 1) is 1.00504 long
+    string slack = sceneDoc(scene: "0", scenes: "{\"nodes\": [0]}", nodes: "{\"rotation\": [0.04, 0.06, 0.07, 1]}");
+    float64 slackLength = sqrt(x: 1.0101);
+    float32 unitX = cast<float32>(0.04 / slackLength);
+    float32 unitY = cast<float32>(0.06 / slackLength);
+    float32 unitZ = cast<float32>(0.07 / slackLength);
+    float32 unitW = cast<float32>(1.0 / slackLength);
+    Result<GLTF, GLTFError> rs = parsed(json: slack);
+    string whyS = "";
+    match (rs) {
+        case Err(error: e): { whyS = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            Shared<Object3D> turned = rootOf(g: g, scene: 0, index: 0);
+            F32Quat q = turned.node().quaternion();
+            if (!nearQuat(q: q, x: unitX, y: unitY, z: unitZ, w: unitW)) { whyS = "its quaternion is (${q.x}, ${q.y}, ${q.z}, ${q.w})"; }
+        }
+    };
+    found.add(name: "glTF nodes: a rotation within glTF-Validator's 0.00769 of unit is read, and made unit", why: give whyS);
+}
+
+unsafe fn void nameCases(ref Verdicts found) {
+    // the scene is named first, then each node, depth-first; a repeat gains _1, _2; whitespace becomes _, and [ ] . : /
+    // are dropped, as three.js's PropertyBinding.sanitizeNodeName
+    string doc = sceneDoc(scene: "0", scenes: "{\"name\": \"door\", \"nodes\": [0, 2]}",
+        nodes: "{\"name\": \"door\", \"children\": [1]}, {\"name\": \"Door Frame.L\"}, {\"name\": \"door\", \"children\": [3, 4]}, {\"name\": \"a[b]:c/d\"}, {}");
+    Result<GLTF, GLTFError> r = parsed(json: doc);
+    string why = "";
+    match (r) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            Shared<Object3D> s = copy g.scenes()[0];
+            string scene = copy s.node().name();
+            string roots = childNames(o: copy s);
+            Shared<Object3D> first = s.node().child(index: 0);
+            Shared<Object3D> second = s.node().child(index: 1);
+            string under1 = childNames(o: copy first);
+            string under2 = childNames(o: copy second);
+            string all = scene + "|" + roots + "|" + under1 + "|" + under2;
+            if (all != "door|door_1,door_2|Door_FrameL|abcd,") { why = "the names are " + all; }
+        }
+    };
+    found.add(name: "glTF names: a scene and its nodes named as three.js's createUniqueName names them: sanitized, a repeat _1 and _2, an unnamed node \"\"",
+              why: give why);
+}
+
+unsafe fn void moreNameCases(ref Verdicts found) {
+    // JavaScript's `\s` beyond the space: tab, line feed and the rest of Unicode's spaces each `_`; U+200B and U+0085,
+    // which `\s` does not match, kept; "a\u00a0b", "a b" and "a_b" one name sanitized, so `_1` and `_2`; "..." and "./:"
+    // sanitized to "", so the second is "_1"; a child named as its parent named after it; the first root's child before
+    // the second root; and the second scene after the first scene's nodes
+    string nodes = "{\"name\": \"a\\u00a0b\"}, {\"name\": \"a b\"}, {\"name\": \"a_b\"}, "
+        + "{\"name\": \"\\t\\n\\u1680\\u2000\\u200a\\u2028\\u2029\\u202f\\u205f\\u3000\\ufeff\"}, "
+        + "{\"name\": \"x\\u200by\\u0085z\"}, {\"name\": \"...\"}, {\"name\": \"./:\"}, "
+        + "{\"name\": \"p\", \"children\": [8]}, {\"name\": \"p\"}, {\"name\": \"q\", \"children\": [10]}, {\"name\": \"r\"}, "
+        + "{\"name\": \"r\"}, {\"name\": \"s\"}";
+    string doc = sceneDoc(scene: "0", scenes: "{\"name\": \"s\", \"nodes\": [0, 1, 2, 3, 4, 5, 6, 7, 9, 11, 12]}, {\"name\": \"s\"}",
+                          nodes: nodes);
+    Result<GLTF, GLTFError> r = parsed(json: doc);
+    string why = "";
+    match (r) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            Shared<Object3D> s0 = copy g.scenes()[0];
+            Shared<Object3D> s1 = copy g.scenes()[1];
+            string roots = childNames(o: copy s0);
+            string want = "a_b,a_b_1,a_b_2,___________,x\u{200B}y\u{85}z,,_1,p,q,r_1,s_1";
+            if (roots != want) { why = why + "the roots are named " + roots + "; "; }
+            Shared<Object3D> p = s0.node().child(index: 7);
+            Shared<Object3D> q = s0.node().child(index: 8);
+            string below = childNames(o: copy p) + "|" + childNames(o: copy q);
+            if (below != "p_1|r") { why = why + "the children are named " + below + "; "; }
+            string second = copy s1.node().name();
+            if (second != "s_2") { why = why + "the second scene is named " + second + "; "; }
+        }
+    };
+    // an empty name is no name, as three.js's `if ( sceneDef.name )`: it takes nothing from createUniqueName, so "..."
+    // after it is still ""
+    string empty = sceneDoc(scene: "0", scenes: "{\"name\": \"\", \"nodes\": [0, 1, 2]}",
+                            nodes: "{\"name\": \"\"}, {\"name\": \"...\"}, {\"name\": \"./:\"}");
+    Result<GLTF, GLTFError> r2 = parsed(json: empty);
+    match (r2) {
+        case Err(error: e): { why = why + "the empty names were refused: " + e.message(); }
+        case Ok(value: g): {
+            Shared<Object3D> s0 = copy g.scenes()[0];
+            string label = copy s0.node().name();
+            string read = label + "|" + childNames(o: copy s0);
+            if (read != "|,,_1") { why = why + "with empty names, the scene and its nodes are named " + read + "; "; }
+        }
+    };
+    found.add(name: "glTF names: whitespace as JavaScript's \\s, a name sanitized like another's, one sanitized to \"\", an empty one, and the order three.js names them in",
+              why: give why);
+}
+
+unsafe fn void associationCases(ref Verdicts found) {
+    string doc = sceneDoc(scene: "0", scenes: "{\"nodes\": [1]}, {\"nodes\": [1]}",
+                          nodes: "{\"name\": \"loose\"}, {\"name\": \"root\", \"children\": [2]}, {\"name\": \"leaf\"}");
+    Result<GLTF, GLTFError> r = parsed(json: doc);
+    string why = "";
+    match (r) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            Shared<Object3D> root0 = rootOf(g: g, scene: 0, index: 0);
+            Shared<Object3D> leaf0 = root0.node().child(index: 0);
+            Shared<Object3D> root1 = rootOf(g: g, scene: 1, index: 0);
+            Optional<isize> a = g.nodeIndexOf(object: copy root0);
+            Optional<isize> b = g.nodeIndexOf(object: copy leaf0);
+            Optional<isize> c = g.nodeIndexOf(object: copy root1);
+            Shared<Object3D> scene0 = copy g.scenes()[0];
+            Optional<isize> d = g.nodeIndexOf(object: copy scene0);
+            Shared<Group> stranger = new Group.make();
+            Optional<isize> e = g.nodeIndexOf(object: stranger);
+            isize ai = match (a) { case Some(value: v): v; case None: -1; };
+            isize bi = match (b) { case Some(value: v): v; case None: -1; };
+            isize ci = match (c) { case Some(value: v): v; case None: -1; };
+            if (ai != 1 || bi != 2 || ci != 1) { why = "the root reads ${ai}, the leaf ${bi}, the root's copy ${ci}; "; }
+            if (d.isSome()) { why = why + "a scene's Group reads as a node; "; }
+            if (e.isSome()) { why = why + "a Group the file never made reads as a node; "; }
+        }
+    };
+    found.add(name: "glTF associations: nodeIndexOf gives the glTF node each object came from, and None for a scene or another object",
+              why: give why);
+}
+
+unsafe fn void refusalCases(ref Verdicts found) {
+    string why = "";
+    why = why + refused(json: sceneDoc(scene: "1", scenes: "{\"nodes\": [0]}", nodes: "{}"), pointer: "/scene", word: "scene 1");
+    why = why + refused(json: sceneDoc(scene: "-1", scenes: "{\"nodes\": [0]}", nodes: "{}"), pointer: "/scene", word: "scene -1");
+    why = why + refused(json: sceneDoc(scene: "0", scenes: "{\"nodes\": [0, 1]}", nodes: "{}"), pointer: "/scenes/0/nodes/1", word: "node 1");
+    why = why + refused(json: sceneDoc(scene: "0", scenes: "{\"nodes\": [-2]}", nodes: "{}"), pointer: "/scenes/0/nodes/0", word: "node -2");
+    why = why + refused(json: sceneDoc(scene: "0", scenes: "{\"nodes\": [0, 0]}", nodes: "{}"), pointer: "/scenes/0/nodes/1", word: "twice");
+    why = why + refused(json: sceneDoc(scene: "0", scenes: "{\"nodes\": [0, 1]}", nodes: "{\"children\": [1]}, {}"),
+                        pointer: "/scenes/0/nodes/1", word: "not a root");
+    found.add(name: "glTF scenes: a `scene` or a scene's node past the file's, a node twice in a scene, or one that is not a root, refused at its pointer",
+              why: give why);
+
+    string whyN = "";
+    whyN = whyN + refused(json: sceneDoc(scene: "0", scenes: "{\"nodes\": [0]}", nodes: "{\"children\": [1]}"), pointer: "/nodes/0/children/0", word: "node 1");
+    whyN = whyN + refused(json: sceneDoc(scene: "0", scenes: "{\"nodes\": [0]}", nodes: "{\"children\": [-1]}"), pointer: "/nodes/0/children/0", word: "node -1");
+    whyN = whyN + refused(json: sceneDoc(scene: "0", scenes: "{\"nodes\": [0]}", nodes: "{\"children\": [1, 1]}, {}"), pointer: "/nodes/0/children/1", word: "twice");
+    whyN = whyN + refused(json: sceneDoc(scene: "0", scenes: "{\"nodes\": [0]}", nodes: "{\"children\": [2]}, {\"children\": [2]}, {}"),
+                          pointer: "/nodes/1/children/0", word: "second parent");
+    whyN = whyN + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"children\": [1]}, {\"children\": [0]}"), pointer: "/nodes/0", word: "loop");
+    whyN = whyN + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"children\": [0]}"), pointer: "/nodes/0", word: "loop");
+    // as glTF-Validator: the first node on a loop, not a node below it; and of two loops, the one whose first node comes first
+    whyN = whyN + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{}, {\"children\": [0, 2]}, {\"children\": [1]}"), pointer: "/nodes/1", word: "loop");
+    whyN = whyN + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{}, {\"children\": [2]}, {\"children\": [1]}, {}, {}, {\"children\": [0, 6]}, {\"children\": [5]}"),
+                          pointer: "/nodes/1", word: "loop");
+    found.add(name: "glTF nodes: a child past the file's nodes, a child twice, a node with a second parent, or a loop, refused at its pointer",
+              why: give whyN);
+
+    string whyT = "";
+    whyT = whyT + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], \"translation\": [1, 0, 0]}"),
+                          pointer: "/nodes/0/matrix", word: "both a matrix");
+    whyT = whyT + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], \"scale\": [1, 1, 1]}"),
+                          pointer: "/nodes/0/matrix", word: "both a matrix");
+    whyT = whyT + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1], \"rotation\": [0, 0, 0, 1]}"),
+                          pointer: "/nodes/0/matrix", word: "both a matrix");
+    whyT = whyT + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0]}"), pointer: "/nodes/0/matrix", word: "15 numbers");
+    whyT = whyT + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"translation\": [1, 2]}"), pointer: "/nodes/0/translation", word: "2 numbers");
+    whyT = whyT + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"rotation\": [0, 0, 1]}"), pointer: "/nodes/0/rotation", word: "3 numbers");
+    whyT = whyT + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"scale\": [1, 2, 3, 4]}"), pointer: "/nodes/0/scale", word: "4 numbers");
+    // (0, 0.2, 0, 1) is 1.0198 long, and (0, 0, 0, 0.99) 0.99
+    whyT = whyT + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"rotation\": [0, 0.2, 0, 1]}"), pointer: "/nodes/0/rotation", word: "unit");
+    whyT = whyT + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"rotation\": [0, 0, 0, 0.99]}"), pointer: "/nodes/0/rotation", word: "unit");
+    // glTF's schema holds each of a rotation's values to -1 to 1, as glTF-Validator does
+    whyT = whyT + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"rotation\": [0, 0, 0, 1.005]}"), pointer: "/nodes/0/rotation/3", word: "from -1 to 1");
+    whyT = whyT + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"rotation\": [-1.001, 0, 0, 0]}"), pointer: "/nodes/0/rotation/0", word: "from -1 to 1");
+    found.add(name: "glTF nodes: a matrix beside translation, rotation or scale, a transform of the wrong length, a rotation off unit past 0.00769 or a rotation value past -1 to 1, refused at its pointer",
+              why: give whyT);
+
+    // a value float32 cannot hold, which the GPU draws in, refused rather than made infinite
+    string whyF = "";
+    whyF = whyF + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"translation\": [0, 1e39, 0]}"), pointer: "/nodes/0/translation/1", word: "float32");
+    whyF = whyF + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"scale\": [1, 1, -1e39]}"), pointer: "/nodes/0/scale/2", word: "float32");
+    whyF = whyF + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,1e39,1]}"), pointer: "/nodes/0/matrix/14", word: "float32");
+    // float32's largest, and a float64 above it that rounds down to it, are read; a rotation's -1 is read
+    string top = readOf(json: sceneDoc(scene: "0", scenes: "{\"nodes\": [0, 1, 2]}",
+        nodes: "{\"translation\": [3.4028234663852886e38, 0, 0]}, {\"scale\": [1, -3.4028235e38, 1]}, {\"rotation\": [0, 0, 0, -1]}"));
+    if (!top.isEmpty()) { whyF = whyF + "float32's largest or a rotation of -1 was refused: " + top; }
+    found.add(name: "glTF nodes: a translation, scale or matrix value past float32's range refused at its pointer, not made infinite, and float32's largest read",
+              why: give whyF);
+
+    string whyM = "";
+    // a shear: the second column leans into x
+    whyM = whyM + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0, 0.5,1,0,0, 0,0,1,0, 0,0,0,1]}"), pointer: "/nodes/0/matrix", word: "decompos");
+    // a projective last row
+    whyM = whyM + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0, 0,1,0,0, 0,0,1,0.5, 0,0,0,1]}"), pointer: "/nodes/0/matrix", word: "last row");
+    whyM = whyM + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0.5, 0,1,0,0, 0,0,1,0, 0,0,0,1]}"), pointer: "/nodes/0/matrix", word: "last row");
+    whyM = whyM + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0, 0,1,0,-0.5, 0,0,1,0, 0,0,0,1]}"), pointer: "/nodes/0/matrix", word: "last row");
+    whyM = whyM + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,2]}"), pointer: "/nodes/0/matrix", word: "last row");
+    // a column of zeros
+    whyM = whyM + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0, 0,0,0,0, 0,0,1,0, 0,0,0,1]}"), pointer: "/nodes/0/matrix", word: "determinant is 0");
+    // glTF-Validator's own test, as its isTrsDecomposable: the largest column sum of the matrix composed back, against
+    // the matrix's own, within 0.00005; a shear of 0.00012 is off by 0.00006 and refused, one of 0.00008 by 0.00004 and read
+    whyM = whyM + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [1,0,0,0, 0.00012,1,0,0, 0,0,1,0, 0,0,0,1]}"), pointer: "/nodes/0/matrix", word: "0.00005");
+    string close = matrixRead(matrix: "1,0,0,0, 0.00008,1,0,0, 0,0,1,0, 0,0,0,1");
+    if (!close.isEmpty()) { whyM = whyM + "a shear of 0.00008 was refused: " + close + "; "; }
+    // rotated, scaled and sheared by 0.0001 or 0.0002 so that the verdict turns on the second column's sum, off by
+    // 0.000073, and on the validator's choice of how to take the rotation: off by 0.000061 and refused, then off by
+    // 0.000012 and read (glTF-Validator's own arithmetic, run in Python on its vector_math, decided each)
+    whyM = whyM + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [0.39820492273419705, 0.23241331331224346, 0.28682031187744916, 0, -0.15650075458117052, 1.6734157182504819, -1.138430809239593, 0, -1.0199491084810939, 0.559434928764598, 0.962723416452914, 0, 0.1, 0.2, 0.3, 1]}"),
+                          pointer: "/nodes/0/matrix", word: "0.00005");
+    whyM = whyM + refused(json: sceneDoc(scene: "", scenes: "", nodes: "{\"matrix\": [-1.2825370896848134, 0.2835500947620544, 2.103591680280002, 0, 0.4781922260018046, -0.10023414763445901, 0.3050595198308562, 0, 0.30599414829459953, 1.437781323712359, -0.007141988221490374, 0, 0.1, 0.2, 0.3, 1]}"),
+                          pointer: "/nodes/0/matrix", word: "0.00005");
+    string turned = matrixRead(matrix: "-1.0720116072754589, -1.8476754636580897, 0.24325312442206695, 0, 1.324220225940027, -0.8025283935546833, -0.2594011772330336, 0, 0.4675887267764213, 0.030511641159243576, 2.2926032849896587, 0, 0.1, 0.2, 0.3, 1");
+    if (!turned.isEmpty()) { whyM = whyM + "a turned matrix off by 0.000012 was refused: " + turned + "; "; }
+    found.add(name: "glTF nodes: a matrix that does not compose back from its parts within glTF-Validator's 0.00005, has a last row other than (0, 0, 0, 1) or a zero column, refused",
+              why: give whyM);
+
+    // and no stricter: the validator compares the column sums alone, so a shear beside a translation of 100, whose
+    // column it does not change, is read, as the validator passes it
+    string far = matrixRead(matrix: "1,0,0,0, 0.5,1,0,0, 0,0,1,0, 100,0,0,1");
+    found.add(name: "glTF nodes: a matrix is held to glTF-Validator's test and no stricter: a shear its column sums do not show is read",
+              why: far.isEmpty() ? "" : "it was refused: " + far);
+}
+
+unsafe fn void gltfSceneCases(ref Verdicts found) {
+    sceneCases(found: ref found);
+    hierarchyCases(found: ref found);
+    transformCases(found: ref found);
+    nameCases(found: ref found);
+    moreNameCases(found: ref found);
+    associationCases(found: ref found);
+    refusalCases(found: ref found);
+}

@@ -1,0 +1,464 @@
+// A glTF file's nodes and scenes held to glTF 2.0's rules as Khronos' glTF-Validator holds them (its `main` at
+// 40a561d), a node's transform as three.js r187's `GLTFLoader` sets it, and the names its `createUniqueName` gives.
+// Every check walks the file without recursion, in time linear in its nodes, so a deep or hostile hierarchy is read or
+// refused, never a stack overflow.
+
+import {
+    std::collections::DynamicArray, std::collections::Map,
+    std::math::F32Vec3, std::math::F32Quat, std::math::sqrt, std::math::abs,
+    GltfJson, GltfNodeJson,
+};
+export { NodeRefusal, parentsOf, scenesRefusal, NodeTransform, transformOf, UniqueNames };
+
+comptime float64 UNIT_SLACK = 0.00769;     // glTF-Validator's unitLengthThresholdVec4, how far a rotation may be off unit
+comptime float64 TRS_SLACK = 0.00005;      // glTF-Validator's isTrsDecomposable, how far a matrix may compose back
+comptime float64 FLOAT32_MAX = 3.4028234663852886e38;
+
+// Why the nodes or scenes were refused: the JSON pointer of the value at fault, and why.
+type resource NodeRefusal implements Error {
+    string at;
+    string why;
+
+    public ctor refusing(string pointer, string why) {
+        this.at = give pointer;
+        this.why = give why;
+    }
+
+    public const fn string pointer() { return copy this.at; }
+    public const fn string message() { return copy this.why; }
+}
+
+fn Optional<NodeRefusal> refused(string pointer, string why) {
+    return Optional::Some(value: NodeRefusal.refusing(pointer: give pointer, why: give why));
+}
+
+// Whether `v` stays finite as a float32, the GPU's number: past float32's range a cast makes it infinite.
+fn bool fitsFloat32(float64 v) {
+    float32 f = cast<float32>(v);
+    return abs(x: cast<float64>(f)) <= FLOAT32_MAX;
+}
+
+// A transform member's numbers held to the count glTF gives it and to float32's range.
+fn Optional<NodeRefusal> listRefusal(const ref DynamicArray<float64> values, isize want, const ref string at,
+                                     const ref string member) {
+    isize n = values.length();
+    if (n != want) { return refused(pointer: copy at, why: "its ${member} has ${n} numbers: glTF gives it ${want}"); }
+    for (isize k = 0; k < n; k = k + 1) {
+        float64 v = values[k];
+        if (!fitsFloat32(v: v)) {
+            return refused(pointer: at + "/${k}", why: "its ${member}'s value ${k} is ${v}, past float32's range, in which it is drawn");
+        }
+    }
+    return Optional::None;
+}
+
+// The determinant of a column-major matrix's upper 3 by 3, which is the whole matrix's when its last row is
+// (0, 0, 0, 1). Expanded along its third column, as vector_math's `Matrix4.determinant` reduces to for such a matrix,
+// so a determinant the validator finds 0 is 0 here.
+fn float64 det3(const ref DynamicArray<float64> m) {
+    return m[8] * (m[1] * m[6] - m[2] * m[5]) - m[9] * (m[0] * m[6] - m[2] * m[4]) + m[10] * (m[0] * m[5] - m[1] * m[4]);
+}
+
+// The largest of a column-major 4 by 4's four column sums of magnitudes: vector_math's `Matrix4.infinityNorm`, which
+// sums each run of four in its column-major storage.
+fn float64 columnSums(float64 c0, float64 c1, float64 c2, float64 c3) {
+    float64 most = c0;
+    if (c1 > most) { most = c1; }
+    if (c2 > most) { most = c2; }
+    if (c3 > most) { most = c3; }
+    return most;
+}
+
+// glTF-Validator's `isTrsDecomposable` after its last-row and determinant checks: the matrix taken apart as
+// vector_math's `Matrix4.decompose`, its rotation by `Quaternion.setFromRotation`, composed back as its
+// `setFromTranslationRotationScale`, and the two compared by `Matrix4.absoluteError`, the difference of their
+// `infinityNorm`s. That compares the largest column sums alone, so a shear they do not show passes, as it does the
+// validator; this is the validator's test, neither stricter nor looser.
+fn float64 recomposedError(const ref DynamicArray<float64> m, float64 det) {
+    float64 sx = sqrt(x: m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+    float64 sy = sqrt(x: m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+    float64 sz = sqrt(x: m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+    if (det < 0.0) { sx = 0.0 - sx; }
+    float64 ix = 1.0 / sx;
+    float64 iy = 1.0 / sy;
+    float64 iz = 1.0 / sz;
+    // the rotation, column-major: r[col * 3 + row]
+    InlineArray<float64>#(9) r = [m[0] * ix, m[1] * ix, m[2] * ix, m[4] * iy, m[5] * iy, m[6] * iy, m[8] * iz, m[9] * iz, m[10] * iz];
+    InlineArray<float64>#(3) v = [0.0, 0.0, 0.0];
+    float64 w = 0.0;
+    float64 trace = r[0] + r[4] + r[8];
+    if (trace > 0.0) {
+        float64 s = sqrt(x: trace + 1.0);
+        w = s * 0.5;
+        s = 0.5 / s;
+        v[0] = (r[5] - r[7]) * s;
+        v[1] = (r[6] - r[2]) * s;
+        v[2] = (r[1] - r[3]) * s;
+    } else {
+        isize i = r[0] < r[4] ? (r[4] < r[8] ? 2 : 1) : (r[0] < r[8] ? 2 : 0);
+        isize j = (i + 1) % 3;
+        isize k = (i + 2) % 3;
+        float64 s = sqrt(x: r[i * 4] - r[j * 4] - r[k * 4] + 1.0);
+        v[i] = s * 0.5;
+        s = 0.5 / s;
+        w = (r[j * 3 + k] - r[k * 3 + j]) * s;
+        v[j] = (r[i * 3 + j] + r[j * 3 + i]) * s;
+        v[k] = (r[i * 3 + k] + r[k * 3 + i]) * s;
+    }
+    float64 x = v[0];
+    float64 y = v[1];
+    float64 z = v[2];
+    float64 x2 = x + x;
+    float64 y2 = y + y;
+    float64 z2 = z + z;
+    float64 xx = x * x2;
+    float64 xy = x * y2;
+    float64 xz = x * z2;
+    float64 yy = y * y2;
+    float64 yz = y * z2;
+    float64 zz = z * z2;
+    float64 wx = w * x2;
+    float64 wy = w * y2;
+    float64 wz = w * z2;
+    float64 back0 = abs(x: (1.0 - (yy + zz)) * sx) + abs(x: (xy + wz) * sx) + abs(x: (xz - wy) * sx);
+    float64 back1 = abs(x: (xy - wz) * sy) + abs(x: (1.0 - (xx + zz)) * sy) + abs(x: (yz + wx) * sy);
+    float64 back2 = abs(x: (xz + wy) * sz) + abs(x: (yz - wx) * sz) + abs(x: (1.0 - (xx + yy)) * sz);
+    float64 last = abs(x: m[12]) + abs(x: m[13]) + abs(x: m[14]) + 1.0;
+    float64 composed = columnSums(c0: back0, c1: back1, c2: back2, c3: last);
+    float64 given = columnSums(c0: abs(x: m[0]) + abs(x: m[1]) + abs(x: m[2]), c1: abs(x: m[4]) + abs(x: m[5]) + abs(x: m[6]),
+                               c2: abs(x: m[8]) + abs(x: m[9]) + abs(x: m[10]), c3: last);
+    return abs(x: composed - given);
+}
+
+// Node `i`'s transform held to glTF's rules: each member's count and float32's range; a rotation's values from -1 to 1
+// and the rotation unit within glTF-Validator's 0.00769; a matrix alone, never beside a translation, rotation or scale;
+// and a matrix that decomposes into them, as the validator's `isTrsDecomposable` decides.
+fn Optional<NodeRefusal> transformRefusal(const ref GltfNodeJson node, isize i) {
+    string at = "/nodes/${i}";
+    bool hasMatrix = false;
+    match (node.matrixOf()) {
+        case Some(value: m): {
+            Optional<NodeRefusal> bad = listRefusal(values: m, want: 16, at: at + "/matrix", member: "matrix");
+            if (bad.isSome()) { return give bad; }
+            hasMatrix = true;
+        }
+        case None: { }
+    };
+    bool hasTrs = false;
+    match (node.translationOf()) {
+        case Some(value: t): {
+            Optional<NodeRefusal> bad = listRefusal(values: t, want: 3, at: at + "/translation", member: "translation");
+            if (bad.isSome()) { return give bad; }
+            hasTrs = true;
+        }
+        case None: { }
+    };
+    match (node.rotationOf()) {
+        case Some(value: q): {
+            Optional<NodeRefusal> bad = listRefusal(values: q, want: 4, at: at + "/rotation", member: "rotation");
+            if (bad.isSome()) { return give bad; }
+            for (isize k = 0; k < 4; k = k + 1) {
+                float64 v = q[k];
+                if (v < -1.0 || v > 1.0) {
+                    return refused(pointer: at + "/rotation/${k}", why: "its rotation's value ${k} is ${v}: a rotation's values are from -1 to 1");
+                }
+            }
+            float64 length = sqrt(x: q[0] * q[0] + q[1] * q[1] + q[2] * q[2] + q[3] * q[3]);
+            if (abs(x: 1.0 - length) > UNIT_SLACK) {
+                return refused(pointer: at + "/rotation",
+                               why: "its rotation is ${length} long: a rotation is unit, within glTF-Validator's 0.00769");
+            }
+            hasTrs = true;
+        }
+        case None: { }
+    };
+    match (node.scaleOf()) {
+        case Some(value: s): {
+            Optional<NodeRefusal> bad = listRefusal(values: s, want: 3, at: at + "/scale", member: "scale");
+            if (bad.isSome()) { return give bad; }
+            hasTrs = true;
+        }
+        case None: { }
+    };
+    if (hasMatrix && hasTrs) {
+        return refused(pointer: at + "/matrix", why: "it has both a matrix and a translation, rotation or scale: a node has one or the other");
+    }
+    match (node.matrixOf()) {
+        case Some(value: m): {
+            if (m[3] != 0.0 || m[7] != 0.0 || m[11] != 0.0 || m[15] != 1.0) {
+                float64 a = m[3];
+                float64 b = m[7];
+                float64 c = m[11];
+                float64 d = m[15];
+                return refused(pointer: at + "/matrix",
+                    why: "its matrix's last row is (${a}, ${b}, ${c}, ${d}), not (0, 0, 0, 1), so it does not decompose into a translation, rotation and scale");
+            }
+            float64 det = det3(m: m);
+            if (det == 0.0) {
+                return refused(pointer: at + "/matrix",
+                               why: "its matrix's determinant is 0, so it does not decompose into a translation, rotation and scale");
+            }
+            float64 off = recomposedError(m: m, det: det);
+            if (!(off < TRS_SLACK)) {
+                return refused(pointer: at + "/matrix",
+                    why: "its matrix does not decompose into a translation, rotation and scale: composed back from them, its largest column sum is off by ${off}, past glTF-Validator's 0.00005");
+            }
+        }
+        case None: { }
+    };
+    return Optional::None;
+}
+
+// `n` of `v`.
+fn DynamicArray<isize> filled(isize n, isize v) {
+    DynamicArray<isize> out = DynamicArray.withCapacity(capacity: n);
+    for (isize i = 0; i < n; i = i + 1) { out.add(item: v); }
+    return give out;
+}
+
+// Each node's parent, -1 for one with none, once every node's transform and children are held to glTF's rules: each
+// child a node of the file, listed once, with one parent; and no node its own ancestor, which glTF-Validator reports
+// as NODE_LOOP at the first such node. glTF's node hierarchy is a set of disjoint trees.
+fn Result<DynamicArray<isize>, NodeRefusal> parentsOf(const ref GltfJson json) {
+    isize n = json.nodeCount();
+    DynamicArray<isize> parent = filled(n: n, v: -1);
+    DynamicArray<isize> listedBy = filled(n: n, v: -1);   // the node whose children last listed it, to find a repeat
+    for (isize i = 0; i < n; i = i + 1) {
+        Optional<NodeRefusal> bad = transformRefusal(node: json.nodeAt(at: i), i: i);
+        match (give bad) {
+            case Some(value: e): { return Result::Err(error: give e); }
+            case None: { }
+        };
+        isize count = json.nodeAt(at: i).kids().length();
+        for (isize k = 0; k < count; k = k + 1) {
+            int64 c = json.nodeAt(at: i).kids()[k];
+            string at = "/nodes/${i}/children/${k}";
+            if (c < 0 || c >= cast<int64>(n)) {
+                return Result::Err(error: NodeRefusal.refusing(pointer: give at, why: "there is no node ${c}: the file has ${n}"));
+            }
+            isize child = cast<isize>(c);
+            if (listedBy[child] == i) {
+                return Result::Err(error: NodeRefusal.refusing(pointer: give at, why: "it lists node ${c} twice"));
+            }
+            isize had = parent[child];
+            if (had >= 0) {
+                return Result::Err(error: NodeRefusal.refusing(pointer: give at,
+                    why: "node ${c} already has a parent, node ${had}, and this would be its second parent: a node has one"));
+            }
+            parent[child] = i;
+            listedBy[child] = i;
+        }
+    }
+    // a loop: walk up from each node, marking the walk, until a node with no parent, one already walked, or one on
+    // this walk, which closes a loop; the first node of any loop, in the file's order, is the one refused
+    DynamicArray<isize> walked = filled(n: n, v: 0);       // 0 not yet, 1 on this walk, 2 done
+    isize first = -1;
+    for (isize i = 0; i < n; i = i + 1) {
+        isize at = i;
+        while (at >= 0 && walked[at] == 0) {
+            walked[at] = 1;
+            at = parent[at];
+        }
+        if (at >= 0 && walked[at] == 1) {
+            isize least = at;
+            isize round = parent[at];
+            while (round != at) {
+                if (round < least) { least = round; }
+                round = parent[round];
+            }
+            if (first < 0 || least < first) { first = least; }
+        }
+        isize done = i;
+        while (done >= 0 && walked[done] == 1) {
+            walked[done] = 2;
+            done = parent[done];
+        }
+    }
+    if (first >= 0) {
+        return Result::Err(error: NodeRefusal.refusing(pointer: "/nodes/${first}",
+            why: "it is its own ancestor, through its children: glTF's nodes are trees, never a loop"));
+    }
+    return Result::Ok(value: give parent);
+}
+
+// The scenes held to glTF's rules: the `scene` the file names one of its scenes, and each scene's nodes nodes of the
+// file, each listed once, and each a root, with no parent.
+fn Optional<NodeRefusal> scenesRefusal(const ref GltfJson json, const ref DynamicArray<isize> parents) {
+    isize scenes = json.sceneCount();
+    match (json.sceneIndex()) {
+        case Some(value: s): {
+            if (s < 0 || s >= cast<int64>(scenes)) {
+                return refused(pointer: "/scene", why: "there is no scene ${s}: the file has ${scenes}");
+            }
+        }
+        case None: { }
+    };
+    isize n = json.nodeCount();
+    DynamicArray<isize> listedBy = filled(n: n, v: -1);
+    for (isize si = 0; si < scenes; si = si + 1) {
+        isize count = json.sceneAt(at: si).roots().length();
+        for (isize k = 0; k < count; k = k + 1) {
+            int64 c = json.sceneAt(at: si).roots()[k];
+            string at = "/scenes/${si}/nodes/${k}";
+            if (c < 0 || c >= cast<int64>(n)) { return refused(pointer: give at, why: "there is no node ${c}: the file has ${n}"); }
+            isize node = cast<isize>(c);
+            if (listedBy[node] == si) { return refused(pointer: give at, why: "it lists node ${c} twice"); }
+            isize p = parents[node];
+            if (p >= 0) {
+                return refused(pointer: give at, why: "node ${c} is not a root: it is a child of node ${p}, and a scene lists its roots");
+            }
+            listedBy[node] = si;
+        }
+    }
+    return Optional::None;
+}
+
+// A node's transform as three.js's `GLTFLoader` sets it.
+@generate(of)
+type value NodeTransform {
+    public F32Vec3 position;
+    public F32Quat quaternion;
+    public F32Vec3 scale;
+}
+
+// The rotation of a column-major matrix's upper 3 by 3, its columns divided by their lengths, as three.js r187's
+// `Quaternion.setFromRotationMatrix` takes it, branch for branch, so a rotation reads back as three.js's would, not
+// its negation; then made unit.
+fn F32Quat rotationOf(const ref DynamicArray<float64> m, float64 sx, float64 sy, float64 sz) {
+    float64 m11 = m[0] / sx; float64 m12 = m[4] / sy; float64 m13 = m[8] / sz;
+    float64 m21 = m[1] / sx; float64 m22 = m[5] / sy; float64 m23 = m[9] / sz;
+    float64 m31 = m[2] / sx; float64 m32 = m[6] / sy; float64 m33 = m[10] / sz;
+    float64 trace = m11 + m22 + m33;
+    float64 x = 0.0;
+    float64 y = 0.0;
+    float64 z = 0.0;
+    float64 w = 1.0;
+    if (trace > 0.0) {
+        float64 s = 0.5 / sqrt(x: trace + 1.0);
+        w = 0.25 / s;
+        x = (m32 - m23) * s;
+        y = (m13 - m31) * s;
+        z = (m21 - m12) * s;
+    } else if (m11 > m22 && m11 > m33) {
+        float64 s = 2.0 * sqrt(x: 1.0 + m11 - m22 - m33);
+        w = (m32 - m23) / s;
+        x = 0.25 * s;
+        y = (m12 + m21) / s;
+        z = (m13 + m31) / s;
+    } else if (m22 > m33) {
+        float64 s = 2.0 * sqrt(x: 1.0 + m22 - m11 - m33);
+        w = (m13 - m31) / s;
+        x = (m12 + m21) / s;
+        y = 0.25 * s;
+        z = (m23 + m32) / s;
+    } else {
+        float64 s = 2.0 * sqrt(x: 1.0 + m33 - m11 - m22);
+        w = (m21 - m12) / s;
+        x = (m13 + m31) / s;
+        y = (m23 + m32) / s;
+        z = 0.25 * s;
+    }
+    return unitQuat(x: x, y: y, z: z, w: w);
+}
+
+fn F32Quat unitQuat(float64 x, float64 y, float64 z, float64 w) {
+    float64 length = sqrt(x: x * x + y * y + z * z + w * w);
+    return F32Quat.of(x: cast<float32>(x / length), y: cast<float32>(y / length), z: cast<float32>(z / length),
+                      w: cast<float32>(w / length));
+}
+
+fn F32Vec3 vec3Of(const ref DynamicArray<float64> v) {
+    return F32Vec3.of(x: cast<float32>(v[0]), y: cast<float32>(v[1]), z: cast<float32>(v[2]));
+}
+
+// A node's transform, as three.js's `GLTFLoader` sets it: its translation, rotation and scale, glTF's defaults where
+// it gives none, or its matrix taken apart as three.js r187's `Matrix4.decompose` takes it, a negative determinant
+// negating the x scale. A rotation is made unit, where three.js keeps one within the validator's slack as written.
+// For a node `parentsOf` has held to glTF's rules.
+fn NodeTransform transformOf(const ref GltfNodeJson node) {
+    match (node.matrixOf()) {
+        case Some(value: m): {
+            float64 sx = sqrt(x: m[0] * m[0] + m[1] * m[1] + m[2] * m[2]);
+            float64 sy = sqrt(x: m[4] * m[4] + m[5] * m[5] + m[6] * m[6]);
+            float64 sz = sqrt(x: m[8] * m[8] + m[9] * m[9] + m[10] * m[10]);
+            if (det3(m: m) < 0.0) { sx = 0.0 - sx; }
+            F32Vec3 at = F32Vec3.of(x: cast<float32>(m[12]), y: cast<float32>(m[13]), z: cast<float32>(m[14]));
+            F32Quat turned = rotationOf(m: m, sx: sx, sy: sy, sz: sz);
+            F32Vec3 scaled = F32Vec3.of(x: cast<float32>(sx), y: cast<float32>(sy), z: cast<float32>(sz));
+            return NodeTransform.of(position: at, quaternion: turned, scale: scaled);
+        }
+        case None: { }
+    };
+    F32Vec3 at = match (node.translationOf()) { case Some(value: t): vec3Of(v: t); case None: F32Vec3.zero(); };
+    F32Quat turned = match (node.rotationOf()) {
+        case Some(value: q): unitQuat(x: q[0], y: q[1], z: q[2], w: q[3]);
+        case None: F32Quat.identity();
+    };
+    F32Vec3 scaled = match (node.scaleOf()) { case Some(value: s): vec3Of(v: s); case None: F32Vec3.one(); };
+    return NodeTransform.of(position: at, quaternion: turned, scale: scaled);
+}
+
+// The bytes of the whitespace character at `i`, as JavaScript's `\s` matches it, or 0: tab to carriage return and the
+// space, and in UTF-8 U+00A0, U+1680, U+2000 to U+200A, U+2028, U+2029, U+202F, U+205F, U+3000 and U+FEFF.
+fn isize spaceBytes(const ref string s, isize i) {
+    uint8 c = s[i];
+    if (c == 0x20 || (c >= 0x09 && c <= 0x0D)) { return 1; }
+    isize n = s.length();
+    if (c == 0xC2 && i + 1 < n && s[i + 1] == 0xA0) { return 2; }
+    if (i + 2 >= n) { return 0; }
+    uint8 b = s[i + 1];
+    uint8 d = s[i + 2];
+    if (c == 0xE1 && b == 0x9A && d == 0x80) { return 3; }
+    if (c == 0xE2 && b == 0x80 && ((d >= 0x80 && d <= 0x8A) || d == 0xA8 || d == 0xA9 || d == 0xAF)) { return 3; }
+    if (c == 0xE2 && b == 0x81 && d == 0x9F) { return 3; }
+    if (c == 0xE3 && b == 0x80 && d == 0x80) { return 3; }
+    if (c == 0xEF && b == 0xBB && d == 0xBF) { return 3; }
+    return 0;
+}
+
+// A name as three.js r187's `PropertyBinding.sanitizeNodeName` makes it: each whitespace character `_`, and each of
+// `[`, `]`, `.`, `:` and `/`, which an animation's track path reserves, dropped.
+fn string sanitized(const ref string name) {
+    string out = "";
+    isize start = 0;
+    isize i = 0;
+    while (i < name.length()) {
+        isize space = spaceBytes(s: name, i: i);
+        uint8 c = name[i];
+        if (space > 0) {
+            out = out + name.substring(start: start, end: i) + "_";
+            i = i + space;
+            start = i;
+        } else if (c == 0x5B || c == 0x5D || c == 0x2E || c == 0x3A || c == 0x2F) {
+            out = out + name.substring(start: start, end: i);
+            i = i + 1;
+            start = i;
+        } else {
+            i = i + 1;
+        }
+    }
+    return out + name.substring(start: start, end: i);
+}
+
+// The names three.js r187's `GLTFParser.createUniqueName` gives: the name sanitized, and one already given gaining
+// `_1`, `_2` and on, counted for each sanitized name.
+type resource UniqueNames {
+    Map<string, int64> used;
+
+    public ctor make() { this.used = Map.empty(); }
+
+    public unsafe fn string unique(const ref string original) {
+        string clean = sanitized(name: original);
+        Optional<int64> had = this.used.get(key: clean);
+        match (had) {
+            case Some(value: count): {
+                int64 next = count + 1;
+                this.used.put(key: copy clean, value: next);
+                return clean + "_${next}";
+            }
+            case None: { }
+        };
+        this.used.put(key: copy clean, value: 0);
+        return clean;
+    }
+}

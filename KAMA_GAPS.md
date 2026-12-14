@@ -12,7 +12,10 @@ them:
 - KY-59: an operator released a node passed to it by value twice. Fixed in 0.9.960;
 - KY-60: a chained operator's left operand was never freed. Fixed in 0.9.962;
 - KY-61: across packages, an operator's result was untyped unless its type was imported. Fixed in 0.9.964;
-- KY-62: a generic's type argument inferred from an operator expression was its left operand's type. Fixed in 0.9.964.
+- KY-62: a generic's type argument inferred from an operator expression was its left operand's type. Fixed in 0.9.964;
+- KY-85: a resource assigned through a `ref`-returning method is copied bit for bit, so a named local is dropped under
+  it and the value it replaces is never dropped. Open, reproduced on 0.9.1152. `nameMut()` and `targetMut()` meet it:
+  the glTF loader hands `nameMut()` a call's result, which is moved in.
 
 Ids are `KGFX-<n>` and are permanent. **Next id: KGFX-1**
 

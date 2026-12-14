@@ -21,6 +21,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     chunk, a data URI or the program's `Resolver`, and `GLTFParser.loadAccessor(accessorIndex:)`, an accessor as a typed
     `BufferAttribute`, strided, padded, zero-filled or sparse; every value glTF forbids refused as a `GLTFError` at its
     JSON pointer.
+  - `GLTF.scene()`, `scenes()` and `nodeIndexOf(object:)`: the file's scenes as `Group`s of its nodes, each node a
+    `Group` placed, named and associated as three.js's `GLTFLoader` does it, its rotation made unit; and the hierarchy
+    and transforms held to glTF's rules as glTF-Validator holds them, without recursion.
 - **Breaking, so the next version is 0.2.0** (the owner's "0.2.0 now"): a `DirectionalLight` is aimed by a `LightAim` (kyoten's rendering.md § Decided, 2026-12-13, the owner's
   "yes, one DirectionalLight with the typed LightAim enum"): `aim()`/`aimMut()` replace `target()`/`targetMut()`.
   `LightAim::AtPoint(target:)` is the target as it was, the default at the origin; `LightAim::AlongNegZ` shines along

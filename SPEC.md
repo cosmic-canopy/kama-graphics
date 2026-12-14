@@ -956,6 +956,10 @@ calls no built-in of its own, so a program's function may be named `determinant`
 as written by hand. A number, a name, a parameter, an attribute and a varying read in the fragment stage are written where
 they are used.
 
+**A graph is walked a call a nested node,** so its depth is taken from the program's stack. A graph nested 256
+operations deep compiles in every build, a debug web build on its 256 KiB stack too (§ Tests). One nested past what the
+stack takes overflows it.
+
 **A stage that reads the lights is written with one loop over the scene's directional lights,** for every light sum it
 reads (the owner's (A) of 2026-11-16), in either stage:
 - first a `let` for each part of the sums' terms that depends on no light, such as the surface's normal or a setting, so
@@ -1337,6 +1341,8 @@ Firefox's WebGPU does.
     the same WGSL (kyoten's KY-59); varyings, from an attribute and from `varying()`; a material's own vertex position
     with a let both stages' values share;
   - every operator and built-in spelled: a float's, a vector's and a vec4's;
+  - a graph nested 256 operations deep, each of its 128 rounds a `let`, which a debug web build compiles on its
+    256 KiB stack;
   - each refusal of § The compiler, in its words.
 - **Part 3, on each leg's GPU** (`tests/src/shaders.kama`):
   - every module the node cases wrote, compiled by the leg's own WGSL compiler (naga natively and in Firefox, Tint in

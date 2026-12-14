@@ -137,6 +137,7 @@ type resource Uses {
     }
     public const fn int32 usesOf(isize i) { return this.counts[i]; }
     public const fn string nameOf(isize i) { return copy this.names[i]; }
+    public const fn bool named(isize i) { return !this.names[i].isEmpty(); }
     public fn void nameAt(isize i, string name) { this.names[i] = give name; }
 }
 
@@ -473,7 +474,8 @@ type resource NodeBuilder {
         isize u = uses.find(at: at);
         string known = u >= 0 ? uses.nameOf(i: u) : "";
         if (known.isEmpty()) {
-            string plain = this.spelled(uses: ref uses, letsOut: ref letsOut, e: copy e, where: where);
+            string plain = "";
+            this.spell(out: ref plain, uses: ref uses, letsOut: ref letsOut, e: copy e, where: where);
             int32 n = this.lets;
             known = "n${n}";
             this.lets = this.lets + 1;
@@ -556,187 +558,225 @@ type resource NodeBuilder {
         return this.varyingKeys.length() - 1;
     }
 
-    // `e` as WGSL in `where`, a let written into `letsOut` first for a node used more than once.
+    // `e` as WGSL in `where`, a let written into `letsOut` first for a node used more than once. What is kept across the
+    // walk a level deeper is small, and the let is written by `named`: the builder goes a level deeper for each node
+    // nested in another, a debug build gives every temporary of a function a place in its frame, and the web's stack
+    // is 256 KiB.
     fn string emit(ref Uses uses, ref string letsOut, Shared<Expr> e, Scope where) {
-        usize at = identity(e: e.deref());
-        isize u = uses.find(at: at);
-        if (u >= 0) {
-            string known = uses.nameOf(i: u);
-            if (known != "") { return known; }
-        }
-        string plain = this.spelled(uses: ref uses, letsOut: ref letsOut, e: copy e, where: where);
-        bool leaf = this.leafIn(e: copy e, where: where);
-        if (u >= 0 && uses.usesOf(i: u) > 1 && !leaf) {
-            int32 n = this.lets;
-            string named = "n${n}";
-            this.lets = this.lets + 1;
-            this.letsMade = this.letsMade + 1;
-            letsOut = letsOut + this.pad + "let " + named + " = " + plain + ";\n";
-            uses.nameAt(i: u, name: copy named);
-            return named;
-        }
+        isize u = uses.find(at: identity(e: e.deref()));
+        if (u >= 0 && uses.named(i: u)) { return uses.nameOf(i: u); }
+        bool kept = u >= 0 && uses.usesOf(i: u) > 1 && !this.leafIn(e: copy e, where: where);
+        string plain = "";
+        this.spell(out: ref plain, uses: ref uses, letsOut: ref letsOut, e: give e, where: where);
+        if (kept) { return this.named(uses: ref uses, letsOut: ref letsOut, u: u, plain: give plain); }
         return plain;
     }
-
-    fn string spelled(ref Uses uses, ref string letsOut, Shared<Expr> e, Scope where) {
-        ExprKind kind = e.exprKind();
-        string text = e.name();
-        match (kind) {
-            case Number: {
-                float32 v = e.number();
-                string written = wgslNumber(v: v);
-                if (written.isEmpty()) { this.problem(words: "a number WGSL cannot write, ${v}"); return "0.0"; }
-                return written;
-            }
-            case Name: { return text; }
-            case VertexName: {
-                if (stageOf(where: where) != Scope::Vertex) {
-                    this.problem(words: "`" + text + "` is the vertex stage's alone: read it there, and hand the fragment stage what it needs through varying()");
-                }
-                return text;
-            }
-            case Param: {
-                if (where != Scope::Function) { this.problem(words: "a shader function's parameter `" + text + "` is read outside its function"); }
-                return text;
-            }
-            case Attribute: {
-                if (where == Scope::Function) {
-                    this.problem(words: "the vertex attribute `" + text + "` is read inside a shader function: hand it in as a parameter");
-                    return text;
-                }
-                // one the geometry does not have: a constant in either stage, as r187's `VertexColorNode` writes white,
-                // its `normalLocal` vec3( 0, 1, 0 ) with a warning, and its `AttributeNode` zeros with a warning
-                if (!this.hasGeometryAttribute(name: text)) {
-                    if (text == "color") { return "vec4f(1.0)"; }
-                    if (text == "normal") {
-                        this.warning(words: "a material reads the vertex attribute `normal`, which a geometry it draws does not have: it reads (0, 1, 0) in its place");
-                        return "vec3f(0.0, 1.0, 0.0)";
-                    }
-                    this.warning(words: "a material reads the vertex attribute `" + text + "`, which the renderer binds of no geometry: it reads zeros in its place");
-                    return e.wgslType() + "()";
-                }
-                if (stageOf(where: where) == Scope::Fragment) { isize at = this.varyingOf(e: copy e); return "v.v${at}"; }
-                if (text == "normal") { this.normalRead = true; }
-                if (text == "color") { this.colorRead = true; }
-                return text;
-            }
-            case Varying: {
-                if (where == Scope::Function) {
-                    this.problem(words: "a varying is read inside a shader function: hand it in as a parameter");
-                    return "v";
-                }
-                if (stageOf(where: where) == Scope::Fragment) { isize at = this.varyingOf(e: copy e); return "v.v${at}"; }
-                return this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: 0), where: where);
-            }
-            case Binary: {
-                string a = this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: 0), where: where);
-                string b = this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: 1), where: where);
-                return "(" + a + " " + text + " " + b + ")";
-            }
-            case Unary: {
-                string a = this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: 0), where: where);
-                return "(" + text + a + ")";
-            }
-            case Member: {
-                string a = this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: 0), where: where);
-                return a + "." + text;
-            }
-            case FnCall: {
-                Optional<Shared<ShaderFunction>> function = e.calledFunction();
-                match (give function) {
-                    case Some(value: f): {
-                        if (stageOf(where: where) == Scope::Vertex && samples(e: copy e)) {
-                            this.problem(words: "the shader function `" + text + "` samples a texture and is called in the vertex stage, where WGSL's textureSample cannot run: call it in the fragment stage");
-                        }
-                        // its body's alone: a derivative handed in is its argument's, refused where it is taken
-                        bool within = match (f.bodyExpr()) { case Some(value: b): derives(e: copy b); case None: false; };
-                        if (stageOf(where: where) == Scope::Vertex && within) {
-                            this.problem(words: "the shader function `" + text + "` takes a derivative and is called in the vertex stage, where WGSL's dpdx and dpdy cannot run: call it in the fragment stage");
-                        }
-                        this.reach(f: give f);
-                    }
-                    case None: { }
-                };
-                return this.callText(uses: ref uses, letsOut: ref letsOut, e: copy e, where: where);
-            }
-            case Light: {
-                if (!inLoop(where: where)) {
-                    this.problem(words: "a light's `" + text + "` is read outside the loop over the scene's lights: a lighting model reads lightDirection and lightColor in direct() alone");
-                    return "vec3f()";
-                }
-                return "directionalLights[" + this.lightIndex + "]." + text;
-            }
-            case LightSum: {
-                // a sum the stage's loop did not take: one inside a shader function, or inside another sum's term
-                if (where == Scope::Function) {
-                    this.problem(words: "the scene's lights are read inside a shader function: call lit() in a stage, and hand the function what it needs");
-                } else {
-                    this.problem(words: "the scene's lights are summed inside a lighting model's direct(), by lit() called there or its result read there, and direct() is itself written inside the loop over the lights");
-                }
-                return "vec3f()";
-            }
-            case Sample: {
-                if (stageOf(where: where) == Scope::Vertex) {
-                    this.problem(words: "the texture `" + text + "` is sampled in the vertex stage, where WGSL's textureSample cannot run: sample it in the fragment stage");
-                }
-                if (text == "dfgTable") { this.dfgRead = true; }
-                else { this.problem(words: "`" + text + "` is no texture the renderer binds: it binds the DFG table, `dfgTable`"); }
-                if (e.argCount() != 1 || e.argAt(i: 0).wgslType() != "vec2f") {
-                    this.problem(words: "the sample of `" + text + "` takes one coordinate, a vec2f");
-                    return "vec4f()";
-                }
-                string uv = this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: 0), where: where);
-                return "textureSample(" + text + ", " + text + "_sampler, " + uv + ")";
-            }
-            case Facing: {
-                if (where == Scope::Function) {
-                    this.problem(words: "the face drawn is read inside a shader function: hand faceDirection() in as a parameter");
-                    return "1.0";
-                }
-                if (stageOf(where: where) == Scope::Vertex) { return "1.0"; }
-                if (this.drawn == Side::Back) { return "-1.0"; }
-                this.facingRead = true;
-                return "faceDirection";
-            }
-            case OnSide: {
-                string a = this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: 0), where: where);
-                if (this.drawn == Side::Back) { return "(-" + a + ")"; }
-                // in the vertex stage, or in a shader function, which refuses the varying a normal is read through
-                if (this.drawn == Side::Front || stageOf(where: where) != Scope::Fragment) { return a; }
-                this.facingRead = true;
-                return "(" + a + " * faceDirection)";
-            }
-            case Derivative: {
-                if (stageOf(where: where) == Scope::Vertex) {
-                    this.problem(words: "a derivative is taken in the vertex stage, where WGSL's dpdx and dpdy cannot run: take it in the fragment stage");
-                    return e.wgslType() + "()";
-                }
-                bool called = false;
-                for (isize i = 0; i < this.builtins.length(); i = i + 1) { if (this.builtins[i] == text) { called = true; } }
-                if (!called) { this.builtins.add(item: copy text); }
-                string a = this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: 0), where: where);
-                // dFdy counts up the screen, and WGSL's dpdy down it
-                return text == "dpdy" ? "(-dpdy(" + a + "))" : "dpdx(" + a + ")";
-            }
-            case SurfaceNormal: {
-                return this.emit(uses: ref uses, letsOut: ref letsOut, e: this.surface(e: copy e, where: where), where: where);
-            }
-            case Call: {
-                bool known = false;
-                for (isize i = 0; i < this.builtins.length(); i = i + 1) { if (this.builtins[i] == text) { known = true; } }
-                if (!known) { this.builtins.add(item: copy text); }
-                return this.callText(uses: ref uses, letsOut: ref letsOut, e: copy e, where: where);
-            }
-        };
+    // `plain` written as a let in `letsOut`, the node `u` of `uses` read by its name from here on: the name.
+    fn string named(ref Uses uses, ref string letsOut, isize u, string plain) {
+        int32 n = this.lets;
+        string name = "n${n}";
+        this.lets = this.lets + 1;
+        this.letsMade = this.letsMade + 1;
+        letsOut = letsOut + this.pad + "let " + name + " = " + plain + ";\n";
+        uses.nameAt(i: u, name: copy name);
+        return name;
     }
 
-    fn string callText(ref Uses uses, ref string letsOut, Shared<Expr> e, Scope where) {
-        string written = e.name() + "(";
-        for (isize i = 0; i < e.argCount(); i = i + 1) {
-            if (i > 0) { written = written + ", "; }
-            written = written + this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: i), where: where);
+    // `e` as WGSL in `where`, written into `out`. The walk a level deeper is here alone, one call for each argument:
+    // what a kind writes with no argument, refuses or stands in for is `alone`'s, before the walk, and what it writes
+    // over its arguments is `over`'s, after it, so neither is on the stack while the builder goes deeper.
+    fn void spell(ref string out, ref Uses uses, ref string letsOut, Shared<Expr> e, Scope where) {
+        if (this.alone(out: ref out, e: copy e, where: where)) { return; }
+        DynamicArray<string> parts = DynamicArray.empty();
+        isize count = e.exprKind() == ExprKind::SurfaceNormal ? 1 : e.argCount();
+        for (isize i = 0; i < count; i = i + 1) {
+            parts.add(item: this.emit(uses: ref uses, letsOut: ref letsOut, e: this.walked(e: copy e, where: where, i: i), where: where));
         }
-        return written + ")";
+        this.over(out: ref out, e: give e, where: where, parts: ref parts);
+    }
+    // The `i`th node `e` is written over: its argument, and for a surface's normal the one of its two that is read
+    // in `where`.
+    fn Shared<Expr> walked(Shared<Expr> e, Scope where, isize i) {
+        if (e.exprKind() == ExprKind::SurfaceNormal) { return this.surface(e: give e, where: where); }
+        return e.argAt(i: i);
+    }
+
+    // What `e` is with no walk of its arguments, written into `out`: true when that is all of it, a kind that reads no
+    // argument or a read refused. False when its arguments are to be walked, with what the kind asks first done: a
+    // shader function written, a built-in noted.
+    fn bool alone(ref string out, Shared<Expr> e, Scope where) {
+        match (e.exprKind()) {
+            case Number: { this.numberText(out: ref out, e: give e); return true; }
+            case Name: { out = e.name(); return true; }
+            case VertexName: { this.vertexNameText(out: ref out, e: give e, where: where); return true; }
+            case Param: { this.paramText(out: ref out, e: give e, where: where); return true; }
+            case Attribute: { this.attributeText(out: ref out, e: give e, where: where); return true; }
+            case Light: { this.lightText(out: ref out, e: give e, where: where); return true; }
+            case LightSum: { this.lightSumText(out: ref out, where: where); return true; }
+            case Facing: { this.facingText(out: ref out, where: where); return true; }
+            case Varying: { return this.varyingAlone(out: ref out, e: give e, where: where); }
+            case Sample: { return this.sampleAlone(out: ref out, e: give e, where: where); }
+            case Derivative: { return this.derivativeAlone(out: ref out, e: give e, where: where); }
+            case FnCall: { this.functionCalled(e: give e, where: where); return false; }
+            case Call: { this.builtinCalled(name: e.name()); return false; }
+            case _: { return false; }
+        };
+    }
+    fn void numberText(ref string out, Shared<Expr> e) {
+        float32 v = e.number();
+        string written = wgslNumber(v: v);
+        if (written.isEmpty()) { this.problem(words: "a number WGSL cannot write, ${v}"); out = "0.0"; return; }
+        out = give written;
+    }
+    fn void vertexNameText(ref string out, Shared<Expr> e, Scope where) {
+        string text = e.name();
+        if (stageOf(where: where) != Scope::Vertex) {
+            this.problem(words: "`" + text + "` is the vertex stage's alone: read it there, and hand the fragment stage what it needs through varying()");
+        }
+        out = give text;
+    }
+    fn void paramText(ref string out, Shared<Expr> e, Scope where) {
+        string text = e.name();
+        if (where != Scope::Function) { this.problem(words: "a shader function's parameter `" + text + "` is read outside its function"); }
+        out = give text;
+    }
+    fn void attributeText(ref string out, Shared<Expr> e, Scope where) {
+        string text = e.name();
+        if (where == Scope::Function) {
+            this.problem(words: "the vertex attribute `" + text + "` is read inside a shader function: hand it in as a parameter");
+            out = give text; return;
+        }
+        // one the geometry does not have: a constant in either stage, as r187's `VertexColorNode` writes white,
+        // its `normalLocal` vec3( 0, 1, 0 ) with a warning, and its `AttributeNode` zeros with a warning
+        if (!this.hasGeometryAttribute(name: text)) {
+            if (text == "color") { out = "vec4f(1.0)"; return; }
+            if (text == "normal") {
+                this.warning(words: "a material reads the vertex attribute `normal`, which a geometry it draws does not have: it reads (0, 1, 0) in its place");
+                out = "vec3f(0.0, 1.0, 0.0)"; return;
+            }
+            this.warning(words: "a material reads the vertex attribute `" + text + "`, which the renderer binds of no geometry: it reads zeros in its place");
+            out = e.wgslType() + "()"; return;
+        }
+        if (stageOf(where: where) == Scope::Fragment) { isize at = this.varyingOf(e: copy e); out = "v.v${at}"; return; }
+        if (text == "normal") { this.normalRead = true; }
+        if (text == "color") { this.colorRead = true; }
+        out = give text;
+    }
+    fn void lightText(ref string out, Shared<Expr> e, Scope where) {
+        string text = e.name();
+        if (!inLoop(where: where)) {
+            this.problem(words: "a light's `" + text + "` is read outside the loop over the scene's lights: a lighting model reads lightDirection and lightColor in direct() alone");
+            out = "vec3f()"; return;
+        }
+        out = "directionalLights[" + this.lightIndex + "]." + text;
+    }
+    // A sum the stage's loop did not take: one inside a shader function, or inside another sum's term.
+    fn void lightSumText(ref string out, Scope where) {
+        if (where == Scope::Function) {
+            this.problem(words: "the scene's lights are read inside a shader function: call lit() in a stage, and hand the function what it needs");
+        } else {
+            this.problem(words: "the scene's lights are summed inside a lighting model's direct(), by lit() called there or its result read there, and direct() is itself written inside the loop over the lights");
+        }
+        out = "vec3f()";
+    }
+    fn void facingText(ref string out, Scope where) {
+        if (where == Scope::Function) {
+            this.problem(words: "the face drawn is read inside a shader function: hand faceDirection() in as a parameter");
+            out = "1.0"; return;
+        }
+        if (stageOf(where: where) == Scope::Vertex) { out = "1.0"; return; }
+        if (this.drawn == Side::Back) { out = "-1.0"; return; }
+        this.facingRead = true;
+        out = "faceDirection";
+    }
+    // A varying is read by its number in the fragment stage and refused in a shader function. In the vertex stage it is
+    // its source, walked.
+    fn bool varyingAlone(ref string out, Shared<Expr> e, Scope where) {
+        if (where == Scope::Function) {
+            this.problem(words: "a varying is read inside a shader function: hand it in as a parameter");
+            out = "v"; return true;
+        }
+        if (stageOf(where: where) == Scope::Fragment) { isize at = this.varyingOf(e: give e); out = "v.v${at}"; return true; }
+        return false;
+    }
+    // A sample's faults, each refused. One that takes no single vec2f coordinate is written as zeros.
+    fn bool sampleAlone(ref string out, Shared<Expr> e, Scope where) {
+        string text = e.name();
+        if (stageOf(where: where) == Scope::Vertex) {
+            this.problem(words: "the texture `" + text + "` is sampled in the vertex stage, where WGSL's textureSample cannot run: sample it in the fragment stage");
+        }
+        if (text == "dfgTable") { this.dfgRead = true; }
+        else { this.problem(words: "`" + text + "` is no texture the renderer binds: it binds the DFG table, `dfgTable`"); }
+        if (e.argCount() != 1 || e.argAt(i: 0).wgslType() != "vec2f") {
+            this.problem(words: "the sample of `" + text + "` takes one coordinate, a vec2f");
+            out = "vec4f()"; return true;
+        }
+        return false;
+    }
+    // A derivative is refused in the vertex stage, and written as zeros of its type there.
+    fn bool derivativeAlone(ref string out, Shared<Expr> e, Scope where) {
+        if (stageOf(where: where) == Scope::Vertex) {
+            this.problem(words: "a derivative is taken in the vertex stage, where WGSL's dpdx and dpdy cannot run: take it in the fragment stage");
+            out = e.wgslType() + "()"; return true;
+        }
+        this.builtinCalled(name: e.name());
+        return false;
+    }
+    // A call of a shader function: what its body may not do in the vertex stage is refused, and the function written.
+    fn void functionCalled(Shared<Expr> e, Scope where) {
+        string text = e.name();
+        Optional<Shared<ShaderFunction>> function = e.calledFunction();
+        match (give function) {
+            case Some(value: f): {
+                if (stageOf(where: where) == Scope::Vertex && samples(e: copy e)) {
+                    this.problem(words: "the shader function `" + text + "` samples a texture and is called in the vertex stage, where WGSL's textureSample cannot run: call it in the fragment stage");
+                }
+                // its body's alone: a derivative handed in is its argument's, refused where it is taken
+                bool within = match (f.bodyExpr()) { case Some(value: b): derives(e: copy b); case None: false; };
+                if (stageOf(where: where) == Scope::Vertex && within) {
+                    this.problem(words: "the shader function `" + text + "` takes a derivative and is called in the vertex stage, where WGSL's dpdx and dpdy cannot run: call it in the fragment stage");
+                }
+                this.reach(f: give f);
+            }
+            case None: { }
+        };
+    }
+    // The built-in `name` is one the module calls, which no shader function may hide.
+    fn void builtinCalled(string name) {
+        for (isize i = 0; i < this.builtins.length(); i = i + 1) { if (this.builtins[i] == name) { return; } }
+        this.builtins.add(item: give name);
+    }
+
+    // `e` written into `out` over `parts`, its arguments as WGSL, each walked.
+    fn void over(ref string out, Shared<Expr> e, Scope where, ref DynamicArray<string> parts) {
+        string text = e.name();
+        match (e.exprKind()) {
+            case Binary: { out = "(" + parts[0] + " " + text + " " + parts[1] + ")"; }
+            case Unary: { out = "(" + text + parts[0] + ")"; }
+            case Member: { out = parts[0] + "." + text; }
+            // in the vertex stage a varying is its source, and a surface's normal is the one of its two walked
+            case Varying: { out = copy parts[0]; }
+            case SurfaceNormal: { out = copy parts[0]; }
+            case Sample: { out = "textureSample(" + text + ", " + text + "_sampler, " + parts[0] + ")"; }
+            case OnSide: {
+                if (this.drawn == Side::Back) { out = "(-" + parts[0] + ")"; return; }
+                // in the vertex stage, or in a shader function, which refuses the varying a normal is read through
+                if (this.drawn == Side::Front || stageOf(where: where) != Scope::Fragment) { out = copy parts[0]; return; }
+                this.facingRead = true;
+                out = "(" + parts[0] + " * faceDirection)";
+            }
+            // dFdy counts up the screen, and WGSL's dpdy down it
+            case Derivative: { out = text == "dpdy" ? "(-dpdy(" + parts[0] + "))" : "dpdx(" + parts[0] + ")"; }
+            // a call, of a built-in or a shader function: its name over its arguments
+            case _: {
+                string written = text + "(";
+                for (isize i = 0; i < parts.length(); i = i + 1) {
+                    if (i > 0) { written = written + ", "; }
+                    written = written + parts[i];
+                }
+                out = written + ")";
+            }
+        };
     }
 
     // Writes `f` once, its callees first. A second function of the same name and other WGSL is refused.

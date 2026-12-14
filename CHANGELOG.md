@@ -58,6 +58,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `light.aimMut() = LightAim::AtPoint(target: p)`.
 - Fixed: two `lit()` sums handed to the fragment stage by `varying()` shared one varying when their terms differed,
   so the second drew the first; a light sum's shape now carries its term.
+- The compiler takes less of the stack to write a graph: 384 bytes a nested node in a debug web build, where it took
+  about 4.4 KB, so a graph nested 256 operations deep compiles on the web's 256 KiB stack. The standard material's own
+  graph, about 49 deep, overflowed it in a debug web build once flat shading was in, which no version had.
 - Every node has three.js's `name()`/`nameMut()`, `""` until a program names it, and `getObjectByName(name:)`, the first
   node below it so named, its children depth-first (kyoten's rendering.md § Decided, 2026-12-13). three.js's also checks
   the node itself first, which joins when kama's KR-395 lets a node hand back the `Shared` that holds it.

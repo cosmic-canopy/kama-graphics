@@ -1604,7 +1604,8 @@ Firefox's WebGPU does.
   `vertexLayout()` for each shape of `normal` and `color`, and what a builder with no renderer writes, with no GPU;
   then a quad drawn and read back on each leg, its flag off and on, a colour of three and of four values, times the
   material's colour, as floats, normalized uint8 and normalized uint16 byte for byte, one material drawing a coloured
-  and a plain quad with two compiled forms and, its flag off, with one, a colour set after a render and deleted, a lit
+  and a plain quad with two compiled forms and, its flag off, with one, a colour set after a render and deleted, and
+  one deleted of a quad with no normals, which leaves its positions alone, a lit
   `MeshStandardMaterial` held to a material of the product, a program's own `vertexColor()` and `normalLocal()` over a
   geometry with and without each, the report of a missing normal made once, a mirrored copy drawn by its general form
   in its colours, and a quad with no normals drawn by the stand-in; and flat shading, `tests/src/flatshading.kama`:

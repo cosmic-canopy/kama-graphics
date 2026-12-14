@@ -29,7 +29,7 @@
 
 import {
     std::collections::DynamicArray, std::memory::Shared, std::fmt::ParseError, std::fmt::Parseable,
-    Expr, ExprKind, ShaderFunction, FloatNode, Vec3Node, Vec4Node, Mat4Node, Color, Side, MaterialState, VertexLayout, Renderer,
+    Expr, ExprKind, ShaderFunction, FloatNode, Vec3Node, Vec4Node, Mat4Node, Color, Side, MaterialState, VertexLayout,
     vec3, vec4, constant, positionLocal, modelWorldMatrix, cameraViewProjectionMatrix,
 };
 export { MaterialSettings, NodeBuilder, wgslNumber };
@@ -248,6 +248,24 @@ fn string prelude(bool dfgRead, bool lightsRead) {
     return written;
 }
 
+// Whether `e` takes a derivative, itself or in a function it calls. A surface's normal is its vertices' wherever this
+// is asked, in the vertex stage and in a function, so the face's, its second argument, is not looked into.
+fn bool derives(Shared<Expr> e) {
+    ExprKind kind = e.exprKind();
+    if (kind == ExprKind::Derivative) { return true; }
+    if (kind == ExprKind::SurfaceNormal) { return derives(e: e.argAt(i: 0)); }
+    if (kind == ExprKind::FnCall) {
+        Optional<Shared<ShaderFunction>> function = e.calledFunction();
+        bool inside = match (give function) {
+            case Some(value: f): match (f.bodyExpr()) { case Some(value: b): derives(e: copy b); case None: false; };
+            case None: false;
+        };
+        if (inside) { return true; }
+    }
+    for (isize i = 0; i < e.argCount(); i = i + 1) { if (derives(e: e.argAt(i: i))) { return true; } }
+    return false;
+}
+
 // Whether `e` samples a texture, itself or in a function it calls.
 fn bool samples(Shared<Expr> e) {
     if (e.exprKind() == ExprKind::Sample) { return true; }
@@ -288,13 +306,12 @@ type resource NodeBuilder {
     string generalText = "";           // the general form, written beside the module
     bool assembled = false;            // ...once `wgsl()` has run
     Side drawn = Side::Front;          // the material's side: which faces it draws
+    bool flatShaded = false;           // the material's `flatShading`
     bool facingRead = false;           // the fragment stage reads which face it draws (`faceDirection`)
     VertexLayout laidOut = VertexLayout.of(normal: true, color: false);   // what the geometry drawn has beside its positions
     bool normalRead = false;           // the vertex stage takes the geometry's normal...
     bool colorRead = false;            // ...and its colour
     DynamicArray<string> warned;       // what the compile wrote a constant for and says so, each once
-
-    friend Renderer::compileNodes[draws];
 
     public ctor make(MaterialSettings settings) {
         this.declared = give settings;
@@ -304,10 +321,31 @@ type resource NodeBuilder {
         this.sums = DynamicArray.empty(); this.dependKeys = DynamicArray.empty(); this.dependValues = DynamicArray.empty();
         this.warned = DynamicArray.empty();
     }
+    // A builder for a material drawn in `state` over a geometry laid out as `layout`, as the renderer makes one for
+    // each layout a material draws: its side, whether it is shaded flat, and which attributes the geometry has. `make`
+    // is one for three.js's default state over a geometry with normals and no colours.
+    public ctor drawing(MaterialSettings settings, MaterialState state, VertexLayout layout) {
+        this.declared = give settings;
+        this.varyingSources = DynamicArray.empty(); this.varyingKeys = DynamicArray.empty(); this.varyingShapes = DynamicArray.empty();
+        this.functionNames = DynamicArray.empty(); this.functionTexts = DynamicArray.empty();
+        this.builtins = DynamicArray.empty(); this.found = DynamicArray.empty();
+        this.sums = DynamicArray.empty(); this.dependKeys = DynamicArray.empty(); this.dependValues = DynamicArray.empty();
+        this.warned = DynamicArray.empty();
+        this.drawn = state.side;
+        this.flatShaded = state.flatShading;
+        this.laidOut = layout;
+    }
 
-    // The material's state, its side, and the vertex layout of the geometry it is compiled for, which the renderer
-    // hands it before the material's nodes are written.
-    fn void draws(MaterialState state, VertexLayout layout) { this.drawn = state.side; this.laidOut = layout; }
+    // Whether the surface is shaded flat, each face by its own normal, as three.js r187's `builder.isFlatShading()`
+    // (`material.flatShading === true || geometry.hasAttribute( 'normal' ) === false`): the material's `flatShading` is
+    // on, or the geometry has no normal. `normalWorld()` is then the face's normal in the fragment stage.
+    public const fn bool isFlatShading() { return this.flatShaded || !this.laidOut.normal; }
+    // The normal a `SurfaceNormal` is in `where`: the face's in the fragment stage of a surface shaded flat, else the
+    // vertices'.
+    const fn Shared<Expr> surface(Shared<Expr> e, Scope where) {
+        if (stageOf(where: where) == Scope::Fragment && this.isFlatShading()) { return e.argAt(i: 1); }
+        return e.argAt(i: 0);
+    }
 
     // Whether the geometry this compile is for has the attribute `name`, as TSL's `builder.hasGeometryAttribute`, of
     // those the renderer binds: `position`, always; `normal` and `color`, by the geometry's layout. A material asks
@@ -385,6 +423,8 @@ type resource NodeBuilder {
             }
             return;
         }
+        // a surface's normal is one of its two arguments, by where it is read: the other is never written
+        if (kind == ExprKind::SurfaceNormal) { this.countIn(uses: ref uses, e: this.surface(e: copy e, where: where), where: where); return; }
         for (isize i = 0; i < e.argCount(); i = i + 1) { this.countIn(uses: ref uses, e: e.argAt(i: i), where: where); }
     }
 
@@ -608,6 +648,11 @@ type resource NodeBuilder {
                         if (stageOf(where: where) == Scope::Vertex && samples(e: copy e)) {
                             this.problem(words: "the shader function `" + text + "` samples a texture and is called in the vertex stage, where WGSL's textureSample cannot run: call it in the fragment stage");
                         }
+                        // its body's alone: a derivative handed in is its argument's, refused where it is taken
+                        bool within = match (f.bodyExpr()) { case Some(value: b): derives(e: copy b); case None: false; };
+                        if (stageOf(where: where) == Scope::Vertex && within) {
+                            this.problem(words: "the shader function `" + text + "` takes a derivative and is called in the vertex stage, where WGSL's dpdx and dpdy cannot run: call it in the fragment stage");
+                        }
                         this.reach(f: give f);
                     }
                     case None: { }
@@ -660,6 +705,21 @@ type resource NodeBuilder {
                 if (this.drawn == Side::Front || stageOf(where: where) != Scope::Fragment) { return a; }
                 this.facingRead = true;
                 return "(" + a + " * faceDirection)";
+            }
+            case Derivative: {
+                if (stageOf(where: where) == Scope::Vertex) {
+                    this.problem(words: "a derivative is taken in the vertex stage, where WGSL's dpdx and dpdy cannot run: take it in the fragment stage");
+                    return e.wgslType() + "()";
+                }
+                bool called = false;
+                for (isize i = 0; i < this.builtins.length(); i = i + 1) { if (this.builtins[i] == text) { called = true; } }
+                if (!called) { this.builtins.add(item: copy text); }
+                string a = this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: 0), where: where);
+                // dFdy counts up the screen, and WGSL's dpdy down it
+                return text == "dpdy" ? "(-dpdy(" + a + "))" : "dpdx(" + a + ")";
+            }
+            case SurfaceNormal: {
+                return this.emit(uses: ref uses, letsOut: ref letsOut, e: this.surface(e: copy e, where: where), where: where);
             }
             case Call: {
                 bool known = false;

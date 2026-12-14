@@ -303,7 +303,8 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   read in its place (§ The compiler), and the renderer records it once for each such layout, of kind
   `GraphicsErrorKind::Material`, in the compile's words ("a material reads the vertex attribute `normal`, which a
   geometry it draws does not have: it reads (0, 1, 0) in its place"), where three.js r187 warns. The vertex colour
-  alone is read as white with no report, as r187's.
+  alone is read as white with no report, as r187's. A material lit by `normalWorld()`, as the library's are, reads no
+  normal of a geometry with none, which it shades flat (§ Materials), so it reports nothing.
 - **A material whose pipeline the device refuses draws nothing,** such as one passing more values from its vertex
   stage to its fragment stage than the device's `maxInterStageShaderVariables`: every mesh drawing its WGSL is skipped,
   the meshes beside it draw, and the renderer records the error once, of kind `GraphicsErrorKind::Material`, its words
@@ -693,10 +694,10 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
 - **A material's state is one value, `MaterialState`** (kyoten's rendering.md § Decided, 2026-12-14, a material's
   state): how it is drawn besides its nodes, each field holding three.js r187's default, as three.js's `Material` holds
   `side`, `blending`, `depthTest` and the rest for every material. `MaterialState.defaults()` is three.js's defaults. It
-  holds `side` and `vertexColors` now; a later state is a field added with three.js's default, so a program's own
-  material, which answers `state()` with `MaterialState.defaults()` or a `MaterialState` it holds, takes it unchanged.
-  A library material keeps three.js's property pair for each, `side()`/`sideMut()` and
-  `vertexColors()`/`vertexColorsMut()`, over the one it holds.
+  holds `side`, `vertexColors` and `flatShading` now; a later state is a field added with three.js's default, so a
+  program's own material, which answers `state()` with `MaterialState.defaults()` or a `MaterialState` it holds, takes
+  it unchanged. A library material keeps three.js's property pair for each it has, `side()`/`sideMut()`,
+  `vertexColors()`/`vertexColorsMut()` and `flatShading()`/`flatShadingMut()`, over the one it holds.
 - **Which faces a material draws is its state's `side`, a `Side`, three.js's `side`** (kyoten's rendering.md § Decided,
   2026-12-13, what GFX-2's loader core draws): `Side::Front`, the faces wound counter-clockwise as seen, three.js's `FrontSide` and the
   default; `Side::Back`, the others, `BackSide`; `Side::Double`, both, `DoubleSide`. Each pipeline culls as three.js
@@ -714,6 +715,17 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   An opaque material draws the colour's first three values; the fourth multiplies the material's alpha with its
   transparency. Each library material has `vertexColors()`/`vertexColorsMut()`, and a change moves `graphVersion()`. A
   program's own material reads `vertexColor()` (§ Typed nodes) where it wants it.
+- **Whether each face is lit by its own normal is its state's `flatShading`, three.js's `flatShading`, off by default,
+  and a geometry with no normals is shaded so whatever it says** (kyoten's rendering.md § Decided, 2026-12-14, the
+  owner's entry on flat normals), as three.js r187's `isFlatShading()` (`material.flatShading === true ||
+  geometry.hasAttribute( 'normal' ) === false`) and glTF's "implicit flat normals". The normal is worked out while the
+  mesh is drawn, from how the surface's position changes across the screen (`normalFlat()`, § Typed nodes): the mesh's
+  vertices and its index stay as they are, and no normal is read of it or bound. It faces the camera on either face, so
+  `Side::Back` and `Side::Double` light a face seen from behind as one seen from the front, and a mirrored mesh as a
+  plain one. `MeshStandardMaterial` has `flatShading()`/`flatShadingMut()`, and a change moves `graphVersion()`;
+  `MeshBasicMaterial`, which reads no normal, has none, as three.js's has none. A program's own material lit by
+  `normalWorld()` is shaded flat by its `state()`'s `flatShading` and over a geometry with no normals, as the
+  library's.
 - **A setting is a value, so changing one never compiles a shader,** and every mesh using the material draws with the
   change. The settings are declared apart from the nodes, so writing them after a change builds no node.
 - **A renderer compiles a material once for each graph and each vertex layout it draws** (§ Geometry; kyoten's
@@ -762,7 +774,10 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
 - **Parts:** a vector's `x()`, `y()` and `z()`, and a vec4's `xy()`, `xyz()` and `w()`.
 - **Made from numbers and parts:** `constant(value:)`, `vec2(x:, y:)`, `vec3(x:, y:, z:)` and `vec4(xyz:, w:)`.
 - **WGSL's built-ins, typed:**
-  - `dot(a:, b:)` and `normalize(v:)` on vectors;
+  - `dot(a:, b:)`, `cross(a:, b:)` and `normalize(v:)` on vectors;
+  - `dFdx(v:)` and `dFdy(v:)` on any float type, how a value changes from a fragment to the next one to its right and
+    to the next one up, as TSL's and GLSL's: WGSL's `dpdx(v)` and `-dpdy(v)`, since WGSL counts down the screen, as
+    three.js r187's WGSL builder writes them. In the fragment stage alone, as WGSL's derivatives are;
   - on any float type, the result its type: `max(a:, b:)`, `min(a:, b:)`, `saturate(x:)`, `sqrt(x:)`, `exp2(x:)`,
     `pow(x:, power:)`, and `mix(from:, to:, by:)`, whose `by` is a float.
 - **What the renderer gives every material,** as TSL's:
@@ -780,7 +795,14 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
   - `normalWorld()`, the surface's normal in world space: the normal matrix times the vertex's normal, through a varying,
     normalized, then negated on the face drawn where that is a back face, as TSL's `normalWorld` through three.js's
     `negateOnBackSide`: under `Side::Back` always, under `Side::Double` by `faceDirection()`, under `Side::Front` never.
-    In the vertex stage it is negated under `Back` alone;
+    In the vertex stage it is negated under `Back` alone. In the fragment stage of a material shaded flat (§
+    Materials) it is `normalFlat()`, which is not negated, as r187's `normalView` reads `builder.isFlatShading()`; in
+    the vertex stage, and handed to a shader function there, it stays the vertex's;
+  - `normalFlat()`, the normal of the face being drawn, in world space and of length 1, as TSL's `normalFlat`:
+    `normalize(cross(dFdx(positionWorld()), dFdy(positionWorld())))`, one normal a triangle whatever normals its
+    vertices hold, facing the camera whichever way the triangle is wound and whether or not its mesh is mirrored. TSL
+    takes it from the position in view space and turns it to world space, which is the same vector, a rotation keeping
+    a cross product;
   - `faceDirection()`, 1 on a front face and -1 on a back face, as TSL's `faceDirection`: -1 throughout under
     `Side::Back`, whose faces drawn are back faces, as three.js's `frontFacing` is false there, and 1 in the vertex
     stage, as it is true there. A shader function is handed it, refused otherwise. Where a module's fragment stage reads
@@ -863,10 +885,13 @@ the material's nodes: `vertexPosition(node:)` and `fragmentColor(node:)`, as TSL
   location 2, each only where the vertex stage reads it and the geometry compiled for has it (§ Geometry's layout), as
   r187 takes an attribute where a node uses it. `reads()` says which, a `VertexLayout`, once `wgsl()` has run: what a
   pipeline of it binds;
-- **the geometry compiled for:** the renderer hands the builder the layout beside the material's state, and
-  `hasGeometryAttribute(name:)` answers for it, as TSL's, of the attributes the renderer binds: `position` always,
-  `normal` and `color` by the layout. A builder made with no renderer compiles for a geometry with a position and a
-  normal, and no colour. An attribute read that the geometry does not have is written as a constant in either stage,
+- **the state and the geometry compiled for:** the renderer makes a builder for each layout a material draws,
+  `NodeBuilder.drawing(settings:, state:, layout:)`, the material's `MaterialState` and the geometry's `VertexLayout`;
+  `NodeBuilder.make(settings:)` is one for three.js's default state over a geometry with a position and a normal, and
+  no colour. `isFlatShading()` says whether the surface is shaded flat, as TSL's `builder.isFlatShading()`: the state's
+  `flatShading` is on, or the layout has no normal. `hasGeometryAttribute(name:)` answers for the layout, as TSL's, of
+  the attributes the renderer binds: `position` always, `normal` and `color` by the layout. An attribute read that the
+  geometry does not have is written as a constant in either stage,
   as r187's: `vec4f(1.0)` for the colour; `vec3f(0.0, 1.0, 0.0)` for the normal; and zeros of its type for one the
   renderer binds of no geometry, which a program's own `Expr` is. The last two are said in `warnings()`, each once,
   where r187 warns, and the WGSL is still the material's;
@@ -932,6 +957,8 @@ digits, which a float64 holds exactly. Measured over every float32 (kyoten's `.s
 - a value only the vertex stage has, read in the fragment stage;
 - a texture sampled in the vertex stage, itself or by a function the vertex stage calls, where WGSL's `textureSample`
   cannot run;
+- a derivative taken in the vertex stage, itself or by a function the vertex stage calls, where WGSL's `dpdx` and
+  `dpdy` cannot run;
 - a texture the renderer does not bind, and a sample with no coordinate, which a program's own `Expr` is;
 - a function's parameter read outside its function;
 - a vertex attribute or a varying read inside a function;
@@ -1580,7 +1607,17 @@ Firefox's WebGPU does.
   and a plain quad with two compiled forms and, its flag off, with one, a colour set after a render and deleted, a lit
   `MeshStandardMaterial` held to a material of the product, a program's own `vertexColor()` and `normalLocal()` over a
   geometry with and without each, the report of a missing normal made once, a mirrored copy drawn by its general form
-  in its colours, and a quad with no normals drawn by the stand-in).
+  in its colours, and a quad with no normals drawn by the stand-in; and flat shading, `tests/src/flatshading.kama`:
+  `flatShading`'s default, pair, `state()` and `graphVersion()`, and what a builder writes for a state and a layout,
+  the face's normal by the flag and by the layout, not negated under `BackSide` or `DoubleSide`, the vertex's in the
+  vertex stage, `normalFlat()`, `cross`, `dFdx` and `dFdy` spelled, a derivative refused in the vertex stage, itself
+  and by a function, and vertex colours' input by the flag and the layout, with no GPU; then, lit by one sun and read
+  back on each leg, a quad with no normals held to the quad with its normals, nothing reported, the same with its
+  normals and the flag on, wound away under `DoubleSide` and `BackSide`, and mirrored; a roof of two faces whose
+  ridge's normals are averaged, shaded smooth unlike a roof of each face's own normals, held to that roof with the
+  flag turned on after a render, still drawn through its index, and smooth again with it off; a mirrored copy with no
+  normals drawn by its material's general form; and two mirrored quads drawn by the stand-in, one whose normals lean
+  aside, lit by the sky alone, and one with no normals, lit by the sun too, each by the stand-in of its own layout).
 - **GFX-21's first part, an engine's instances in a flat scene, on each leg's GPU** (`tests/src/flat.kama`), in a
   scene's own flat scene beside its tree, a unit box seen from 4 away at 50 degrees across 64 x 48. A program's own
   material shows how far its object moved since the previous frame, the world matrix's origin less

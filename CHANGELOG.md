@@ -34,6 +34,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     off by default, and `vertexColors()`/`vertexColorsMut()` on `MeshBasicMaterial` and `MeshStandardMaterial`, which
     multiply their colour by the geometry's `color`, three or four values a vertex in any attribute type, where it has
     one; and the node `vertexColor()`, white over a geometry with none.
+  - Flat shading, three.js's `flatShading` (kyoten's rendering.md § Decided, 2026-12-14): `MaterialState.flatShading`,
+    off by default, and `flatShading()`/`flatShadingMut()` on `MeshStandardMaterial`, each face lit by its own normal,
+    worked out while the mesh is drawn; a geometry with no normals is shaded so whatever the flag says, glTF's implicit
+    flat normals, where a lit material read (0, 1, 0) and the renderer reported it. The nodes `normalFlat()`,
+    `cross(a:, b:)`, `dFdx(v:)` and `dFdy(v:)`, and `NodeBuilder.drawing(settings:, state:, layout:)` and
+    `isFlatShading()`.
   - A material is compiled for each vertex layout it draws: `BufferGeometry.vertexLayout()`, a `VertexLayout`, says
     whether a geometry has a `normal` and a `color` the renderer can bind, `NodeBuilder.hasGeometryAttribute(name:)`
     answers for the geometry compiled for, and `reads()` and `warnings()` say what the vertex stage takes and what was

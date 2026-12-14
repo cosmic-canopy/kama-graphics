@@ -12,7 +12,7 @@ export {
     Node, Expr, ExprKind, FloatNode, Vec2Node, Vec3Node, Vec4Node, Mat3Node, Mat4Node, ShaderFunction, param, called,
     constant, vec2, vec3, vec4, dfg, dot, normalize, max, min, mix, saturate, sqrt, exp2, pow, varying,
     positionLocal, normalLocal, vertexColor, modelWorldMatrix, modelPreviousWorldMatrix, modelNormalMatrix, cameraViewProjectionMatrix, cameraPosition, normalWorld,
-    positionWorld, faceDirection,
+    positionWorld, faceDirection, cross, dFdx, dFdy, normalFlat,
     ReflectedLight, LightingModel, lit,
 };
 
@@ -33,9 +33,13 @@ export {
 // - `Facing`, 1 on a front face and -1 on a back face, as TSL's `faceDirection`: by the material's side, in the
 //   fragment stage, and 1 in the vertex stage, as three.js's `frontFacing` is true there;
 // - `OnSide`, its argument, a vector, negated on the face drawn where that is a back face, as three.js's
-//   `negateOnBackSide`: always under `Side::Back`, by `Facing` under `Side::Double`, never under `Side::Front`.
+//   `negateOnBackSide`: always under `Side::Back`, by `Facing` under `Side::Double`, never under `Side::Front`;
+// - `Derivative`, how its argument changes from a fragment to the next across the screen, its text WGSL's `dpdx` or
+//   `dpdy`: the fragment stage's alone, as WGSL's derivatives are;
+// - `SurfaceNormal`, the surface's normal as the mesh is drawn: its first argument, the vertices' normal, or, in the
+//   fragment stage of a material shaded flat, its second, the face's (three.js r187's `isFlatShading()`).
 type enum ExprKind { Number, Name, VertexName, Attribute, Param, Call, Binary, Unary, Member, FnCall, Varying, Sample, Light, LightSum,
-                     Facing, OnSide }
+                     Facing, OnSide, Derivative, SurfaceNormal }
 
 // One node of the graph: what it computes, its WGSL type and its arguments, each shared, so one subexpression can feed
 // several nodes.
@@ -240,6 +244,7 @@ fn Vec4Node vec4(Vec3Node xyz, FloatNode w) {
 // WGSL's built-in functions, typed. One WGSL defines for every float type takes any node and answers its type.
 fn FloatNode dot(Vec3Node a, Vec3Node b) { return FloatNode.of(e: call2(name: "dot", wgslType: "f32", a: a.expr(), b: b.expr())); }
 fn Vec3Node normalize(Vec3Node v) { return Vec3Node.of(e: call1(name: "normalize", wgslType: "vec3f", a: v.expr())); }
+fn Vec3Node cross(Vec3Node a, Vec3Node b) { return Vec3Node.of(e: call2(name: "cross", wgslType: "vec3f", a: a.expr(), b: b.expr())); }
 fn T max<T: Node<T>>(T a, T b) { return a.over(e: call2(name: "max", wgslType: a.wgslType(), a: a.expr(), b: b.expr())); }
 fn T min<T: Node<T>>(T a, T b) { return a.over(e: call2(name: "min", wgslType: a.wgslType(), a: a.expr(), b: b.expr())); }
 fn T saturate<T: Node<T>>(T x) { return x.over(e: call1(name: "saturate", wgslType: x.wgslType(), a: x.expr())); }
@@ -281,14 +286,39 @@ fn Mat4Node cameraViewProjectionMatrix() { return Mat4Node.of(e: exprOf(kind: Ex
 // direction `normalize(cameraPosition() - positionWorld())` points.
 fn Vec3Node cameraPosition() { return Vec3Node.of(e: exprOf(kind: ExprKind::Name, text: "frame.cameraPosition", wgslType: "vec3f")); }
 
-// The surface's normal in world space, interpolated across the triangle and of length 1, as TSL's `normalWorld`: the
-// normal matrix times the vertex's normal, through a varying, normalized, and negated on the face drawn where that is a
-// back face (`OnSide`), so it faces the camera whatever the material's side.
+// How `v` changes from a fragment to the next one to its right (`dFdx`) and to the next one up (`dFdy`), as TSL's and
+// GLSL's: the fragment stage's alone. WGSL's `dpdy` counts down the screen, as WebGPU's framebuffer does, so `dFdy` is
+// written `-dpdy`, as three.js r187's WGSL builder writes it.
+fn T dFdx<T: Node<T>>(T v) {
+    return v.over(e: withArgs(e: exprOf(kind: ExprKind::Derivative, text: "dpdx", wgslType: v.wgslType()), a: v.expr(),
+                              b: Optional::None, c: Optional::None));
+}
+fn T dFdy<T: Node<T>>(T v) {
+    return v.over(e: withArgs(e: exprOf(kind: ExprKind::Derivative, text: "dpdy", wgslType: v.wgslType()), a: v.expr(),
+                              b: Optional::None, c: Optional::None));
+}
+// The normal of the face being drawn, in world space and of length 1, as TSL's `normalFlat`: the cross product of how
+// the surface's position changes across the screen, so one normal a triangle, whatever normals its vertices hold. It
+// faces the camera whichever way the triangle is wound and whether or not its mesh is mirrored. TSL takes it from the
+// position in view space and turns it to world space; a rotation keeps a cross product, so this is the same vector.
+fn Vec3Node normalFlat() {
+    Vec3Node at = positionWorld();
+    return normalize(v: cross(a: dFdx(v: at), b: dFdy(v: at)));
+}
+
+// The surface's normal in world space, of length 1, as TSL's `normalWorld`. From the vertices: the normal matrix times
+// the vertex's normal, through a varying, normalized, and negated on the face drawn where that is a back face
+// (`OnSide`), so it faces the camera whatever the material's side. In the fragment stage of a material shaded flat,
+// one whose `flatShading` is on or whose geometry has no normal, it is `normalFlat()`, which already faces the camera
+// and is not negated, as three.js r187's `normalView` reads `builder.isFlatShading()`.
 fn Vec3Node normalWorld() {
     Vec3Node turned = modelNormalMatrix() * normalLocal();
     Vec3Node unit = normalize(v: varying(value: turned));
-    return Vec3Node.of(e: withArgs(e: exprOf(kind: ExprKind::OnSide, text: "", wgslType: "vec3f"), a: unit.expr(),
-                                   b: Optional::None, c: Optional::None));
+    Shared<Expr> smooth = withArgs(e: exprOf(kind: ExprKind::OnSide, text: "", wgslType: "vec3f"), a: unit.expr(),
+                                   b: Optional::None, c: Optional::None);
+    Vec3Node faced = normalFlat();
+    return Vec3Node.of(e: withArgs(e: exprOf(kind: ExprKind::SurfaceNormal, text: "normalWorld", wgslType: "vec3f"),
+                                   a: give smooth, b: Optional::Some(value: faced.expr()), c: Optional::None));
 }
 // 1 on a front face and -1 on a back face, by the material's side, as TSL's `faceDirection`: -1 throughout under
 // `Side::Back`, whose faces drawn are back faces; in the vertex stage, 1.

@@ -37,7 +37,7 @@ import {
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage,
     Euler, EulerOrder, Geometry, Material, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
 };
-export { Object3D, NodePart, Walk, Scene, Group, Mesh, PerspectiveCamera, DirectionalLight, AmbientLight,
+export { Object3D, NodePart, Walk, Scene, Group, Mesh, PerspectiveCamera, DirectionalLight, LightAim, AmbientLight,
          ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Background, Instance, LightKind,
          LightInstance, View, ViewClear, ViewDrawn, ViewRect };
 
@@ -1720,24 +1720,34 @@ type resource View {
     }
 }
 
-// A light from far away whose rays are parallel, as the sun's, as three.js's `DirectionalLight`. It points from its world
-// position to `target()`, a point in world space (kyoten's rendering.md § Decided, GFX-1's part 3, the lights' question
-// 3): there is no target object to add to the scene, as three.js's needs. Its colour is white, its intensity 1 and its
-// position (0, 1, 0), so it shines straight down, as three.js's. Its slot in its scene's lights table is written whenever
-// it moved, a parent moved, or its colour, intensity or target changed, so none of these compiles anything.
+// How a directional light is aimed (kyoten's rendering.md § Decided, 2026-12-13, the owner's `LightAim`): at a point in
+// world space, as three.js's target, or along its own -Z, as glTF's KHR_lights_punctual and Unity's, Godot's and Bevy's
+// lights point. three.js aims by its target alone, and its GLTFLoader parents that target at the light's (0, 0, -1) so a
+// loaded light follows its node, which `AlongNegZ` says with no object to add.
+type enum LightAim {
+    AtPoint(F32Vec3 target),   // from its world position towards `target`, a point in world space: turning it does nothing
+    AlongNegZ;                 // along its own -Z, wherever it is: moving it does nothing, turning it or a parent does
+}
+
+// A light from far away whose rays are parallel, as the sun's, as three.js's `DirectionalLight`. `aim()` says where it
+// points, a `LightAim`: at a point in world space, with no target object to add to the scene, as three.js's needs (GFX-1's
+// part 3, the lights' question 3), or along its own -Z, as the glTF loader aims a light it reads. Its colour is white, its
+// intensity 1, its position (0, 1, 0) and its aim the origin, so it shines straight down, as three.js's. Its slot in its
+// scene's lights table is written whenever it moved or turned, a parent did, or its colour, intensity or aim changed, so
+// none of these compiles anything.
 //
-// A light at its own target has no direction: it lights nothing, and the renderer reports it (`GraphicsErrorKind::Light`)
-// when the light is written so, under part 2's question 4.
+// A light at its own target, or along its own -Z scaled to 0 along it, has no direction: it lights nothing, and the
+// renderer reports it (`GraphicsErrorKind::Light`) when the light is written so, under part 2's question 4.
 type resource DirectionalLight implements Object3D {
     NodePart part;
     Color tint = Color.fromHex(hex: 0xffffff);
     float32 strength = 1.0;
-    F32Vec3 aim;
+    LightAim aiming;
 
     public unsafe ctor make() {
         this.part = NodePart.make();
         this.part.pos = F32Vec3.of(x: 0.0, y: 1.0, z: 0.0);
-        this.aim = F32Vec3.zero();
+        this.aiming = LightAim::AtPoint(target: F32Vec3.zero());
     }
 
     // Its colour, written in sRGB and held linear, as every colour is.
@@ -1746,9 +1756,9 @@ type resource DirectionalLight implements Object3D {
     // How strong it is, a factor on its linear colour.
     public const fn float32 intensity() { return this.strength; }
     public unsafe fn ref float32 intensityMut() { this.part.touched(); return this.strength; }
-    // The point in world space it points at: the origin, as three.js's.
-    public const fn F32Vec3 target() { return this.aim; }
-    public unsafe fn ref F32Vec3 targetMut() { this.part.touched(); return this.aim; }
+    // Where it points: at the origin, as three.js's, until written.
+    public const fn LightAim aim() { return this.aiming; }
+    public unsafe fn ref LightAim aimMut() { this.part.touched(); return this.aiming; }
 
     public const fn const ref NodePart node() { return this.part; }
     public fn ref NodePart nodeMut() { return this.part; }
@@ -1756,11 +1766,24 @@ type resource DirectionalLight implements Object3D {
         bool moved = this.part.placeSelf(walk: ref walk, parentWorld: parentWorld, parentMoved: parentMoved);
         if (moved) {
             F32Mat4 w = this.part.anch.worldMatrix();
-            F32Vec3 at = F32Vec3.of(x: w.get(c: 3, r: 0), y: w.get(c: 3, r: 1), z: w.get(c: 3, r: 2));
-            F32Vec3 direction = towardsLight(at: at, target: this.aim);
-            if (direction.lengthSq() == 0.0) {
-                walk.refuse(words: "a directional light sits at its own target, so it has no direction and lights nothing (move it, or its targetMut())");
-            }
+            F32Vec3 direction = F32Vec3.zero();
+            match (this.aiming) {
+                case AtPoint(target: t): {
+                    F32Vec3 at = F32Vec3.of(x: w.get(c: 3, r: 0), y: w.get(c: 3, r: 1), z: w.get(c: 3, r: 2));
+                    direction = towardsLight(at: at, target: t);
+                    if (direction.lengthSq() == 0.0) {
+                        walk.refuse(words: "a directional light sits at its own target, so it has no direction and lights nothing (move it, or its aimMut())");
+                    }
+                }
+                case AlongNegZ: {
+                    // towards the light is its own +Z in world space, the world matrix's third column
+                    F32Vec3 z = F32Vec3.of(x: w.get(c: 2, r: 0), y: w.get(c: 2, r: 1), z: w.get(c: 2, r: 2));
+                    direction = z.lengthSq() == 0.0 ? F32Vec3.zero() : z.normalized();
+                    if (direction.lengthSq() == 0.0) {
+                        walk.refuse(words: "a directional light along its own -Z is scaled to 0 along it, by itself or a parent, so it has no direction and lights nothing (scale it, or its aimMut())");
+                    }
+                }
+            };
             walk.pushLight(slot: ref this.part.lit, kind: SlotKind::Directional, direction: direction,
                            colour: radiance(colour: this.tint, intensity: this.strength));
         }

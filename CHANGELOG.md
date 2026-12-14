@@ -9,6 +9,25 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `drawn()`, with nothing drawn, no renderer and no GPU, bit for bit, for a program with no frame to show that still
   turns a pointer through its views (kyoten's rendering.md § Decided, 2026-12-12). A render's own `drawn()` is made by
   the same function, so every golden draws as before.
+- GFX-2's first part, the glTF loader core, so far (kyoten's rendering.md § Decided, 2026-12-13):
+  - `BufferGeometry` from a program's own attributes, as three.js's: `make()`, `setAttribute`, `getAttribute`,
+    `hasAttribute`, `deleteAttribute`, `attributeNames`, `setIndex`, `clearIndex`, `addGroup`, `clearGroups`,
+    `computeVertexNormals` and `toNonIndexed`, every change moving `version()`. 0.1.0's readers are kept.
+  - `BufferAttribute`, keeping the type its array came in: an `AttributeArray` of int8, uint8, int16, uint16, uint32 or
+    float32, made by `ofInt8` to `ofFloat32`, with its `normalized` flag, an item 1 to 16 values, read by
+    `getComponent` and `getX` to `getW` as three.js's. `setIndex` takes uint8, uint16 or uint32 and gives a `Result`,
+    `GeometryError::NotAnIndex` otherwise.
+  - `graphics::loaders`: `GLTFLoader.parse(bytes:, resolver:)`, a `.gltf`'s JSON or a `.glb`, its buffers from the BIN
+    chunk, a data URI or the program's `Resolver`, and `GLTFParser.loadAccessor(accessorIndex:)`, an accessor as a typed
+    `BufferAttribute`, strided, padded, zero-filled or sparse; every value glTF forbids refused as a `GLTFError` at its
+    JSON pointer.
+- **Breaking, so the next version is 0.2.0** (the owner's "0.2.0 now"): a `DirectionalLight` is aimed by a `LightAim` (kyoten's rendering.md § Decided, 2026-12-13, the owner's
+  "yes, one DirectionalLight with the typed LightAim enum"): `aim()`/`aimMut()` replace `target()`/`targetMut()`.
+  `LightAim::AtPoint(target:)` is the target as it was, the default at the origin; `LightAim::AlongNegZ` shines along
+  the light's own -Z, as glTF's lights and Unity's, Godot's and Bevy's point, and the glTF loader aims a light it reads
+  so. A light along its own -Z scaled to 0 along it lights nothing and is reported as `GraphicsErrorKind::Light`, as a
+  light at its own target is. A program that wrote `light.targetMut() = p` writes
+  `light.aimMut() = LightAim::AtPoint(target: p)`.
 
 ## [0.1.0] — 2026-12-12
 

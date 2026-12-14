@@ -2,8 +2,8 @@
 // model (kyoten's rendering.md § Decided, GFX-1's part 3, the lights' questions 1 and 3, and the owner's (A) of
 // 2026-11-16: a `LightingModel` contract, written once inside a loop over the scene's directional lights).
 //
-// With no GPU: `DirectionalLight`'s and `AmbientLight`'s defaults, three.js r187's; a sun's target, a point in world
-// space; the names the lights' WGSL takes, refused to a program's own function; a program's own model spelled as WGSL,
+// With no GPU: `DirectionalLight`'s and `AmbientLight`'s defaults, three.js r187's; a sun's aim, a point in world space
+// or its own -Z (kyoten's rendering.md § Decided, 2026-12-13, the owner's `LightAim`); the names the lights' WGSL takes, refused to a program's own function; a program's own model spelled as WGSL,
 // what depends on no light written once before the loop, in the fragment stage and in the vertex stage; a material that
 // reads no light declaring none; and each misuse the compiler refuses: a light's value read outside the loop, `lit()`
 // inside `direct()`, the lights read inside a shader function, a program's own light value.
@@ -12,13 +12,15 @@
 // - a box drawn with a program's own material that counts its compiles (tests/src/standard.kama's `Counting`), while
 //   lights are added, dimmed, recoloured, aimed, moved and removed. None of it compiles anything, and each change places
 //   the one light it touched, which `info().matrices` counts. A scene with more directional lights than its buffer first
-//   holds grows it. A sun at its own target is reported once, as `GraphicsErrorKind::Light`, and not again on an unchanged
-//   frame;
+//   holds grows it. A sun at its own target, or one along its own -Z scaled to 0 along it, is reported once, as
+//   `GraphicsErrorKind::Light`, and not again on an unchanged frame;
 // - four boxes, each a program's own model showing what it reads: the lights' colours summed with the ambient light
 //   through the diffuse halves, their directions through the diffuse half, the colours through the specular halves, and
 //   the colours lit in the vertex stage. Each box's centre is held, within one 8-bit step, to the wants worked here in
 //   float64, frame by frame: one sun; dimmed and recoloured; an ambient light added; a second sun; the first removed; the
-//   second under a moved parent; aimed; and six suns, past the buffer's first four.
+//   second under a moved parent; aimed at a point; along its own -Z under a parent turned about Y; that parent moved and
+//   the sun scaled unevenly, which keep its direction; the sun itself turned about X; and six suns, past the buffer's
+//   first four.
 // The frames raise no WebGPU error.
 
 import {
@@ -28,7 +30,7 @@ import {
     gpu::Device, gpu::Queue, gpu::DeviceErrors, gpu::GpuError,
     graphics::Color, graphics::Renderer, graphics::RenderInfo, graphics::RendererErrors, graphics::RenderTarget,
     graphics::Scene, graphics::Group, graphics::Mesh, graphics::PerspectiveCamera, graphics::ToneMapping, graphics::BoxGeometry,
-    graphics::DirectionalLight, graphics::AmbientLight, graphics::Material, graphics::MaterialGpu,
+    graphics::DirectionalLight, graphics::LightAim, graphics::AmbientLight, graphics::Material, graphics::MaterialGpu,
     graphics::NodeBuilder, graphics::MaterialSettings, graphics::ShaderFunction, graphics::Expr, graphics::ExprKind,
     graphics::FloatNode, graphics::Vec3Node, graphics::Vec4Node, graphics::param, graphics::called, graphics::constant,
     graphics::vec3, graphics::vec4, graphics::dot, graphics::max, graphics::varying, graphics::normalWorld,
@@ -53,6 +55,14 @@ fn string vecIs(F32Vec3 v, float32 x, float32 y, float32 z) {
 }
 
 // A program's own typed function named `name`, of one float.
+// How `a` aims, in words: "at (x, y, z)" or "along its own -Z".
+fn string aimIs(LightAim a) {
+    return match (a) {
+        case AtPoint(target: t): "at (${t.x}, ${t.y}, ${t.z})";
+        case AlongNegZ: "along its own -Z";
+    };
+}
+
 fn FloatNode namedLike(string name, FloatNode x) {
     Shared<ShaderFunction> f = new ShaderFunction.make(name: give name);
     FloatNode a = param(function: f, name: "a", value: x);
@@ -242,13 +252,16 @@ unsafe fn void lightCases(ref Verdicts found) {
         if (strength != 1.0) { why = why + " its intensity is ${strength};"; }
         string at = vecIs(v: sun.position(), x: 0.0, y: 1.0, z: 0.0);
         if (!at.isEmpty()) { why = why + " its position: " + at + ";"; }
-        string aim = vecIs(v: sun.target(), x: 0.0, y: 0.0, z: 0.0);
-        if (!aim.isEmpty()) { why = why + " its target: " + aim; }
-        found.add(name: "DirectionalLight: three.js r187's defaults: white, intensity 1, at (0, 1, 0), pointing at the origin, so it shines straight down",
+        string aim = aimIs(a: sun.aim());
+        if (aim != "at (0, 0, 0)") { why = why + " its aim: " + aim; }
+        found.add(name: "DirectionalLight: three.js r187's defaults: white, intensity 1, at (0, 1, 0), aimed at the origin, so it shines straight down",
                   why: give why);
-        sun.targetMut() = F32Vec3.of(x: 3.0, y: -1.0, z: 0.5);
-        found.add(name: "DirectionalLight: target() reads back what targetMut() wrote, a point in world space",
-                  why: vecIs(v: sun.target(), x: 3.0, y: -1.0, z: 0.5));
+        sun.aimMut() = LightAim::AtPoint(target: F32Vec3.of(x: 3.0, y: -1.0, z: 0.5));
+        string atPoint = aimIs(a: sun.aim());
+        sun.aimMut() = LightAim::AlongNegZ;
+        string along = aimIs(a: sun.aim());
+        found.add(name: "DirectionalLight: aim() reads back what aimMut() wrote, a point in world space or its own -Z",
+                  why: atPoint == "at (3, -1, 0.5)" && along == "along its own -Z" ? "" : "it read " + atPoint + ", then " + along);
         sun.intensityMut() = 2.5;
         sun.colorMut() = Color.fromHex(hex: 0x336699);
         uint32 recoloured = sun.color().hex();
@@ -590,10 +603,19 @@ type resource LightsRun {
         this.draw(s: copy s, read: false);
         this.found.add(name: "Renderer: a directional light recoloured (colorMut) compiles nothing, and its frame places it again",
                        why: this.quietly(counted: counted.deref(), want: 1));
-        sun.targetMut() = F32Vec3.of(x: 1.0, y: 0.0, z: 0.0);
+        sun.aimMut() = LightAim::AtPoint(target: F32Vec3.of(x: 1.0, y: 0.0, z: 0.0));
         this.draw(s: copy s, read: false);
-        this.found.add(name: "Renderer: a directional light aimed (targetMut) compiles nothing, and its frame places it again",
+        this.found.add(name: "Renderer: a directional light aimed at a point (aimMut) compiles nothing, and its frame places it again",
                        why: this.quietly(counted: counted.deref(), want: 1));
+        sun.aimMut() = LightAim::AlongNegZ;
+        this.draw(s: copy s, read: false);
+        this.found.add(name: "Renderer: a directional light aimed along its own -Z (aimMut) compiles nothing, and its frame places it again",
+                       why: this.quietly(counted: counted.deref(), want: 1));
+        sun.rotateX(rad: 0.5);
+        this.draw(s: copy s, read: false);
+        this.found.add(name: "Renderer: a directional light along its own -Z, turned, compiles nothing, and its frame places it again",
+                       why: this.quietly(counted: counted.deref(), want: 1));
+        sun.aimMut() = LightAim::AtPoint(target: F32Vec3.of(x: 1.0, y: 0.0, z: 0.0));
         sun.positionMut() = F32Vec3.of(x: 2.0, y: 3.0, z: 1.0);
         this.draw(s: copy s, read: false);
         this.found.add(name: "Renderer: a directional light moved compiles nothing",
@@ -635,7 +657,7 @@ type resource LightsRun {
         // a sun at its own target has no direction: reported once, and not again on an unchanged frame
         Shared<DirectionalLight> aimless = new DirectionalLight.make();
         aimless.positionMut() = F32Vec3.of(x: 1.0, y: 1.0, z: 1.0);
-        aimless.targetMut() = F32Vec3.of(x: 1.0, y: 1.0, z: 1.0);
+        aimless.aimMut() = LightAim::AtPoint(target: F32Vec3.of(x: 1.0, y: 1.0, z: 1.0));
         s.add(object: aimless);
         this.draw(s: copy s, read: false);
         RendererErrors taken = this.drained();
@@ -647,7 +669,9 @@ type resource LightsRun {
             bool light = match (taken.reports()[0].kind()) { case Light: true; case _: false; };
             string words = taken.reports()[0].message();
             if (!light) { why = "its kind is not Light"; }
-            else if (!words.contains(substring: "sits at its own target")) { why = "its words are: " + words; }
+            else if (!words.contains(substring: "sits at its own target") || !words.contains(substring: "(move it, or its aimMut())")) {
+                why = "its words are: " + words;
+            }
         }
         this.found.add(name: "render: a directional light at its own target is reported once, as Light, by takeErrors", why: give why);
         this.draw(s: copy s, read: true);
@@ -655,6 +679,34 @@ type resource LightsRun {
         isize repeated = again.reports().length();
         this.found.add(name: "render: an unchanged frame does not report the light at its target again",
                        why: again.isEmpty() ? "" : "it reported ${repeated} more");
+
+        // a sun along its own -Z, scaled to 0 along it, has no direction: reported once, and not again
+        s.remove(object: aimless);
+        Shared<DirectionalLight> flat = new DirectionalLight.make();
+        flat.aimMut() = LightAim::AlongNegZ;
+        flat.scaleMut() = F32Vec3.of(x: 1.0, y: 1.0, z: 0.0);
+        s.add(object: flat);
+        this.draw(s: copy s, read: false);
+        RendererErrors flattened = this.drained();
+        isize flatKept = flattened.reports().length();
+        string flatWhy = "";
+        if (flatKept != 1) {
+            flatWhy = "takeErrors handed back ${flatKept} report(s)";
+        } else {
+            bool light = match (flattened.reports()[0].kind()) { case Light: true; case _: false; };
+            string words = flattened.reports()[0].message();
+            if (!light) { flatWhy = "its kind is not Light"; }
+            else if (!words.contains(substring: "scaled to 0 along it") || !words.contains(substring: "(scale it, or its aimMut())")) {
+                flatWhy = "its words are: " + words;
+            }
+        }
+        this.found.add(name: "render: a directional light along its own -Z, scaled to 0 along it, is reported once, as Light, by takeErrors",
+                       why: give flatWhy);
+        this.draw(s: copy s, read: true);
+        RendererErrors flatAgain = this.drained();
+        isize flatRepeated = flatAgain.reports().length();
+        this.found.add(name: "render: an unchanged frame does not report the light scaled to 0 again",
+                       why: flatAgain.isEmpty() ? "" : "it reported ${flatRepeated} more");
     }
 
     // The four boxes, left to right: the colours, the directions, the colours through the specular halves, and the
@@ -822,7 +874,7 @@ type resource LightsRun {
             w.ambient(hex: 0x204060, intensity: 0.25);
             this.shows(wants: w, frameName: "the second sun under a moved parent");
             Shared<DirectionalLight> second = this.theSun(first: false);
-            second.targetMut() = F32Vec3.of(x: 1.0, y: 0.0, z: 0.0);
+            second.aimMut() = LightAim::AtPoint(target: F32Vec3.of(x: 1.0, y: 0.0, z: 0.0));
             this.drawShown();
             this.next(to: 8);
         } else if (this.stage == 8) {
@@ -831,6 +883,42 @@ type resource LightsRun {
             w.light(hex: 0x404040, intensity: 0.5, dx: 0.0, dy: 0.0, dz: 1.0);
             w.ambient(hex: 0x204060, intensity: 0.25);
             this.shows(wants: w, frameName: "the second sun aimed at (1, 0, 0)");
+            // the second sun along its own -Z, its parent turned a quarter about Y: it shines along -X
+            Shared<DirectionalLight> second = this.theSun(first: false);
+            second.aimMut() = LightAim::AlongNegZ;
+            Shared<Group> g = match (this.holder) { case Some(value: x): copy x; case None: { panic(msg: "made at stage 6"); } };
+            g.rotateY(rad: radians(deg: 90.0));
+            this.drawShown();
+            this.next(to: 9);
+        } else if (this.stage == 9) {
+            if (!this.settled()) { return false; }
+            Wants w = Wants.make();
+            w.light(hex: 0x404040, intensity: 0.5, dx: 1.0, dy: 0.0, dz: 0.0);
+            w.ambient(hex: 0x204060, intensity: 0.25);
+            this.shows(wants: w, frameName: "the second sun along its own -Z, its parent turned a quarter about Y");
+            // its parent moved and the sun scaled unevenly: its -Z is the same way, three times as long
+            Shared<Group> g = match (this.holder) { case Some(value: x): copy x; case None: { panic(msg: "made at stage 6"); } };
+            g.positionMut() = F32Vec3.of(x: 5.0, y: 0.0, z: 5.0);
+            Shared<DirectionalLight> second = this.theSun(first: false);
+            second.scaleMut() = F32Vec3.of(x: 2.0, y: 2.0, z: 3.0);
+            this.drawShown();
+            this.next(to: 10);
+        } else if (this.stage == 10) {
+            if (!this.settled()) { return false; }
+            Wants w = Wants.make();
+            w.light(hex: 0x404040, intensity: 0.5, dx: 1.0, dy: 0.0, dz: 0.0);
+            w.ambient(hex: 0x204060, intensity: 0.25);
+            this.shows(wants: w, frameName: "the second sun along its own -Z, its parent moved and it scaled, its direction kept");
+            Shared<DirectionalLight> second = this.theSun(first: false);
+            second.rotateX(rad: radians(deg: 90.0));
+            this.drawShown();
+            this.next(to: 11);
+        } else if (this.stage == 11) {
+            if (!this.settled()) { return false; }
+            Wants w = Wants.make();
+            w.light(hex: 0x404040, intensity: 0.5, dx: 0.0, dy: -1.0, dz: 0.0);
+            w.ambient(hex: 0x204060, intensity: 0.25);
+            this.shows(wants: w, frameName: "the second sun along its own -Z, turned a quarter about X, so it shines up");
             // six dim suns, past the buffer's first four, and no other light
             Shared<Scene> s = this.theShown();
             Shared<Group> g = match (this.holder) { case Some(value: x): copy x; case None: { panic(msg: "made at stage 6"); } };
@@ -844,8 +932,8 @@ type resource LightsRun {
                 this.many.add(item: give dim);
             }
             this.drawShown();
-            this.next(to: 9);
-        } else if (this.stage == 9) {
+            this.next(to: 12);
+        } else if (this.stage == 12) {
             if (!this.settled()) { return false; }
             Wants w = Wants.make();
             for (int32 i = 0; i < 6; i = i + 1) { w.light(hex: 0x202020, intensity: 1.0, dx: 0.0, dy: 1.0, dz: 0.0); }

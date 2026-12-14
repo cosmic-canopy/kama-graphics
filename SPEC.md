@@ -327,9 +327,9 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
 - **A view of a flat scene whose cell size is not a finite number above 0 draws nothing,** refused once, of kind
   `GraphicsErrorKind::View`, when a view first names it, whatever renders follow: a scene's cell size is fixed when it
   is made.
-- **A directional light at its own target lights nothing** (§ The scene graph): it has no direction, so its direction
-  is the zero vector, never a NaN, and the renderer records the error, of kind `GraphicsErrorKind::Light`, when the light
-  is written so. That is once each time it changes, never each frame.
+- **A directional light at its own target, or along its own -Z scaled to 0 along it, lights nothing** (§ The scene
+  graph): it has no direction, so its direction is the zero vector, never a NaN, and the renderer records the error, of
+  kind `GraphicsErrorKind::Light`, when the light is written so. That is once each time it changes, never each frame.
 - **A `LightInstance` placed with a matrix whose Z column is zero or not finite lights nothing** (§ The flat scene): its
   direction is the zero vector, and the renderer records the error, of kind `GraphicsErrorKind::Light`, at its next
   render, once until it is placed again.
@@ -388,18 +388,25 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   mesh moved back where it was marks nothing, since the flat scene compares what it is handed.
 - **Lights are scene nodes** (kyoten's rendering.md § Decided, part 3's third part, questions 1 and 3), as three.js's,
   each made with `new …make()` and added where any node is:
-  - **`DirectionalLight`** is light from far away, its rays parallel, as the sun's. It points from its world position to
-    `target()`/`targetMut()`, a `F32Vec3` in world space: there is no target object to add to the scene, as three.js's
-    needs. Its defaults are three.js r187's: `color()` white, `intensity()` 1, its position (0, 1, 0) and its target the
-    origin, so it shines straight down. A program that tracks an object writes the object's world position to
-    `targetMut()`.
+  - **`DirectionalLight`** is light from far away, its rays parallel, as the sun's. `aim()`/`aimMut()` say where it
+    points, a `LightAim` (kyoten's rendering.md § Decided, 2026-12-13):
+    - **`LightAim::AtPoint(target:)`,** from its world position towards a `F32Vec3` in world space, as three.js's target,
+      with no target object to add to the scene, as three.js's needs. Turning it changes nothing. A program that tracks
+      an object writes the object's world position to it.
+    - **`LightAim::AlongNegZ`,** along its own -Z in world space, wherever it is, as glTF's `KHR_lights_punctual` lights
+      point and Unity's, Godot's and Bevy's are aimed: turning it or a parent turns it, and moving it changes nothing. The
+      glTF loader aims a light it reads so, and its node's transform aims it.
+
+    Its defaults are three.js r187's: `color()` white, `intensity()` 1, its position (0, 1, 0) and its aim
+    `AtPoint` the origin, so it shines straight down.
   - **`AmbientLight`** lights every surface alike: `color()` white and `intensity()` 1 by default. Where it is changes
     nothing, and a scene's ambient lights are summed.
-  - `colorMut()`, `intensityMut()` and `targetMut()` mark the light changed, as a transform's write does.
+  - `colorMut()`, `intensityMut()` and `aimMut()` mark the light changed, as a transform's write does.
 - **Each light in a scene owns a slot in the scene's lights table,** written when the light, a parent, its colour, its
-  intensity or its target changed, and given up when it leaves the scene, as a mesh's record is.
-  - A directional light's slot holds its direction, towards the light and of length 1 (its world position minus its
-    target, normalized), and its linear colour × intensity. An ambient light's holds its linear colour × intensity.
+  intensity or its aim changed, and given up when it leaves the scene, as a mesh's record is.
+  - A directional light's slot holds its direction, towards the light and of length 1, and its linear colour ×
+    intensity: aimed at a point, its world position minus the point, normalized; aimed along its -Z, its world matrix's
+    +Z column, normalized. An ambient light's holds its linear colour × intensity.
   - The directional lights reach the GPU as one storage buffer, written again when one changed: 32 bytes each, the
     direction and the colour each a vec3f padded to 16. It holds 4 at first and doubles as it grows, so it is never empty,
     and a frame says how many are live.
@@ -1563,5 +1570,5 @@ Firefox's WebGPU does.
   nodes, as it was with its WGSL by hand.
 - **Printed from outside the program:** the gate counts each leg's printed lines: one for the render refused by the
   renderer that prints, five for the refused adds, one for the refused material, one for the directional light at its
-  own target, two for the light instances placed with no direction, one for the material's pipeline the device refuses, found by a render, in either twin's words, and none
+  own target, one for the directional light along its own -Z scaled to 0 along it, two for the light instances placed with no direction, one for the material's pipeline the device refuses, found by a render, in either twin's words, and none
   from the renderer told not to print.

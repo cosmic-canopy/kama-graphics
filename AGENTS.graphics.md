@@ -135,8 +135,9 @@ functions in kama, a WGSL function as text the escape, and no WESL linker at run
 
 Its third part, the lights, is built, its three questions decided (2026-11-16, kyoten's rendering.md § Decided): the lights
 reach a shader as data, a storage buffer of any length, so a light's change compiles nothing; the direct light reads
-three.js's DFG table through a texture node; a directional light points at `target()`, a world-space point. In four
-steps (SPEC § The renderer, § Materials, § The scene graph, § Typed nodes, § The compiler and § Tests):
+three.js's DFG table through a texture node; a directional light points at a world-space point, `target()` then and a
+`LightAim` since 2026-12-13, which can also point it along its own -Z. In four steps (SPEC § The renderer,
+§ Materials, § The scene graph, § Typed nodes, § The compiler and § Tests):
 - the DFG table and the texture-sample node, on `@kama/gpu`'s `writeTexture`;
 - the lights as scene nodes and their buffer, and, as the owner decided at the step's start, a `LightingModel` contract
   that the compiler writes once inside a loop over the lights;
@@ -247,8 +248,10 @@ of the dependency that has it.
 **This library's own version runs ahead of the registry when a consumer builds on a change before it is published**
 (kyoten's web-and-native.md § Decided, 2026-12-13, the Cargo book's "Working with an unpublished minor version"): the
 manifest says the version `CHANGELOG.md`'s `[Unreleased]` is published as, and the consumer names that version and
-builds on a checkout through kama's overrides until it is. Since 2026-12-13 it says 0.1.1: kyoten's engine calls
-`Renderer::layout`, which 0.1.0 lacks, and names `^0.1.1`.
+builds on a checkout through kama's overrides until it is. On 2026-12-13 it said 0.1.1, since kyoten's engine calls
+`Renderer::layout`, which 0.1.0 lacks; it says 0.2.0 since `DirectionalLight`'s `target()` gave way to `aim()` the same
+day, a break, which kama's caret range admits only in the next minor before 1.0 (the owner's "0.2.0 now"), and kyoten
+names `^0.2.0`.
 
 **CI runs the gate** (`.github/workflows/ci.yml`) on GitHub's hosted runners, Linux, Windows and macOS, on `main`'s
 newest commit, a newer push cancelling the run before it, and a change to docs alone, but the roadmap and `FEATURES.md`,

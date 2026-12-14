@@ -616,25 +616,34 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
 - **`Geometry` is the contract a mesh's shape implements:** its `buffers()`, a `BufferGeometry`.
 - **`BufferGeometry` holds the vertices and their order, as three.js's:** `BufferGeometry.make()` is empty, and a
   program gives it its own vertices.
-  - **An attribute is named, each a `BufferAttribute` of `itemSize` floats a vertex,** 1 to 4:
-    `BufferAttribute.of(array:, itemSize:)`, refused with a `GeometryError` when the size is outside that or the array is
-    not a whole number of items. It is `count()` items, each read with `getX` to `getW`, 0 past its size, and `array()`
-    is its floats.
+  - **An attribute is named, each a `BufferAttribute` of `itemSize` values a vertex, 1 to 16 as a matrix's is, kept in
+    the type its array came in,** as three.js's typed arrays: `ofInt8`, `ofUint8`, `ofInt16` and `ofUint16`, each with
+    its `normalized` flag, and `ofFloat32` and `ofUint32`, never normalized, as glTF forbids it and WebGPU has no format
+    for it. Each takes `array:` and `itemSize:`, and is refused with a `GeometryError` when the size is outside 1 to 16
+    or the array is not a whole number of items. It is `count()` items, `normalized()` is its flag, and `array()` is an
+    `AttributeArray`, its values in their own type for code that matches on it. `getComponent(index:, component:)`
+    reads any of an item's values as a float, as three.js's, and `getX` to `getW` its first four, 0 past its size: a
+    normalized value over its type's maximum, a signed one never below -1, and a 32-bit integer past 2^24 rounded to the
+    nearest float.
   - **`setAttribute(name:, attribute:)` sets one, taking the place of one so named.** `hasAttribute`, `getAttribute`
     (which must be there), `deleteAttribute` and `attributeNames()`, in the order each was first set, read and remove
     them. `vertexCount()` is the position's count, 0 with none.
-  - **`setIndex(index:)` gives the order the triangles take the vertices in,** and `clearIndex()` takes it away, as
-    three.js's `setIndex(null)`, the vertices then drawn in order. `hasIndex()`, `indexCount()` (0 with none) and
-    `indexAt` read it. It is written at 16 bits when every vertex fits, as three.js chooses.
+  - **`setIndex(index:)` gives the order the triangles take the vertices in:** a `BufferAttribute` of one unsigned
+    integer an item, uint8, uint16 or uint32, not normalized, kept in its type. Anything else is refused with
+    `GeometryError::NotAnIndex`, and the index held is kept. `clearIndex()` takes it away, as three.js's
+    `setIndex(null)`, the vertices then drawn in order. `hasIndex()`, `indexCount()` (0 with none) and `indexAt`, exact
+    in each of the three types, read it. It is written at 16 bits when every vertex fits, as three.js chooses.
   - **A group is a run of the index a material draws,** or with no index, of the vertices: `addGroup(start:, count:,
     materialIndex:)`, `clearGroups()`, `groupCount()` and `groupAt`.
   - **`computeVertexNormals()` is three.js's:** each vertex's normal is the sum of the normals of the faces that meet at
     it, each weighted by its area, normalized. With no index no vertex is shared, so each triangle takes its own face's.
-  - **`toNonIndexed()` copies every attribute out in the index's order,** its groups kept.
+  - **`toNonIndexed()` copies every attribute out in the index's order,** each in its own type with its flag, 0 where
+    the index reaches past a shorter attribute's end, its groups kept.
   - **Every change moves its `version()`,** and a renderer writes its buffers again before the next draw on each device
     that drew it.
-  - **A renderer draws its position and its normal for now;** every attribute is drawn with GFX-2's next step. A
-    geometry with no normal draws one of zeros, which an unlit material never reads. `positionAt`, `normalAt` and
+  - **A renderer draws its position and its normal for now, each read as floats through `getComponent`;** every
+    attribute is drawn in its own WebGPU format with GFX-2's next step. A geometry with no normal draws one of zeros,
+    which an unlit material never reads. `positionAt`, `normalAt` and
     `uvAt` read a vertex.
 - **`BoxGeometry.make(width:, height:, depth:)` is three.js's box,** centred on the origin, and
   `BoxGeometry.withSegments(…)` cuts each face into a grid, a count below 1 taken as 1. Its faces are +X, -X, +Y, -Y,
@@ -1406,9 +1415,10 @@ Firefox's WebGPU does.
   printed with its test's name: `flat-core:` (the records a frame writes, one moved, the scene moved, a mesh added and
   removed, and GFX-21's flat scene, below), `presets:` (the quality cases), `pipeline-cache:` (the compiling cases), `material-values:` (a value's change
   compiles nothing) and `geometry-buffer:` (the box's index and groups, and a program's own geometry,
-  `tests/src/geometry.kama`: its attributes, index, groups, normals and `toNonIndexed` with no GPU, then a quad made from
-  attributes and read back on each leg, indexed, in vertex order, with no normal, and moved by a position set after a
-  render, which the next render draws) and `gltf:` (the loader's document, `tests/src/gltf_document.kama`: a `.gltf`
+  `tests/src/geometry.kama`: its attributes in each type, normalized or not, its index, groups, normals and
+  `toNonIndexed` with no GPU, then a quad made from attributes and read back on each leg, indexed, in vertex order, with
+  no normal, moved by a position set after a render, which the next render draws, and made of normalized int16
+  positions with a uint8 index) and `gltf:` (the loader's document, `tests/src/gltf_document.kama`: a `.gltf`
   and a `.glb` read, buffers from each source, and each way a file can be wrong refused with its kind and pointer).
 - **GFX-21's first part, an engine's instances in a flat scene, on each leg's GPU** (`tests/src/flat.kama`), in a
   scene's own flat scene beside its tree, a unit box seen from 4 away at 50 degrees across 64 x 48. A program's own

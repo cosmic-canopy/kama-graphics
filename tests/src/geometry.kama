@@ -1,9 +1,11 @@
-// GFX-2's first part, step 1a: `BufferGeometry` from a program's own attributes, as three.js's `setAttribute`,
+// GFX-2's first part, steps 1a and 1c: `BufferGeometry` from a program's own attributes, as three.js's `setAttribute`,
 // `setIndex`, `addGroup`, `computeVertexNormals` and `toNonIndexed` (FEATURES' geometry-buffer row; kyoten's
-// rendering.md § Decided, 2026-12-13, what GFX-2's loader core draws). With no GPU, the API's values. Then, a step a
+// rendering.md § Decided, 2026-12-13, what GFX-2's loader core draws), each attribute keeping the type its array came
+// in (the same day, the owner's entries on a typed `BufferAttribute`). With no GPU, the API's values. Then, a step a
 // tick on the device the check opened, a quad made from attributes drawn and its texels read back: indexed, in vertex
-// order with no index, with no normal under an unlit material, and moved by a new position attribute after a render,
-// which the next render draws. Its goldens come with the drawing of every attribute (step 2).
+// order with no index, with no normal under an unlit material, moved by a new position attribute after a render, which
+// the next render draws, and from normalized int16 positions and a uint8 index. Its goldens come with the drawing of
+// every attribute (step 2).
 
 import {
     std::collections::DynamicArray,
@@ -13,7 +15,7 @@ import {
     graphics::Color, graphics::Renderer, graphics::RenderTarget, graphics::Scene, graphics::Mesh,
     graphics::PerspectiveCamera, graphics::ToneMapping, graphics::MeshBasicMaterial, graphics::PixelRead,
     graphics::PixelStatus, graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError,
-    graphics::GeometryGroup,
+    graphics::GeometryGroup, graphics::AttributeArray,
     gpuResolved, Verdicts,
 };
 export { geometryCases, GeometryRun };
@@ -21,12 +23,38 @@ export { geometryCases, GeometryRun };
 comptime int64 SETTLE_MS = 10000;
 comptime uint32 SIDE = 32;
 
-// An attribute of `itemSize` from `values`, which the cases make whole.
+// A float32 attribute of `itemSize` from `values`, which the cases make whole.
 fn BufferAttribute made(DynamicArray<float32> values, isize itemSize) {
-    Result<BufferAttribute, GeometryError> r = BufferAttribute.of(array: give values, itemSize: itemSize);
+    Result<BufferAttribute, GeometryError> r = BufferAttribute.ofFloat32(array: give values, itemSize: itemSize);
+    return whole(r: give r);
+}
+
+fn BufferAttribute whole(Result<BufferAttribute, GeometryError> r) {
     return match (give r) {
         case Ok(value: a): give a;
         case Err(error: e): { panic(msg: "a case's attribute was refused: " + e.message()); }
+    };
+}
+
+// `g` indexed by `order`, a uint16 attribute, which the cases make valid.
+fn void indexed(ref BufferGeometry g, DynamicArray<uint16> order) {
+    BufferAttribute index = whole(r: BufferAttribute.ofUint16(array: give order, itemSize: 1, normalized: false));
+    Result<Unit, GeometryError> r = g.setIndex(index: give index);
+    match (r) {
+        case Ok(value: _): { }
+        case Err(error: e): { panic(msg: "a case's index was refused: " + e.message()); }
+    };
+}
+
+// The name of the type `a` holds.
+fn string typeOf(const ref BufferAttribute a) {
+    return match (a.array()) {
+        case Int8(values: _): "int8";
+        case Uint8(values: _): "uint8";
+        case Int16(values: _): "int16";
+        case Uint16(values: _): "uint16";
+        case Uint32(values: _): "uint32";
+        case Float32(values: _): "float32";
     };
 }
 
@@ -40,8 +68,8 @@ fn DynamicArray<float32> quadCorners(float32 lo, float32 hi) {
     return p;
 }
 
-fn DynamicArray<uint32> quadIndex() {
-    DynamicArray<uint32> x = DynamicArray.empty();
+fn DynamicArray<uint16> quadIndex() {
+    DynamicArray<uint16> x = DynamicArray.empty();
     x.add(item: 0); x.add(item: 1); x.add(item: 2);
     x.add(item: 0); x.add(item: 2); x.add(item: 3);
     return x;
@@ -50,7 +78,7 @@ fn DynamicArray<uint32> quadIndex() {
 // The same quad as six vertices, the two triangles in order, for a geometry with no index.
 fn DynamicArray<float32> quadTriangles(float32 lo, float32 hi) {
     DynamicArray<float32> corners = quadCorners(lo: lo, hi: hi);
-    DynamicArray<uint32> order = quadIndex();
+    DynamicArray<uint16> order = quadIndex();
     DynamicArray<float32> p = DynamicArray.empty();
     for (isize i = 0; i < order.length(); i = i + 1) {
         isize at = cast<isize>(order[i]) * 3;
@@ -60,6 +88,12 @@ fn DynamicArray<float32> quadTriangles(float32 lo, float32 hi) {
 }
 
 fn bool near(float32 a, float32 b) { return abs(x: a - b) < 0.0001; }
+
+// Exactly (x, y, z): a value one float32 division gives, compared as one.
+fn string exactly(F32Vec3 got, float32 x, float32 y, float32 z) {
+    if (got.x == x && got.y == y && got.z == z) { return ""; }
+    return "(${got.x}, ${got.y}, ${got.z}), not exactly (${x}, ${y}, ${z}); ";
+}
 
 fn string vecIs(F32Vec3 got, float32 x, float32 y, float32 z) {
     if (near(a: got.x, b: x) && near(a: got.y, b: y) && near(a: got.z, b: z)) { return ""; }
@@ -125,17 +159,23 @@ unsafe fn void geometryCases(ref Verdicts found) {
     {
         DynamicArray<float32> five = DynamicArray.empty();
         for (isize i = 0; i < 5; i = i + 1) { five.add(item: 0.0); }
-        Result<BufferAttribute, GeometryError> zero = BufferAttribute.of(array: copy five, itemSize: 0);
-        Result<BufferAttribute, GeometryError> wide = BufferAttribute.of(array: copy five, itemSize: 5);
-        Result<BufferAttribute, GeometryError> ragged = BufferAttribute.of(array: copy five, itemSize: 3);
-        Result<BufferAttribute, GeometryError> whole = BufferAttribute.of(array: copy five, itemSize: 1);
+        DynamicArray<float32> sixteen = DynamicArray.empty();
+        for (isize i = 0; i < 16; i = i + 1) { sixteen.add(item: 0.0); }
+        DynamicArray<uint8> seventeen = DynamicArray.empty();
+        for (isize i = 0; i < 17; i = i + 1) { seventeen.add(item: 0); }
+        Result<BufferAttribute, GeometryError> zero = BufferAttribute.ofFloat32(array: copy five, itemSize: 0);
+        Result<BufferAttribute, GeometryError> wide = BufferAttribute.ofUint8(array: copy seventeen, itemSize: 17, normalized: false);
+        Result<BufferAttribute, GeometryError> matrix = BufferAttribute.ofFloat32(array: copy sixteen, itemSize: 16);
+        Result<BufferAttribute, GeometryError> ragged = BufferAttribute.ofFloat32(array: copy five, itemSize: 3);
+        Result<BufferAttribute, GeometryError> one = BufferAttribute.ofFloat32(array: copy five, itemSize: 1);
         string why = "";
-        if (zero.isOk() || wide.isOk()) { why = "an item size outside 1 to 4 was taken; "; }
+        if (zero.isOk() || wide.isOk()) { why = "an item size outside 1 to 16 was taken; "; }
+        if (!matrix.isOk()) { why = why + "16 floats were refused as an item of 16; "; }
         if (ragged.isOk()) { why = why + "5 floats were taken as items of 3; "; }
-        if (!whole.isOk()) { why = why + "5 floats were refused as items of 1"; }
+        if (!one.isOk()) { why = why + "5 floats were refused as items of 1"; }
         string said = match (ragged) { case Err(error: e): e.message(); case Ok(value: _): ""; };
         if (!said.contains(substring: "item")) { why = why + "; its words do not name the item: " + said; }
-        found.add(name: "geometry-buffer: a BufferAttribute refuses an item size outside 1 to 4, and an array that is not whole items",
+        found.add(name: "geometry-buffer: a BufferAttribute refuses an item size outside 1 to 16, as a matrix's is 16, and an array that is not whole items",
                   why: give why);
     }
     // the index
@@ -143,7 +183,7 @@ unsafe fn void geometryCases(ref Verdicts found) {
         BufferGeometry g = BufferGeometry.make();
         g.setAttribute(name: "position", attribute: made(values: quadCorners(lo: -1.0, hi: 1.0), itemSize: 3));
         uint32 before = g.version();
-        g.setIndex(index: quadIndex());
+        indexed(g: ref g, order: quadIndex());
         string why = "";
         if (!g.hasIndex() || g.indexCount() != 6 || g.indexAt(at: 5) != 3) { why = "setIndex did not hold the index; "; }
         if (g.version() == before) { why = why + "setIndex did not move the version; "; }
@@ -174,10 +214,10 @@ unsafe fn void geometryCases(ref Verdicts found) {
         p.add(item: 1.0); p.add(item: 0.0); p.add(item: 1.0);
         p.add(item: -1.0); p.add(item: 0.0); p.add(item: 0.0);
         g.setAttribute(name: "position", attribute: made(values: give p, itemSize: 3));
-        DynamicArray<uint32> x = DynamicArray.empty();
+        DynamicArray<uint16> x = DynamicArray.empty();
         x.add(item: 0); x.add(item: 2); x.add(item: 1);   // the tilted face, its normal (-1, 0, 1) / sqrt 2 by area sqrt 2 / 2
         x.add(item: 0); x.add(item: 1); x.add(item: 3);   // the flat face, its normal (0, 0, 1), area 1/2
-        g.setIndex(index: give x);
+        indexed(g: ref g, order: give x);
         uint32 before = g.version();
         g.computeVertexNormals();
         string why = "";
@@ -211,6 +251,92 @@ unsafe fn void geometryCases(ref Verdicts found) {
         found.add(name: "geometry-buffer: computeVertexNormals with no index gives each triangle its own face's normal, flat",
                   why: give why);
     }
+    // each constructor's type
+    {
+        DynamicArray<int8> i8 = DynamicArray.empty(); i8.add(item: -1); i8.add(item: 2);
+        DynamicArray<uint8> u8 = DynamicArray.empty(); u8.add(item: 1); u8.add(item: 2);
+        DynamicArray<int16> i16 = DynamicArray.empty(); i16.add(item: -3); i16.add(item: 4);
+        DynamicArray<uint16> u16 = DynamicArray.empty(); u16.add(item: 5); u16.add(item: 6);
+        DynamicArray<uint32> u32 = DynamicArray.empty(); u32.add(item: 7); u32.add(item: 8);
+        DynamicArray<float32> f32 = DynamicArray.empty(); f32.add(item: 0.5); f32.add(item: 1.5);
+        BufferAttribute a = whole(r: BufferAttribute.ofInt8(array: give i8, itemSize: 2, normalized: false));
+        BufferAttribute b = whole(r: BufferAttribute.ofUint8(array: give u8, itemSize: 1, normalized: true));
+        BufferAttribute c = whole(r: BufferAttribute.ofInt16(array: give i16, itemSize: 2, normalized: true));
+        BufferAttribute d = whole(r: BufferAttribute.ofUint16(array: give u16, itemSize: 1, normalized: false));
+        BufferAttribute e = whole(r: BufferAttribute.ofUint32(array: give u32, itemSize: 2));
+        BufferAttribute f = whole(r: BufferAttribute.ofFloat32(array: give f32, itemSize: 1));
+        string got = typeOf(a: a) + " " + typeOf(a: b) + " " + typeOf(a: c) + " " + typeOf(a: d) + " " + typeOf(a: e) + " " + typeOf(a: f);
+        string why = got == "int8 uint8 int16 uint16 uint32 float32" ? "" : "the types held are " + got + "; ";
+        if (a.normalized() || !b.normalized() || !c.normalized() || d.normalized() || e.normalized() || f.normalized()) {
+            why = why + "a normalized flag is not the one it was made with; ";
+        }
+        isize ca = a.count();
+        isize cb = b.count();
+        if (ca != 1 || cb != 2) { why = why + "counts ${ca} and ${cb}, not 1 and 2; "; }
+        if (!near(a: a.getY(index: 0), b: 2.0) || !near(a: d.getX(index: 1), b: 6.0) || !near(a: e.getY(index: 0), b: 8.0)) {
+            why = why + "a value that is not normalized does not read as itself";
+        }
+        found.add(name: "geometry-buffer: an attribute keeps the type its array came in, int8, uint8, int16, uint16, uint32 or float32, and its normalized flag",
+                  why: give why);
+    }
+    // normalized values
+    {
+        DynamicArray<uint8> u8 = DynamicArray.empty(); u8.add(item: 255); u8.add(item: 51); u8.add(item: 0);
+        DynamicArray<int8> i8 = DynamicArray.empty(); i8.add(item: 127); i8.add(item: -127); i8.add(item: -128);
+        DynamicArray<uint16> u16 = DynamicArray.empty(); u16.add(item: 65535); u16.add(item: 0); u16.add(item: 13107);
+        DynamicArray<int16> i16 = DynamicArray.empty(); i16.add(item: 32767); i16.add(item: -32768); i16.add(item: 16384);
+        BufferAttribute a = whole(r: BufferAttribute.ofUint8(array: give u8, itemSize: 3, normalized: true));
+        BufferAttribute b = whole(r: BufferAttribute.ofInt8(array: give i8, itemSize: 3, normalized: true));
+        BufferAttribute c = whole(r: BufferAttribute.ofUint16(array: give u16, itemSize: 3, normalized: true));
+        BufferAttribute d = whole(r: BufferAttribute.ofInt16(array: give i16, itemSize: 3, normalized: true));
+        float32 half = 16384.0;
+        half = half / 32767.0;
+        string why = exactly(got: F32Vec3.of(x: a.getX(index: 0), y: a.getY(index: 0), z: a.getZ(index: 0)), x: 1.0, y: 0.2, z: 0.0)
+            + exactly(got: F32Vec3.of(x: b.getX(index: 0), y: b.getY(index: 0), z: b.getZ(index: 0)), x: 1.0, y: -1.0, z: -1.0)
+            + exactly(got: F32Vec3.of(x: c.getX(index: 0), y: c.getY(index: 0), z: c.getZ(index: 0)), x: 1.0, y: 0.0, z: 0.2)
+            + exactly(got: F32Vec3.of(x: d.getX(index: 0), y: d.getY(index: 0), z: d.getZ(index: 0)), x: 1.0, y: -1.0, z: half);
+        found.add(name: "geometry-buffer: a normalized attribute reads as three.js's, unsigned over its maximum and signed over its own, never below -1",
+                  why: give why);
+    }
+    // an index keeps its type
+    {
+        BufferGeometry g = BufferGeometry.make();
+        DynamicArray<uint32> big = DynamicArray.empty();
+        big.add(item: 16777217); big.add(item: 0); big.add(item: 1);
+        Result<Unit, GeometryError> r = g.setIndex(index: whole(r: BufferAttribute.ofUint32(array: give big, itemSize: 1)));
+        string why = match (r) { case Ok(value: _): ""; case Err(error: e): "a uint32 index was refused: " + e.message() + "; "; };
+        uint32 first = g.indexAt(at: 0);
+        if (first != 16777217) { why = why + "its first index reads ${first}, not 16777217; "; }
+        DynamicArray<float32> floats = DynamicArray.empty(); floats.add(item: 0.0);
+        DynamicArray<uint16> pairs = DynamicArray.empty(); pairs.add(item: 0); pairs.add(item: 1);
+        DynamicArray<uint8> unit = DynamicArray.empty(); unit.add(item: 0);
+        DynamicArray<int16> negative = DynamicArray.empty(); negative.add(item: 0);
+        Result<Unit, GeometryError> f = g.setIndex(index: whole(r: BufferAttribute.ofFloat32(array: give floats, itemSize: 1)));
+        Result<Unit, GeometryError> p = g.setIndex(index: whole(r: BufferAttribute.ofUint16(array: give pairs, itemSize: 2, normalized: false)));
+        Result<Unit, GeometryError> n = g.setIndex(index: whole(r: BufferAttribute.ofUint8(array: give unit, itemSize: 1, normalized: true)));
+        Result<Unit, GeometryError> s = g.setIndex(index: whole(r: BufferAttribute.ofInt16(array: give negative, itemSize: 1, normalized: false)));
+        if (f.isOk()) { why = why + "a float32 index was taken; "; }
+        if (p.isOk()) { why = why + "an index of two a vertex was taken; "; }
+        if (n.isOk()) { why = why + "a normalized index was taken; "; }
+        if (s.isOk()) { why = why + "a signed index was taken; "; }
+        string said = match (s) { case Err(error: e): e.message(); case Ok(value: _): ""; };
+        if (!said.contains(substring: "index")) { why = why + "its words do not name the index: " + said; }
+        uint32 kept = g.indexAt(at: 0);
+        if (kept != 16777217) { why = why + "a refused index replaced the one held"; }
+        found.add(name: "geometry-buffer: an index keeps its type and reads exactly past 2^24, and setIndex refuses what is not one unsigned integer an item, not normalized",
+                  why: give why);
+    }
+    // a matrix's components
+    {
+        DynamicArray<float32> m = DynamicArray.empty();
+        for (isize i = 0; i < 32; i = i + 1) { m.add(item: cast<float32>(i)); }
+        BufferAttribute a = whole(r: BufferAttribute.ofFloat32(array: give m, itemSize: 16));
+        float32 last = a.getComponent(index: 1, component: 15);
+        float32 x = a.getX(index: 1);
+        string why = near(a: last, b: 31.0) && near(a: x, b: 16.0) ? "" : "item 1's last component reads ${last} and its first ${x}";
+        found.add(name: "geometry-buffer: getComponent reads any of an item's components, a matrix's sixteenth among them, as three.js's",
+                  why: give why);
+    }
     // toNonIndexed
     {
         BufferGeometry g = BufferGeometry.make();
@@ -218,7 +344,12 @@ unsafe fn void geometryCases(ref Verdicts found) {
         DynamicArray<float32> uv = DynamicArray.empty();
         for (isize i = 0; i < 8; i = i + 1) { uv.add(item: cast<float32>(i)); }
         g.setAttribute(name: "uv", attribute: made(values: give uv, itemSize: 2));
-        g.setIndex(index: quadIndex());
+        DynamicArray<int16> tint = DynamicArray.empty();
+        for (isize i = 0; i < 4; i = i + 1) { tint.add(item: cast<int16>(i * 1000 - 1000)); }
+        g.setAttribute(name: "tint", attribute: whole(r: BufferAttribute.ofInt16(array: give tint, itemSize: 1, normalized: true)));
+        DynamicArray<uint8> few = DynamicArray.empty(); few.add(item: 9); few.add(item: 9);
+        g.setAttribute(name: "few", attribute: whole(r: BufferAttribute.ofUint8(array: give few, itemSize: 1, normalized: false)));
+        indexed(g: ref g, order: quadIndex());
         g.addGroup(start: 3, count: 3, materialIndex: 2);
         BufferGeometry out = g.toNonIndexed();
         string why = "";
@@ -230,8 +361,19 @@ unsafe fn void geometryCases(ref Verdicts found) {
                 || !near(a: out.getAttribute(name: "uv").getX(index: 5), b: 6.0))) {
             why = why + "its sixth vertex is not corner 3's; ";
         }
-        if (out.groupCount() != 1 || out.groupAt(at: 0).start != 3 || out.groupAt(at: 0).materialIndex != 2) { why = why + "its group was not kept"; }
-        found.add(name: "geometry-buffer: toNonIndexed copies every attribute out in the index's order, its groups kept, as three.js's",
+        if (out.groupCount() != 1 || out.groupAt(at: 0).start != 3 || out.groupAt(at: 0).materialIndex != 2) { why = why + "its group was not kept; "; }
+        if (out.hasAttribute(name: "tint")) {
+            string t = typeOf(a: out.getAttribute(name: "tint"));
+            bool n = out.getAttribute(name: "tint").normalized();
+            float32 last = out.getAttribute(name: "tint").getX(index: 5);   // corner 3's, 2000 / 32767
+            if (t != "int16" || !n || !near(a: last, b: 2000.0 / 32767.0)) { why = why + "its int16 attribute became ${t}, normalized ${n}, its last ${last}"; }
+        } else { why = why + "its int16 attribute was not kept"; }
+        if (out.hasAttribute(name: "few")) {
+            float32 first = out.getAttribute(name: "few").getX(index: 0);   // corner 0's, 9
+            float32 past = out.getAttribute(name: "few").getX(index: 5);    // corner 3, past its two items: 0
+            if (first != 9.0 || past != 0.0) { why = why + "an attribute of two items reads ${first} at corner 0 and ${past} past its end, not 9 and 0"; }
+        } else { why = why + "an attribute of two items was not kept"; }
+        found.add(name: "geometry-buffer: toNonIndexed copies every attribute out in the index's order, its type and its groups kept, zeros past a short one's end, as three.js's",
                   why: give why);
     }
 }
@@ -324,14 +466,26 @@ type resource GeometryRun {
         return "";
     }
 
-    // The next case's geometry: 1 indexed, 2 in vertex order, 3 with no normal, 4 to be moved.
+    // The next case's geometry: 1 indexed, 2 in vertex order, 3 with no normal, 4 to be moved, 5 of normalized int16
+    // positions and a uint8 index.
     fn Shared<BufferGeometry> shaped(int32 kind) {
         Shared<BufferGeometry> g = new BufferGeometry.make();
         if (kind == 2) {
             g.setAttribute(name: "position", attribute: made(values: quadTriangles(lo: -0.5, hi: 0.5), itemSize: 3));
+        } else if (kind == 5) {
+            DynamicArray<int16> p = DynamicArray.empty();
+            DynamicArray<float32> corners = quadCorners(lo: -0.5, hi: 0.5);
+            for (isize i = 0; i < corners.length(); i = i + 1) { p.add(item: cast<int16>(corners[i] * 32766.0)); }
+            g.setAttribute(name: "position", attribute: whole(r: BufferAttribute.ofInt16(array: give p, itemSize: 3, normalized: true)));
+            DynamicArray<uint16> order = quadIndex();
+            DynamicArray<uint8> small = DynamicArray.empty();
+            for (isize i = 0; i < order.length(); i = i + 1) { small.add(item: cast<uint8>(order[i])); }
+            BufferAttribute index = whole(r: BufferAttribute.ofUint8(array: give small, itemSize: 1, normalized: false));
+            Result<Unit, GeometryError> r = g.setIndex(index: give index);
+            match (r) { case Ok(value: _): { } case Err(error: e): { panic(msg: "the quad's uint8 index was refused: " + e.message()); } };
         } else {
             g.setAttribute(name: "position", attribute: made(values: quadCorners(lo: -0.5, hi: 0.5), itemSize: 3));
-            g.setIndex(index: quadIndex());
+            indexed(g: ref g, order: quadIndex());
         }
         if (kind != 3) { g.computeVertexNormals(); }
         return g;
@@ -339,7 +493,7 @@ type resource GeometryRun {
 
     public unsafe fn bool step() {
         if (this.stage == 0) { this.draw(geometry: this.shaped(kind: 1)); this.stage = 1; return false; }
-        if (this.stage >= 1 && this.stage <= 5) {
+        if (this.stage >= 1 && this.stage <= 6) {
             DynamicArray<uint8> frame = DynamicArray.empty();
             string why = "";
             if (!this.polled(frame: ref frame, why: ref why)) { return false; }
@@ -365,15 +519,19 @@ type resource GeometryRun {
                     case None: { }
                 };
                 this.again();
-            } else {
+            } else if (this.stage == 5) {
                 this.found.add(name: "geometry-buffer: a position attribute set after a render is drawn by the next, the quad moved out of view",
+                               why: give why);
+                this.draw(geometry: this.shaped(kind: 5));
+            } else {
+                this.found.add(name: "geometry-buffer: a quad of normalized int16 positions and a uint8 index draws as its float32 one does",
                                why: give why);
                 DeviceErrors errs = this.device.takeErrors();
                 isize nerr = errs.reports().length();
                 string firstError = nerr > 0 ? errs.reports()[0].message() : "";
                 this.found.add(name: "geometry-buffer: its frames raise no WebGPU error",
                                why: errs.isEmpty() ? "" : "the channel holds ${nerr} error(s), the first: " + firstError);
-                this.stage = 6;
+                this.stage = 7;
                 return true;
             }
             this.stage = this.stage + 1;

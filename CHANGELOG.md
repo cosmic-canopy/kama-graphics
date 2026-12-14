@@ -28,6 +28,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so. A light along its own -Z scaled to 0 along it lights nothing and is reported as `GraphicsErrorKind::Light`, as a
   light at its own target is. A program that wrote `light.targetMut() = p` writes
   `light.aimMut() = LightAim::AtPoint(target: p)`.
+- Every node has three.js's `name()`/`nameMut()`, `""` until a program names it, and `getObjectByName(name:)`, the first
+  node below it so named, its children depth-first (kyoten's rendering.md § Decided, 2026-12-13). three.js's also checks
+  the node itself first, which joins when kama's KR-395 lets a node hand back the `Shared` that holds it.
 
 ## [0.1.0] — 2026-12-12
 

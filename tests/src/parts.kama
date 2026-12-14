@@ -1,5 +1,5 @@
 // GFX-1's part 2, with no GPU: `Euler` and its safeguards, `BoxGeometry` as three.js's, the camera's reversed depth,
-// `MeshBasicMaterial`, and the tree's add and remove (kyoten's rendering.md § Decided, GFX-1's part 2). Each want is
+// `MeshBasicMaterial`, and the tree's add and remove (kyoten's rendering.md § Decided, GFX-1's part 2), and its names. Each want is
 // three.js's own number or one reached another way: a rotation's quaternion against the product of its axes' matrices,
 // a box's first vertices against three.js's `buildPlane` worked by hand, its winding against its normals.
 
@@ -9,7 +9,8 @@ import {
     std::math::sin, std::math::cos, std::math::radians,
     graphics::Euler, graphics::EulerOrder, graphics::BoxGeometry, graphics::BufferGeometry, graphics::Geometry,
     graphics::GeometryGroup, graphics::MeshBasicMaterial, graphics::Material, graphics::PerspectiveCamera,
-    graphics::Scene, graphics::Group, graphics::Mesh, graphics::Object3D, graphics::Color,
+    graphics::Scene, graphics::Group, graphics::Mesh, graphics::Object3D, graphics::Color, graphics::DirectionalLight,
+    graphics::AmbientLight,
     Verdicts,
 };
 export { partCases };
@@ -378,10 +379,148 @@ unsafe fn void loopCases(ref Verdicts found) {
               why: moved && followed ? "" : "add said ${moved}, and the old and new parents did not follow");
 }
 
+// Where `getObjectByName` found a node, by the x of its position, which each node below sets apart; -1 for none.
+unsafe fn float32 foundAt(const ref Optional<Shared<Object3D>> o) {
+    return match (o) { case Some(value: n): n.node().position().x; case None: -1.0; };
+}
+
+// Every node carries three.js's `name`, "" by default, and `getObjectByName` finds one below a node (kyoten's
+// rendering.md § Decided, 2026-12-13, the owner's entries on names): its children depth-first, the first match, the
+// node itself left out until kama's KR-395 lets a node hand back the `Shared` holding it.
+unsafe fn void nameCases(ref Verdicts found) {
+    Shared<Scene> scene = new Scene.make();
+    Shared<Group> door = new Group.make();
+    Shared<BoxGeometry> geo = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+    Shared<MeshBasicMaterial> look = new MeshBasicMaterial.make();
+    Shared<Mesh> knob = new Mesh.make(geometry: geo, material: look);
+    Shared<PerspectiveCamera> eye = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+    Shared<DirectionalLight> sun = new DirectionalLight.make();
+    Shared<AmbientLight> sky = new AmbientLight.make();
+    string named = "";
+    if (!scene.name().isEmpty()) { named = named + " the scene"; }
+    if (!door.name().isEmpty()) { named = named + " a group"; }
+    if (!knob.name().isEmpty()) { named = named + " a mesh"; }
+    if (!eye.name().isEmpty()) { named = named + " a camera"; }
+    if (!sun.name().isEmpty()) { named = named + " a directional light"; }
+    if (!sky.name().isEmpty()) { named = named + " an ambient light"; }
+    found.add(name: "names: every kind of node is named \"\" until a program names it, as three.js's",
+              why: named.isEmpty() ? "" : "named:" + named);
+    scene.nameMut() = "world";
+    door.nameMut() = "door";
+    knob.nameMut() = "knob";
+    eye.nameMut() = "eye";
+    sun.nameMut() = "sun";
+    sky.nameMut() = "sky";
+    string read = scene.name() + "," + door.name() + "," + knob.name() + "," + eye.name() + "," + sun.name() + "," + sky.name();
+    found.add(name: "names: name() reads back what nameMut() wrote, on every kind of node",
+              why: read == "world,door,knob,eye,sun,sky" ? "" : "it read " + read);
+
+    // world ─ door (x 1) ─ knob (x 5)
+    //       │            └ door (x 2)
+    //       ├ sun ─ bulb (x 4) ─ an unnamed group (x 6)
+    //       └ knob (x 3)
+    Shared<Group> inner = new Group.make();
+    inner.nameMut() = "door";
+    Shared<Group> later = new Group.make();
+    later.nameMut() = "knob";
+    Shared<Group> bulb = new Group.make();
+    bulb.nameMut() = "bulb";
+    Shared<Group> plain = new Group.make();
+    door.positionMut() = F32Vec3.of(x: 1.0, y: 0.0, z: 0.0);
+    inner.positionMut() = F32Vec3.of(x: 2.0, y: 0.0, z: 0.0);
+    later.positionMut() = F32Vec3.of(x: 3.0, y: 0.0, z: 0.0);
+    bulb.positionMut() = F32Vec3.of(x: 4.0, y: 0.0, z: 0.0);
+    knob.positionMut() = F32Vec3.of(x: 5.0, y: 0.0, z: 0.0);
+    plain.positionMut() = F32Vec3.of(x: 6.0, y: 0.0, z: 0.0);
+    scene.add(object: door);
+    door.add(object: knob);
+    door.add(object: inner);
+    scene.add(object: sun);
+    sun.add(object: bulb);
+    bulb.add(object: plain);
+    scene.add(object: later);
+
+    Optional<Shared<Object3D>> firstKnob = scene.getObjectByName(name: "knob");
+    float32 knobAt = foundAt(o: firstKnob);
+    found.add(name: "names: getObjectByName gives the first match depth-first: the door's knob before the scene's later knob",
+              why: knobAt == 5.0 ? "" : "it found the node at x ${knobAt}");
+    Optional<Shared<Object3D>> outer = scene.getObjectByName(name: "door");
+    float32 doorAt = foundAt(o: outer);
+    found.add(name: "names: getObjectByName gives a node before its children: the outer door, not the door inside it",
+              why: doorAt == 1.0 ? "" : "it found the node at x ${doorAt}");
+    Optional<Shared<Object3D>> within = door.getObjectByName(name: "door");
+    float32 withinAt = foundAt(o: within);
+    found.add(name: "names: getObjectByName searches a node's children, not the node itself, until kama's KR-395: a door holding a door answers the inner one",
+              why: withinAt == 2.0 ? "" : "it found the node at x ${withinAt}");
+    Optional<Shared<Object3D>> underLight = scene.getObjectByName(name: "bulb");
+    float32 bulbAt = foundAt(o: underLight);
+    found.add(name: "names: getObjectByName searches below a light, as below any node",
+              why: bulbAt == 4.0 ? "" : "it found the node at x ${bulbAt}");
+    Optional<Shared<Object3D>> none = scene.getObjectByName(name: "window");
+    float32 noneAt = foundAt(o: none);
+    found.add(name: "names: getObjectByName gives None when no node below has the name",
+              why: noneAt == -1.0 ? "" : "it found the node at x ${noneAt}");
+    Optional<Shared<Object3D>> unnamed = scene.getObjectByName(name: "");
+    float32 unnamedAt = foundAt(o: unnamed);
+    found.add(name: "names: an unnamed node answers \"\", as three.js's",
+              why: unnamedAt == 6.0 ? "" : "it found the node at x ${unnamedAt}");
+    knob.nameMut() = "handle";
+    Optional<Shared<Object3D>> renamed = scene.getObjectByName(name: "handle");
+    Optional<Shared<Object3D>> next = scene.getObjectByName(name: "knob");
+    float32 renamedAt = foundAt(o: renamed);
+    float32 nextAt = foundAt(o: next);
+    found.add(name: "names: a node renamed is found by its new name, and its old name finds the next node so named",
+              why: renamedAt == 5.0 && nextAt == 3.0 ? "" : "the new name found x ${renamedAt}, the old x ${nextAt}");
+
+    // every kind answers through its own handle: a child named "part" under each, at x 7 to 12
+    Shared<Group> underScene = new Group.make();
+    Shared<Group> underGroup = new Group.make();
+    Shared<Group> underMesh = new Group.make();
+    Shared<Group> underCamera = new Group.make();
+    Shared<Group> underSun = new Group.make();
+    Shared<Group> underSky = new Group.make();
+    Shared<Scene> stage = new Scene.make();
+    Shared<Group> holder = new Group.make();
+    underScene.nameMut() = "part";
+    underGroup.nameMut() = "part";
+    underMesh.nameMut() = "part";
+    underCamera.nameMut() = "part";
+    underSun.nameMut() = "part";
+    underSky.nameMut() = "part";
+    underScene.positionMut() = F32Vec3.of(x: 7.0, y: 0.0, z: 0.0);
+    underGroup.positionMut() = F32Vec3.of(x: 8.0, y: 0.0, z: 0.0);
+    underMesh.positionMut() = F32Vec3.of(x: 9.0, y: 0.0, z: 0.0);
+    underCamera.positionMut() = F32Vec3.of(x: 10.0, y: 0.0, z: 0.0);
+    underSun.positionMut() = F32Vec3.of(x: 11.0, y: 0.0, z: 0.0);
+    underSky.positionMut() = F32Vec3.of(x: 12.0, y: 0.0, z: 0.0);
+    stage.add(object: underScene);
+    holder.add(object: underGroup);
+    knob.add(object: underMesh);
+    eye.add(object: underCamera);
+    sun.add(object: underSun);
+    sky.add(object: underSky);
+    Optional<Shared<Object3D>> inScene = stage.getObjectByName(name: "part");
+    Optional<Shared<Object3D>> inGroup = holder.getObjectByName(name: "part");
+    Optional<Shared<Object3D>> inMesh = knob.getObjectByName(name: "part");
+    Optional<Shared<Object3D>> inCamera = eye.getObjectByName(name: "part");
+    Optional<Shared<Object3D>> inSun = sun.getObjectByName(name: "part");
+    Optional<Shared<Object3D>> inSky = sky.getObjectByName(name: "part");
+    float32 sceneAt = foundAt(o: inScene);
+    float32 groupAt = foundAt(o: inGroup);
+    float32 meshAt = foundAt(o: inMesh);
+    float32 cameraAt = foundAt(o: inCamera);
+    float32 sunAt = foundAt(o: inSun);
+    float32 skyAt = foundAt(o: inSky);
+    found.add(name: "names: every kind of node answers getObjectByName through its own handle",
+              why: sceneAt == 7.0 && groupAt == 8.0 && meshAt == 9.0 && cameraAt == 10.0 && sunAt == 11.0 && skyAt == 12.0 ? ""
+                   : "the scene found x ${sceneAt}, the group ${groupAt}, the mesh ${meshAt}, the camera ${cameraAt}, the sun ${sunAt}, the sky ${skyAt}");
+}
+
 unsafe fn void partCases(ref Verdicts found) {
     eulerCases(found: ref found);
     boxCases(found: ref found);
     cameraCases(found: ref found);
     materialCases(found: ref found);
     treeCases(found: ref found);
+    nameCases(found: ref found);
 }

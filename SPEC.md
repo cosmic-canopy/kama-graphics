@@ -371,6 +371,14 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   Godot's `is_ancestor_of`; a node is not its own ancestor. `parent.add(object: child)` is refused exactly when `child`
   is `parent` or `child.isAncestorOf(object: parent)`, so a program that must not print, such as an editor refusing a
   drag, asks first.
+- **Every node has three.js's `name`,** `name()`/`nameMut()`, a `string`, `""` until a program names it (kyoten's
+  rendering.md § Decided, 2026-12-13). Nothing is drawn by it, so naming a node marks nothing. The glTF loader names the
+  nodes it makes as three.js's `GLTFLoader` does.
+- **`getObjectByName(name:)` gives the first node below this one with that name,** an `Optional<Shared<Object3D>>`:
+  its children in order, each before its own children, as three.js's. An unnamed node answers `""`. **Departure:**
+  three.js's checks the node itself first and can answer `this`; a kama method cannot hand back the `Shared` that holds
+  its object (kyoten's KY-58, kama's KR-395), so the node itself is left out, and a program holding it compares its
+  `name()`. When KR-395 lands the self check joins, and a node named like one of its children then answers itself.
 - **The transform is three.js's, through property pairs** (area 2, item 3): `position()`/`positionMut()` and
   `scale()`/`scaleMut()` are std::math `F32Vec3`s, Y up, right-handed, metres. A write marks the node changed, so a program
   never sets a needs-update flag. `matrixWorld()` is the node's world matrix as of the last render.

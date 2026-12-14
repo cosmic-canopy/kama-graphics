@@ -1,0 +1,384 @@
+// GFX-2's first part, step 1a: `BufferGeometry` from a program's own attributes, as three.js's `setAttribute`,
+// `setIndex`, `addGroup`, `computeVertexNormals` and `toNonIndexed` (FEATURES' geometry-buffer row; kyoten's
+// rendering.md § Decided, 2026-12-13, what GFX-2's loader core draws). With no GPU, the API's values. Then, a step a
+// tick on the device the check opened, a quad made from attributes drawn and its texels read back: indexed, in vertex
+// order with no index, with no normal under an unlit material, and moved by a new position attribute after a render,
+// which the next render draws. Its goldens come with the drawing of every attribute (step 2).
+
+import {
+    std::collections::DynamicArray,
+    std::math::F32Vec3, std::math::radians, std::math::abs,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue, gpu::DeviceErrors,
+    graphics::Color, graphics::Renderer, graphics::RenderTarget, graphics::Scene, graphics::Mesh,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::MeshBasicMaterial, graphics::PixelRead,
+    graphics::PixelStatus, graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError,
+    graphics::GeometryGroup,
+    gpuResolved, Verdicts,
+};
+export { geometryCases, GeometryRun };
+
+comptime int64 SETTLE_MS = 10000;
+comptime uint32 SIDE = 32;
+
+// An attribute of `itemSize` from `values`, which the cases make whole.
+fn BufferAttribute made(DynamicArray<float32> values, isize itemSize) {
+    Result<BufferAttribute, GeometryError> r = BufferAttribute.of(array: give values, itemSize: itemSize);
+    return match (give r) {
+        case Ok(value: a): give a;
+        case Err(error: e): { panic(msg: "a case's attribute was refused: " + e.message()); }
+    };
+}
+
+// A quad in the z = 0 plane, x and y from `lo` to `hi`, as four vertices, counter-clockwise seen from +z.
+fn DynamicArray<float32> quadCorners(float32 lo, float32 hi) {
+    DynamicArray<float32> p = DynamicArray.empty();
+    p.add(item: lo); p.add(item: lo); p.add(item: 0.0);
+    p.add(item: hi); p.add(item: lo); p.add(item: 0.0);
+    p.add(item: hi); p.add(item: hi); p.add(item: 0.0);
+    p.add(item: lo); p.add(item: hi); p.add(item: 0.0);
+    return p;
+}
+
+fn DynamicArray<uint32> quadIndex() {
+    DynamicArray<uint32> x = DynamicArray.empty();
+    x.add(item: 0); x.add(item: 1); x.add(item: 2);
+    x.add(item: 0); x.add(item: 2); x.add(item: 3);
+    return x;
+}
+
+// The same quad as six vertices, the two triangles in order, for a geometry with no index.
+fn DynamicArray<float32> quadTriangles(float32 lo, float32 hi) {
+    DynamicArray<float32> corners = quadCorners(lo: lo, hi: hi);
+    DynamicArray<uint32> order = quadIndex();
+    DynamicArray<float32> p = DynamicArray.empty();
+    for (isize i = 0; i < order.length(); i = i + 1) {
+        isize at = cast<isize>(order[i]) * 3;
+        p.add(item: corners[at]); p.add(item: corners[at + 1]); p.add(item: corners[at + 2]);
+    }
+    return p;
+}
+
+fn bool near(float32 a, float32 b) { return abs(x: a - b) < 0.0001; }
+
+fn string vecIs(F32Vec3 got, float32 x, float32 y, float32 z) {
+    if (near(a: got.x, b: x) && near(a: got.y, b: y) && near(a: got.z, b: z)) { return ""; }
+    return "(${got.x}, ${got.y}, ${got.z}), not (${x}, ${y}, ${z})";
+}
+
+// The normal attribute's vertex `at`.
+fn F32Vec3 normalOf(const ref BufferGeometry g, isize at) {
+    if (!g.hasAttribute(name: "normal")) { return F32Vec3.of(x: 9.0, y: 9.0, z: 9.0); }
+    return F32Vec3.of(x: g.getAttribute(name: "normal").getX(index: at), y: g.getAttribute(name: "normal").getY(index: at),
+                      z: g.getAttribute(name: "normal").getZ(index: at));
+}
+
+// "" when `g` has the attribute `name`, `size` floats a vertex and `count` of them.
+fn string shapeOf(const ref BufferGeometry g, string name, isize size, isize count) {
+    if (!g.hasAttribute(name: name)) { return name + " is not there; "; }
+    isize s = g.getAttribute(name: name).itemSize();
+    isize c = g.getAttribute(name: name).count();
+    if (s != size || c != count) { return name + " is ${s} a vertex, ${c} of them, not ${size} and ${count}; "; }
+    return "";
+}
+
+unsafe fn void geometryCases(ref Verdicts found) {
+    // the attributes, by name
+    {
+        BufferGeometry g = BufferGeometry.make();
+        string why = "";
+        if (g.hasAttribute(name: "position") || g.vertexCount() != 0 || g.hasIndex() || g.indexCount() != 0) {
+            why = "a new geometry is not empty";
+        }
+        g.setAttribute(name: "position", attribute: made(values: quadCorners(lo: -1.0, hi: 1.0), itemSize: 3));
+        DynamicArray<float32> uv = DynamicArray.empty();
+        for (isize i = 0; i < 8; i = i + 1) { uv.add(item: cast<float32>(i)); }
+        g.setAttribute(name: "uv", attribute: made(values: give uv, itemSize: 2));
+        why = why + shapeOf(g: g, name: "position", size: 3, count: 4) + shapeOf(g: g, name: "uv", size: 2, count: 4);
+        if (g.vertexCount() != 4) { isize n = g.vertexCount(); why = why + "${n} vertices, not 4; "; }
+        if (!near(a: g.getAttribute(name: "position").getX(index: 2), b: 1.0) || !near(a: g.getAttribute(name: "position").getY(index: 2), b: 1.0)
+            || !near(a: g.getAttribute(name: "uv").getY(index: 3), b: 7.0)) {
+            why = why + "an item reads another value; ";
+        }
+        DynamicArray<string> names = g.attributeNames();
+        if (names.length() != 2 || names[0] != "position" || names[1] != "uv") { why = why + "its attributes are not position and uv, in order"; }
+        found.add(name: "geometry-buffer: a program's own geometry holds its attributes by name, each its item size a vertex and its count the array over that size",
+                  why: give why);
+    }
+    // replaced and deleted
+    {
+        BufferGeometry g = BufferGeometry.make();
+        g.setAttribute(name: "position", attribute: made(values: quadCorners(lo: -1.0, hi: 1.0), itemSize: 3));
+        uint32 before = g.version();
+        g.setAttribute(name: "position", attribute: made(values: quadTriangles(lo: 0.0, hi: 2.0), itemSize: 3));
+        string why = "";
+        if (g.vertexCount() != 6 || g.attributeNames().length() != 1) { why = "setAttribute of a name there did not replace it; "; }
+        if (g.version() == before) { why = why + "its version did not move; "; }
+        uint32 held = g.version();
+        g.deleteAttribute(name: "position");
+        if (g.hasAttribute(name: "position") || g.vertexCount() != 0) { why = why + "deleteAttribute left it; "; }
+        if (g.version() == held) { why = why + "deleting did not move its version"; }
+        found.add(name: "geometry-buffer: setAttribute of a name already there replaces it, deleteAttribute takes it away, and each moves the geometry's version",
+                  why: give why);
+    }
+    // a refused attribute
+    {
+        DynamicArray<float32> five = DynamicArray.empty();
+        for (isize i = 0; i < 5; i = i + 1) { five.add(item: 0.0); }
+        Result<BufferAttribute, GeometryError> zero = BufferAttribute.of(array: copy five, itemSize: 0);
+        Result<BufferAttribute, GeometryError> wide = BufferAttribute.of(array: copy five, itemSize: 5);
+        Result<BufferAttribute, GeometryError> ragged = BufferAttribute.of(array: copy five, itemSize: 3);
+        Result<BufferAttribute, GeometryError> whole = BufferAttribute.of(array: copy five, itemSize: 1);
+        string why = "";
+        if (zero.isOk() || wide.isOk()) { why = "an item size outside 1 to 4 was taken; "; }
+        if (ragged.isOk()) { why = why + "5 floats were taken as items of 3; "; }
+        if (!whole.isOk()) { why = why + "5 floats were refused as items of 1"; }
+        string said = match (ragged) { case Err(error: e): e.message(); case Ok(value: _): ""; };
+        if (!said.contains(substring: "item")) { why = why + "; its words do not name the item: " + said; }
+        found.add(name: "geometry-buffer: a BufferAttribute refuses an item size outside 1 to 4, and an array that is not whole items",
+                  why: give why);
+    }
+    // the index
+    {
+        BufferGeometry g = BufferGeometry.make();
+        g.setAttribute(name: "position", attribute: made(values: quadCorners(lo: -1.0, hi: 1.0), itemSize: 3));
+        uint32 before = g.version();
+        g.setIndex(index: quadIndex());
+        string why = "";
+        if (!g.hasIndex() || g.indexCount() != 6 || g.indexAt(at: 5) != 3) { why = "setIndex did not hold the index; "; }
+        if (g.version() == before) { why = why + "setIndex did not move the version; "; }
+        g.clearIndex();
+        if (g.hasIndex() || g.indexCount() != 0) { why = why + "clearIndex left an index"; }
+        found.add(name: "geometry-buffer: setIndex holds the index, and clearIndex leaves the geometry drawn in vertex order",
+                  why: give why);
+    }
+    // groups
+    {
+        BufferGeometry g = BufferGeometry.make();
+        g.addGroup(start: 0, count: 3, materialIndex: 0);
+        g.addGroup(start: 3, count: 3, materialIndex: 1);
+        string why = "";
+        if (g.groupCount() != 2 || g.groupAt(at: 1).start != 3 || g.groupAt(at: 1).materialIndex != 1) { why = "addGroup did not hold its runs; "; }
+        g.clearGroups();
+        if (g.groupCount() != 0) { why = why + "clearGroups left a run"; }
+        found.add(name: "geometry-buffer: addGroup holds a run of the index drawn with one material, and clearGroups takes every run away",
+                  why: give why);
+    }
+    // smooth normals: two triangles folded along x = 0, the shared edge's normals their faces' mean
+    {
+        BufferGeometry g = BufferGeometry.make();
+        DynamicArray<float32> p = DynamicArray.empty();
+        // 0 (0,0,0)  1 (0,1,0) on the fold; 2 (1,0,1) on a face tilted towards +z; 3 (-1,0,0) on a face in z = 0
+        p.add(item: 0.0); p.add(item: 0.0); p.add(item: 0.0);
+        p.add(item: 0.0); p.add(item: 1.0); p.add(item: 0.0);
+        p.add(item: 1.0); p.add(item: 0.0); p.add(item: 1.0);
+        p.add(item: -1.0); p.add(item: 0.0); p.add(item: 0.0);
+        g.setAttribute(name: "position", attribute: made(values: give p, itemSize: 3));
+        DynamicArray<uint32> x = DynamicArray.empty();
+        x.add(item: 0); x.add(item: 2); x.add(item: 1);   // the tilted face, its normal (-1, 0, 1) / sqrt 2 by area sqrt 2 / 2
+        x.add(item: 0); x.add(item: 1); x.add(item: 3);   // the flat face, its normal (0, 0, 1), area 1/2
+        g.setIndex(index: give x);
+        uint32 before = g.version();
+        g.computeVertexNormals();
+        string why = "";
+        // the fold: (-1, 0, 1)/2 + (0, 0, 1)/2 by area, (-0.5, 0, 1) normalized
+        float32 len = 1.1180340;
+        string fold = vecIs(got: normalOf(g: g, at: 0), x: -0.5 / len, y: 0.0, z: 1.0 / len);
+        if (!fold.isEmpty()) { why = "the fold's vertex: " + fold + "; "; }
+        string tilted = vecIs(got: normalOf(g: g, at: 2), x: -0.70710677, y: 0.0, z: 0.70710677);
+        if (!tilted.isEmpty()) { why = why + "the tilted face's own vertex: " + tilted + "; "; }
+        string flat = vecIs(got: normalOf(g: g, at: 3), x: 0.0, y: 0.0, z: 1.0);
+        if (!flat.isEmpty()) { why = why + "the flat face's own vertex: " + flat + "; "; }
+        if (g.version() == before) { why = why + "the version did not move"; }
+        found.add(name: "geometry-buffer: computeVertexNormals on an indexed geometry gives each vertex its faces' normals summed by area and normalized, as three.js's",
+                  why: give why);
+    }
+    // flat normals with no index
+    {
+        BufferGeometry g = BufferGeometry.make();
+        DynamicArray<float32> p = DynamicArray.empty();
+        p.add(item: 0.0); p.add(item: 0.0); p.add(item: 0.0);
+        p.add(item: 1.0); p.add(item: 0.0); p.add(item: 1.0);
+        p.add(item: 0.0); p.add(item: 1.0); p.add(item: 0.0);
+        p.add(item: 0.0); p.add(item: 0.0); p.add(item: 0.0);
+        p.add(item: 0.0); p.add(item: 1.0); p.add(item: 0.0);
+        p.add(item: -1.0); p.add(item: 0.0); p.add(item: 0.0);
+        g.setAttribute(name: "position", attribute: made(values: give p, itemSize: 3));
+        g.computeVertexNormals();
+        string why = vecIs(got: normalOf(g: g, at: 0), x: -0.70710677, y: 0.0, z: 0.70710677);
+        string second = vecIs(got: normalOf(g: g, at: 3), x: 0.0, y: 0.0, z: 1.0);
+        if (!second.isEmpty()) { why = why + "; the second triangle's first vertex: " + second; }
+        found.add(name: "geometry-buffer: computeVertexNormals with no index gives each triangle its own face's normal, flat",
+                  why: give why);
+    }
+    // toNonIndexed
+    {
+        BufferGeometry g = BufferGeometry.make();
+        g.setAttribute(name: "position", attribute: made(values: quadCorners(lo: -1.0, hi: 1.0), itemSize: 3));
+        DynamicArray<float32> uv = DynamicArray.empty();
+        for (isize i = 0; i < 8; i = i + 1) { uv.add(item: cast<float32>(i)); }
+        g.setAttribute(name: "uv", attribute: made(values: give uv, itemSize: 2));
+        g.setIndex(index: quadIndex());
+        g.addGroup(start: 3, count: 3, materialIndex: 2);
+        BufferGeometry out = g.toNonIndexed();
+        string why = "";
+        if (out.hasIndex() || out.vertexCount() != 6) { isize n = out.vertexCount(); why = "it has an index, or ${n} vertices, not 6; "; }
+        why = why + shapeOf(g: out, name: "position", size: 3, count: 6) + shapeOf(g: out, name: "uv", size: 2, count: 6);
+        // the second triangle's last vertex is corner 3, (-1, 1), its uv (6, 7)
+        if (why.isEmpty() && (!near(a: out.getAttribute(name: "position").getX(index: 5), b: -1.0)
+                || !near(a: out.getAttribute(name: "position").getY(index: 5), b: 1.0)
+                || !near(a: out.getAttribute(name: "uv").getX(index: 5), b: 6.0))) {
+            why = why + "its sixth vertex is not corner 3's; ";
+        }
+        if (out.groupCount() != 1 || out.groupAt(at: 0).start != 3 || out.groupAt(at: 0).materialIndex != 2) { why = why + "its group was not kept"; }
+        found.add(name: "geometry-buffer: toNonIndexed copies every attribute out in the index's order, its groups kept, as three.js's",
+                  why: give why);
+    }
+}
+
+// The quad drawn from attributes, read back, a step a tick.
+type resource GeometryRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<PixelRead> reading = Optional::None;
+    Optional<Shared<BufferGeometry>> moved = Optional::None;
+    Optional<Shared<Scene>> held = Optional::None;
+    Optional<Shared<PerspectiveCamera>> eye = Optional::None;
+
+    public ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    // `geometry` drawn white over black, unlit, from z = 2, and its read started; the scene and camera kept for a
+    // render again.
+    unsafe fn void draw(Shared<BufferGeometry> geometry) {
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.clearColorMut() = Color.fromHex(hex: 0x000000);
+        Shared<RenderTarget> t = new RenderTarget.make(width: SIDE, height: SIDE);
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 2.0);
+        cam.targetMut() = Optional::Some(value: copy t);
+        Shared<Scene> s = new Scene.make();
+        Shared<MeshBasicMaterial> white = new MeshBasicMaterial.make();
+        white.colorMut() = Color.fromHex(hex: 0xffffff);
+        Shared<Mesh> m = new Mesh.make(geometry: geometry, material: white);
+        s.add(object: m);
+        r.render(scene: copy s, camera: copy cam);
+        this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy t));
+        this.renderer = Optional::Some(value: give r);
+        this.held = Optional::Some(value: s);
+        this.eye = Optional::Some(value: cam);
+        this.began = monotonicNow();
+    }
+
+    // The same scene rendered again by the same renderer, and its read started.
+    unsafe fn void again() {
+        Shared<Scene> s = match (this.held) { case Some(value: x): copy x; case None: { return; } };
+        Shared<PerspectiveCamera> cam = match (this.eye) { case Some(value: x): copy x; case None: { return; } };
+        Shared<RenderTarget> t = match (cam.target()) { case Some(value: x): copy x; case None: { return; } };
+        match (this.renderer) {
+            case Some(value: r): {
+                r.render(scene: copy s, camera: copy cam);
+                this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy t));
+            }
+            case None: { }
+        };
+        this.began = monotonicNow();
+    }
+
+    // The read's texels once it answers; false while pending.
+    unsafe fn bool polled(ref DynamicArray<uint8> frame, ref string why) {
+        PixelStatus s = match (this.reading) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
+        bool pending = match (s) { case Pending: true; case _: false; };
+        if (pending && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+        this.reading = Optional::None;
+        match (give s) {
+            case Ready(image: img): {
+                borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { frame.add(item: px[i]); } }
+            }
+            case Failed(error: e): { why = "the read failed: " + e.message(); }
+            case Pending: { why = "the read was still pending after ${SETTLE_MS} ms"; }
+        };
+        return true;
+    }
+
+    // "" when the centre texel is white and the top-left corner's black; with `covered` false, the centre black too.
+    fn string coverage(const ref DynamicArray<uint8> frame, bool covered) {
+        isize row = cast<isize>(SIDE) * 4;
+        isize centre = (cast<isize>(SIDE) / 2) * row + (cast<isize>(SIDE) / 2) * 4;
+        if (frame.length() < row * cast<isize>(SIDE)) { return "too few bytes read"; }
+        uint8 c = frame[centre];
+        uint8 k = frame[0];
+        uint8 want = covered ? 255 : 0;
+        if (c != want || frame[centre + 1] != want || frame[centre + 2] != want) { return "the centre texel is ${c}, not ${want}"; }
+        if (k != 0 || frame[1] != 0 || frame[2] != 0) { return "the corner texel is ${k}, not the clear colour"; }
+        return "";
+    }
+
+    // The next case's geometry: 1 indexed, 2 in vertex order, 3 with no normal, 4 to be moved.
+    fn Shared<BufferGeometry> shaped(int32 kind) {
+        Shared<BufferGeometry> g = new BufferGeometry.make();
+        if (kind == 2) {
+            g.setAttribute(name: "position", attribute: made(values: quadTriangles(lo: -0.5, hi: 0.5), itemSize: 3));
+        } else {
+            g.setAttribute(name: "position", attribute: made(values: quadCorners(lo: -0.5, hi: 0.5), itemSize: 3));
+            g.setIndex(index: quadIndex());
+        }
+        if (kind != 3) { g.computeVertexNormals(); }
+        return g;
+    }
+
+    public unsafe fn bool step() {
+        if (this.stage == 0) { this.draw(geometry: this.shaped(kind: 1)); this.stage = 1; return false; }
+        if (this.stage >= 1 && this.stage <= 5) {
+            DynamicArray<uint8> frame = DynamicArray.empty();
+            string why = "";
+            if (!this.polled(frame: ref frame, why: ref why)) { return false; }
+            if (why.isEmpty()) { why = this.coverage(frame: frame, covered: this.stage != 5); }
+            if (this.stage == 1) {
+                this.found.add(name: "geometry-buffer: a quad from a program's positions and index draws over the target's centre and leaves its corner the clear colour",
+                               why: give why);
+                this.draw(geometry: this.shaped(kind: 2));
+            } else if (this.stage == 2) {
+                this.found.add(name: "geometry-buffer: the quad from six positions and no index draws in vertex order", why: give why);
+                this.draw(geometry: this.shaped(kind: 3));
+            } else if (this.stage == 3) {
+                this.found.add(name: "geometry-buffer: the quad with no normal draws under an unlit material", why: give why);
+                Shared<BufferGeometry> g = this.shaped(kind: 4);
+                this.moved = Optional::Some(value: copy g);
+                this.draw(geometry: g);
+            } else if (this.stage == 4) {
+                this.found.add(name: "geometry-buffer: the quad to be moved draws first where it was", why: give why);
+                match (this.moved) {
+                    case Some(value: g): {
+                        g.setAttribute(name: "position", attribute: made(values: quadCorners(lo: 1.5, hi: 2.5), itemSize: 3));
+                    }
+                    case None: { }
+                };
+                this.again();
+            } else {
+                this.found.add(name: "geometry-buffer: a position attribute set after a render is drawn by the next, the quad moved out of view",
+                               why: give why);
+                DeviceErrors errs = this.device.takeErrors();
+                isize nerr = errs.reports().length();
+                string firstError = nerr > 0 ? errs.reports()[0].message() : "";
+                this.found.add(name: "geometry-buffer: its frames raise no WebGPU error",
+                               why: errs.isEmpty() ? "" : "the channel holds ${nerr} error(s), the first: " + firstError);
+                this.stage = 6;
+                return true;
+            }
+            this.stage = this.stage + 1;
+            return false;
+        }
+        return true;
+    }
+}

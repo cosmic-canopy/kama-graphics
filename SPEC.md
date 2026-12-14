@@ -614,9 +614,28 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
 ## Geometry
 
 - **`Geometry` is the contract a mesh's shape implements:** its `buffers()`, a `BufferGeometry`.
-- **`BufferGeometry` holds the vertices and their order:** a position, a normal and a UV each (`positionAt`, `normalAt`,
-  `uvAt`), the index (`indexAt`, 16 bits when every vertex fits, as three.js chooses), and its groups (`groupAt`), a
-  run of the index a material draws.
+- **`BufferGeometry` holds the vertices and their order, as three.js's:** `BufferGeometry.make()` is empty, and a
+  program gives it its own vertices.
+  - **An attribute is named, each a `BufferAttribute` of `itemSize` floats a vertex,** 1 to 4:
+    `BufferAttribute.of(array:, itemSize:)`, refused with a `GeometryError` when the size is outside that or the array is
+    not a whole number of items. It is `count()` items, each read with `getX` to `getW`, 0 past its size, and `array()`
+    is its floats.
+  - **`setAttribute(name:, attribute:)` sets one, taking the place of one so named.** `hasAttribute`, `getAttribute`
+    (which must be there), `deleteAttribute` and `attributeNames()`, in the order each was first set, read and remove
+    them. `vertexCount()` is the position's count, 0 with none.
+  - **`setIndex(index:)` gives the order the triangles take the vertices in,** and `clearIndex()` takes it away, as
+    three.js's `setIndex(null)`, the vertices then drawn in order. `hasIndex()`, `indexCount()` (0 with none) and
+    `indexAt` read it. It is written at 16 bits when every vertex fits, as three.js chooses.
+  - **A group is a run of the index a material draws,** or with no index, of the vertices: `addGroup(start:, count:,
+    materialIndex:)`, `clearGroups()`, `groupCount()` and `groupAt`.
+  - **`computeVertexNormals()` is three.js's:** each vertex's normal is the sum of the normals of the faces that meet at
+    it, each weighted by its area, normalized. With no index no vertex is shared, so each triangle takes its own face's.
+  - **`toNonIndexed()` copies every attribute out in the index's order,** its groups kept.
+  - **Every change moves its `version()`,** and a renderer writes its buffers again before the next draw on each device
+    that drew it.
+  - **A renderer draws its position and its normal for now;** every attribute is drawn with GFX-2's next step. A
+    geometry with no normal draws one of zeros, which an unlit material never reads. `positionAt`, `normalAt` and
+    `uvAt` read a vertex.
 - **`BoxGeometry.make(width:, height:, depth:)` is three.js's box,** centred on the origin, and
   `BoxGeometry.withSegments(…)` cuts each face into a grid, a count below 1 taken as 1. Its faces are +X, -X, +Y, -Y,
   +Z, -Z, a group each with material indices 0 to 5, each vertex's UV 0 to 1 across its face, every triangle wound
@@ -1352,7 +1371,10 @@ Firefox's WebGPU does.
   with something drawn, and the frames raise no WebGPU error. **Named cases** hold what draws nothing of its own, each
   printed with its test's name: `flat-core:` (the records a frame writes, one moved, the scene moved, a mesh added and
   removed, and GFX-21's flat scene, below), `presets:` (the quality cases), `pipeline-cache:` (the compiling cases), `material-values:` (a value's change
-  compiles nothing) and `geometry-buffer:` (the box's index and groups).
+  compiles nothing) and `geometry-buffer:` (the box's index and groups, and a program's own geometry,
+  `tests/src/geometry.kama`: its attributes, index, groups, normals and `toNonIndexed` with no GPU, then a quad made from
+  attributes and read back on each leg, indexed, in vertex order, with no normal, and moved by a position set after a
+  render, which the next render draws).
 - **GFX-21's first part, an engine's instances in a flat scene, on each leg's GPU** (`tests/src/flat.kama`), in a
   scene's own flat scene beside its tree, a unit box seen from 4 away at 50 degrees across 64 x 48. A program's own
   material shows how far its object moved since the previous frame, the world matrix's origin less

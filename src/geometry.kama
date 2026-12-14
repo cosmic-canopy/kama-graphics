@@ -1,15 +1,18 @@
-// What a mesh is shaped as. `BufferGeometry` holds the vertices (a position, a normal and a UV each) and the order the
-// triangles take them in; `BoxGeometry` builds one as three.js's does. A geometry is an asset, shared (kyoten's
-// rendering.md § Decided, area 1, item 2; GFX-1's part 2, question 3): a program makes it with `new` and hands the
-// `Shared` to every mesh drawn with it, and the last drop frees it.
+// What a mesh is shaped as. `BufferGeometry` holds named attributes, each a run of floats a vertex (a position, a
+// normal, a UV, a colour), an index or none, and groups, as three.js's: a program builds one with `setAttribute` and
+// `setIndex` (GFX-2's first part, FEATURES' geometry-buffer row), and `BoxGeometry` builds one as three.js's does. A
+// geometry is an asset, shared (kyoten's rendering.md § Decided, area 1, item 2; GFX-1's part 2, question 3): a program
+// makes it with `new` and hands the `Shared` to every mesh drawn with it, and the last drop frees it. A change to it moves
+// its `version()`, and the renderer writes its buffers again on each device that drew it before.
 
 import {
-    std::collections::DynamicArray,
-    std::math::F32Vec2, std::math::F32Vec3,
+    std::collections::DynamicArray, std::collections::ConstView,
+    std::memory::replace,
+    std::math::F32Vec2, std::math::F32Vec3, std::math::sqrt,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::IndexFormat,
     Renderer,
 };
-export { Geometry, BufferGeometry, BoxGeometry, GeometryGroup };
+export { Geometry, BufferGeometry, BufferAttribute, GeometryError, BoxGeometry, GeometryGroup };
 
 // What every geometry is to the renderer: its buffers.
 type contract Geometry for resource {
@@ -34,7 +37,8 @@ fn void putWord(ref DynamicArray<uint8> into, uint32 bits) {
     into.add(item: truncate<uint8>(bits >> 24));
 }
 
-// A run of the index drawn with one material, as three.js's `geometry.groups`: a box has one a face.
+// A run of the index drawn with one material, as three.js's `geometry.groups`: a box has one a face. With no index, a
+// run of the vertices.
 @generate(of)
 type value GeometryGroup {
     public isize start;            // the first index of the run
@@ -42,107 +46,364 @@ type value GeometryGroup {
     public uint32 materialIndex;   // which of a mesh's materials draws it
 }
 
-type resource BufferGeometry implements Geometry {
-    DynamicArray<float32> positionList;   // x, y, z a vertex
-    DynamicArray<float32> normalList;     // x, y, z a vertex
-    DynamicArray<float32> uvList;         // u, v a vertex
-    DynamicArray<uint32> indexList;
-    DynamicArray<GeometryGroup> groupList;
-    DynamicArray<UnsafePtr> devices;      // each device that drew it, and its buffers there
+// Why an attribute was refused.
+type enum GeometryError implements Error {
+    ItemSize, NotWholeItems;
+
+    public const fn string message() {
+        return match (this) {
+            case ItemSize: "an attribute's item size is 1 to 4 floats";
+            case NotWholeItems: "an attribute's array is not a whole number of items";
+        };
+    }
+}
+
+// One attribute's values, as three.js's `BufferAttribute` over a `Float32Array`: `itemSize` floats a vertex.
+type resource BufferAttribute {
+    DynamicArray<float32> values;
+    isize size;
+
+    friend BufferGeometry[holding, values];
+    friend BoxBuilder[holding];
+
+    ctor holding(DynamicArray<float32> values, isize size) {
+        this.values = give values;
+        this.size = size;
+    }
+    // `array` as items of `itemSize`, 1 to 4, refused when it is not a whole number of them.
+    public ctor Result<BufferAttribute, GeometryError> of(DynamicArray<float32> array, isize itemSize) {
+        if (itemSize < 1 || itemSize > 4) { return Result::Err(error: GeometryError::ItemSize); }
+        if (array.length() % itemSize != 0) { return Result::Err(error: GeometryError::NotWholeItems); }
+        BufferAttribute made = BufferAttribute.holding(values: give array, size: itemSize);
+        return Result::Ok(value: give made);
+    }
+
+    public const fn isize itemSize() { return this.size; }
+    // How many items: vertices, for a geometry's attribute.
+    public const fn isize count() { return this.values.length() / this.size; }
+    public const fn ConstView<float32> array() { return this.values.view(); }
+    // Item `index`'s first to fourth component, as three.js's; 0 past the item's size.
+    public const fn float32 getX(isize index) { return this.values[index * this.size]; }
+    public const fn float32 getY(isize index) { return this.size > 1 ? this.values[index * this.size + 1] : 0.0; }
+    public const fn float32 getZ(isize index) { return this.size > 2 ? this.values[index * this.size + 2] : 0.0; }
+    public const fn float32 getW(isize index) { return this.size > 3 ? this.values[index * this.size + 3] : 0.0; }
+}
+
+// A geometry's buffers on each device that drew it, and the version each holds.
+type resource GeometryGpu {
+    DynamicArray<UnsafePtr> devices;
+    DynamicArray<uint32> written;
     DynamicArray<Buffer> positionBuffers;
     DynamicArray<Buffer> normalBuffers;
     DynamicArray<Buffer> indexBuffers;
 
-    friend BoxGeometry[empty];
-    friend buildPlane[vertex, triangle, group];
-    friend Renderer::gatherFlat[entryOn, positionsOn, normalsOn, indicesOn, indexFormat];
+    friend BufferGeometry[devices, written, positionBuffers, normalBuffers, indexBuffers];
 
-    unsafe ctor empty() {
-        this.positionList = DynamicArray.empty();
-        this.normalList = DynamicArray.empty();
-        this.uvList = DynamicArray.empty();
-        this.indexList = DynamicArray.empty();
-        this.groupList = DynamicArray.empty();
+    public unsafe ctor make() {
         this.devices = DynamicArray.empty();
+        this.written = DynamicArray.empty();
         this.positionBuffers = DynamicArray.empty();
         this.normalBuffers = DynamicArray.empty();
         this.indexBuffers = DynamicArray.empty();
     }
-    fn void vertex(F32Vec3 position, F32Vec3 normal, F32Vec2 uv) {
-        this.positionList.add(item: position.x); this.positionList.add(item: position.y); this.positionList.add(item: position.z);
-        this.normalList.add(item: normal.x); this.normalList.add(item: normal.y); this.normalList.add(item: normal.z);
-        this.uvList.add(item: uv.x); this.uvList.add(item: uv.y);
+}
+
+type resource BufferGeometry implements Geometry {
+    DynamicArray<string> names;
+    DynamicArray<BufferAttribute> attrs;
+    DynamicArray<uint32> indexList;
+    bool indexed = false;
+    DynamicArray<GeometryGroup> groupList;
+    uint32 changes = 0;
+    GeometryGpu gpu;
+
+    friend Renderer::gatherFlat[entryOn, positionsOn, normalsOn, indicesOn, indexFormat, drawCount];
+
+    // An empty geometry, as three.js's `new BufferGeometry()`.
+    public ctor make() {
+        this.names = DynamicArray.empty();
+        this.attrs = DynamicArray.empty();
+        this.indexList = DynamicArray.empty();
+        this.groupList = DynamicArray.empty();
+        this.gpu = GeometryGpu.make();
     }
-    fn void triangle(uint32 a, uint32 b, uint32 c) {
-        this.indexList.add(item: a); this.indexList.add(item: b); this.indexList.add(item: c);
+
+    const fn isize slotOf(const ref string name) {
+        for (isize i = 0; i < this.names.length(); i = i + 1) { if (this.names[i] == name) { return i; } }
+        return -1;
     }
-    fn void group(isize start, isize count, uint32 materialIndex) {
+
+    // The attribute `name`, taking the place of one so named.
+    public fn void setAttribute(string name, BufferAttribute attribute) {
+        isize at = this.slotOf(name: name);
+        if (at >= 0) { this.names[at] = give name; this.attrs[at] = give attribute; }
+        else { this.names.add(item: give name); this.attrs.add(item: give attribute); }
+        this.changes = this.changes + 1;
+    }
+    public const fn bool hasAttribute(const ref string name) { return this.slotOf(name: name) >= 0; }
+    // The attribute `name`, which must be there (`hasAttribute`).
+    @trackCaller
+    public const fn const ref BufferAttribute getAttribute(const ref string name) {
+        isize at = this.slotOf(name: name);
+        if (at < 0) { panic(msg: "BufferGeometry.getAttribute: no attribute " + name); }
+        return this.attrs[at];
+    }
+    public fn void deleteAttribute(const ref string name) {
+        isize at = this.slotOf(name: name);
+        if (at < 0) { return; }
+        DynamicArray<string> keptNames = DynamicArray.empty();
+        DynamicArray<BufferAttribute> kept = DynamicArray.empty();
+        for (isize i = 0; i < this.attrs.length(); i = i + 1) {
+            if (i == at) { continue; }
+            keptNames.add(item: copy this.names[i]);
+            kept.add(item: replace(place: this.attrs[i], with: BufferAttribute.holding(values: DynamicArray::<float32>.empty(), size: 1)));
+        }
+        this.names = give keptNames;
+        this.attrs = give kept;
+        this.changes = this.changes + 1;
+    }
+    // Its attributes' names, in the order they were first set.
+    public const fn DynamicArray<string> attributeNames() { return copy this.names; }
+
+    // The order the triangles take the vertices in.
+    public fn void setIndex(DynamicArray<uint32> index) {
+        this.indexList = give index;
+        this.indexed = true;
+        this.changes = this.changes + 1;
+    }
+    // No index: the triangles take the vertices in order, as three.js's `setIndex(null)`.
+    public fn void clearIndex() {
+        this.indexList = DynamicArray.empty();
+        this.indexed = false;
+        this.changes = this.changes + 1;
+    }
+    public const fn bool hasIndex() { return this.indexed; }
+
+    public fn void addGroup(isize start, isize count, uint32 materialIndex) {
         this.groupList.add(item: GeometryGroup.of(start: start, count: count, materialIndex: materialIndex));
+        this.changes = this.changes + 1;
+    }
+    public fn void clearGroups() {
+        this.groupList = DynamicArray.empty();
+        this.changes = this.changes + 1;
+    }
+
+    // What moves whenever it changes.
+    public const fn uint32 version() { return this.changes; }
+
+    // The corner `k` (0 to 2) of triangle `t`: through the index, or in vertex order.
+    const fn isize corner(isize t, isize k) { return this.indexed ? cast<isize>(this.indexList[t * 3 + k]) : t * 3 + k; }
+    const fn isize triangleCount() { return this.indexed ? this.indexList.length() / 3 : this.vertexCount() / 3; }
+
+    // Each vertex's normal from the triangles that meet at it, as three.js's: every triangle adds its face's normal,
+    // the cross product of two of its edges, whose length is twice its area, and each vertex's sum is normalized. With
+    // no index no vertex is shared, so each triangle's corners take its own face's normal: flat.
+    public fn void computeVertexNormals() {
+        isize ps = this.slotOf(name: "position");
+        if (ps < 0) { return; }
+        isize n = this.vertexCount();
+        DynamicArray<float32> sums = DynamicArray.empty();
+        for (isize i = 0; i < n * 3; i = i + 1) { sums.add(item: 0.0); }
+        isize triangles = this.triangleCount();
+        for (isize t = 0; t < triangles; t = t + 1) {
+            isize a = this.corner(t: t, k: 0);
+            isize b = this.corner(t: t, k: 1);
+            isize c = this.corner(t: t, k: 2);
+            if (a >= n || b >= n || c >= n) { continue; }
+            F32Vec3 pa = F32Vec3.of(x: this.attrs[ps].getX(index: a), y: this.attrs[ps].getY(index: a), z: this.attrs[ps].getZ(index: a));
+            F32Vec3 pb = F32Vec3.of(x: this.attrs[ps].getX(index: b), y: this.attrs[ps].getY(index: b), z: this.attrs[ps].getZ(index: b));
+            F32Vec3 pc = F32Vec3.of(x: this.attrs[ps].getX(index: c), y: this.attrs[ps].getY(index: c), z: this.attrs[ps].getZ(index: c));
+            F32Vec3 face = (pc - pb).cross(r: pa - pb);
+            addTo(sums: ref sums, vertex: a, v: face);
+            addTo(sums: ref sums, vertex: b, v: face);
+            addTo(sums: ref sums, vertex: c, v: face);
+        }
+        for (isize v = 0; v < n; v = v + 1) {
+            float32 x = sums[v * 3];
+            float32 y = sums[v * 3 + 1];
+            float32 z = sums[v * 3 + 2];
+            float32 len = sqrt(x: x * x + y * y + z * z);
+            if (len > 0.0) { sums[v * 3] = x / len; sums[v * 3 + 1] = y / len; sums[v * 3 + 2] = z / len; }
+        }
+        this.setAttribute(name: "normal", attribute: BufferAttribute.holding(values: give sums, size: 3));
+    }
+
+    // A geometry with no index whose attributes are this one's taken out in the index's order, its groups kept, as
+    // three.js's `toNonIndexed`. With no index, a copy.
+    public const fn BufferGeometry toNonIndexed() {
+        BufferGeometry out = BufferGeometry.make();
+        for (isize a = 0; a < this.attrs.length(); a = a + 1) {
+            isize size = this.attrs[a].itemSize();
+            DynamicArray<float32> values = DynamicArray.empty();
+            if (this.indexed) {
+                isize count = this.attrs[a].count();
+                for (isize i = 0; i < this.indexList.length(); i = i + 1) {
+                    isize v = cast<isize>(this.indexList[i]);
+                    for (isize k = 0; k < size; k = k + 1) {
+                        values.add(item: v < count ? this.attrs[a].values[v * size + k] : 0.0);
+                    }
+                }
+            } else {
+                values = copy this.attrs[a].values;
+            }
+            out.setAttribute(name: copy this.names[a], attribute: BufferAttribute.holding(values: give values, size: size));
+        }
+        for (isize g = 0; g < this.groupList.length(); g = g + 1) {
+            GeometryGroup run = this.groupList[g];
+            out.addGroup(start: run.start, count: run.count, materialIndex: run.materialIndex);
+        }
+        return out;
     }
 
     public const fn const ref BufferGeometry buffers() { return this; }
     public fn ref BufferGeometry buffersMut() { return this; }
 
-    // Its buffers on `device`, made the first time: the positions, the normals, and the index at 16 bits where it fits.
-    unsafe fn isize entryOn(ref Device device, ref Queue queue) {
-        UnsafePtr at = device.raw();
-        for (isize i = 0; i < this.devices.length(); i = i + 1) { if (this.devices[i] == at) { return i; } }
-        DynamicArray<uint8> positions = DynamicArray.empty();
-        for (isize i = 0; i < this.positionList.length(); i = i + 1) {
-            putWord(into: ref positions, bits: bitcast<uint32>(this.positionList[i]));
+    // Its attribute `name` as bytes for a vertex buffer, `size` floats a vertex: zeros where it has none, or one of
+    // another size, so a mesh with no normal still binds one.
+    const fn DynamicArray<uint8> vertexBytes(const ref string name, isize size) {
+        DynamicArray<uint8> bytes = DynamicArray.empty();
+        isize at = this.slotOf(name: name);
+        isize n = this.vertexCount();
+        if (at >= 0 && this.attrs[at].itemSize() == size && this.attrs[at].count() == n) {
+            for (isize i = 0; i < n * size; i = i + 1) { putWord(into: ref bytes, bits: bitcast<uint32>(this.attrs[at].values[i])); }
+        } else {
+            for (isize i = 0; i < n * size; i = i + 1) { putWord(into: ref bytes, bits: 0); }
         }
-        DynamicArray<uint8> normals = DynamicArray.empty();
-        for (isize i = 0; i < this.normalList.length(); i = i + 1) {
-            putWord(into: ref normals, bits: bitcast<uint32>(this.normalList[i]));
-        }
+        return bytes;
+    }
+
+    // The index as bytes, at 16 bits where it fits; with no index, the vertices in order.
+    const fn DynamicArray<uint8> indexBytes() {
         DynamicArray<uint8> indices = DynamicArray.empty();
         bool short16 = this.shortIndex();
-        for (isize i = 0; i < this.indexList.length(); i = i + 1) {
-            uint32 v = this.indexList[i];
+        isize n = this.drawCount();
+        for (isize i = 0; i < n; i = i + 1) {
+            uint32 v = this.indexed ? this.indexList[i] : cast<uint32>(i);
             indices.add(item: truncate<uint8>(v));
             indices.add(item: truncate<uint8>(v >> 8));
             if (!short16) { indices.add(item: truncate<uint8>(v >> 16)); indices.add(item: truncate<uint8>(v >> 24)); }
         }
-        Buffer p = holding(device: ref device, queue: ref queue, bytes: give positions, usage: BufferUsage::Vertex,
-                           name: "a geometry's positions");
-        Buffer n = holding(device: ref device, queue: ref queue, bytes: give normals, usage: BufferUsage::Vertex,
-                           name: "a geometry's normals");
-        Buffer x = holding(device: ref device, queue: ref queue, bytes: give indices, usage: BufferUsage::Index,
+        return indices;
+    }
+
+    // Its buffers on `device`, made the first time and written again once it has changed: the positions, the normals,
+    // and the index at 16 bits where it fits.
+    unsafe fn isize entryOn(ref Device device, ref Queue queue) {
+        UnsafePtr at = device.raw();
+        isize found = -1;
+        for (isize i = 0; i < this.gpu.devices.length(); i = i + 1) { if (this.gpu.devices[i] == at) { found = i; } }
+        if (found >= 0 && this.gpu.written[found] == this.changes) { return found; }
+        Buffer p = holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "position", size: 3),
+                           usage: BufferUsage::Vertex, name: "a geometry's positions");
+        Buffer n = holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "normal", size: 3),
+                           usage: BufferUsage::Vertex, name: "a geometry's normals");
+        Buffer x = holding(device: ref device, queue: ref queue, bytes: this.indexBytes(), usage: BufferUsage::Index,
                            name: "a geometry's index");
-        this.devices.add(item: at);
-        this.positionBuffers.add(item: give p);
-        this.normalBuffers.add(item: give n);
-        this.indexBuffers.add(item: give x);
-        return this.devices.length() - 1;
+        if (found >= 0) {
+            this.gpu.positionBuffers[found] = give p;
+            this.gpu.normalBuffers[found] = give n;
+            this.gpu.indexBuffers[found] = give x;
+            this.gpu.written[found] = this.changes;
+            return found;
+        }
+        this.gpu.devices.add(item: at);
+        this.gpu.written.add(item: this.changes);
+        this.gpu.positionBuffers.add(item: give p);
+        this.gpu.normalBuffers.add(item: give n);
+        this.gpu.indexBuffers.add(item: give x);
+        return this.gpu.devices.length() - 1;
     }
     unsafe fn Buffer positionsOn(ref Device device, ref Queue queue) {
         isize i = this.entryOn(device: ref device, queue: ref queue);
-        return copy this.positionBuffers[i];
+        return copy this.gpu.positionBuffers[i];
     }
     unsafe fn Buffer normalsOn(ref Device device, ref Queue queue) {
         isize i = this.entryOn(device: ref device, queue: ref queue);
-        return copy this.normalBuffers[i];
+        return copy this.gpu.normalBuffers[i];
     }
     unsafe fn Buffer indicesOn(ref Device device, ref Queue queue) {
         isize i = this.entryOn(device: ref device, queue: ref queue);
-        return copy this.indexBuffers[i];
+        return copy this.gpu.indexBuffers[i];
     }
     const fn IndexFormat indexFormat() { return this.shortIndex() ? IndexFormat::Uint16 : IndexFormat::Uint32; }
+    // How many indices a draw takes: the index's, or with none, every vertex.
+    const fn isize drawCount() { return this.indexed ? this.indexList.length() : this.vertexCount(); }
 
-    public const fn isize vertexCount() { return this.positionList.length() / 3; }
-    public const fn isize indexCount() { return this.indexList.length(); }
+    // How many vertices: the position attribute's items, 0 with none.
+    public const fn isize vertexCount() {
+        isize at = this.slotOf(name: "position");
+        return at >= 0 ? this.attrs[at].count() : 0;
+    }
+    // How many indices, 0 with no index.
+    public const fn isize indexCount() { return this.indexed ? this.indexList.length() : 0; }
     public const fn F32Vec3 positionAt(isize vertex) {
-        return F32Vec3.of(x: this.positionList[vertex * 3], y: this.positionList[vertex * 3 + 1], z: this.positionList[vertex * 3 + 2]);
+        return F32Vec3.of(x: this.getAttribute(name: "position").getX(index: vertex),
+                          y: this.getAttribute(name: "position").getY(index: vertex),
+                          z: this.getAttribute(name: "position").getZ(index: vertex));
     }
     public const fn F32Vec3 normalAt(isize vertex) {
-        return F32Vec3.of(x: this.normalList[vertex * 3], y: this.normalList[vertex * 3 + 1], z: this.normalList[vertex * 3 + 2]);
+        return F32Vec3.of(x: this.getAttribute(name: "normal").getX(index: vertex), y: this.getAttribute(name: "normal").getY(index: vertex),
+                          z: this.getAttribute(name: "normal").getZ(index: vertex));
     }
-    public const fn F32Vec2 uvAt(isize vertex) { return F32Vec2.of(x: this.uvList[vertex * 2], y: this.uvList[vertex * 2 + 1]); }
+    public const fn F32Vec2 uvAt(isize vertex) {
+        return F32Vec2.of(x: this.getAttribute(name: "uv").getX(index: vertex), y: this.getAttribute(name: "uv").getY(index: vertex));
+    }
     public const fn uint32 indexAt(isize at) { return this.indexList[at]; }
     public const fn isize groupCount() { return this.groupList.length(); }
     public const fn GeometryGroup groupAt(isize at) { return this.groupList[at]; }
     // Whether the index fits 16 bits, as three.js chooses: every vertex numbered below 65536.
     public const fn bool shortIndex() { return this.vertexCount() <= 65536; }
+}
+
+// `v` added to vertex `vertex`'s three floats in `sums`.
+fn void addTo(ref DynamicArray<float32> sums, isize vertex, F32Vec3 v) {
+    isize at = vertex * 3;
+    sums[at] = sums[at] + v.x;
+    sums[at + 1] = sums[at + 1] + v.y;
+    sums[at + 2] = sums[at + 2] + v.z;
+}
+
+// What a box is built into, a face at a time, before it becomes a geometry.
+type resource BoxBuilder {
+    DynamicArray<float32> positions;
+    DynamicArray<float32> normals;
+    DynamicArray<float32> uvs;
+    DynamicArray<uint32> order;
+    DynamicArray<GeometryGroup> runs;
+
+    public ctor make() {
+        this.positions = DynamicArray.empty();
+        this.normals = DynamicArray.empty();
+        this.uvs = DynamicArray.empty();
+        this.order = DynamicArray.empty();
+        this.runs = DynamicArray.empty();
+    }
+    public fn void vertex(F32Vec3 position, F32Vec3 normal, F32Vec2 uv) {
+        this.positions.add(item: position.x); this.positions.add(item: position.y); this.positions.add(item: position.z);
+        this.normals.add(item: normal.x); this.normals.add(item: normal.y); this.normals.add(item: normal.z);
+        this.uvs.add(item: uv.x); this.uvs.add(item: uv.y);
+    }
+    public fn void triangle(uint32 a, uint32 b, uint32 c) { this.order.add(item: a); this.order.add(item: b); this.order.add(item: c); }
+    public fn void group(isize start, isize count, uint32 materialIndex) {
+        this.runs.add(item: GeometryGroup.of(start: start, count: count, materialIndex: materialIndex));
+    }
+    public const fn isize vertexCount() { return this.positions.length() / 3; }
+    public const fn isize indexCount() { return this.order.length(); }
+    // The geometry it built.
+    public fn BufferGeometry geometry() {
+        BufferGeometry g = BufferGeometry.make();
+        DynamicArray<float32> none = DynamicArray.empty();
+        g.setAttribute(name: "position", attribute: BufferAttribute.holding(values: replace(place: this.positions, with: copy none), size: 3));
+        g.setAttribute(name: "normal", attribute: BufferAttribute.holding(values: replace(place: this.normals, with: copy none), size: 3));
+        g.setAttribute(name: "uv", attribute: BufferAttribute.holding(values: replace(place: this.uvs, with: give none), size: 2));
+        DynamicArray<uint32> noIndex = DynamicArray.empty();
+        g.setIndex(index: replace(place: this.order, with: give noIndex));
+        for (isize i = 0; i < this.runs.length(); i = i + 1) {
+            GeometryGroup run = this.runs[i];
+            g.addGroup(start: run.start, count: run.count, materialIndex: run.materialIndex);
+        }
+        return g;
+    }
 }
 
 // One component of a vector by its axis, 0 x, 1 y, 2 z.
@@ -155,7 +416,7 @@ fn F32Vec3 withAxis(F32Vec3 v, int32 axis, float32 value) {
 // three.js's BoxGeometry's buildPlane (r187), one face: a grid of `gridX` by `gridY` cells on the axes `u` and `v`, at
 // `depth / 2` along `w`, its normal along `w`'s sign of `depth`, its UV 0 to 1 across the face with v = 1 on the first
 // row, and two counter-clockwise triangles a cell.
-fn void buildPlane(ref BufferGeometry into, int32 u, int32 v, int32 w, float32 udir, float32 vdir, float32 width,
+fn void buildPlane(ref BoxBuilder into, int32 u, int32 v, int32 w, float32 udir, float32 vdir, float32 width,
                    float32 height, float32 depth, int32 gridX, int32 gridY, uint32 materialIndex) {
     float32 segmentWidth = width / cast<float32>(gridX);
     float32 segmentHeight = height / cast<float32>(gridY);
@@ -207,7 +468,7 @@ type resource BoxGeometry implements Geometry {
     public ctor make(float32 width, float32 height, float32 depth) {
         this.w = width; this.h = height; this.d = depth;
         this.ws = 1; this.hs = 1; this.dsegs = 1;
-        this.data = BufferGeometry.empty();
+        this.data = BufferGeometry.make();
         this.build();
     }
     // A box with its faces cut into segments, as three.js's last three parameters.
@@ -215,23 +476,25 @@ type resource BoxGeometry implements Geometry {
                              int32 depthSegments) {
         this.w = width; this.h = height; this.d = depth;
         this.ws = atLeastOne(n: widthSegments); this.hs = atLeastOne(n: heightSegments); this.dsegs = atLeastOne(n: depthSegments);
-        this.data = BufferGeometry.empty();
+        this.data = BufferGeometry.make();
         this.build();
     }
 
     fn void build() {
-        buildPlane(into: ref this.data, u: 2, v: 1, w: 0, udir: -1.0, vdir: -1.0, width: this.d, height: this.h, depth: this.w,
+        BoxBuilder b = BoxBuilder.make();
+        buildPlane(into: ref b, u: 2, v: 1, w: 0, udir: -1.0, vdir: -1.0, width: this.d, height: this.h, depth: this.w,
                    gridX: this.dsegs, gridY: this.hs, materialIndex: 0);   // +X
-        buildPlane(into: ref this.data, u: 2, v: 1, w: 0, udir: 1.0, vdir: -1.0, width: this.d, height: this.h, depth: 0.0 - this.w,
+        buildPlane(into: ref b, u: 2, v: 1, w: 0, udir: 1.0, vdir: -1.0, width: this.d, height: this.h, depth: 0.0 - this.w,
                    gridX: this.dsegs, gridY: this.hs, materialIndex: 1);   // -X
-        buildPlane(into: ref this.data, u: 0, v: 2, w: 1, udir: 1.0, vdir: 1.0, width: this.w, height: this.d, depth: this.h,
+        buildPlane(into: ref b, u: 0, v: 2, w: 1, udir: 1.0, vdir: 1.0, width: this.w, height: this.d, depth: this.h,
                    gridX: this.ws, gridY: this.dsegs, materialIndex: 2);   // +Y
-        buildPlane(into: ref this.data, u: 0, v: 2, w: 1, udir: 1.0, vdir: -1.0, width: this.w, height: this.d, depth: 0.0 - this.h,
+        buildPlane(into: ref b, u: 0, v: 2, w: 1, udir: 1.0, vdir: -1.0, width: this.w, height: this.d, depth: 0.0 - this.h,
                    gridX: this.ws, gridY: this.dsegs, materialIndex: 3);   // -Y
-        buildPlane(into: ref this.data, u: 0, v: 1, w: 2, udir: 1.0, vdir: -1.0, width: this.w, height: this.h, depth: this.d,
+        buildPlane(into: ref b, u: 0, v: 1, w: 2, udir: 1.0, vdir: -1.0, width: this.w, height: this.h, depth: this.d,
                    gridX: this.ws, gridY: this.hs, materialIndex: 4);      // +Z
-        buildPlane(into: ref this.data, u: 0, v: 1, w: 2, udir: -1.0, vdir: -1.0, width: this.w, height: this.h, depth: 0.0 - this.d,
+        buildPlane(into: ref b, u: 0, v: 1, w: 2, udir: -1.0, vdir: -1.0, width: this.w, height: this.h, depth: 0.0 - this.d,
                    gridX: this.ws, gridY: this.hs, materialIndex: 5);      // -Z
+        this.data = b.geometry();
     }
 
     public const fn const ref BufferGeometry buffers() { return this.data; }

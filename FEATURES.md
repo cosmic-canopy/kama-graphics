@@ -119,7 +119,7 @@ that kind needs.
 
 | Feature | Known as | Methods, best first (needs) | Status | Example | Test | Budget |
 |---|---|---|---|---|---|---|
-| Buffer geometry | `BufferGeometry`, attributes, index, groups | the index and groups of the library's shapes ✓ · a program's own vertices and attributes | partial | cube | geometry-buffer | 189.0 KB, the cube's |
+| Buffer geometry | `BufferGeometry`, attributes, index, groups | the index and groups of the library's shapes ✓ · a program's own attributes, index and groups, its positions and normals drawn ✓ · every attribute drawn | partial | cube | geometry-buffer | 189.0 KB, the cube's |
 | Primitive shapes | `BoxGeometry`, `SphereGeometry`, `PlaneGeometry`, `CylinderGeometry`, `ConeGeometry`, `TorusGeometry`, `TorusKnotGeometry`, `CapsuleGeometry`, `CircleGeometry`, `RingGeometry`, the polyhedra | the box, with segments ✓ · the other shapes | partial | cube | geometry-primitives | 189.0 KB, the cube's |
 | Shapes, extrusions, lathes and tubes | `Shape`, `ShapeGeometry`, `ExtrudeGeometry`, `LatheGeometry`, `TubeGeometry` | — | planned | dataviz | geometry-shapes | — |
 | Bounds | `Box3`, `Sphere`, `computeBoundingBox` | — | planned | level | bounds | — |

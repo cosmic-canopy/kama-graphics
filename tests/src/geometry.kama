@@ -6,6 +6,11 @@
 // order with no index, with no normal under an unlit material, moved by a new position attribute after a render, which
 // the next render draws, and from normalized int16 positions and a uint8 index. Its goldens come with the drawing of
 // every attribute (step 2).
+//
+// Step 1d's second part, its third piece: a strip's and a fan's index made triangles', as three.js r187's
+// `BufferGeometryUtils.toTrianglesDrawMode` (kyoten's rendering.md § Decided, 2026-12-14). With no GPU, the index it
+// writes and its type. On the device, a strip and a fan of four triangles each drawn under `Side::Front` and read
+// inside each triangle, so one wound the wrong way round, which is culled, shows.
 
 import {
     std::collections::DynamicArray,
@@ -15,7 +20,7 @@ import {
     graphics::Color, graphics::Renderer, graphics::RenderTarget, graphics::Scene, graphics::Mesh,
     graphics::PerspectiveCamera, graphics::ToneMapping, graphics::MeshBasicMaterial, graphics::PixelRead,
     graphics::PixelStatus, graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError,
-    graphics::GeometryGroup, graphics::AttributeArray,
+    graphics::GeometryGroup, graphics::AttributeArray, graphics::TrianglesDrawMode, graphics::toTrianglesDrawMode,
     gpuResolved, Verdicts,
 };
 export { geometryCases, GeometryRun, typeOf };
@@ -88,6 +93,53 @@ fn DynamicArray<float32> quadTriangles(float32 lo, float32 hi) {
 }
 
 fn bool near(float32 a, float32 b) { return abs(x: a - b) < 0.0001; }
+
+// `n` vertices, each at (its number, 0, 0): a geometry whose shape no case reads.
+fn BufferGeometry numbered(isize n) {
+    BufferGeometry g = BufferGeometry.make();
+    DynamicArray<float32> p = DynamicArray.empty();
+    for (isize i = 0; i < n; i = i + 1) { p.add(item: cast<float32>(i)); p.add(item: 0.0); p.add(item: 0.0); }
+    g.setAttribute(name: "position", attribute: made(values: give p, itemSize: 3));
+    return g;
+}
+// `g`'s index, written out: "0 1 2 3 2 1", and "none" with no index.
+fn string orderOf(const ref BufferGeometry g) {
+    if (!g.hasIndex()) { return "none"; }
+    string out = "";
+    for (isize i = 0; i < g.indexCount(); i = i + 1) {
+        uint32 v = g.indexAt(at: i);
+        if (i > 0) { out = out + " "; }
+        out = out + "${v}";
+    }
+    return out;
+}
+// "" when `g`'s index is `order`, held as `typed`.
+fn string indexIs(const ref BufferGeometry g, string order, string typed) {
+    string got = orderOf(g: g);
+    if (got != order) { return "its index is " + got + ", not " + order + "; "; }
+    string held = typeOf(a: g.getIndex());
+    return held == typed ? "" : "its index is held as " + held + ", not " + typed + "; ";
+}
+
+// A strip of six vertices, four triangles, over x from -0.8 to 0.8 and y from -0.5 to 0.5: each even vertex above, each
+// odd one below, from the left, so its first triangle is wound counter-clockwise seen from +z.
+fn DynamicArray<float32> stripPoints() {
+    DynamicArray<float32> p = DynamicArray.empty();
+    for (isize i = 0; i < 6; i = i + 1) {
+        p.add(item: cast<float32>(i / 2) * 0.8 - 0.8);
+        p.add(item: i % 2 == 0 ? 0.5 : -0.5);
+        p.add(item: 0.0);
+    }
+    return p;
+}
+// A fan of six vertices, four triangles: the first below the centre, the others round it from the right over the top
+// to the left, so each triangle is wound counter-clockwise seen from +z.
+fn DynamicArray<float32> fanPoints() {
+    InlineArray<float32>#(12) around = [0.0, -0.6,  0.8, -0.2,  0.6, 0.5,  0.0, 0.7,  -0.6, 0.5,  -0.8, -0.2];
+    DynamicArray<float32> p = DynamicArray.empty();
+    for (isize i = 0; i < 6; i = i + 1) { p.add(item: around[i * 2]); p.add(item: around[i * 2 + 1]); p.add(item: 0.0); }
+    return p;
+}
 
 // Exactly (x, y, z): a value one float32 division gives, compared as one.
 fn string exactly(F32Vec3 got, float32 x, float32 y, float32 z) {
@@ -376,6 +428,108 @@ unsafe fn void geometryCases(ref Verdicts found) {
         found.add(name: "geometry-buffer: toNonIndexed copies every attribute out in the index's order, its type and its groups kept, zeros past a short one's end, as three.js's",
                   why: give why);
     }
+    // getIndex
+    {
+        BufferGeometry g = numbered(n: 3);
+        DynamicArray<uint8> small = DynamicArray.empty();
+        small.add(item: 2); small.add(item: 1); small.add(item: 0);
+        Result<Unit, GeometryError> r = g.setIndex(index: whole(r: BufferAttribute.ofUint8(array: give small, itemSize: 1, normalized: false)));
+        string why = match (r) { case Ok(value: _): ""; case Err(error: e): "a uint8 index was refused: " + e.message() + "; "; };
+        string held = typeOf(a: g.getIndex());
+        isize count = g.getIndex().count();
+        float32 first = g.getIndex().getX(index: 0);
+        if (held != "uint8" || count != 3 || first != 2.0) { why = why + "it is ${count} of " + held + ", its first ${first}"; }
+        found.add(name: "geometry-buffer: getIndex() is the index as it was set, in its type, as three.js's", why: give why);
+    }
+    // toTrianglesDrawMode, as three.js r187's
+    {
+        BufferGeometry strip = numbered(n: 5);
+        toTrianglesDrawMode(geometry: ref strip, drawMode: TrianglesDrawMode::TriangleStrip);
+        found.add(name: "geometry-buffer: toTrianglesDrawMode of a strip of five vertices with no index writes its three triangles, each odd one's corners taken the other way round so it keeps its winding, as three.js r187's",
+                  why: indexIs(g: strip, order: "0 1 2 3 2 1 2 3 4", typed: "uint16"));
+        BufferGeometry fan = numbered(n: 5);
+        toTrianglesDrawMode(geometry: ref fan, drawMode: TrianglesDrawMode::TriangleFan);
+        found.add(name: "geometry-buffer: ...and of a fan, each triangle its first vertex and the next two round it",
+                  why: indexIs(g: fan, order: "0 1 2 0 2 3 0 3 4", typed: "uint16"));
+        BufferGeometry six = numbered(n: 6);
+        toTrianglesDrawMode(geometry: ref six, drawMode: TrianglesDrawMode::TriangleStrip);
+        found.add(name: "geometry-buffer: ...and of a strip of six, four triangles",
+                  why: indexIs(g: six, order: "0 1 2 3 2 1 2 3 4 5 4 3", typed: "uint16"));
+    }
+    {
+        // through an index, which keeps its type
+        BufferGeometry strip = numbered(n: 8);
+        DynamicArray<uint8> small = DynamicArray.empty();
+        small.add(item: 7); small.add(item: 5); small.add(item: 3); small.add(item: 1); small.add(item: 0);
+        Result<Unit, GeometryError> a = strip.setIndex(index: whole(r: BufferAttribute.ofUint8(array: give small, itemSize: 1, normalized: false)));
+        toTrianglesDrawMode(geometry: ref strip, drawMode: TrianglesDrawMode::TriangleStrip);
+        found.add(name: "geometry-buffer: toTrianglesDrawMode of an indexed strip takes its vertices through the index, a uint8 index kept uint8",
+                  why: (a.isOk() ? "" : "the index was refused; ") + indexIs(g: strip, order: "7 5 3 1 3 5 3 1 0", typed: "uint8"));
+        BufferGeometry fan = numbered(n: 8);
+        indexed(g: ref fan, order: quadIndex());   // 0 1 2 0 2 3, read as a fan's
+        toTrianglesDrawMode(geometry: ref fan, drawMode: TrianglesDrawMode::TriangleFan);
+        found.add(name: "geometry-buffer: ...and of an indexed fan, a uint16 index kept uint16",
+                  why: indexIs(g: fan, order: "0 1 2 0 2 0 0 0 2 0 2 3", typed: "uint16"));
+        BufferGeometry wide = numbered(n: 4);
+        DynamicArray<uint32> big = DynamicArray.empty();
+        big.add(item: 16777217); big.add(item: 1); big.add(item: 2); big.add(item: 3);
+        Result<Unit, GeometryError> c = wide.setIndex(index: whole(r: BufferAttribute.ofUint32(array: give big, itemSize: 1)));
+        toTrianglesDrawMode(geometry: ref wide, drawMode: TrianglesDrawMode::TriangleFan);
+        found.add(name: "geometry-buffer: ...and a uint32 index kept uint32, read exactly past 2^24",
+                  why: (c.isOk() ? "" : "the index was refused; ") + indexIs(g: wide, order: "16777217 1 2 16777217 2 3", typed: "uint32"));
+    }
+    {
+        // an index made here is uint16, or uint32 where a vertex's number is 65,535 or more, as r187's setIndex of an array
+        BufferGeometry most = numbered(n: 65535);
+        toTrianglesDrawMode(geometry: ref most, drawMode: TrianglesDrawMode::TriangleFan);
+        isize mostCount = most.indexCount();
+        string mostHeld = most.hasIndex() ? typeOf(a: most.getIndex()) : "none";
+        uint32 mostLast = mostCount > 0 ? most.indexAt(at: mostCount - 1) : 0;
+        found.add(name: "geometry-buffer: toTrianglesDrawMode of 65,535 vertices with no index makes a uint16 index, 65,533 triangles, its last vertex 65,534",
+                  why: mostHeld == "uint16" && mostCount == 65533 * 3 && mostLast == 65534 ? "" : "it is ${mostCount} of " + mostHeld + ", its last ${mostLast}");
+        BufferGeometry more = numbered(n: 65536);
+        toTrianglesDrawMode(geometry: ref more, drawMode: TrianglesDrawMode::TriangleFan);
+        isize moreCount = more.indexCount();
+        string moreHeld = more.hasIndex() ? typeOf(a: more.getIndex()) : "none";
+        uint32 moreLast = moreCount > 0 ? more.indexAt(at: moreCount - 1) : 0;
+        found.add(name: "geometry-buffer: ...and of 65,536 a uint32 one, its last vertex 65,535, as three.js r187's setIndex of an array",
+                  why: moreHeld == "uint32" && moreCount == 65534 * 3 && moreLast == 65535 ? "" : "it is ${moreCount} of " + moreHeld + ", its last ${moreLast}");
+    }
+    {
+        // what it leaves, and what it clears
+        BufferGeometry plain = numbered(n: 6);
+        plain.addGroup(start: 0, count: 3, materialIndex: 1);
+        uint32 before = plain.version();
+        toTrianglesDrawMode(geometry: ref plain, drawMode: TrianglesDrawMode::Triangles);
+        uint32 after = plain.version();
+        isize groupsLeft = plain.groupCount();
+        found.add(name: "geometry-buffer: toTrianglesDrawMode of triangles leaves the geometry as it is: no index made, its groups and its version kept",
+                  why: !plain.hasIndex() && groupsLeft == 1 && after == before ? "" : "its index is " + orderOf(g: plain) + ", its groups ${groupsLeft}, its version ${after} from ${before}");
+        toTrianglesDrawMode(geometry: ref plain, drawMode: TrianglesDrawMode::TriangleStrip);
+        uint32 moved = plain.version();
+        isize groupsNow = plain.groupCount();
+        found.add(name: "geometry-buffer: ...and of a strip clears its groups, which named the strip's vertices, and moves its version",
+                  why: groupsNow == 0 && moved != after ? "" : "its groups are ${groupsNow}, its version ${moved} from ${after}");
+        BufferGeometry three = numbered(n: 3);
+        toTrianglesDrawMode(geometry: ref three, drawMode: TrianglesDrawMode::TriangleStrip);
+        BufferGeometry threeFan = numbered(n: 3);
+        toTrianglesDrawMode(geometry: ref threeFan, drawMode: TrianglesDrawMode::TriangleFan);
+        found.add(name: "geometry-buffer: toTrianglesDrawMode of three vertices is the one triangle, a strip's or a fan's",
+                  why: indexIs(g: three, order: "0 1 2", typed: "uint16") + indexIs(g: threeFan, order: "0 1 2", typed: "uint16"));
+        BufferGeometry two = numbered(n: 2);
+        toTrianglesDrawMode(geometry: ref two, drawMode: TrianglesDrawMode::TriangleStrip);
+        BufferGeometry one = numbered(n: 1);
+        toTrianglesDrawMode(geometry: ref one, drawMode: TrianglesDrawMode::TriangleFan);
+        isize twoCount = two.indexCount();
+        isize oneCount = one.indexCount();
+        found.add(name: "geometry-buffer: ...and of fewer than three an empty index, no triangle, as three.js r187's",
+                  why: two.hasIndex() && twoCount == 0 && one.hasIndex() && oneCount == 0 ? "" : "two vertices give " + orderOf(g: two) + " and one gives " + orderOf(g: one));
+        BufferGeometry none = BufferGeometry.make();
+        uint32 noneBefore = none.version();
+        toTrianglesDrawMode(geometry: ref none, drawMode: TrianglesDrawMode::TriangleStrip);
+        found.add(name: "geometry-buffer: ...and a geometry with no position and no index is left as it is, as three.js r187's returns it",
+                  why: !none.hasIndex() && none.version() == noneBefore ? "" : "its index is " + orderOf(g: none));
+    }
 }
 
 // The quad drawn from attributes, read back, a step a tick.
@@ -466,10 +620,31 @@ type resource GeometryRun {
         return "";
     }
 
+    // "" when each of the four texels (`x`, `y`) is white, one inside each triangle, and the top-left corner's black.
+    fn string covers(const ref DynamicArray<uint8> frame, InlineArray<isize>#(8) at) {
+        isize row = cast<isize>(SIDE) * 4;
+        if (frame.length() < row * cast<isize>(SIDE)) { return "too few bytes read"; }
+        string why = "";
+        for (isize t = 0; t < 4; t = t + 1) {
+            isize x = at[t * 2];
+            isize y = at[t * 2 + 1];
+            uint8 c = frame[y * row + x * 4];
+            if (c != 255) { why = why + "triangle ${t} is not drawn: the texel at (${x}, ${y}) is ${c}; "; }
+        }
+        uint8 k = frame[0];
+        if (k != 0) { why = why + "the corner texel is ${k}, not the clear colour"; }
+        return why;
+    }
+
     // The next case's geometry: 1 indexed, 2 in vertex order, 3 with no normal, 4 to be moved, 5 of normalized int16
-    // positions and a uint8 index.
+    // positions and a uint8 index, 6 a strip made triangles, 7 a fan made triangles.
     fn Shared<BufferGeometry> shaped(int32 kind) {
         Shared<BufferGeometry> g = new BufferGeometry.make();
+        if (kind == 6 || kind == 7) {
+            g.setAttribute(name: "position", attribute: made(values: kind == 6 ? stripPoints() : fanPoints(), itemSize: 3));
+            toTrianglesDrawMode(geometry: ref g.derefMut(), drawMode: kind == 6 ? TrianglesDrawMode::TriangleStrip : TrianglesDrawMode::TriangleFan);
+            return g;
+        }
         if (kind == 2) {
             g.setAttribute(name: "position", attribute: made(values: quadTriangles(lo: -0.5, hi: 0.5), itemSize: 3));
         } else if (kind == 5) {
@@ -493,11 +668,11 @@ type resource GeometryRun {
 
     public unsafe fn bool step() {
         if (this.stage == 0) { this.draw(geometry: this.shaped(kind: 1)); this.stage = 1; return false; }
-        if (this.stage >= 1 && this.stage <= 6) {
+        if (this.stage >= 1 && this.stage <= 8) {
             DynamicArray<uint8> frame = DynamicArray.empty();
             string why = "";
             if (!this.polled(frame: ref frame, why: ref why)) { return false; }
-            if (why.isEmpty()) { why = this.coverage(frame: frame, covered: this.stage != 5); }
+            if (why.isEmpty() && this.stage <= 6) { why = this.coverage(frame: frame, covered: this.stage != 5); }
             if (this.stage == 1) {
                 this.found.add(name: "geometry-buffer: a quad from a program's positions and index draws over the target's centre and leaves its corner the clear colour",
                                why: give why);
@@ -523,15 +698,28 @@ type resource GeometryRun {
                 this.found.add(name: "geometry-buffer: a position attribute set after a render is drawn by the next, the quad moved out of view",
                                why: give why);
                 this.draw(geometry: this.shaped(kind: 5));
-            } else {
+            } else if (this.stage == 6) {
                 this.found.add(name: "geometry-buffer: a quad of normalized int16 positions and a uint8 index draws as its float32 one does",
                                why: give why);
+                this.draw(geometry: this.shaped(kind: 6));
+            } else if (this.stage == 7) {
+                // a texel inside each triangle of the strip, left to right: above, below, above, below
+                InlineArray<isize>#(8) inside = [6, 13,  11, 18,  20, 13,  25, 18];
+                if (why.isEmpty()) { why = this.covers(frame: frame, at: inside); }
+                this.found.add(name: "geometry-buffer: a strip of four triangles made triangles draws each of them under Side::Front, the odd ones facing the camera as the even ones do",
+                               why: give why);
+                this.draw(geometry: this.shaped(kind: 7));
+            } else {
+                // a texel inside each triangle of the fan, from the right round to the left
+                InlineArray<isize>#(8) inside = [24, 17,  19, 12,  12, 12,  7, 17];
+                if (why.isEmpty()) { why = this.covers(frame: frame, at: inside); }
+                this.found.add(name: "geometry-buffer: a fan of four triangles made triangles draws each of them under Side::Front", why: give why);
                 DeviceErrors errs = this.device.takeErrors();
                 isize nerr = errs.reports().length();
                 string firstError = nerr > 0 ? errs.reports()[0].message() : "";
                 this.found.add(name: "geometry-buffer: its frames raise no WebGPU error",
                                why: errs.isEmpty() ? "" : "the channel holds ${nerr} error(s), the first: " + firstError);
-                this.stage = 7;
+                this.stage = 9;
                 return true;
             }
             this.stage = this.stage + 1;

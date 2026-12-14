@@ -119,7 +119,7 @@ that kind needs.
 
 | Feature | Known as | Methods, best first (needs) | Status | Example | Test | Budget |
 |---|---|---|---|---|---|---|
-| Buffer geometry | `BufferGeometry`, attributes, index, groups | the index and groups of the library's shapes ✓ · a program's own attributes, each in its type, int8 to float32, normalized or not, its index and groups, its positions, normals and colours drawn, a material compiled for each layout ✓ · every attribute drawn in its own format | partial | cube | geometry-buffer | 189.0 KB, the cube's |
+| Buffer geometry | `BufferGeometry`, attributes, index, groups | the index and groups of the library's shapes ✓ · a program's own attributes, each in its type, int8 to float32, normalized or not, its index and groups, its positions, normals and colours drawn, a material compiled for each layout ✓ · a strip or a fan made triangles, as three.js's `toTrianglesDrawMode` ✓ · every attribute drawn in its own format | partial | cube | geometry-buffer | 189.0 KB, the cube's |
 | Primitive shapes | `BoxGeometry`, `SphereGeometry`, `PlaneGeometry`, `CylinderGeometry`, `ConeGeometry`, `TorusGeometry`, `TorusKnotGeometry`, `CapsuleGeometry`, `CircleGeometry`, `RingGeometry`, the polyhedra | the box, with segments ✓ · the other shapes | partial | cube | geometry-primitives | 189.0 KB, the cube's |
 | Shapes, extrusions, lathes and tubes | `Shape`, `ShapeGeometry`, `ExtrudeGeometry`, `LatheGeometry`, `TubeGeometry` | — | planned | dataviz | geometry-shapes | — |
 | Bounds | `Box3`, `Sphere`, `computeBoundingBox` | — | planned | level | bounds | — |

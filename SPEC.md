@@ -655,13 +655,28 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     integer an item, uint8, uint16 or uint32, not normalized, kept in its type. Anything else is refused with
     `GeometryError::NotAnIndex`, and the index held is kept. `clearIndex()` takes it away, as three.js's
     `setIndex(null)`, the vertices then drawn in order. `hasIndex()`, `indexCount()` (0 with none) and `indexAt`, exact
-    in each of the three types, read it. It is written at 16 bits when every vertex fits, as three.js chooses.
+    in each of the three types, read it, and `getIndex()` is the attribute itself, as three.js's, which must be there.
+    It is written at 16 bits when every vertex fits, as three.js chooses.
   - **A group is a run of the index a material draws,** or with no index, of the vertices: `addGroup(start:, count:,
     materialIndex:)`, `clearGroups()`, `groupCount()` and `groupAt`.
   - **`computeVertexNormals()` is three.js's:** each vertex's normal is the sum of the normals of the faces that meet at
     it, each weighted by its area, normalized. With no index no vertex is shared, so each triangle takes its own face's.
   - **`toNonIndexed()` copies every attribute out in the index's order,** each in its own type with its flag, 0 where
     the index reaches past a shorter attribute's end, its groups kept.
+  - **`toTrianglesDrawMode(geometry:, drawMode:)` makes a strip or a fan triangles, in place,** as three.js r187's
+    `BufferGeometryUtils.toTrianglesDrawMode` ("The conversion only rewrites the index, so the geometry is modified in
+    place"; kyoten's rendering.md § Decided, 2026-12-14). `drawMode` is a `TrianglesDrawMode`, three.js's draw modes
+    and glTF's primitive modes 4, 5 and 6: `Triangles`, `TriangleStrip` or `TriangleFan`. The renderer draws triangles
+    alone, as WebGPU has no fan, so a geometry read as a strip or a fan is converted before it is drawn.
+    - With no index, one is made of its vertices in order.
+    - A fan's triangles are its first vertex and each next two, (0, i, i + 1). A strip's are each three in a row,
+      (i, i + 1, i + 2), and for an odd i (i + 2, i + 1, i), so each keeps the winding of the first and none is culled.
+    - Its groups are cleared, since they named the strip's or the fan's vertices, and its `version()` moves.
+    - Fewer than three vertices leave an empty index, and no triangle. `Triangles` leaves the geometry as it is, and
+      so does a geometry with no position and no index, which r187 returns with an error logged.
+    - An index keeps the type it came in, every value being one it held, where three.js's becomes uint16 or uint32 by
+      its largest value. One made here is uint16, or uint32 where a vertex's number is 65,535 or more, as r187's
+      `setIndex` of an array (`arrayNeedsUint32`).
   - **Every change moves its `version()`,** and a renderer writes its buffers again before the next draw on each device
     that drew it.
   - **A renderer binds its position, its normal and its colour for now, each read as floats through `getComponent`;**
@@ -1588,7 +1603,10 @@ Firefox's WebGPU does.
   `tests/src/geometry.kama`: its attributes in each type, normalized or not, its index, groups, normals and
   `toNonIndexed` with no GPU, then a quad made from attributes and read back on each leg, indexed, in vertex order, with
   no normal, moved by a position set after a render, which the next render draws, and made of normalized int16
-  positions with a uint8 index) and `gltf:` (the loader's document, `tests/src/gltf_document.kama`: a `.gltf`
+  positions with a uint8 index; and `toTrianglesDrawMode`: a strip's and a fan's index, of five vertices, six and
+  three, through a uint8, a uint16 and a uint32 index, each kept in its type, of 65,535 vertices and of 65,536, of
+  fewer than three, its groups cleared, `Triangles` and a geometry with no position left as they are, then a strip
+  and a fan of four triangles each drawn under `Side::Front` and read inside every triangle) and `gltf:` (the loader's document, `tests/src/gltf_document.kama`: a `.gltf`
   and a `.glb` read, buffers from each source, and each way a file can be wrong refused with its kind and pointer; and
   its accessors, `tests/src/gltf_accessors.kama`: each component type, normalized, each type's item size, a byte or
   short matrix's padded columns, a strided view, zeros and sparse values, and each way an accessor, its bufferView or

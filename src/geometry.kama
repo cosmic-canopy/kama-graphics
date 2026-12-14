@@ -12,7 +12,10 @@ import {
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::IndexFormat,
     Renderer,
 };
-export { Geometry, BufferGeometry, BufferAttribute, AttributeArray, GeometryError, BoxGeometry, GeometryGroup, VertexLayout };
+export {
+    Geometry, BufferGeometry, BufferAttribute, AttributeArray, GeometryError, BoxGeometry, GeometryGroup, VertexLayout,
+    TrianglesDrawMode, toTrianglesDrawMode,
+};
 
 // What every geometry is to the renderer: its buffers.
 type contract Geometry for resource {
@@ -240,6 +243,7 @@ type resource BufferGeometry implements Geometry {
 
     friend Renderer::gatherFlat[entryOn, positionsOn, normalsOn, colorsOn, indicesOn, indexFormat, drawCount];
     friend BoxBuilder[takeIndex];
+    friend toTrianglesDrawMode[asTriangles];
 
     // An empty geometry, as three.js's `new BufferGeometry()`.
     public ctor make() {
@@ -327,6 +331,12 @@ type resource BufferGeometry implements Geometry {
         this.changes = this.changes + 1;
     }
     public const fn bool hasIndex() { return this.indexed; }
+    // The index, in the type it was set in, as three.js's `getIndex()`: it must be there (`hasIndex`).
+    @trackCaller
+    public const fn const ref BufferAttribute getIndex() {
+        if (!this.indexed) { panic(msg: "BufferGeometry.getIndex: no index"); }
+        return this.order;
+    }
 
     public fn void addGroup(isize start, isize count, uint32 materialIndex) {
         this.groupList.add(item: GeometryGroup.of(start: start, count: count, materialIndex: materialIndex));
@@ -400,6 +410,36 @@ type resource BufferGeometry implements Geometry {
         }
         return out;
     }
+
+    // Its index rewritten from a strip's, or with `fan` a fan's, to triangles', its groups cleared: the half of
+    // `toTrianglesDrawMode` that reaches the index. With no index its vertices are taken in order, and one is made:
+    // uint16, or uint32 where a vertex's number is 65,535 or more, as three.js r187's `setIndex` of an array
+    // (`arrayNeedsUint32`). An index it has keeps its type, every value being one it held.
+    fn void asTriangles(bool fan) {
+        // nothing to make triangles of, as r187 returns the geometry as it is
+        if (!this.indexed && this.slotOf(name: "position") < 0) { return; }
+        isize n = this.indexed ? this.indexCount() : this.vertexCount();
+        isize triangles = n - 2;
+        DynamicArray<uint32> corners = DynamicArray.empty();
+        if (fan) {
+            for (isize i = 1; i <= triangles; i = i + 1) {
+                corners.add(item: this.vertexIn(at: 0)); corners.add(item: this.vertexIn(at: i)); corners.add(item: this.vertexIn(at: i + 1));
+            }
+        } else {
+            // every other triangle of a strip is wound the other way, so its corners are taken in reverse
+            for (isize i = 0; i < triangles; i = i + 1) {
+                isize first = i % 2 == 0 ? i : i + 2;
+                isize last = i % 2 == 0 ? i + 2 : i;
+                corners.add(item: this.vertexIn(at: first)); corners.add(item: this.vertexIn(at: i + 1)); corners.add(item: this.vertexIn(at: last));
+            }
+        }
+        int32 bytes = match (this.order.data) { case Uint8(values: _): 1; case Uint16(values: _): 2; case _: 4; };
+        if (!this.indexed) { bytes = n > 65535 ? 4 : 2; }
+        this.takeIndex(index: BufferAttribute.holding(data: indexArray(values: give corners, bytes: bytes), size: 1, normalized: false));
+        this.clearGroups();
+    }
+    // The vertex a strip or a fan takes `at`th: through the index, or in order.
+    const fn uint32 vertexIn(isize at) { return this.indexed ? this.indexAt(at: at) : cast<uint32>(at); }
 
     public const fn const ref BufferGeometry buffers() { return this; }
     public fn ref BufferGeometry buffersMut() { return this; }
@@ -547,6 +587,41 @@ type resource BufferGeometry implements Geometry {
     public const fn GeometryGroup groupAt(isize at) { return this.groupList[at]; }
     // Whether the index fits 16 bits, as three.js chooses: every vertex numbered below 65536.
     public const fn bool shortIndex() { return this.vertexCount() <= 65536; }
+}
+
+// `values` as an index's array of `bytes` bytes a value, 1, 2 or 4, each value one that fits.
+fn AttributeArray indexArray(DynamicArray<uint32> values, int32 bytes) {
+    if (bytes == 1) {
+        DynamicArray<uint8> narrow = DynamicArray.empty();
+        for (isize i = 0; i < values.length(); i = i + 1) { narrow.add(item: cast<uint8>(values[i])); }
+        return AttributeArray::Uint8(values: give narrow);
+    }
+    if (bytes == 2) {
+        DynamicArray<uint16> narrow = DynamicArray.empty();
+        for (isize i = 0; i < values.length(); i = i + 1) { narrow.add(item: cast<uint16>(values[i])); }
+        return AttributeArray::Uint16(values: give narrow);
+    }
+    return AttributeArray::Uint32(values: give values);
+}
+
+// How a geometry's index, or with none its vertices in order, makes triangles, as three.js's draw modes
+// (`TrianglesDrawMode`, `TriangleStripDrawMode`, `TriangleFanDrawMode`), which are glTF's primitive modes 4, 5 and 6.
+type enum TrianglesDrawMode { Triangles, TriangleStrip, TriangleFan }
+
+// `geometry`, which `drawMode` says is a strip or a fan, made triangles in place, as three.js r187's
+// `BufferGeometryUtils.toTrianglesDrawMode` ("The conversion only rewrites the index, so the geometry is modified in
+// place"): the renderer draws triangles alone, as WebGPU has no fan. With no index one is made of its vertices in
+// order. A fan's triangles are its first vertex and each next two; a strip's are each three in a row, every other one
+// taken in reverse, so each keeps the winding of the first. Its groups are cleared, since they named the strip's or
+// the fan's vertices. Fewer than three vertices leave an empty index, and no triangle. `Triangles` leaves the geometry
+// as it is, and so does a geometry with no position and no index. An index keeps the type it came in, where three.js's
+// becomes uint16 or uint32 by its largest value.
+fn void toTrianglesDrawMode(ref BufferGeometry geometry, TrianglesDrawMode drawMode) {
+    match (drawMode) {
+        case Triangles: { }
+        case TriangleStrip: { geometry.asTriangles(fan: false); }
+        case TriangleFan: { geometry.asTriangles(fan: true); }
+    };
 }
 
 // The empty index a geometry with none holds.

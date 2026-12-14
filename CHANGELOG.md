@@ -40,6 +40,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     flat normals, where a lit material read (0, 1, 0) and the renderer reported it. The nodes `normalFlat()`,
     `cross(a:, b:)`, `dFdx(v:)` and `dFdy(v:)`, and `NodeBuilder.drawing(settings:, state:, layout:)` and
     `isFlatShading()`.
+  - Strips and fans drawn as triangles: `toTrianglesDrawMode(geometry:, drawMode:)` and `TrianglesDrawMode`, as
+    three.js r187's `BufferGeometryUtils.toTrianglesDrawMode`, rewriting the index in place, an index keeping the type
+    it came in; and `BufferGeometry.getIndex()`, three.js's.
   - A material is compiled for each vertex layout it draws: `BufferGeometry.vertexLayout()`, a `VertexLayout`, says
     whether a geometry has a `normal` and a `color` the renderer can bind, `NodeBuilder.hasGeometryAttribute(name:)`
     answers for the geometry compiled for, and `reads()` and `warnings()` say what the vertex stage takes and what was

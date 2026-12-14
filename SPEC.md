@@ -963,6 +963,27 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **`GLTF` is what `parse` gives:** `asset()`, the asset's `version()`, `generator()`, `copyright()` and `minVersion()`
   as three.js's `gltf.asset`, "" where the file gives none; and `parser()`, the `GLTFParser` that read it.
   `loadBuffer(bufferIndex:)` gives a copy of a buffer's `byteLength` bytes, as three.js's gives its buffer.
+- **`GLTFParser.loadAccessor(accessorIndex:)` gives an accessor as a `BufferAttribute`, as three.js's `loadAccessor`,**
+  in its own component type (5120 int8 to 5126 float32), its item size its type's (SCALAR 1, VEC2 to VEC4 2 to 4,
+  MAT2 4, MAT3 9, MAT4 16), normalized as it says:
+  - **its bufferView's values,** read an element a `byteStride` when the view gives one, so an interleaved neighbour
+    is skipped, else tightly packed. A byte or short matrix's columns start on 4 bytes, as glTF lays them out, and its
+    padding is skipped. The values are copied out, so the attribute holds its own;
+  - **zeros with no bufferView,** refused when the allocator has no room for them;
+  - **its sparse values written over them,** each at its index.
+  An accessor is checked when it is read, as three.js's are, and a value glTF forbids is refused as `Invalid` at its
+  pointer:
+  - a `componentType` or `type` that is none of glTF's;
+  - a float or 32-bit integer accessor that is `normalized`;
+  - a `count` below 1;
+  - a `byteOffset` that is negative, past its bufferView's end, or, with its bufferView's own, not a multiple of its
+    component's bytes;
+  - elements that run past the bufferView's end;
+  - a bufferView whose buffer is not there, whose `byteOffset` and `byteLength` run past the buffer's end, or whose
+    `byteStride` is not a multiple of 4 from 4 to 252 or is less than the accessor's element;
+  - a sparse `count` outside 1 to the accessor's;
+  - sparse indices that are not unsigned, or that do not increase, or that reach past the accessor's count;
+  - sparse indices or values that run past their bufferView's end.
 - **A `GLTFError` names its kind and the JSON pointer of the value at fault** (RFC 6901), "" for the file as a whole.
   `message()` gives both: `glTF, at /buffers/0/byteLength: …`. The kinds are:
   - `Container`: a `.glb`'s framing;
@@ -1419,7 +1440,10 @@ Firefox's WebGPU does.
   `toNonIndexed` with no GPU, then a quad made from attributes and read back on each leg, indexed, in vertex order, with
   no normal, moved by a position set after a render, which the next render draws, and made of normalized int16
   positions with a uint8 index) and `gltf:` (the loader's document, `tests/src/gltf_document.kama`: a `.gltf`
-  and a `.glb` read, buffers from each source, and each way a file can be wrong refused with its kind and pointer).
+  and a `.glb` read, buffers from each source, and each way a file can be wrong refused with its kind and pointer; and
+  its accessors, `tests/src/gltf_accessors.kama`: each component type, normalized, each type's item size, a byte or
+  short matrix's padded columns, a strided view, zeros and sparse values, and each way an accessor, its bufferView or
+  its sparse part can be wrong refused at its pointer).
 - **GFX-21's first part, an engine's instances in a flat scene, on each leg's GPU** (`tests/src/flat.kama`), in a
   scene's own flat scene beside its tree, a unit box seen from 4 away at 50 degrees across 64 x 48. A program's own
   material shows how far its object moved since the previous frame, the world matrix's origin less

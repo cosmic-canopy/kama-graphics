@@ -1,0 +1,480 @@
+// GFX-2's first part, step 1c's second half: glTF's accessors read into typed `BufferAttribute`s (kyoten's rendering.md
+// § Decided, 2026-12-13, the owner's entries on GFX-2's first part and on a typed `BufferAttribute`). With no GPU: every
+// component type, normalized or not, every accessor type's item size, a byte or short matrix's padded columns, a strided
+// bufferView, an accessor with no bufferView, sparse ones, and each way an accessor, its bufferView or its sparse part
+// can be wrong refused at the value at fault, never a trap.
+
+import {
+    std::collections::DynamicArray,
+    graphics::BufferAttribute,
+    graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::NoFiles,
+    Verdicts, glb, putU32, kindName, typeOf,
+};
+export { gltfAccessorCases };
+
+fn void putI8(ref DynamicArray<uint8> into, int8 v) { into.add(item: bitcast<uint8>(v)); }
+fn void putU16(ref DynamicArray<uint8> into, uint16 v) {
+    into.add(item: truncate<uint8>(v));
+    into.add(item: truncate<uint8>(v >> 8));
+}
+fn void putI16(ref DynamicArray<uint8> into, int16 v) { putU16(into: ref into, v: bitcast<uint16>(v)); }
+fn void putF32(ref DynamicArray<uint8> into, float32 v) { putU32(into: ref into, v: bitcast<uint32>(v)); }
+
+// A document of one buffer, `bin` bytes long, with these bufferViews and accessors.
+fn string docOf(isize bin, const ref string views, const ref string accessors) {
+    return "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": ${bin}}], \"bufferViews\": [" + views
+        + "], \"accessors\": [" + accessors + "]}";
+}
+
+// Accessor `index` of a .glb holding `bin` and these bufferViews and accessors, as `loadAccessor` gives it.
+fn Result<BufferAttribute, GLTFError> accessorOf(const ref string views, const ref string accessors,
+                                                const ref DynamicArray<uint8> bin, isize index) {
+    GLTFLoader loader = GLTFLoader.make();
+    NoFiles none = NoFiles.make();
+    string json = docOf(bin: bin.length(), views: views, accessors: accessors);
+    DynamicArray<uint8> file = glb(json: json, bin: bin);
+    Result<GLTF, GLTFError> r = loader.parse(bytes: file.view(), resolver: none);
+    return match (give r) {
+        case Ok(value: g): g.parser().loadAccessor(accessorIndex: index);
+        case Err(error: e): Result::Err(error: give e);
+    };
+}
+
+// "" when `r` holds `type` values, `size` an item, with `normalized`, reading exactly `want` through `getComponent`.
+fn string valuesAre(const ref Result<BufferAttribute, GLTFError> r, string typed, isize size, bool normalized,
+                    const ref DynamicArray<float32> want, string name) {
+    match (r) {
+        case Err(error: e): { return "${name} was refused: " + e.message() + "; "; }
+        case Ok(value: a): {
+            string t = typeOf(a: a);
+            isize s = a.itemSize();
+            bool n = a.normalized();
+            isize count = a.count();
+            isize values = count * s;
+            isize wanted = want.length();
+            if (t != typed || s != size || n != normalized || values != wanted) {
+                return "${name} is ${count} ${t} items of ${s}, normalized ${n}, not ${wanted} ${typed} values in items of ${size}; ";
+            }
+            for (isize i = 0; i < wanted; i = i + 1) {
+                float32 got = a.getComponent(index: i / s, component: i % s);
+                float32 w = want[i];
+                if (got != w) { return "${name}'s value ${i} reads ${got}, not ${w}; "; }
+            }
+            return "";
+        }
+    };
+}
+
+// "" when `r` was refused as Json or Invalid, `kind`, at `pointer` with `word` in its message; else what it was.
+fn string refusedAt(Result<BufferAttribute, GLTFError> r, string kind, string pointer, string word) {
+    match (give r) {
+        case Ok(value: _): { return "the accessor wanted refused at ${pointer} was read; "; }
+        case Err(error: e): {
+            string said = e.message();
+            string at = e.pointer();
+            string got = kindName(k: e.kind());
+            if (got != kind || at != pointer || !said.contains(substring: word)) {
+                return "refused as ${got} at '${at}', not ${kind} at '${pointer}' naming '${word}': ${said}; ";
+            }
+            return "";
+        }
+    };
+}
+
+// "" when `r` was read; else why not.
+fn string readAs(const ref Result<BufferAttribute, GLTFError> r, string name) {
+    return match (r) {
+        case Ok(value: _): "";
+        case Err(error: e): "${name} was refused: " + e.message() + "; ";
+    };
+}
+
+// "" when `r`'s only nonzero value is `value`, at `at`.
+fn string onlyAt(const ref Result<BufferAttribute, GLTFError> r, isize at, float32 value, string name) {
+    match (r) {
+        case Err(error: e): { return "${name} was refused: " + e.message() + "; "; }
+        case Ok(value: a): {
+            isize n = a.count();
+            for (isize i = 0; i < n; i = i + 1) {
+                float32 got = a.getX(index: i);
+                float32 want = i == at ? value : 0.0;
+                if (got != want) { return "${name}: value ${i} of ${n} reads ${got}, not ${want}; "; }
+            }
+            return "";
+        }
+    };
+}
+
+fn DynamicArray<float32> upTo(isize n, float32 from) {
+    DynamicArray<float32> xs = DynamicArray.empty();
+    for (isize i = 0; i < n; i = i + 1) { xs.add(item: from + cast<float32>(i)); }
+    return xs;
+}
+
+unsafe fn void gltfAccessorCases(ref Verdicts found) {
+    // each component type
+    {
+        DynamicArray<uint8> bin = DynamicArray.empty();
+        putI8(into: ref bin, v: -1); putI8(into: ref bin, v: 2); putI8(into: ref bin, v: -128); putI8(into: ref bin, v: 127);
+        bin.add(item: 0); bin.add(item: 200); bin.add(item: 255); bin.add(item: 9);
+        putI16(into: ref bin, v: -2); putI16(into: ref bin, v: 300);
+        putU16(into: ref bin, v: 65535); putU16(into: ref bin, v: 1);
+        putU32(into: ref bin, v: 16777217); putU32(into: ref bin, v: 7);
+        putF32(into: ref bin, v: 0.5); putF32(into: ref bin, v: -1.5); putF32(into: ref bin, v: 2.25);
+        string views = "{\"buffer\": 0, \"byteLength\": 4}, {\"buffer\": 0, \"byteOffset\": 4, \"byteLength\": 4},"
+            + "{\"buffer\": 0, \"byteOffset\": 8, \"byteLength\": 4}, {\"buffer\": 0, \"byteOffset\": 12, \"byteLength\": 4},"
+            + "{\"buffer\": 0, \"byteOffset\": 16, \"byteLength\": 8}, {\"buffer\": 0, \"byteOffset\": 24, \"byteLength\": 12}";
+        string accessors = "{\"bufferView\": 0, \"componentType\": 5120, \"count\": 2, \"type\": \"VEC2\"},"
+            + "{\"bufferView\": 1, \"componentType\": 5121, \"count\": 4, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 2, \"componentType\": 5122, \"count\": 2, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 3, \"componentType\": 5123, \"count\": 1, \"type\": \"VEC2\"},"
+            + "{\"bufferView\": 4, \"componentType\": 5125, \"count\": 2, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 5, \"componentType\": 5126, \"count\": 1, \"type\": \"VEC3\"}";
+        DynamicArray<float32> i8 = DynamicArray.empty(); i8.add(item: -1.0); i8.add(item: 2.0); i8.add(item: -128.0); i8.add(item: 127.0);
+        DynamicArray<float32> u8 = DynamicArray.empty(); u8.add(item: 0.0); u8.add(item: 200.0); u8.add(item: 255.0); u8.add(item: 9.0);
+        DynamicArray<float32> i16 = DynamicArray.empty(); i16.add(item: -2.0); i16.add(item: 300.0);
+        DynamicArray<float32> u16 = DynamicArray.empty(); u16.add(item: 65535.0); u16.add(item: 1.0);
+        DynamicArray<float32> u32 = DynamicArray.empty(); u32.add(item: 16777216.0); u32.add(item: 7.0);
+        DynamicArray<float32> f32 = DynamicArray.empty(); f32.add(item: 0.5); f32.add(item: -1.5); f32.add(item: 2.25);
+        string why = valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 0), typed: "int8", size: 2, normalized: false, want: i8, name: "the int8 accessor")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 1), typed: "uint8", size: 1, normalized: false, want: u8, name: "the uint8 accessor")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 2), typed: "int16", size: 1, normalized: false, want: i16, name: "the int16 accessor")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 3), typed: "uint16", size: 2, normalized: false, want: u16, name: "the uint16 accessor")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 4), typed: "uint32", size: 1, normalized: false, want: u32, name: "the uint32 accessor")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 5), typed: "float32", size: 3, normalized: false, want: f32, name: "the float32 accessor");
+        Result<BufferAttribute, GLTFError> big = accessorOf(views: views, accessors: accessors, bin: bin, index: 4);
+        match (big) {
+            case Ok(value: a): {
+                match (a.array()) {
+                    case Uint32(values: v): { if (v[0] != 16777217) { uint32 first = v[0]; why = why + "the uint32 accessor's first value is ${first}, not 16777217"; } }
+                    case _: { }
+                };
+            }
+            case Err(error: _): { }
+        };
+        found.add(name: "gltf: an accessor of each component type, 5120 to 5126, is read in that type, a uint32 exactly past 2^24, as three.js's loadAccessor",
+                  why: give why);
+    }
+    // normalized
+    {
+        DynamicArray<uint8> bin = DynamicArray.empty();
+        bin.add(item: 255); bin.add(item: 0); bin.add(item: 51); bin.add(item: 255);
+        putI16(into: ref bin, v: 32767); putI16(into: ref bin, v: -32768);
+        putI8(into: ref bin, v: 127); putI8(into: ref bin, v: -128); bin.add(item: 0); bin.add(item: 0);
+        putU16(into: ref bin, v: 65535); putU16(into: ref bin, v: 0);
+        string views = "{\"buffer\": 0, \"byteLength\": 4}, {\"buffer\": 0, \"byteOffset\": 4, \"byteLength\": 4},"
+            + "{\"buffer\": 0, \"byteOffset\": 8, \"byteLength\": 2}, {\"buffer\": 0, \"byteOffset\": 12, \"byteLength\": 4}";
+        string accessors = "{\"bufferView\": 0, \"componentType\": 5121, \"normalized\": true, \"count\": 1, \"type\": \"VEC4\"},"
+            + "{\"bufferView\": 1, \"componentType\": 5122, \"normalized\": true, \"count\": 1, \"type\": \"VEC2\"},"
+            + "{\"bufferView\": 2, \"componentType\": 5120, \"normalized\": true, \"count\": 1, \"type\": \"VEC2\"},"
+            + "{\"bufferView\": 3, \"componentType\": 5123, \"normalized\": true, \"count\": 1, \"type\": \"VEC2\"}";
+        DynamicArray<float32> i8 = DynamicArray.empty(); i8.add(item: 1.0); i8.add(item: -1.0);
+        DynamicArray<float32> u16 = DynamicArray.empty(); u16.add(item: 1.0); u16.add(item: 0.0);
+        DynamicArray<float32> u8 = DynamicArray.empty(); u8.add(item: 1.0); u8.add(item: 0.0); u8.add(item: 0.2); u8.add(item: 1.0);
+        DynamicArray<float32> i16 = DynamicArray.empty(); i16.add(item: 1.0); i16.add(item: -1.0);
+        string why = valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 0), typed: "uint8", size: 4, normalized: true, want: u8, name: "the normalized uint8 colour")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 1), typed: "int16", size: 2, normalized: true, want: i16, name: "the normalized int16 pair")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 2), typed: "int8", size: 2, normalized: true, want: i8, name: "the normalized int8 pair")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 3), typed: "uint16", size: 2, normalized: true, want: u16, name: "the normalized uint16 pair");
+        found.add(name: "gltf: a normalized accessor keeps its flag, and reads over its type's maximum, as three.js's",
+                  why: give why);
+    }
+    // each type's item size
+    {
+        DynamicArray<uint8> bin = DynamicArray.empty();
+        for (isize i = 0; i < 16; i = i + 1) { putF32(into: ref bin, v: cast<float32>(i)); }
+        string views = "{\"buffer\": 0, \"byteLength\": 64}";
+        string accessors = "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 16, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 8, \"type\": \"VEC2\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 5, \"type\": \"VEC3\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 4, \"type\": \"VEC4\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 4, \"type\": \"MAT2\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 1, \"type\": \"MAT3\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 1, \"type\": \"MAT4\"}";
+        string why = valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 0), typed: "float32", size: 1, normalized: false, want: upTo(n: 16, from: 0.0), name: "SCALAR")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 1), typed: "float32", size: 2, normalized: false, want: upTo(n: 16, from: 0.0), name: "VEC2")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 2), typed: "float32", size: 3, normalized: false, want: upTo(n: 15, from: 0.0), name: "VEC3")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 3), typed: "float32", size: 4, normalized: false, want: upTo(n: 16, from: 0.0), name: "VEC4")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 4), typed: "float32", size: 4, normalized: false, want: upTo(n: 16, from: 0.0), name: "MAT2")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 5), typed: "float32", size: 9, normalized: false, want: upTo(n: 9, from: 0.0), name: "MAT3")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 6), typed: "float32", size: 16, normalized: false, want: upTo(n: 16, from: 0.0), name: "MAT4");
+        found.add(name: "gltf: each accessor type is its item size, SCALAR 1, VEC2 to VEC4 2 to 4, MAT2 4, MAT3 9 and MAT4 16",
+                  why: give why);
+    }
+    // a byte or short matrix's padded columns
+    {
+        DynamicArray<uint8> bin = DynamicArray.empty();
+        // MAT2 of uint8, two of them: each column 2 bytes padded to 4, so an element of 8
+        for (isize m = 0; m < 2; m = m + 1) {
+            for (isize c = 0; c < 2; c = c + 1) {
+                bin.add(item: cast<uint8>(m * 4 + c * 2 + 1)); bin.add(item: cast<uint8>(m * 4 + c * 2 + 2));
+                bin.add(item: 0xEE); bin.add(item: 0xEE);
+            }
+        }
+        // MAT3 of int16: each column 6 bytes padded to 8, an element of 24, at byte 16
+        for (isize c = 0; c < 3; c = c + 1) {
+            for (isize r = 0; r < 3; r = r + 1) { putI16(into: ref bin, v: cast<int16>(c * 3 + r + 1)); }
+            putI16(into: ref bin, v: 0x7EEE);
+        }
+        // MAT3 of uint8: each column 3 bytes padded to 4, an element of 12, at byte 40
+        for (isize c = 0; c < 3; c = c + 1) {
+            for (isize r = 0; r < 3; r = r + 1) { bin.add(item: cast<uint8>(c * 3 + r + 1)); }
+            bin.add(item: 0xEE);
+        }
+        // MAT2 of int16: each column 4 bytes, no padding, an element of 8, at byte 52
+        for (isize i = 0; i < 4; i = i + 1) { putI16(into: ref bin, v: cast<int16>(i + 1)); }
+        string views = "{\"buffer\": 0, \"byteLength\": 16}, {\"buffer\": 0, \"byteOffset\": 16, \"byteLength\": 24},"
+            + "{\"buffer\": 0, \"byteOffset\": 40, \"byteLength\": 12}, {\"buffer\": 0, \"byteOffset\": 52, \"byteLength\": 8},"
+            + "{\"buffer\": 0, \"byteLength\": 15}";
+        string accessors = "{\"bufferView\": 0, \"componentType\": 5121, \"count\": 2, \"type\": \"MAT2\"},"
+            + "{\"bufferView\": 1, \"componentType\": 5122, \"count\": 1, \"type\": \"MAT3\"},"
+            + "{\"bufferView\": 2, \"componentType\": 5121, \"count\": 1, \"type\": \"MAT3\"},"
+            + "{\"bufferView\": 3, \"componentType\": 5122, \"count\": 1, \"type\": \"MAT2\"},"
+            + "{\"bufferView\": 4, \"componentType\": 5121, \"count\": 2, \"type\": \"MAT2\"}";
+        string why = valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 0), typed: "uint8", size: 4, normalized: false, want: upTo(n: 8, from: 1.0), name: "the uint8 MAT2s")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 1), typed: "int16", size: 9, normalized: false, want: upTo(n: 9, from: 1.0), name: "the int16 MAT3")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 2), typed: "uint8", size: 9, normalized: false, want: upTo(n: 9, from: 1.0), name: "the uint8 MAT3")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 3), typed: "int16", size: 4, normalized: false, want: upTo(n: 4, from: 1.0), name: "the int16 MAT2")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 4), kind: "Invalid", pointer: "/accessors/4/count", word: "past bufferView 4's end");
+        found.add(name: "gltf: a byte or short matrix's columns are read past the padding that starts each on 4 bytes, its last column's counted",
+                  why: give why);
+    }
+    // a strided bufferView
+    {
+        DynamicArray<uint8> bin = DynamicArray.empty();
+        for (isize j = 0; j < 3; j = j + 1) {
+            putF32(into: ref bin, v: cast<float32>(10 + j)); putF32(into: ref bin, v: cast<float32>(20 + j));
+            putU16(into: ref bin, v: cast<uint16>(100 + j)); putU16(into: ref bin, v: cast<uint16>(200 + j));
+        }
+        string views = "{\"buffer\": 0, \"byteLength\": 36, \"byteStride\": 12}, {\"buffer\": 0, \"byteLength\": 35, \"byteStride\": 12}";
+        string accessors = "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC2\"},"
+            + "{\"bufferView\": 0, \"byteOffset\": 8, \"componentType\": 5123, \"count\": 3, \"type\": \"VEC2\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 4, \"type\": \"VEC2\"},"
+            + "{\"bufferView\": 1, \"byteOffset\": 8, \"componentType\": 5123, \"count\": 3, \"type\": \"VEC2\"}";
+        DynamicArray<float32> xy = DynamicArray.empty();
+        DynamicArray<float32> ab = DynamicArray.empty();
+        for (isize j = 0; j < 3; j = j + 1) {
+            xy.add(item: cast<float32>(10 + j)); xy.add(item: cast<float32>(20 + j));
+            ab.add(item: cast<float32>(100 + j)); ab.add(item: cast<float32>(200 + j));
+        }
+        string why = valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 0), typed: "float32", size: 2, normalized: false, want: xy, name: "the strided float pairs")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 1), typed: "uint16", size: 2, normalized: false, want: ab, name: "the strided uint16 pairs, ending at the view's end")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 2), kind: "Invalid", pointer: "/accessors/2/count", word: "past bufferView 0's end")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 3), kind: "Invalid", pointer: "/accessors/3/count", word: "past bufferView 1's end");
+        found.add(name: "gltf: a strided bufferView is read an element a stride, its interleaved neighbour skipped, the last element needing only its own bytes",
+                  why: give why);
+    }
+    // no bufferView, and sparse
+    {
+        DynamicArray<uint8> bin = DynamicArray.empty();
+        bin.add(item: 1); bin.add(item: 3); bin.add(item: 0); bin.add(item: 0);                 // 0: uint8 indices
+        for (isize i = 0; i < 6; i = i + 1) { putF32(into: ref bin, v: cast<float32>(i + 1)); } // 4: VEC3 values
+        for (isize i = 0; i < 4; i = i + 1) { putU16(into: ref bin, v: cast<uint16>(10 + i)); } // 28: the base
+        putU16(into: ref bin, v: 0); putU16(into: ref bin, v: 2);                                // 36: uint16 indices
+        putU16(into: ref bin, v: 90); putU16(into: ref bin, v: 92);                              // 40: their values
+        putU32(into: ref bin, v: 2);                                                             // 44: a uint32 index
+        bin.add(item: 77);                                                                       // 48: its value
+        bin.add(item: 0);
+        putU16(into: ref bin, v: 257);                                                           // 50: a uint16 index past a byte
+        bin.add(item: 5);                                                                        // 52: its value
+        bin.add(item: 0); bin.add(item: 0); bin.add(item: 0);
+        putU32(into: ref bin, v: 65537);                                                         // 56: a uint32 index past two
+        bin.add(item: 6);                                                                        // 60: its value
+        string views = "{\"buffer\": 0, \"byteLength\": 2}, {\"buffer\": 0, \"byteOffset\": 4, \"byteLength\": 24},"
+            + "{\"buffer\": 0, \"byteOffset\": 28, \"byteLength\": 8}, {\"buffer\": 0, \"byteOffset\": 36, \"byteLength\": 4},"
+            + "{\"buffer\": 0, \"byteOffset\": 40, \"byteLength\": 4}, {\"buffer\": 0, \"byteOffset\": 44, \"byteLength\": 4},"
+            + "{\"buffer\": 0, \"byteOffset\": 48, \"byteLength\": 1}, {\"buffer\": 0, \"byteOffset\": 50, \"byteLength\": 2},"
+            + "{\"buffer\": 0, \"byteOffset\": 52, \"byteLength\": 1}, {\"buffer\": 0, \"byteOffset\": 56, \"byteLength\": 4},"
+            + "{\"buffer\": 0, \"byteOffset\": 60, \"byteLength\": 1}";
+        string accessors = "{\"componentType\": 5126, \"count\": 4, \"type\": \"VEC3\"},"
+            + "{\"componentType\": 5126, \"count\": 4, \"type\": \"VEC3\", \"sparse\": {\"count\": 2,"
+            + " \"indices\": {\"bufferView\": 0, \"componentType\": 5121}, \"values\": {\"bufferView\": 1}}},"
+            + "{\"bufferView\": 2, \"componentType\": 5123, \"count\": 4, \"type\": \"SCALAR\", \"sparse\": {\"count\": 2,"
+            + " \"indices\": {\"bufferView\": 3, \"componentType\": 5123}, \"values\": {\"bufferView\": 4}}},"
+            + "{\"componentType\": 5121, \"count\": 3, \"type\": \"SCALAR\", \"sparse\": {\"count\": 1,"
+            + " \"indices\": {\"bufferView\": 5, \"componentType\": 5125}, \"values\": {\"bufferView\": 6}}},"
+            + "{\"bufferView\": 2, \"componentType\": 5123, \"count\": 4, \"type\": \"SCALAR\"},"
+            + "{\"componentType\": 5120, \"count\": 2, \"type\": \"SCALAR\"}, {\"componentType\": 5122, \"count\": 2, \"type\": \"SCALAR\"},"
+            + "{\"componentType\": 5123, \"count\": 2, \"type\": \"SCALAR\"}, {\"componentType\": 5125, \"count\": 2, \"type\": \"SCALAR\"},"
+            + "{\"componentType\": 5121, \"count\": 300, \"type\": \"SCALAR\", \"sparse\": {\"count\": 1,"
+            + " \"indices\": {\"bufferView\": 7, \"componentType\": 5123}, \"values\": {\"bufferView\": 8}}},"
+            + "{\"componentType\": 5121, \"count\": 65538, \"type\": \"SCALAR\", \"sparse\": {\"count\": 1,"
+            + " \"indices\": {\"bufferView\": 9, \"componentType\": 5125}, \"values\": {\"bufferView\": 10}}}";
+        DynamicArray<float32> two = DynamicArray.empty(); two.add(item: 0.0); two.add(item: 0.0);
+        DynamicArray<float32> zeros = DynamicArray.empty();
+        for (isize i = 0; i < 12; i = i + 1) { zeros.add(item: 0.0); }
+        DynamicArray<float32> scattered = copy zeros;
+        for (isize i = 0; i < 3; i = i + 1) { scattered[3 + i] = cast<float32>(i + 1); scattered[9 + i] = cast<float32>(i + 4); }
+        DynamicArray<float32> over = DynamicArray.empty(); over.add(item: 90.0); over.add(item: 11.0); over.add(item: 92.0); over.add(item: 13.0);
+        DynamicArray<float32> third = DynamicArray.empty(); third.add(item: 0.0); third.add(item: 0.0); third.add(item: 77.0);
+        string why = valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 0), typed: "float32", size: 3, normalized: false, want: zeros, name: "the accessor with no bufferView")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 1), typed: "float32", size: 3, normalized: false, want: scattered, name: "the sparse accessor over zeros")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 2), typed: "uint16", size: 1, normalized: false, want: over, name: "the sparse accessor over its bufferView")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 3), typed: "uint8", size: 1, normalized: false, want: third, name: "the sparse accessor with uint32 indices")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 4), typed: "uint16", size: 1, normalized: false, want: upTo(n: 4, from: 10.0), name: "the base, read again")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 5), typed: "int8", size: 1, normalized: false, want: two, name: "int8 zeros")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 6), typed: "int16", size: 1, normalized: false, want: two, name: "int16 zeros")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 7), typed: "uint16", size: 1, normalized: false, want: two, name: "uint16 zeros")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 8), typed: "uint32", size: 1, normalized: false, want: two, name: "uint32 zeros")
+            + onlyAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 9), at: 257, value: 5.0, name: "a uint16 sparse index of 257")
+            + onlyAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 10), at: 65537, value: 6.0, name: "a uint32 sparse index of 65537");
+        found.add(name: "gltf: an accessor with no bufferView is zeros, and a sparse one is its values written over its base at its indices, as three.js's",
+                  why: give why);
+    }
+    // the accessor's own values refused
+    {
+        DynamicArray<uint8> bin = DynamicArray.empty();
+        for (isize i = 0; i < 16; i = i + 1) { bin.add(item: 0); }
+        string views = "{\"buffer\": 0, \"byteLength\": 16}, {\"buffer\": 0, \"byteOffset\": 2, \"byteLength\": 12},"
+            + "{\"buffer\": 0, \"byteLength\": 12}";
+        string accessors = "{\"bufferView\": 0, \"componentType\": 5124, \"count\": 1, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 1, \"type\": \"VEC5\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"normalized\": true, \"count\": 1, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5125, \"normalized\": true, \"count\": 1, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 0, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 0, \"byteOffset\": 2, \"componentType\": 5126, \"count\": 1, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 1, \"componentType\": 5126, \"count\": 1, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 3, \"componentType\": 5126, \"count\": 1, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 2, \"type\": \"VEC4\"},"
+            + "{\"componentType\": 5126, \"count\": 1152921504606846976, \"type\": \"MAT4\"},"
+            + "{\"bufferView\": 0, \"byteOffset\": -4, \"componentType\": 5126, \"count\": 1, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": -1, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 0, \"byteOffset\": 15, \"componentType\": 5121, \"count\": 1, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 0, \"byteOffset\": 16, \"componentType\": 5121, \"count\": 1, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 0, \"byteOffset\": 9223372036854775800, \"componentType\": 5121, \"count\": 1, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 4611686018427387904, \"type\": \"MAT4\"},"
+            + "{\"bufferView\": 0, \"componentType\": 5121, \"normalized\": true, \"count\": 16, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 2, \"componentType\": 5126, \"count\": 1, \"type\": \"VEC4\"},"
+            + "{\"componentType\": 5126, \"count\": 288230376151711744, \"type\": \"SCALAR\"},"
+            + "{\"bufferView\": 1, \"byteOffset\": 2, \"componentType\": 5126, \"count\": 1, \"type\": \"SCALAR\"}";
+        string why = refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 0), kind: "Invalid", pointer: "/accessors/0/componentType", word: "5124")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 1), kind: "Invalid", pointer: "/accessors/1/type", word: "VEC5")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 2), kind: "Invalid", pointer: "/accessors/2/normalized", word: "never normalized")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 3), kind: "Invalid", pointer: "/accessors/3/normalized", word: "never normalized")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 4), kind: "Invalid", pointer: "/accessors/4/count", word: "at least 1")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 5), kind: "Invalid", pointer: "/accessors/5/byteOffset", word: "its byteOffset is 2: a multiple of its component's 4 bytes")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 6), kind: "Invalid", pointer: "/accessors/6/byteOffset", word: "2 bytes into buffer 0")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 7), kind: "Invalid", pointer: "/accessors/7/bufferView", word: "no bufferView 3: the file has 3")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 8), kind: "Invalid", pointer: "/accessors/8/count", word: "past bufferView 0's end")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 9), kind: "Invalid", pointer: "/accessors/9/count", word: "too many")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 10), kind: "Invalid", pointer: "/accessors/10/byteOffset", word: "-4")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 11), kind: "Invalid", pointer: "/accessors/11/count", word: "at least 1")
+            + readAs(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 12), name: "a byte at the view's last byte")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 13), kind: "Invalid", pointer: "/accessors/13/count", word: "past bufferView 0's end")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 14), kind: "Invalid", pointer: "/accessors/14/byteOffset", word: "past bufferView 0's end")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 15), kind: "Invalid", pointer: "/accessors/15/count", word: "past bufferView 0's end")
+            + readAs(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 16), name: "a normalized uint8 accessor")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 17), kind: "Invalid", pointer: "/accessors/17/count", word: "past bufferView 2's end")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 18), kind: "Invalid", pointer: "/accessors/18/count", word: "too many values to hold")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 19), kind: "Invalid", pointer: "/accessors/19/byteOffset", word: "its byteOffset is 2: a multiple of its component's 4 bytes")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 20), kind: "Invalid", pointer: "/accessors/20", word: "no accessor 20: the file has 20");
+        found.add(name: "gltf: an accessor glTF forbids is refused at the value at fault: its componentType, type, normalized, count, byteOffset, bufferView or length",
+                  why: give why);
+    }
+    // a bufferView refused
+    {
+        DynamicArray<uint8> bin = DynamicArray.empty();
+        for (isize i = 0; i < 16; i = i + 1) { bin.add(item: 0); }
+        string views = "{\"buffer\": 1, \"byteLength\": 4},"
+            + "{\"buffer\": 0, \"byteOffset\": -4, \"byteLength\": 4},"
+            + "{\"buffer\": 0, \"byteLength\": 0},"
+            + "{\"buffer\": 0, \"byteOffset\": 8, \"byteLength\": 9},"
+            + "{\"buffer\": 0, \"byteLength\": 16, \"byteStride\": 2},"
+            + "{\"buffer\": 0, \"byteLength\": 16, \"byteStride\": 256},"
+            + "{\"buffer\": 0, \"byteLength\": 16, \"byteStride\": 6},"
+            + "{\"buffer\": 0, \"byteLength\": 16, \"byteStride\": 8},"
+            + "{\"buffer\": 0, \"byteOffset\": 8, \"byteLength\": 8},"
+            + "{\"buffer\": 0, \"byteOffset\": 9223372036854775800, \"byteLength\": 8},"
+            + "{\"buffer\": 0, \"byteLength\": 16, \"byteStride\": 252},"
+            + "{\"buffer\": 0, \"byteLength\": 16, \"byteStride\": 4},"
+            + "{\"buffer\": 0, \"byteLength\": 16, \"byteStride\": 0}";
+        string accessors = "";
+        for (isize i = 0; i < 13; i = i + 1) {
+            string shape = i == 7 ? "VEC3" : (i == 8 ? "VEC2" : "SCALAR");
+            isize count = i == 11 ? 4 : 1;
+            string sep = i == 0 ? "" : ",";
+            accessors = accessors + sep + "{\"bufferView\": ${i}, \"componentType\": 5126, \"count\": ${count}, \"type\": \"${shape}\"}";
+        }
+        string why = refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 0), kind: "Invalid", pointer: "/bufferViews/0/buffer", word: "no buffer 1: the file has 1")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 1), kind: "Invalid", pointer: "/bufferViews/1/byteOffset", word: "-4")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 2), kind: "Invalid", pointer: "/bufferViews/2/byteLength", word: "at least 1 byte")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 3), kind: "Invalid", pointer: "/bufferViews/3/byteLength", word: "past buffer 0's end")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 4), kind: "Invalid", pointer: "/bufferViews/4/byteStride", word: "4 to 252")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 5), kind: "Invalid", pointer: "/bufferViews/5/byteStride", word: "4 to 252")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 6), kind: "Invalid", pointer: "/bufferViews/6/byteStride", word: "4 to 252")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 7), kind: "Invalid", pointer: "/bufferViews/7/byteStride", word: "less than accessor 7's element of 12 bytes")
+            + readAs(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 8), name: "a view ending at its buffer's end")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 9), kind: "Invalid", pointer: "/bufferViews/9/byteLength", word: "past buffer 0's end")
+            + readAs(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 10), name: "a byteStride of 252")
+            + readAs(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 11), name: "a byteStride of its element's 4 bytes")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 12), kind: "Invalid", pointer: "/bufferViews/12/byteStride", word: "4 to 252");
+        found.add(name: "gltf: a bufferView is held to its buffer before it is read: its buffer, byteOffset, byteLength, and byteStride, a multiple of 4 from 4 to 252 and at least an element",
+                  why: give why);
+    }
+    // a sparse accessor refused
+    {
+        DynamicArray<uint8> bin = DynamicArray.empty();
+        bin.add(item: 0); bin.add(item: 2); bin.add(item: 2); bin.add(item: 4);                  // 0: indices
+        for (isize i = 0; i < 4; i = i + 1) { putF32(into: ref bin, v: cast<float32>(i + 5)); }  // 4: values
+        bin.add(item: 0); bin.add(item: 1); bin.add(item: 2); bin.add(item: 3);                  // 20: every index
+        string views = "{\"buffer\": 0, \"byteLength\": 4}, {\"buffer\": 0, \"byteOffset\": 4, \"byteLength\": 16},"
+            + "{\"buffer\": 0, \"byteOffset\": 20, \"byteLength\": 4}";
+        DynamicArray<string> sparse = DynamicArray.empty();
+        sparse.add(item: "\"count\": 0, \"indices\": {\"bufferView\": 0, \"componentType\": 5121}, \"values\": {\"bufferView\": 1}");
+        sparse.add(item: "\"count\": 5, \"indices\": {\"bufferView\": 0, \"componentType\": 5121}, \"values\": {\"bufferView\": 1}");
+        sparse.add(item: "\"count\": 1, \"indices\": {\"bufferView\": 0, \"componentType\": 5126}, \"values\": {\"bufferView\": 1}");
+        sparse.add(item: "\"count\": 1, \"indices\": {\"bufferView\": 0, \"componentType\": 5120}, \"values\": {\"bufferView\": 1}");
+        sparse.add(item: "\"count\": 3, \"indices\": {\"bufferView\": 0, \"componentType\": 5121}, \"values\": {\"bufferView\": 1}");
+        sparse.add(item: "\"count\": 2, \"indices\": {\"bufferView\": 0, \"byteOffset\": 2, \"componentType\": 5121}, \"values\": {\"bufferView\": 1}");
+        sparse.add(item: "\"count\": 1, \"indices\": {\"bufferView\": 7, \"componentType\": 5121}, \"values\": {\"bufferView\": 1}");
+        sparse.add(item: "\"count\": 2, \"indices\": {\"bufferView\": 0, \"componentType\": 5125}, \"values\": {\"bufferView\": 1}");
+        sparse.add(item: "\"count\": 2, \"indices\": {\"bufferView\": 0, \"componentType\": 5121}, \"values\": {\"bufferView\": 1, \"byteOffset\": 12}");
+        sparse.add(item: "\"count\": 1, \"indices\": {\"bufferView\": 0, \"componentType\": 5121}, \"values\": {\"bufferView\": 7}");
+        sparse.add(item: "\"count\": 1, \"indices\": {\"bufferView\": 0, \"byteOffset\": -1, \"componentType\": 5121}, \"values\": {\"bufferView\": 1}");
+        sparse.add(item: "\"count\": 1, \"indices\": {\"bufferView\": 0, \"byteOffset\": 1, \"componentType\": 5123}, \"values\": {\"bufferView\": 1}");
+        sparse.add(item: "\"count\": 1, \"indices\": {\"bufferView\": 0, \"componentType\": 5121}, \"values\": {\"bufferView\": 1, \"byteOffset\": 2}");
+        sparse.add(item: "\"count\": 2, \"indices\": {\"bufferView\": 0, \"componentType\": 5121}, \"values\": {\"bufferView\": 1, \"byteOffset\": 8}");
+        sparse.add(item: "\"count\": 4, \"indices\": {\"bufferView\": 2, \"componentType\": 5121}, \"values\": {\"bufferView\": 1}");
+        sparse.add(item: "\"count\": 2, \"indices\": {\"bufferView\": 0, \"byteOffset\": 1, \"componentType\": 5121}, \"values\": {\"bufferView\": 1}");
+        string accessors = "";
+        for (isize i = 0; i < sparse.length(); i = i + 1) {
+            string sep = i == 0 ? "" : ",";
+            string part = copy sparse[i];
+            accessors = accessors + sep + "{\"componentType\": 5126, \"count\": 4, \"type\": \"SCALAR\", \"sparse\": {" + part + "}}";
+        }
+        DynamicArray<float32> two = DynamicArray.empty(); two.add(item: 7.0); two.add(item: 0.0); two.add(item: 8.0); two.add(item: 0.0);
+        string why = refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 0), kind: "Invalid", pointer: "/accessors/0/sparse/count", word: "from 1 to the accessor's count, 4")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 1), kind: "Invalid", pointer: "/accessors/1/sparse/count", word: "from 1 to the accessor's count, 4")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 2), kind: "Invalid", pointer: "/accessors/2/sparse/indices/componentType", word: "5126")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 3), kind: "Invalid", pointer: "/accessors/3/sparse/indices/componentType", word: "5120")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 4), kind: "Invalid", pointer: "/accessors/4/sparse/indices", word: "index 2 is 2, not above the one before it, 2")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 5), kind: "Invalid", pointer: "/accessors/5/sparse/indices", word: "index 1 is 4, past the accessor's 4 elements")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 6), kind: "Invalid", pointer: "/accessors/6/sparse/indices/bufferView", word: "no bufferView 7")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 7), kind: "Invalid", pointer: "/accessors/7/sparse/indices", word: "past bufferView 0's end")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 8), kind: "Invalid", pointer: "/accessors/8/sparse/values", word: "past bufferView 1's end")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 9), kind: "Invalid", pointer: "/accessors/9/sparse/values/bufferView", word: "no bufferView 7")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 10), kind: "Invalid", pointer: "/accessors/10/sparse/indices/byteOffset", word: "-1")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 11), kind: "Invalid", pointer: "/accessors/11/sparse/indices/byteOffset", word: "multiple of its component's 2 bytes")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 12), kind: "Invalid", pointer: "/accessors/12/sparse/values/byteOffset", word: "multiple of its component's 4 bytes")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 13), typed: "float32", size: 1, normalized: false, want: two, name: "two sparse values ending at their view's end")
+            + valuesAre(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 14), typed: "float32", size: 1, normalized: false, want: upTo(n: 4, from: 5.0), name: "a value at every index")
+            + refusedAt(r: accessorOf(views: views, accessors: accessors, bin: bin, index: 15), kind: "Invalid", pointer: "/accessors/15/sparse/indices", word: "index 1 is 2, not above the one before it, 2");
+        found.add(name: "gltf: a sparse accessor is held to glTF's rules: its count, its indices' type, each index increasing and within the accessor, and its views",
+                  why: give why);
+    }
+    // a value of the wrong type, or a member glTF requires left out
+    {
+        DynamicArray<uint8> bin = DynamicArray.empty();
+        for (isize i = 0; i < 4; i = i + 1) { bin.add(item: 0); }
+        string views = "{\"buffer\": 0, \"byteLength\": 4}";
+        string noType = "{\"bufferView\": 0, \"componentType\": 5121, \"count\": 4}";
+        string wordy = "{\"bufferView\": 0, \"componentType\": 5121, \"count\": \"four\", \"type\": \"SCALAR\"}";
+        string noLength = "{\"buffer\": 0}";
+        string one = "{\"bufferView\": 0, \"componentType\": 5121, \"count\": 4, \"type\": \"SCALAR\"}";
+        string why = refusedAt(r: accessorOf(views: views, accessors: noType, bin: bin, index: 0), kind: "Json", pointer: "/accessors/0/type", word: "missing")
+            + refusedAt(r: accessorOf(views: views, accessors: wordy, bin: bin, index: 0), kind: "Json", pointer: "/accessors/0/count", word: "mismatch")
+            + refusedAt(r: accessorOf(views: noLength, accessors: one, bin: bin, index: 0), kind: "Json", pointer: "/bufferViews/0/byteLength", word: "missing");
+        found.add(name: "gltf: an accessor or bufferView member of the wrong type, or one glTF requires left out, is refused as JSON at its pointer",
+                  why: give why);
+    }
+}

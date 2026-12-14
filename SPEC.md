@@ -669,13 +669,28 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
 ## Materials
 
 - **`Material` is the contract a mesh's look implements;** three.js's mesh materials are typed presets over it (area 3,
-  item 2). It has five members:
+  item 2). It has six members:
+  - `state()`, how it is drawn besides its nodes, its `MaterialState` (below);
   - `settings(into:)`, its settings declared with their values now;
   - `shade(builder:)`, its typed nodes (§ Typed nodes);
   - `version()`, which moves whenever a setting changes;
   - `graphVersion()`, which moves whenever its nodes change, a slot set or cleared. A material whose nodes never change
     answers 0;
   - `gpuMut()`, what a renderer keeps of it.
+- **A material's state is one value, `MaterialState`** (kyoten's rendering.md § Decided, 2026-12-14, a material's
+  state): how it is drawn besides its nodes, each field holding three.js r187's default, as three.js's `Material` holds
+  `side`, `blending`, `depthTest` and the rest for every material. `MaterialState.defaults()` is three.js's defaults. It
+  holds `side` now; a later state is a field added with three.js's default, so a program's own material, which answers
+  `state()` with `MaterialState.defaults()` or a `MaterialState` it holds, takes it unchanged. A library material keeps
+  three.js's property pair for each, `side()`/`sideMut()`, over the one it holds.
+- **Which faces a material draws is its state's `side`, a `Side`, three.js's `side`** (kyoten's rendering.md § Decided,
+  2026-12-13, what GFX-2's loader core draws): `Side::Front`, the faces wound counter-clockwise as seen, three.js's `FrontSide` and the
+  default; `Side::Back`, the others, `BackSide`; `Side::Double`, both, `DoubleSide`. Each pipeline culls as three.js
+  r187's WebGPU backend does: none under `Double`, else the back faces, a front face's winding flipped to clockwise under
+  `Back` and for a mirrored mesh, the two flipping it back. On the face drawn the surface's normal faces the camera
+  (`normalWorld()`, § Typed nodes). Each library material has `side()`/`sideMut()`. A change moves `graphVersion()`, since
+  three.js keys a pipeline on `side`, and its WGSL and pipelines are the side's. A program's own material answers its
+  side through `state()` and moves its `graphVersion()` when that changes.
 - **A setting is a value, so changing one never compiles a shader,** and every mesh using the material draws with the
   change. The settings are declared apart from the nodes, so writing them after a change builds no node.
 - **A renderer compiles a material once for each graph:** the first time a mesh draws with it, and again before its next
@@ -734,13 +749,21 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
   - `cameraViewProjectionMatrix()`, and `cameraPosition()`, the camera's position in world space, read by either stage
     from the frame;
   - `normalWorld()`, the surface's normal in world space: the normal matrix times the vertex's normal, through a varying,
-    normalized, as TSL's `normalWorldGeometry`;
+    normalized, then negated on the face drawn where that is a back face, as TSL's `normalWorld` through three.js's
+    `negateOnBackSide`: under `Side::Back` always, under `Side::Double` by `faceDirection()`, under `Side::Front` never.
+    In the vertex stage it is negated under `Back` alone;
+  - `faceDirection()`, 1 on a front face and -1 on a back face, as TSL's `faceDirection`: -1 throughout under
+    `Side::Back`, whose faces drawn are back faces, as three.js's `frontFacing` is false there, and 1 in the vertex
+    stage, as it is true there. A shader function is handed it, refused otherwise. Where a module's fragment stage reads
+    it, `fs` takes `@builtin(front_facing) facing: bool` and begins `let faceDirection = select(-1.0, 1.0, facing);`, so
+    such a module passes one more value between its stages (below);
   - `positionWorld()`, the surface's position in world space through a varying, as TSL's `positionWorld`;
   - `dfg(roughness:, dotNV:)`, the DFG table at that point, its scale and bias, as three.js r187's `DFGLUT`: a typed
     function, `DFGLUT`, that samples the table. In the fragment stage alone, since WGSL samples a texture there only.
 - **`varying(value:)` hands a vertex stage's value to the fragment stage,** interpolated, as TSL's `varying()`. A vertex
-  attribute read in the fragment stage passes through a varying by itself. Two reads of a value written alike, such as
-  two calls of `normalWorld()`, share one varying, since a stage passes few.
+  attribute read in the fragment stage passes through a varying by itself. Two reads of a value written alike, every part
+  of it, such as two calls of `normalWorld()`, share one varying, since a stage passes few; two `lit()` sums whose terms
+  differ are two.
 - **Three.js r187's physically based lighting** (kyoten's rendering.md § Decided, part 3's third part; its sources under
   three.js's MIT notice, THIRD-PARTY-NOTICES.md):
   - its BSDFs, typed functions under r187's names: `brdfLambert(diffuseColor:)` (`BRDF_Lambert`), `fSchlick(f0:, f90:,
@@ -829,21 +852,24 @@ the material's nodes: `vertexPosition(node:)` and `fragmentColor(node:)`, as TSL
 **Its `generalWgsl()` is the material's general form** (kyoten's rendering.md § Decided, GFX-1's part 5, question 1,
 Godot 4.7.2's): the same module with every option a pipeline would otherwise compile in read by the shader instead, so
 one pipeline draws every variant, the same pixels more slowly, while a variant's own pipeline compiles (§ The renderer).
-Today's one option is the cull flip of a mirrored mesh. Both are written in one pass, the first time either is asked
-for, and its module differs from `wgsl()`'s in four places:
+Today's one option is the cull flip of a mirrored mesh, by the material's side. Both are written in one pass, the first
+time either is asked for, and its module differs from `wgsl()`'s in four places:
 - one more varying after the material's own, `@location(n) @interpolate(flat) mirrored: u32`. With `front_facing`,
   which WebGPU counts as one of the values passed between the stages (`maxInterStageShaderVariables`, 16), a general
   form takes two more than its material, so a material passing 15 or 16 has none. Measured on wgpu-native and on Dawn,
   in Edge and in Chrome for Testing: 14 values have a general form, 15 and 16 none;
 - the vertex stage's last write: `v.mirrored = objects[object].flags & 1u;`, its record's mirrored flag, the one the
   renderer reads;
-- `fs` takes `@builtin(front_facing) facing: bool` and, after its `let shaded`, discards a face that faces away,
-  `if (facing == (v.mirrored != 0u)) { discard; }`, so a texture sample stays in uniform control flow. The depth prepass
-  already leaves only the nearest faces, so this decides only where a face and one facing away lie on one another;
-- `fsCull`, the same test alone, the depth prepass's fragment stage with no colour target, so a face that faces away
-  writes no depth.
+- `fs` takes `@builtin(front_facing) facing: bool` and, after its `let shaded`, discards a face its material does not
+  draw, so a texture sample stays in uniform control flow: under `Side::Front` a face that faces away,
+  `if (facing == (v.mirrored != 0u)) { discard; }`, under `Side::Back` one that faces the camera, the test reversed, and
+  under `Side::Double` none. Where it reads `faceDirection`, its let is `select(-1.0, 1.0, facing != (v.mirrored !=
+  0u))`, the object's own winding. The depth prepass already leaves only the nearest faces, so the test decides only
+  where a face and one facing away lie on one another;
+- `fsCull`, the same test alone, the depth prepass's fragment stage with no colour target, so a face the material does
+  not draw writes no depth.
 
-`facing` and `fsCull` are names the compiler writes, so either is refused whichever form is asked for. A general form
+`facing`, `faceDirection` and `fsCull` are names the compiler writes, so each is refused whichever form is asked for. A general form
 calls no built-in of its own, so a program's function may be named `determinant`.
 
 **A node used more than once in a function or a stage is written once, as a `let`** (`n0`, `n1`, …), so the WGSL reads
@@ -1378,14 +1404,18 @@ Firefox's WebGPU does.
 - **Part 5's step 2, a material's general form, on each leg's GPU** (`tests/src/general.kama`; its WGSL in
   `tests/src/nodes.kama`, compiled by each leg's compiler with no message): each case on a renderer of its own, lit
   `MeshStandardMaterial` boxes 3 metres ahead of a camera, a sun and a dim ambient light, into a 32 x 24 8-bit target
-  with no tone mapping. In four trials a scene is compiled, a mesh added and drawn by its material's general form (one
+  with no tone mapping. In seven trials a scene is compiled, a mesh added and drawn by its material's general form (one
   miss, `general` 1), then drawn each tick until its own pipelines answer, and the second image is held to the first
   byte for byte:
   - a copy mirrored on x beside the compiled box; and the reverse, a copy not mirrored beside a compiled mirrored box;
   - a camera inside a mirrored room added after a box beyond it was compiled: the box shows through the walls, which
     `fsCull` keeps out of the depth prepass;
   - a flat box (depth 0) facing the camera, its two faces on one another, so the shaded pass's Equal test passes for
-    both and `fs` must discard the back one, drawn after it.
+    both and `fs` must discard the back one, drawn after it;
+  - a mirrored copy of a box whose material is `BackSide`, and of one whose material is `DoubleSide` (GFX-2's first
+    part): the general form culls by the side, and negates the normal on the face drawn as the own pipelines do;
+  - the mirrored room again, its material `DoubleSide`: the general form discards none of its walls, so the corner shows
+    a wall and the box beyond is hidden, as the room's own pipelines draw it.
 
   The method then set to `None`, both meshes of the first trial are skipped: a general form is drawn only at the samples
   a texel it was compiled at. A material passing 16 values, as many as a device takes, has its own pipeline and no
@@ -1495,7 +1525,14 @@ Firefox's WebGPU does.
   and a `.glb` read, buffers from each source, and each way a file can be wrong refused with its kind and pointer; and
   its accessors, `tests/src/gltf_accessors.kama`: each component type, normalized, each type's item size, a byte or
   short matrix's padded columns, a strided view, zeros and sparse values, and each way an accessor, its bufferView or
-  its sparse part can be wrong refused at its pointer).
+  its sparse part can be wrong refused at its pointer); `glTF scenes:`, `glTF nodes:`, `glTF names:` and `glTF
+  associations:` (the scenes and their nodes, `tests/src/gltf_scene.kama`: each scene and node built, placed and named,
+  each node's glTF index, and each way a scene or a node can be wrong refused at its pointer); and `material-flags:` (a
+  material's side, `tests/src/sides.kama`: its default, `MaterialState.defaults()`'s, `sideMut()`, `state()` and
+  `graphVersion()` with no GPU, then a quad drawn and read
+  back on each leg, turned away under each side, facing the camera and mirrored under `BackSide`, lit from the camera's
+  side under each side, a side changed after a render, and a program's own nodes reading `faceDirection()` in each
+  stage and `normalWorld()` in the vertex stage).
 - **GFX-21's first part, an engine's instances in a flat scene, on each leg's GPU** (`tests/src/flat.kama`), in a
   scene's own flat scene beside its tree, a unit box seen from 4 away at 50 degrees across 64 x 48. A program's own
   material shows how far its object moved since the previous frame, the world matrix's origin less

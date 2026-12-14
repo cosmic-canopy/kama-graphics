@@ -21,7 +21,7 @@
 
 import {
     std::collections::DynamicArray, std::memory::Shared, std::fmt::ParseError, std::fmt::Parseable,
-    Expr, ExprKind, ShaderFunction, FloatNode, Vec3Node, Vec4Node, Mat4Node, Color,
+    Expr, ExprKind, ShaderFunction, FloatNode, Vec3Node, Vec4Node, Mat4Node, Color, Side, Renderer,
     vec3, vec4, constant, positionLocal, modelWorldMatrix, cameraViewProjectionMatrix,
 };
 export { MaterialSettings, NodeBuilder, wgslNumber };
@@ -146,6 +146,8 @@ fn string shapeOf(Shared<Expr> e) {
         case Unary: { return "(" + text + args + ")"; }
         case Member: { return args + "." + text; }
         case Varying: { return "varying(" + args + ")"; }
+        case OnSide: { return "onSide(" + args + ")"; }
+        case LightSum: { return "lightSum(" + args + ")"; }
         case Call: { return text + "(" + args + ")"; }
         case FnCall: { return text + "(" + args + ")"; }
         case _: { return text; }
@@ -172,7 +174,7 @@ fn bool compilerName(const ref string name) {
         || name == "objects" || name == "material" || name == "Frame" || name == "Material" || name == "Varyings"
         || name == "normal" || name == "Object" || name == "dfgTable" || name == "dfgTable_sampler"
         || name == "DirectionalLight" || name == "directionalLights" || name == "shaded" || name == "facing" || name == "fsCull"
-        || name == "objectShift" || name == "objectWorld" || name == "objectPrevious";
+        || name == "objectShift" || name == "objectWorld" || name == "objectPrevious" || name == "faceDirection";
 }
 fn bool isLetName(const ref string name) {
     if (name.length() < 2 || name[0] != 110) { return false; }   // 'n'
@@ -277,6 +279,10 @@ type resource NodeBuilder {
     DynamicArray<bool> dependValues;   // ...and the answers
     string generalText = "";           // the general form, written beside the module
     bool assembled = false;            // ...once `wgsl()` has run
+    Side drawn = Side::Front;          // the material's side: which faces it draws
+    bool facingRead = false;           // the fragment stage reads which face it draws (`faceDirection`)
+
+    friend Renderer::compileNodes[draws];
 
     public ctor make(MaterialSettings settings) {
         this.declared = give settings;
@@ -285,6 +291,9 @@ type resource NodeBuilder {
         this.builtins = DynamicArray.empty(); this.found = DynamicArray.empty();
         this.sums = DynamicArray.empty(); this.dependKeys = DynamicArray.empty(); this.dependValues = DynamicArray.empty();
     }
+
+    // The material's side, which the renderer hands it before the material's nodes are written.
+    fn void draws(Side side) { this.drawn = side; }
 
     // ---- what a material's nodes read and set ----
 
@@ -369,7 +378,7 @@ type resource NodeBuilder {
     fn bool leafIn(Shared<Expr> e, Scope where) {
         ExprKind kind = e.exprKind();
         return kind == ExprKind::Number || kind == ExprKind::Name || kind == ExprKind::VertexName
-            || kind == ExprKind::Param || kind == ExprKind::Attribute || kind == ExprKind::Light
+            || kind == ExprKind::Param || kind == ExprKind::Attribute || kind == ExprKind::Light || kind == ExprKind::Facing
             || (stageOf(where: where) == Scope::Fragment && kind == ExprKind::Varying);
     }
 
@@ -587,6 +596,24 @@ type resource NodeBuilder {
                 string uv = this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: 0), where: where);
                 return "textureSample(" + text + ", " + text + "_sampler, " + uv + ")";
             }
+            case Facing: {
+                if (where == Scope::Function) {
+                    this.problem(words: "the face drawn is read inside a shader function: hand faceDirection() in as a parameter");
+                    return "1.0";
+                }
+                if (stageOf(where: where) == Scope::Vertex) { return "1.0"; }
+                if (this.drawn == Side::Back) { return "-1.0"; }
+                this.facingRead = true;
+                return "faceDirection";
+            }
+            case OnSide: {
+                string a = this.emit(uses: ref uses, letsOut: ref letsOut, e: e.argAt(i: 0), where: where);
+                if (this.drawn == Side::Back) { return "(-" + a + ")"; }
+                // in the vertex stage, or in a shader function, which refuses the varying a normal is read through
+                if (this.drawn == Side::Front || stageOf(where: where) != Scope::Fragment) { return a; }
+                this.facingRead = true;
+                return "(" + a + " * faceDirection)";
+            }
             case Call: {
                 bool known = false;
                 for (isize i = 0; i < this.builtins.length(); i = i + 1) { if (this.builtins[i] == text) { known = true; } }
@@ -652,9 +679,10 @@ type resource NodeBuilder {
     // option a pipeline would otherwise compile in read by the shader instead, so one pipeline draws every variant, the
     // same pixels more slowly, while a variant's own pipeline compiles. Today's one option is the cull flip of a mirrored
     // object: one more varying, flat, says whether the object is mirrored, written by the vertex stage from its record's
-    // mirrored flag, the one the renderer's `mirroredAt` reads; the fragment stage discards a face that
-    // faces away, after its shading, so a texture sample stays in uniform control flow; and `fsCull`, the test alone, is
-    // the depth prepass's fragment stage, since a pipeline that culls nothing writes a back face's depth otherwise.
+    // mirrored flag, the one the renderer's `mirroredAt` reads; the fragment stage discards a face its material's side
+    // does not draw, after its shading, so a texture sample stays in uniform control flow, and reads which face it draws
+    // from the object's own winding; and `fsCull`, the test alone, is the depth prepass's fragment stage, since a
+    // pipeline that culls nothing writes a back face's depth otherwise.
     // Written in the same pass as `wgsl()`, the first time either is asked for.
     public fn string generalWgsl() {
         if (!this.assembled) { string own = this.wgsl(); }
@@ -736,20 +764,27 @@ type resource NodeBuilder {
         // exposure before it is stored, as Filament, Bevy and Unreal pre-expose, so sunlight's 100,000 lux stays within a
         // half float (kyoten's rendering.md § Decided, part 4)
         string shading = fragLets + fragLoop + fragRest + "  let shaded = max(" + fragOut + ", vec4f(0.0));\n";
+        // which face is drawn, where the fragment stage reads it: the rasterizer's, its winding flipped for a mirrored mesh
+        // and under `Side::Back` by the pipeline; in the general form, which culls nothing, the object's own winding
+        string facingParam = this.facingRead ? ", @builtin(front_facing) facing: bool" : "";
+        string facingLet = this.facingRead ? "  let faceDirection = select(-1.0, 1.0, facing);\n" : "";
+        string generalFacingLet = this.facingRead ? "  let faceDirection = select(-1.0, 1.0, facing != (v.mirrored != 0u));\n" : "";
         string exposed = "  return vec4f(shaded.rgb * frame.exposure, shaded.a);\n}\n";
         string general = copy written;
         written = written + "struct Varyings {\n  @builtin(position) @invariant clip: vec4f,\n" + varyingFields + "};\n"
             + vertex + "  return v;\n}\n"
-            + "@fragment fn fs(v: Varyings) -> @location(0) vec4f {\n" + shading + exposed;
+            + "@fragment fn fs(v: Varyings" + facingParam + ") -> @location(0) vec4f {\n" + facingLet + shading + exposed;
         // the general form (`generalWgsl()`): whether the object is mirrored, after the material's own varyings
         isize beyond = this.varyingSources.length();
-        string culled = "  if (facing == (v.mirrored != 0u)) { discard; }\n";
+        // a face the material does not draw is discarded: a back face under `Front`, a front face under `Back`
+        string culled = this.drawn == Side::Front ? "  if (facing == (v.mirrored != 0u)) { discard; }\n"
+            : this.drawn == Side::Back ? "  if (facing != (v.mirrored != 0u)) { discard; }\n" : "";
         this.generalText = general + "struct Varyings {\n  @builtin(position) @invariant clip: vec4f,\n" + varyingFields
             + "  @location(${beyond}) @interpolate(flat) mirrored: u32,\n};\n"
             + vertex
             + "  v.mirrored = objects[object].flags & 1u;\n"
             + "  return v;\n}\n"
-            + "@fragment fn fs(v: Varyings, @builtin(front_facing) facing: bool) -> @location(0) vec4f {\n" + shading + culled + exposed
+            + "@fragment fn fs(v: Varyings, @builtin(front_facing) facing: bool) -> @location(0) vec4f {\n" + generalFacingLet + shading + culled + exposed
             + "@fragment fn fsCull(v: Varyings, @builtin(front_facing) facing: bool) {\n" + culled + "}\n";
         this.assembled = true;
         return written;

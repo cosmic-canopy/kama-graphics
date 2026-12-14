@@ -11,6 +11,10 @@
 // - **a camera inside a mirrored room, a box beyond it:** the room added after the box was compiled, so it is drawn by
 //   the general form: its walls, seen from behind, are discarded in the depth prepass too (`fsCull`), so the box beyond
 //   shows, as it does once the room's own pipelines answer;
+// - **a mirrored copy of a BackSide box, and of a DoubleSide one** (GFX-2's first part, step 1d's second part): the
+//   general form culls by the material's side, and negates its normal on the face drawn as its own pipelines do;
+// - **the mirrored room again, its material DoubleSide:** the general form discards none of its walls, so the corner
+//   shows a wall, and the box beyond is hidden, as it is once the room's own pipelines answer;
 // - **a flat box (depth 0), facing the camera:** its two faces lie on one another, wound opposite ways, so the shaded
 //   pass's Equal test passes for both; the general form's fragment stage discards the back one, drawn after it, and the
 //   image is again its own pipeline's;
@@ -31,7 +35,7 @@ import {
     gpu::Device, gpu::Queue, gpu::GpuError,
     graphics::Color, graphics::Renderer, graphics::RenderInfo, graphics::RenderTarget, graphics::Scene, graphics::Mesh,
     graphics::PerspectiveCamera, graphics::BoxGeometry, graphics::Material, graphics::MaterialGpu, graphics::MaterialSettings,
-    graphics::NodeBuilder, graphics::MeshStandardMaterial, graphics::DirectionalLight, graphics::AmbientLight,
+    graphics::NodeBuilder, graphics::MeshStandardMaterial, graphics::Side, graphics::MaterialState, graphics::DirectionalLight, graphics::AmbientLight,
     graphics::PixelRead, graphics::PixelStatus, graphics::ToneMapping, graphics::WhileCompiling, graphics::CompileRequest,
     graphics::Antialiasing,
     graphics::CompileStatus, graphics::GraphicsErrorKind, graphics::RendererErrors, graphics::FloatNode, graphics::vec3,
@@ -50,6 +54,7 @@ comptime uint32 BACKDROP = 0x336699;
 // which takes two more, whether the object is mirrored and the fragment stage's `front_facing`, is refused. 15 values
 // have none either, and 14 have one (measured on every leg).
 type resource Sixteen implements Material {
+    public const fn MaterialState state() { return MaterialState.defaults(); }
     MaterialGpu cache;
     public ctor make() { this.cache = MaterialGpu.make(); }
     public fn ref MaterialGpu gpuMut() { return this.cache; }
@@ -98,7 +103,7 @@ fn string sameImage(const ref Image a, const ref Image b) {
 }
 
 // The cases that hold a general form's image to its own pipelines', each a scene compiled and then a mesh added.
-type enum Trial { MirroredCopy, Reverse, Room, Flat }
+type enum Trial { MirroredCopy, Reverse, Room, Flat, BackCopy, DoubleCopy, DoubleRoom }
 
 type resource GeneralRun {
     int32 stage = 0;
@@ -316,7 +321,9 @@ type resource GeneralRun {
             case MirroredCopy: { this.addBox(look: look, size: 1.0, deep: 1.0, at: F32Vec3.of(x: -0.9, y: 0.0, z: -3.0), scale: one, turned: true); }
             case Reverse: { this.addBox(look: look, size: 1.0, deep: 1.0, at: F32Vec3.of(x: 0.9, y: 0.0, z: -3.0), scale: mirrored, turned: true); }
             case Room: { this.addBox(look: look, size: 1.0, deep: 1.0, at: F32Vec3.of(x: 0.0, y: 0.0, z: -6.0), scale: one, turned: true); }
+            case DoubleRoom: { this.addBox(look: look, size: 1.0, deep: 1.0, at: F32Vec3.of(x: 0.0, y: 0.0, z: -6.0), scale: one, turned: true); }
             case Flat: { this.addBox(look: look, size: 1.0, deep: 1.0, at: F32Vec3.of(x: 0.9, y: 0.0, z: -3.0), scale: mirrored, turned: true); }
+            case _: { this.addBox(look: look, size: 1.0, deep: 1.0, at: F32Vec3.of(x: -0.9, y: 0.0, z: -3.0), scale: one, turned: true); }
         };
         this.startCompile();
     }
@@ -328,7 +335,9 @@ type resource GeneralRun {
             case MirroredCopy: { this.addBox(look: look, size: 1.0, deep: 1.0, at: F32Vec3.of(x: 0.9, y: 0.0, z: -3.0), scale: F32Vec3.of(x: -1.0, y: 1.0, z: 1.0), turned: true); }
             case Reverse: { this.addBox(look: look, size: 1.0, deep: 1.0, at: F32Vec3.of(x: -0.9, y: 0.0, z: -3.0), scale: one, turned: true); }
             case Room: { this.addBox(look: look, size: 1.0, deep: 1.0, at: F32Vec3.zero(), scale: F32Vec3.of(x: -4.0, y: 4.0, z: 4.0), turned: false); }
+            case DoubleRoom: { this.addBox(look: look, size: 1.0, deep: 1.0, at: F32Vec3.zero(), scale: F32Vec3.of(x: -4.0, y: 4.0, z: 4.0), turned: false); }
             case Flat: { this.addBox(look: look, size: 1.0, deep: 0.0, at: F32Vec3.of(x: -0.6, y: 0.0, z: -2.0), scale: one, turned: false); }
+            case _: { this.addBox(look: look, size: 1.0, deep: 1.0, at: F32Vec3.of(x: 0.9, y: 0.0, z: -3.0), scale: F32Vec3.of(x: -1.0, y: 1.0, z: 1.0), turned: true); }
         };
     }
 
@@ -338,13 +347,16 @@ type resource GeneralRun {
             case Reverse: "a copy not mirrored added after a mirrored box was compiled";
             case Room: "a camera inside a mirrored room added after a box beyond it was compiled";
             case Flat: "a flat box, its two faces on one another, added after a mirrored box was compiled";
+            case BackCopy: "a mirrored copy added after compile, its material BackSide";
+            case DoubleCopy: "a mirrored copy added after compile, its material DoubleSide";
+            case DoubleRoom: "a camera inside a mirrored room added after a box beyond it was compiled, its material DoubleSide";
         };
     }
 
     // Where the added mesh shows, and whether the case also holds a texel to the backdrop: (x, y, then a backdrop texel's
     // x, y, or -1).
     fn isize addedX() {
-        return match (this.trial) { case MirroredCopy: 23; case Reverse: 8; case Room: 16; case Flat: 10; };
+        return match (this.trial) { case MirroredCopy: 23; case Reverse: 8; case Room: 16; case DoubleRoom: 16; case Flat: 10; case _: 23; };
     }
 
     // A trial's stages, from `opening`: its compile polled, the mesh added and drawn by the general form, read, drawn each
@@ -372,6 +384,11 @@ type resource GeneralRun {
             if (room) {
                 this.found.add(name: "the general form, " + name + ": the room's walls, seen from behind, are not drawn, so the corner shows the backdrop",
                                why: this.drawnAt(x: 0, y: 0, backdrop: true));
+            }
+            bool doubleRoom = match (this.trial) { case DoubleRoom: true; case _: false; };
+            if (doubleRoom) {
+                this.found.add(name: "the general form, " + name + ": the room's walls, seen from behind, are drawn, so the corner shows a wall",
+                               why: this.drawnAt(x: 0, y: 0, backdrop: false));
             }
             this.keepGeneral();
             this.began = monotonicNow();
@@ -402,6 +419,12 @@ type resource GeneralRun {
     }
     unsafe fn void begin(Trial which) {
         Shared<MeshStandardMaterial> m = this.look();
+        match (which) {
+            case BackCopy: { m.sideMut() = Side::Back; }
+            case DoubleCopy: { m.sideMut() = Side::Double; }
+            case DoubleRoom: { m.sideMut() = Side::Double; }
+            case _: { }
+        };
         this.material = Optional::Some(value: copy m);
         this.beginTrial(which: which, look: m);
     }
@@ -437,6 +460,24 @@ type resource GeneralRun {
         }
         if (this.stage >= 31 && this.stage <= 34) {
             if (!this.trialStep(opening: 31)) { return false; }
+            this.begin(which: Trial::BackCopy);
+            this.stage = 61;
+            return false;
+        }
+        if (this.stage >= 61 && this.stage <= 64) {
+            if (!this.trialStep(opening: 61)) { return false; }
+            this.begin(which: Trial::DoubleCopy);
+            this.stage = 71;
+            return false;
+        }
+        if (this.stage >= 71 && this.stage <= 74) {
+            if (!this.trialStep(opening: 71)) { return false; }
+            this.begin(which: Trial::DoubleRoom);
+            this.stage = 81;
+            return false;
+        }
+        if (this.stage >= 81 && this.stage <= 84) {
+            if (!this.trialStep(opening: 81)) { return false; }
             // a material passing 16 values: its own pipeline made, its general form refused
             this.fresh(way: WhileCompiling::General);
             this.stageScene();

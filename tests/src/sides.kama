@@ -1,0 +1,365 @@
+// GFX-2's first part, step 1d's second part: a material's `side`, as three.js's (kyoten's rendering.md § Decided,
+// 2026-12-13, what GFX-2's loader core draws: double-sided materials). With no GPU, the API's values. Then, a step a
+// tick on the device the check opened, a quad drawn white over black, unlit, from z = 2, its centre read back: turned
+// away under FrontSide, DoubleSide and BackSide; facing the camera under BackSide; mirrored on x, facing and turned
+// away, under BackSide. Then lit by a sun on the camera's side: the quad facing the camera under FrontSide, and turned
+// away under DoubleSide and BackSide, whose normal is negated on the face drawn, as three.js's `negateOnBackSide`, so
+// each is shaded as the first, byte for byte. Then a side changed after a render, which the next render draws. Then a
+// program's own nodes: `faceDirection()`, 1 on a front face and -1 on a back face under DoubleSide, -1 on every face
+// drawn under BackSide, 1 under FrontSide, and 1 in the vertex stage; and `normalWorld()` read in the vertex stage, not
+// negated under DoubleSide, as three.js's `faceDirection` is 1 there, and negated under BackSide.
+// tests/src/general.kama holds each side's general form to its own pipelines.
+
+import {
+    std::collections::DynamicArray,
+    std::math::F32Vec3, std::math::radians,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue, gpu::DeviceErrors,
+    graphics::Color, graphics::Renderer, graphics::RenderTarget, graphics::Scene, graphics::Mesh, graphics::Material,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::MeshBasicMaterial, graphics::MeshStandardMaterial,
+    graphics::DirectionalLight, graphics::PixelRead, graphics::PixelStatus, graphics::BufferGeometry,
+    graphics::BufferAttribute, graphics::GeometryError, graphics::Side, graphics::MaterialState, graphics::MaterialGpu, graphics::MaterialSettings,
+    graphics::NodeBuilder, graphics::FloatNode, graphics::Vec3Node, graphics::vec3, graphics::vec4, graphics::constant,
+    graphics::varying, graphics::faceDirection, graphics::normalWorld,
+    gpuResolved, Verdicts,
+};
+export { sideCases, SidesRun };
+
+comptime int64 SETTLE_MS = 10000;
+comptime uint32 EDGE = 32;
+
+fn string sideName(Side s) {
+    return match (s) { case Front: "Front"; case Back: "Back"; case Double: "Double"; };
+}
+
+unsafe fn void sideCases(ref Verdicts found) {
+    MaterialState fresh = MaterialState.defaults();
+    string f = sideName(s: fresh.side);
+    found.add(name: "material-flags: MaterialState.defaults() holds three.js's defaults, its side FrontSide",
+              why: f == "Front" ? "" : "its side is " + f);
+    Shared<MeshBasicMaterial> basic = new MeshBasicMaterial.make();
+    Shared<MeshStandardMaterial> standard = new MeshStandardMaterial.make();
+    string b = sideName(s: basic.side());
+    string s = sideName(s: standard.side());
+    found.add(name: "material-flags: a MeshBasicMaterial and a MeshStandardMaterial draw their front faces by default, as three.js's FrontSide",
+              why: b == "Front" && s == "Front" ? "" : "they are " + b + " and " + s);
+    uint32 basicGraph = basic.graphVersion();
+    uint32 standardGraph = standard.graphVersion();
+    basic.sideMut() = Side::Double;
+    standard.sideMut() = Side::Back;
+    b = sideName(s: basic.side());
+    s = sideName(s: standard.side());
+    found.add(name: "material-flags: sideMut() writes it, read back by side()",
+              why: b == "Double" && s == "Back" ? "" : "they read " + b + " and " + s);
+    MaterialState basicState = basic.state();
+    MaterialState standardState = standard.state();
+    b = sideName(s: basicState.side);
+    s = sideName(s: standardState.side);
+    found.add(name: "material-flags: state() hands the renderer the side sideMut() wrote",
+              why: b == "Double" && s == "Back" ? "" : "state() reads " + b + " and " + s);
+    uint32 basicNow = basic.graphVersion();
+    uint32 standardNow = standard.graphVersion();
+    found.add(name: "material-flags: a side's change moves graphVersion(), so the renderer compiles the material again, as three.js keys a pipeline on side",
+              why: basicNow != basicGraph && standardNow != standardGraph ? ""
+                  : "graphVersion() went ${basicGraph} to ${basicNow} and ${standardGraph} to ${standardNow}");
+}
+
+// A quad in the z = 0 plane, -0.5 to 0.5 on x and y, its normals computed: counter-clockwise seen from +z, so facing a
+// camera there, or with `away`, wound the other way, facing -z.
+unsafe fn Shared<BufferGeometry> quad(bool away) {
+    InlineArray<float32>#(12) corners = [-0.5, -0.5, 0.0, 0.5, -0.5, 0.0, 0.5, 0.5, 0.0, -0.5, 0.5, 0.0];
+    InlineArray<uint16>#(6) facing = [0, 1, 2, 0, 2, 3];
+    InlineArray<uint16>#(6) turned = [0, 2, 1, 0, 3, 2];
+    DynamicArray<float32> p = DynamicArray.empty();
+    for (isize i = 0; i < 12; i = i + 1) { p.add(item: corners[i]); }
+    DynamicArray<uint16> order = DynamicArray.empty();
+    for (isize i = 0; i < 6; i = i + 1) { order.add(item: away ? turned[i] : facing[i]); }
+    Shared<BufferGeometry> g = new BufferGeometry.make();
+    Result<BufferAttribute, GeometryError> made = BufferAttribute.ofFloat32(array: give p, itemSize: 3);
+    match (give made) {
+        case Ok(value: a): { g.setAttribute(name: "position", attribute: give a); }
+        case Err(error: e): { panic(msg: "the quad's positions were refused: " + e.message()); }
+    };
+    Result<BufferAttribute, GeometryError> index = BufferAttribute.ofUint16(array: give order, itemSize: 1, normalized: false);
+    match (give index) {
+        case Ok(value: a): {
+            Result<Unit, GeometryError> r = g.setIndex(index: give a);
+            match (r) { case Ok(value: _): { } case Err(error: e): { panic(msg: "the quad's index was refused: " + e.message()); } };
+        }
+        case Err(error: e): { panic(msg: "the quad's index was refused: " + e.message()); }
+    };
+    g.computeVertexNormals();
+    return g;
+}
+
+// What a program's own nodes read of the face drawn: `faceDirection()` in the fragment stage, as 0.75 + 0.25 × it in
+// every channel (1 white on a front face, 0.5 on a back one); the same computed in the vertex stage and handed on; or
+// `normalWorld()` in the vertex stage, as 0.5 + 0.5 × it.
+type enum Reads { Facing, FacingInVertex, NormalInVertex }
+
+type resource ShowFace implements Material {
+    MaterialState drawn;
+    Reads reads;
+    MaterialGpu cache;
+    public ctor make(Side side, Reads reads) {
+        this.drawn = MaterialState.defaults();
+        this.drawn.side = side;
+        this.reads = reads;
+        this.cache = MaterialGpu.make();
+    }
+    public const fn MaterialState state() { return this.drawn; }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return 0; }
+    public const fn uint32 graphVersion() { return 0; }
+    public const fn void settings(ref MaterialSettings into) { }
+    public fn void shade(ref NodeBuilder builder) {
+        FloatNode shown = faceDirection() * constant(value: 0.25) + constant(value: 0.75);
+        Vec3Node grey = vec3(x: shown, y: shown, z: shown);
+        Vec3Node colour = match (this.reads) {
+            case Facing: copy grey;
+            case FacingInVertex: varying(value: grey);
+            case NormalInVertex: varying(value: normalWorld() * constant(value: 0.5) + vec3(x: constant(value: 0.5), y: constant(value: 0.5), z: constant(value: 0.5)));
+        };
+        builder.fragmentColor(node: vec4(xyz: colour, w: constant(value: 1.0)));
+    }
+}
+
+// The quad drawn each way, read back, a step a tick.
+type resource SidesRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<PixelRead> reading = Optional::None;
+    Optional<Shared<Scene>> held = Optional::None;
+    Optional<Shared<PerspectiveCamera>> eye = Optional::None;
+    Optional<Shared<MeshBasicMaterial>> switched = Optional::None;
+    DynamicArray<uint8> litFront;
+
+    public ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        this.litFront = DynamicArray.empty();
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    // The quad, `away` or not, scaled by -1 on x when `mirrored`, drawn with `look` over black from z = 2, and its read
+    // started; with `lit`, a sun at z = 5 shining at the origin. The scene and camera kept for a render again.
+    unsafe fn void draw(bool away, bool mirrored, bool lit, Shared<Material> look) {
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.clearColorMut() = Color.fromHex(hex: 0x000000);
+        Shared<RenderTarget> t = new RenderTarget.make(width: EDGE, height: EDGE);
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 2.0);
+        cam.targetMut() = Optional::Some(value: copy t);
+        Shared<Scene> s = new Scene.make();
+        Shared<Mesh> m = new Mesh.make(geometry: quad(away: away), material: look);
+        if (mirrored) { m.scaleMut() = F32Vec3.of(x: -1.0, y: 1.0, z: 1.0); }
+        s.add(object: m);
+        if (lit) {
+            Shared<DirectionalLight> sun = new DirectionalLight.make();
+            sun.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 5.0);
+            sun.intensityMut() = 2.0;
+            s.add(object: sun);
+        }
+        r.render(scene: copy s, camera: copy cam);
+        this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy t));
+        this.renderer = Optional::Some(value: give r);
+        this.held = Optional::Some(value: s);
+        this.eye = Optional::Some(value: cam);
+        this.began = monotonicNow();
+    }
+
+    unsafe fn void unlit(bool away, bool mirrored, Side side) {
+        Shared<MeshBasicMaterial> white = new MeshBasicMaterial.make();
+        white.sideMut() = side;
+        this.draw(away: away, mirrored: mirrored, lit: false, look: white);
+    }
+
+    unsafe fn void showing(bool away, Side side, Reads reads) {
+        Shared<ShowFace> look = new ShowFace.make(side: side, reads: reads);
+        this.draw(away: away, mirrored: false, lit: false, look: look);
+    }
+
+    // "" when the centre texel's channel `k` is `want`, or within `slack` of it: 0.5 is 188 in sRGB, which a GPU may
+    // round a step either way through the scene's half floats and the output pass.
+    fn string channelIs(const ref DynamicArray<uint8> frame, isize k, int32 want, int32 slack) {
+        isize c = this.centre();
+        if (frame.length() < c + 3) { return "too few bytes read"; }
+        int32 got = cast<int32>(frame[c + k]);
+        return got >= want - slack && got <= want + slack ? "" : "the centre texel's channel ${k} is ${got}, not ${want}";
+    }
+
+    unsafe fn void shaded(bool away, Side side) {
+        Shared<MeshStandardMaterial> grey = new MeshStandardMaterial.make();
+        grey.sideMut() = side;
+        this.draw(away: away, mirrored: false, lit: true, look: grey);
+    }
+
+    // The same scene rendered again by the same renderer, and its read started.
+    unsafe fn void again() {
+        Shared<Scene> s = match (this.held) { case Some(value: x): copy x; case None: { return; } };
+        Shared<PerspectiveCamera> cam = match (this.eye) { case Some(value: x): copy x; case None: { return; } };
+        Shared<RenderTarget> t = match (cam.target()) { case Some(value: x): copy x; case None: { return; } };
+        match (this.renderer) {
+            case Some(value: r): {
+                r.render(scene: copy s, camera: copy cam);
+                this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy t));
+            }
+            case None: { }
+        };
+        this.began = monotonicNow();
+    }
+
+    // The read's texels once it answers; false while pending.
+    unsafe fn bool polled(ref DynamicArray<uint8> frame, ref string why) {
+        PixelStatus s = match (this.reading) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
+        bool pending = match (s) { case Pending: true; case _: false; };
+        if (pending && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+        this.reading = Optional::None;
+        match (give s) {
+            case Ready(image: img): {
+                borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { frame.add(item: px[i]); } }
+            }
+            case Failed(error: e): { why = "the read failed: " + e.message(); }
+            case Pending: { why = "the read was still pending after ${SETTLE_MS} ms"; }
+        };
+        return true;
+    }
+
+    // The centre texel's offset in a frame.
+    fn isize centre() { return (cast<isize>(EDGE) / 2) * cast<isize>(EDGE) * 4 + (cast<isize>(EDGE) / 2) * 4; }
+
+    // "" when the centre texel is white, or with `covered` false, black; and the corner black either way.
+    fn string coverage(const ref DynamicArray<uint8> frame, bool covered) {
+        isize c = this.centre();
+        if (frame.length() < cast<isize>(EDGE) * cast<isize>(EDGE) * 4) { return "too few bytes read"; }
+        uint8 at = frame[c];
+        uint8 want = covered ? 255 : 0;
+        if (at != want || frame[c + 1] != want || frame[c + 2] != want) { return "the centre texel is ${at}, not ${want}"; }
+        if (frame[0] != 0 || frame[1] != 0 || frame[2] != 0) { return "the corner texel is not the clear colour"; }
+        return "";
+    }
+
+    // "" when the centre texel is the lit front's, byte for byte, and lit at all.
+    fn string asLitFront(const ref DynamicArray<uint8> frame) {
+        isize c = this.centre();
+        if (frame.length() < c + 3 || this.litFront.length() < 3) { return "too few bytes read"; }
+        uint8 r = frame[c];
+        uint8 g = frame[c + 1];
+        uint8 b = frame[c + 2];
+        uint8 fr = this.litFront[0];
+        if (fr == 0) { return "the lit front is black"; }
+        if (r != fr || g != this.litFront[1] || b != this.litFront[2]) { return "the centre texel is ${r} ${g} ${b}, the lit front ${fr}"; }
+        return "";
+    }
+
+    public unsafe fn bool step() {
+        if (this.stage == 0) { this.unlit(away: true, mirrored: false, side: Side::Front); this.stage = 1; return false; }
+        DynamicArray<uint8> frame = DynamicArray.empty();
+        string why = "";
+        if (!this.polled(frame: ref frame, why: ref why)) { return false; }
+        if (this.stage == 1) {
+            if (why.isEmpty()) { why = this.coverage(frame: frame, covered: false); }
+            this.found.add(name: "material-flags: a quad turned away is not drawn under FrontSide", why: give why);
+            this.unlit(away: true, mirrored: false, side: Side::Double);
+        } else if (this.stage == 2) {
+            if (why.isEmpty()) { why = this.coverage(frame: frame, covered: true); }
+            this.found.add(name: "material-flags: a quad turned away is drawn under DoubleSide", why: give why);
+            this.unlit(away: true, mirrored: false, side: Side::Back);
+        } else if (this.stage == 3) {
+            if (why.isEmpty()) { why = this.coverage(frame: frame, covered: true); }
+            this.found.add(name: "material-flags: a quad turned away is drawn under BackSide", why: give why);
+            this.unlit(away: false, mirrored: false, side: Side::Back);
+        } else if (this.stage == 4) {
+            if (why.isEmpty()) { why = this.coverage(frame: frame, covered: false); }
+            this.found.add(name: "material-flags: a quad facing the camera is not drawn under BackSide", why: give why);
+            this.unlit(away: false, mirrored: true, side: Side::Back);
+        } else if (this.stage == 5) {
+            if (why.isEmpty()) { why = this.coverage(frame: frame, covered: false); }
+            this.found.add(name: "material-flags: mirrored on x, a quad facing the camera is not drawn under BackSide, as three.js flips the winding of a mirrored mesh",
+                           why: give why);
+            this.unlit(away: true, mirrored: true, side: Side::Back);
+        } else if (this.stage == 6) {
+            if (why.isEmpty()) { why = this.coverage(frame: frame, covered: true); }
+            this.found.add(name: "material-flags: mirrored on x, a quad turned away is drawn under BackSide", why: give why);
+            this.shaded(away: false, side: Side::Front);
+        } else if (this.stage == 7) {
+            isize c = this.centre();
+            if (why.isEmpty() && frame.length() >= c + 3) {
+                this.litFront.add(item: frame[c]);
+                this.litFront.add(item: frame[c + 1]);
+                this.litFront.add(item: frame[c + 2]);
+                uint8 r = frame[c];
+                if (r == 0) { why = "its centre texel is black"; }
+            }
+            this.found.add(name: "material-flags: lit from the camera's side, a quad facing the camera under FrontSide is lit", why: give why);
+            this.shaded(away: true, side: Side::Double);
+        } else if (this.stage == 8) {
+            if (why.isEmpty()) { why = this.asLitFront(frame: frame); }
+            this.found.add(name: "material-flags: lit from the camera's side, a quad turned away under DoubleSide is shaded as one facing the camera, its normal negated on the face drawn",
+                           why: give why);
+            this.shaded(away: true, side: Side::Back);
+        } else if (this.stage == 9) {
+            if (why.isEmpty()) { why = this.asLitFront(frame: frame); }
+            this.found.add(name: "material-flags: lit from the camera's side, a quad turned away under BackSide is shaded as one facing the camera, its normal negated",
+                           why: give why);
+            Shared<MeshBasicMaterial> white = new MeshBasicMaterial.make();
+            this.switched = Optional::Some(value: copy white);
+            this.draw(away: true, mirrored: false, lit: false, look: white);
+        } else if (this.stage == 10) {
+            if (why.isEmpty()) { why = this.coverage(frame: frame, covered: false); }
+            this.found.add(name: "material-flags: a quad turned away, not drawn under FrontSide before its side changes", why: give why);
+            match (this.switched) { case Some(value: m): { m.sideMut() = Side::Double; } case None: { } };
+            this.again();
+        } else if (this.stage == 11) {
+            if (why.isEmpty()) { why = this.coverage(frame: frame, covered: true); }
+            this.found.add(name: "material-flags: set to DoubleSide after a render, the next render draws the quad turned away", why: give why);
+            this.showing(away: false, side: Side::Double, reads: Reads::Facing);
+        } else if (this.stage == 12) {
+            if (why.isEmpty()) { why = this.channelIs(frame: frame, k: 0, want: 255, slack: 0); }
+            this.found.add(name: "material-flags: faceDirection() is 1 on a front face under DoubleSide", why: give why);
+            this.showing(away: true, side: Side::Double, reads: Reads::Facing);
+        } else if (this.stage == 13) {
+            if (why.isEmpty()) { why = this.channelIs(frame: frame, k: 0, want: 188, slack: 2); }
+            this.found.add(name: "material-flags: faceDirection() is -1 on a back face under DoubleSide", why: give why);
+            this.showing(away: true, side: Side::Back, reads: Reads::Facing);
+        } else if (this.stage == 14) {
+            if (why.isEmpty()) { why = this.channelIs(frame: frame, k: 0, want: 188, slack: 2); }
+            this.found.add(name: "material-flags: faceDirection() is -1 on the faces drawn under BackSide, as three.js's frontFacing is false there", why: give why);
+            this.showing(away: false, side: Side::Front, reads: Reads::Facing);
+        } else if (this.stage == 15) {
+            if (why.isEmpty()) { why = this.channelIs(frame: frame, k: 0, want: 255, slack: 0); }
+            this.found.add(name: "material-flags: faceDirection() is 1 on the faces drawn under FrontSide", why: give why);
+            this.showing(away: true, side: Side::Double, reads: Reads::FacingInVertex);
+        } else if (this.stage == 16) {
+            if (why.isEmpty()) { why = this.channelIs(frame: frame, k: 0, want: 255, slack: 0); }
+            this.found.add(name: "material-flags: faceDirection() is 1 in the vertex stage, on a back face too, as three.js's frontFacing is true there", why: give why);
+            this.showing(away: true, side: Side::Double, reads: Reads::NormalInVertex);
+        } else if (this.stage == 17) {
+            // drawn, its x of 0 shown as 0.5, and its z of -1 as 0
+            if (why.isEmpty()) { why = this.channelIs(frame: frame, k: 0, want: 188, slack: 2); }
+            if (why.isEmpty()) { why = this.channelIs(frame: frame, k: 2, want: 0, slack: 0); }
+            this.found.add(name: "material-flags: normalWorld() read in the vertex stage under DoubleSide is the vertex's own, not negated on a back face", why: give why);
+            this.showing(away: true, side: Side::Back, reads: Reads::NormalInVertex);
+        } else {
+            if (why.isEmpty()) { why = this.channelIs(frame: frame, k: 0, want: 188, slack: 2); }
+            if (why.isEmpty()) { why = this.channelIs(frame: frame, k: 2, want: 255, slack: 0); }
+            this.found.add(name: "material-flags: normalWorld() read in the vertex stage under BackSide is negated", why: give why);
+            DeviceErrors errs = this.device.takeErrors();
+            isize nerr = errs.reports().length();
+            string firstError = nerr > 0 ? errs.reports()[0].message() : "";
+            this.found.add(name: "material-flags: the sides' frames raise no WebGPU error",
+                           why: errs.isEmpty() ? "" : "the channel holds ${nerr} error(s), the first: " + firstError);
+            this.stage = 19;
+            return true;
+        }
+        this.stage = this.stage + 1;
+        return false;
+    }
+}

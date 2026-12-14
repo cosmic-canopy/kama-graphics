@@ -24,6 +24,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `GLTF.scene()`, `scenes()` and `nodeIndexOf(object:)`: the file's scenes as `Group`s of its nodes, each node a
     `Group` placed, named and associated as three.js's `GLTFLoader` does it, its rotation made unit; and the hierarchy
     and transforms held to glTF's rules as glTF-Validator holds them, without recursion.
+  - A material's `Side`, three.js's `side`: `side()`/`sideMut()` on `MeshBasicMaterial` and `MeshStandardMaterial`,
+    `Side::Front` by default, `Back` or `Double`, culled as three.js r187's WebGPU backend culls, the normal negated on
+    a back face as its `negateOnBackSide`, and the node `faceDirection()`. **Breaking:** the `Material` contract gains
+    `state()`, a `MaterialState` holding the side and, later, each of three.js's other render states with its default,
+    so a program's own material answers `MaterialState.defaults()` for what it drew before, and no later state breaks it
+    again.
 - **Breaking, so the next version is 0.2.0** (the owner's "0.2.0 now"): a `DirectionalLight` is aimed by a `LightAim` (kyoten's rendering.md § Decided, 2026-12-13, the owner's
   "yes, one DirectionalLight with the typed LightAim enum"): `aim()`/`aimMut()` replace `target()`/`targetMut()`.
   `LightAim::AtPoint(target:)` is the target as it was, the default at the origin; `LightAim::AlongNegZ` shines along
@@ -31,6 +37,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   so. A light along its own -Z scaled to 0 along it lights nothing and is reported as `GraphicsErrorKind::Light`, as a
   light at its own target is. A program that wrote `light.targetMut() = p` writes
   `light.aimMut() = LightAim::AtPoint(target: p)`.
+- Fixed: two `lit()` sums handed to the fragment stage by `varying()` shared one varying when their terms differed,
+  so the second drew the first; a light sum's shape now carries its term.
 - Every node has three.js's `name()`/`nameMut()`, `""` until a program names it, and `getObjectByName(name:)`, the first
   node below it so named, its children depth-first (kyoten's rendering.md § Decided, 2026-12-13). three.js's also checks
   the node itself first, which joins when kama's KR-395 lets a node hand back the `Shared` that holds it.

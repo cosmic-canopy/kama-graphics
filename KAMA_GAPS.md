@@ -13,9 +13,10 @@ them:
 - KY-60: a chained operator's left operand was never freed. Fixed in 0.9.962;
 - KY-61: across packages, an operator's result was untyped unless its type was imported. Fixed in 0.9.964;
 - KY-62: a generic's type argument inferred from an operator expression was its left operand's type. Fixed in 0.9.964;
-- KY-85: a resource assigned through a `ref`-returning method is copied bit for bit, so a named local is dropped under
-  it and the value it replaces is never dropped. Open, reproduced on 0.9.1152. `nameMut()` and `targetMut()` meet it:
-  the glTF loader hands `nameMut()` a call's result, which is moved in.
+- KY-85: a `string` assigned through a `ref`-returning method is copied bit for bit, so a named local is dropped under
+  it and the string it replaces is never dropped. Open, reproduced on 0.9.1152. Every other type tried is right, a
+  `Shared` among them, so of this library's places `nameMut()` alone meets it: the glTF loader hands it a call's result,
+  which is moved in.
 
 Ids are `KGFX-<n>` and are permanent. **Next id: KGFX-1**
 

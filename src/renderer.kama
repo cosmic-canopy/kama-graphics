@@ -62,7 +62,7 @@ import {
     window::Window, window::NativeWindow, window::Size,
     image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace,
     Color, RenderTarget, depthTexture, Scene, Walk, FlatRenderScene, PerspectiveCamera, Geometry, BufferGeometry, Material, MaterialSettings, NodeBuilder,
-    MeshStandardMaterial, View, ViewClear, ViewDrawn, ViewRect, Cell, Background,
+    MeshStandardMaterial, Side, View, ViewClear, ViewDrawn, ViewRect, Cell, Background,
     dfgTable, ToneMapping, outputWgsl, readsTable, blenderAgxTable, blenderAgxSize, Antialiasing, samplesOf, resolveWgsl,
     Quality, scatterWgsl, scatterGroups, ScatterGroups, SCATTER_ROW,
 };
@@ -110,19 +110,25 @@ fn VertexState meshVertex(ShaderModule shader) {
     return vertex;
 }
 
-// The shaded pass's pipeline for a material's `shader`, for a mirrored mesh or not, at `count` samples a texel: front faces
-// culled as three.js's FrontSide, and shaded where the prepass left this fragment's own depth, the nearest, so each
-// texel is shaded once: Equal, as Godot's Forward+ (kyoten's rendering.md § Decided, part 4), which `@invariant` on the
-// clip position makes exact.
-fn RenderPipelineDescriptor shadedDescriptor(PipelineLayout layout, ShaderModule shader, bool mirrored, uint32 count) {
+// Which faces a pipeline culls, as three.js r187's WebGPU backend: none under `Side::Double`, else the back faces, the
+// winding a front face has flipped to clockwise under `Side::Back` and for a mirrored mesh, both flipping it back.
+fn void culling(ref RenderPipelineDescriptor pipeline, Side side, bool mirrored) {
+    pipeline.primitiveMut().cullMode = side == Side::Double ? CullMode::None : CullMode::Back;
+    if ((side == Side::Back) != mirrored) { pipeline.primitiveMut().frontFace = FrontFace::CW; }
+}
+
+// The shaded pass's pipeline for a material's `shader`, drawing its `side`, for a mirrored mesh or not, at `count`
+// samples a texel: culled by `culling`, and shaded where the prepass left this fragment's own depth, the nearest, so
+// each texel is shaded once: Equal, as Godot's Forward+ (kyoten's rendering.md § Decided, part 4), which `@invariant` on
+// the clip position makes exact.
+fn RenderPipelineDescriptor shadedDescriptor(PipelineLayout layout, ShaderModule shader, Side side, bool mirrored, uint32 count) {
     FragmentState fragment = FragmentState.make(module: copy shader, entryPoint: "fs");
     // every scene is drawn in linear HDR, into a 16-bit float texture (area 3; part 4)
     fragment.target(state: ColorTargetState.make(format: TextureFormat::RGBA16Float));
     RenderPipelineDescriptor pipeline = RenderPipelineDescriptor.make(layout: Layout::Explicit(layout: give layout),
                                                                       vertex: meshVertex(shader: give shader));
     pipeline.fragment(state: give fragment);
-    pipeline.primitiveMut().cullMode = CullMode::Back;   // front faces wind counter-clockwise,
-    if (mirrored) { pipeline.primitiveMut().frontFace = FrontFace::CW; }   // and clockwise on a mirrored mesh
+    culling(pipeline: ref pipeline, side: side, mirrored: mirrored);
     pipeline.depthStencil(state: DepthStencilState.make(format: TextureFormat::Depth32Float, depthWriteEnabled: false,
                                                         depthCompare: CompareFunction::Equal));
     pipeline.multisampleMut().count = count;
@@ -132,11 +138,10 @@ fn RenderPipelineDescriptor shadedDescriptor(PipelineLayout layout, ShaderModule
 
 // ...and the depth prepass's: the same vertex stage and culling, no fragment stage, the nearest depth kept (reversed:
 // the greater).
-fn RenderPipelineDescriptor depthDescriptor(PipelineLayout layout, ShaderModule shader, bool mirrored, uint32 count) {
+fn RenderPipelineDescriptor depthDescriptor(PipelineLayout layout, ShaderModule shader, Side side, bool mirrored, uint32 count) {
     RenderPipelineDescriptor depthOnly = RenderPipelineDescriptor.make(layout: Layout::Explicit(layout: give layout),
                                                                        vertex: meshVertex(shader: give shader));
-    depthOnly.primitiveMut().cullMode = CullMode::Back;
-    if (mirrored) { depthOnly.primitiveMut().frontFace = FrontFace::CW; }
+    culling(pipeline: ref depthOnly, side: side, mirrored: mirrored);
     depthOnly.depthStencil(state: DepthStencilState.make(format: TextureFormat::Depth32Float, depthWriteEnabled: true,
                                                          depthCompare: CompareFunction::Greater));
     depthOnly.multisampleMut().count = count;
@@ -782,6 +787,7 @@ type resource RendererGpu {
     Sampler dfgSampling;              // linear, clamped to the edge, as r187's
     DynamicArray<string> sources;     // the meshes' pipelines, by the WGSL they run
     DynamicArray<bool> flipped;       // ...and whether they draw mirrored meshes, whose front faces wind clockwise
+    DynamicArray<Side> sides;         // ...and the faces their material draws
     DynamicArray<uint32> drawnAt;     // ...and the samples a texel they draw at, so a method changed back compiles nothing
     DynamicArray<Shared<PipelineSlot>> pipelines;
     DynamicArray<Shared<PipelineSlot>> prepasses;   // ...and each one's depth-only twin, for the depth prepass
@@ -817,7 +823,7 @@ type resource RendererGpu {
     DynamicArray<PooledSet> pool;     // the textures of views over part of a target
     uint64 renders = 0;               // the renders drawn, which a pooled set's last use is counted in
 
-    friend Renderer[make, device, queue, frameLayout, materialLayout, layout, frames, dfgView, dfgSampling, sources, flipped,
+    friend Renderer[make, device, queue, frameLayout, materialLayout, layout, frames, dfgView, dfgSampling, sources, flipped, sides,
                     drawnAt, pipelines, prepasses, generalOf, generalSources, generalAt, generalShaded, generalDepth,
                     generalStandIn, outputLayout, outputPipelineLayout, tableLayout, tablePipelineLayout, agxTableView,
                     outputCurves, outputFormats, outputBlended, outputs, resolveLayout, resolvePipelineLayout, resolving,
@@ -876,6 +882,7 @@ type resource RendererGpu {
         this.dfgSampling = device.createSampler(descriptor: give sampling);
         this.sources = DynamicArray.empty();
         this.flipped = DynamicArray.empty();
+        this.sides = DynamicArray.empty();
         this.drawnAt = DynamicArray.empty();
         this.pipelines = DynamicArray.empty();
         this.prepasses = DynamicArray.empty();
@@ -2027,18 +2034,20 @@ type resource Renderer {
         if (refused.length() == 0) {
             string source = material.gpuMut().source();
             string general = material.gpuMut().generalSource();
-            e = this.pipelineFor(gpu: ref gpu, source: source, general: general, mirrored: mirrored, count: count);
+            e = this.pipelineFor(gpu: ref gpu, source: source, general: general, side: material.state().side, mirrored: mirrored,
+                                 count: count);
         }
         gpu.kept[k].keep(slot: slot, version: version, graph: graph, count: count, entry: e);
         return e;
     }
 
-    // The pipelines that run `source`, a material's WGSL, for a mirrored mesh or not, at `count` samples a texel: their
-    // entry, added the first time with a slot for the shaded one and one for its depth-only twin, none asked for yet, and
-    // the entry of its general form, `general`.
-    unsafe fn isize pipelineFor(ref RendererGpu gpu, const ref string source, const ref string general, bool mirrored, uint32 count) {
+    // The pipelines that run `source`, a material's WGSL, drawing `side`, for a mirrored mesh or not, at `count` samples a
+    // texel: their entry, added the first time with a slot for the shaded one and one for its depth-only twin, none asked
+    // for yet, and the entry of its general form, `general`.
+    unsafe fn isize pipelineFor(ref RendererGpu gpu, const ref string source, const ref string general, Side side, bool mirrored,
+                                uint32 count) {
         for (isize i = 0; i < gpu.sources.length(); i = i + 1) {
-            if (gpu.sources[i] == source && gpu.flipped[i] == mirrored && gpu.drawnAt[i] == count) { return i; }
+            if (gpu.sources[i] == source && gpu.sides[i] == side && gpu.flipped[i] == mirrored && gpu.drawnAt[i] == count) { return i; }
         }
         gpu.generalOf.add(item: this.generalFor(gpu: ref gpu, source: general, count: count));
         Shared<PipelineSlot> shaded = new PipelineSlot.make(what: "a material's pipeline was refused by the device, so nothing draws with it: ",
@@ -2047,6 +2056,7 @@ type resource Renderer {
                                                            kind: GraphicsErrorKind::Material);
         gpu.sources.add(item: copy source);
         gpu.flipped.add(item: mirrored);
+        gpu.sides.add(item: side);
         gpu.drawnAt.add(item: count);
         gpu.pipelines.add(item: give shaded);
         gpu.prepasses.add(item: give depth);
@@ -2119,13 +2129,13 @@ type resource Renderer {
         ShaderModule shader = gpu.device.createShaderModule(descriptor: give described);
         int32 made = 0;
         if (shadedNeeded) {
-            RenderPipelineDescriptor d = shadedDescriptor(layout: copy gpu.layout, shader: copy shader, mirrored: gpu.flipped[i],
+            RenderPipelineDescriptor d = shadedDescriptor(layout: copy gpu.layout, shader: copy shader, side: gpu.sides[i], mirrored: gpu.flipped[i],
                                                           count: gpu.drawnAt[i]);
             if (now) { shaded.makeNow(device: ref gpu.device, descriptor: give d); made = made + 1; }
             else { shaded.ask(device: ref gpu.device, descriptor: give d); }
         }
         if (depthNeeded) {
-            RenderPipelineDescriptor d = depthDescriptor(layout: copy gpu.layout, shader: copy shader, mirrored: gpu.flipped[i],
+            RenderPipelineDescriptor d = depthDescriptor(layout: copy gpu.layout, shader: copy shader, side: gpu.sides[i], mirrored: gpu.flipped[i],
                                                          count: gpu.drawnAt[i]);
             if (now) { depth.makeNow(device: ref gpu.device, descriptor: give d); made = made + 1; }
             else { depth.ask(device: ref gpu.device, descriptor: give d); }
@@ -2140,6 +2150,7 @@ type resource Renderer {
         MaterialSettings declared = MaterialSettings.make();
         material.settings(into: ref declared);
         NodeBuilder builder = NodeBuilder.make(settings: give declared);
+        builder.draws(side: material.state().side);
         material.shade(builder: ref builder);
         string wgsl = builder.wgsl();
         string general = builder.generalWgsl();

@@ -161,7 +161,7 @@ that kind needs.
 | Alpha: opaque, mask and blend | `transparent`, `alphaTest`, `alphaToCoverage`; glTF's `alphaMode` | alpha to coverage under MSAA · alpha test | planned | level | alpha | — |
 | Order-independent transparency | three.js's and Bevy's OIT | weighted blended · sorted per object | planned | asked | oit | — |
 | Transmission and refraction | `transmission`, `thickness`; glTF's `KHR_materials_transmission`, `KHR_materials_volume` | ray traced (rt) · screen space, from the opaque pass | planned | viewer | transmission | — |
-| Sides, flat shading and vertex colors | `side`, `flatShading`, `vertexColors` | — | planned | level | material-flags | — |
+| Sides, flat shading and vertex colors | `side`, `flatShading`, `vertexColors` | a material's side, culled as three.js r187's and the normal turned to the camera ✓ · flat shading · vertex colors | partial | level | material-flags | 189.0 KB, the cube's |
 | Normal and bump maps | `normalMap`, `bumpMap` | — | planned | level | normal-maps | — |
 | Displacement | `displacementMap`; Unreal's Nanite tessellation | virtualized displacement (a64) · parallax occlusion mapping · vertex displacement | planned | asked | displacement | — |
 | Layered materials | Unreal's Substrate | layers and slabs over the standard model | planned | character | material-layered | — |

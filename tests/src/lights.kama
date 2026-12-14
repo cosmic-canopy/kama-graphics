@@ -30,7 +30,7 @@ import {
     gpu::Device, gpu::Queue, gpu::DeviceErrors, gpu::GpuError,
     graphics::Color, graphics::Renderer, graphics::RenderInfo, graphics::RendererErrors, graphics::RenderTarget,
     graphics::Scene, graphics::Group, graphics::Mesh, graphics::PerspectiveCamera, graphics::ToneMapping, graphics::BoxGeometry,
-    graphics::DirectionalLight, graphics::LightAim, graphics::AmbientLight, graphics::Material, graphics::MaterialGpu,
+    graphics::DirectionalLight, graphics::LightAim, graphics::AmbientLight, graphics::Material, graphics::MaterialGpu, graphics::MaterialState,
     graphics::NodeBuilder, graphics::MaterialSettings, graphics::ShaderFunction, graphics::Expr, graphics::ExprKind,
     graphics::FloatNode, graphics::Vec3Node, graphics::Vec4Node, graphics::param, graphics::called, graphics::constant,
     graphics::vec3, graphics::vec4, graphics::dot, graphics::max, graphics::varying, graphics::normalWorld,
@@ -135,6 +135,17 @@ type resource Wrapped implements LightingModel {
     public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
 }
 
+// A model whose direct() scales each light's colour by `k`, and gives nothing from the ambient light: two of them sum
+// over the lights two terms that differ in `k` alone.
+type resource Scaled implements LightingModel {
+    float32 k;
+    public ctor make(float32 k) { this.k = k; }
+    public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
+        return ReflectedLight.of(diffuse: lightColor * constant(value: this.k), specular: black());
+    }
+    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: black(), specular: black()); }
+}
+
 // A model whose direct() reads what an earlier lit() summed.
 type resource Reader implements LightingModel {
     Optional<Vec3Node> prior = Optional::None;
@@ -207,6 +218,7 @@ type resource Shown implements LightingModel {
 
 // A program's own material showing what `Shown` reads, in the fragment stage or, `perVertex`, in the vertex stage.
 type resource ShowLights implements Material {
+    public const fn MaterialState state() { return MaterialState.defaults(); }
     MaterialGpu cache;
     int32 mode;
     bool perVertex;
@@ -346,6 +358,22 @@ unsafe fn void lightCases(ref Verdicts found) {
         isize np = problems.length();
         found.add(name: "lit(): a model lit in the vertex stage, through varying(), is written in the vertex stage's own loop",
                   why: np > 0 ? "refused: " + problems[0] : sameText(got: all, want: want));
+    }
+    // two light sums whose terms differ are two values: handed on by varying(), each is its own
+    {
+        NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
+        Scaled whole = Scaled.make(k: 1.0);
+        Scaled half = Scaled.make(k: 0.5);
+        Vec3Node first = varying(value: lit(model: ref whole));
+        Vec3Node second = varying(value: lit(model: ref half));
+        b.fragmentColor(node: vec4(xyz: first + second, w: constant(value: 1.0)));
+        string all = b.wgsl();
+        Optional<isize> twoAt = all.find(substring: "@location(1) v1: vec3f");
+        bool two = match (twoAt) { case Some(value: _): true; case None: false; };
+        DynamicArray<string> problems = b.problems();
+        isize np = problems.length();
+        found.add(name: "lit(): two models lit in the vertex stage whose terms differ are handed on as two varyings, not one",
+                  why: np > 0 ? "refused: " + problems[0] : two ? "" : "one varying: " + all);
     }
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());

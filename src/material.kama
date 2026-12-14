@@ -13,15 +13,35 @@ import {
     Color, Renderer, MaterialSettings, NodeBuilder, Vec3Node, FloatNode, vec4, constant, normalWorld, lit,
     PhysicalLightingModel,
 };
-export { Material, MaterialGpu, MeshBasicMaterial, MeshStandardMaterial };
+export { Material, MaterialGpu, MaterialState, MeshBasicMaterial, MeshStandardMaterial, Side };
+
+// Which faces a material draws, as three.js's `side`: `Front`, the faces wound counter-clockwise as seen, three.js's
+// `FrontSide` and the default; `Back`, the others, `BackSide`; `Double`, both, `DoubleSide`. A mirrored mesh's winding is
+// flipped first, as three.js r187's WebGPU backend flips it. On the face drawn the surface's normal faces the camera:
+// negated under `Back`, and under `Double` on a back face, as three.js's `negateOnBackSide`.
+type enum Side { Front, Back, Double }
+
+// How a material is drawn besides its nodes, the state a pipeline is keyed on: each a field holding three.js r187's
+// default, as three.js's `Material` holds `side`, `blending`, `depthTest` and the rest for every material (kyoten's
+// rendering.md § Decided, 2026-12-14, a material's state). Its `side` is which faces it draws. A later state is a field
+// added here with three.js's default, so a program's own material, which hands back `MaterialState.defaults()` or one it
+// holds, takes it unchanged.
+type value MaterialState {
+    public Side side = Side::Front;
+
+    // Three.js's defaults.
+    public ctor defaults() { }
+}
 
 // What every material is to the renderer: its settings with their values now, its typed nodes, and two numbers. One,
 // `version()`, moves whenever a setting changes, so the renderer writes the settings again only then; the other,
 // `graphVersion()`, moves whenever its nodes change, a slot set or cleared, so the renderer compiles it again only then
 // (kyoten's rendering.md § Decided, GFX-1's part 3, its second part's question 2). A material whose nodes never change
 // answers 0. Its nodes read its settings by name through the builder, which writes them as group 1's uniform block,
-// after the renderer's frame and object records in group 0.
+// after the renderer's frame and object records in group 0. Its `state()` is how it is drawn besides its nodes, which
+// faces among it; a change to it moves `graphVersion()`, since three.js keys a pipeline on it.
 type contract Material for resource {
+    const fn MaterialState state();
     const fn void settings(ref MaterialSettings into);
     fn void shade(ref NodeBuilder builder);
     const fn uint32 version();
@@ -110,7 +130,9 @@ type resource MaterialGpu {
 // Unlit: every fragment its colour, as three.js's `MeshBasicMaterial`, white by default.
 type resource MeshBasicMaterial implements Material {
     Color tint = Color.fromHex(hex: 0xffffff);
+    MaterialState drawn = MaterialState.defaults();
     uint32 changes = 0;
+    uint32 graphs = 0;
     MaterialGpu cache;
 
     public ctor make() { this.cache = MaterialGpu.make(); }
@@ -121,9 +143,15 @@ type resource MeshBasicMaterial implements Material {
     public const fn Color color() { return this.tint; }
     public fn ref Color colorMut() { this.changes = this.changes + 1; return this.tint; }
 
+    // Which faces it draws, `Side::Front` by default; a change compiles it again.
+    public const fn Side side() { return this.drawn.side; }
+    public fn ref Side sideMut() { this.graphs = this.graphs + 1; return this.drawn.side; }
+    // Its state, its side among it, as the renderer reads it.
+    public const fn MaterialState state() { return this.drawn; }
+
     public const fn uint32 version() { return this.changes; }
-    // Its nodes never change.
-    public const fn uint32 graphVersion() { return 0; }
+    // Its nodes change with its side alone.
+    public const fn uint32 graphVersion() { return this.graphs; }
     // Its one setting, its colour, linear.
     public const fn void settings(ref MaterialSettings into) { into.addColor(name: "color", value: this.tint); }
     // As three.js's: the colour, opaque, on every mesh's vertex stage.
@@ -158,6 +186,7 @@ type resource MeshStandardMaterial implements Material {
     Optional<Vec3Node> tintNode = Optional::None;
     Optional<FloatNode> roughNode = Optional::None;
     Optional<FloatNode> metalNode = Optional::None;
+    MaterialState drawn = MaterialState.defaults();
     uint32 changes = 0;
     uint32 graphs = 0;
     MaterialGpu cache;
@@ -193,6 +222,11 @@ type resource MeshStandardMaterial implements Material {
     // A node of the program's giving its metalness in place of `metalness`, as three.js's `metalnessNode`.
     public const fn Optional<FloatNode> metalnessNode() { return copy this.metalNode; }
     public fn ref Optional<FloatNode> metalnessNodeMut() { this.graphs = this.graphs + 1; return this.metalNode; }
+    // Which faces it draws, `Side::Front` by default; a change compiles it again.
+    public const fn Side side() { return this.drawn.side; }
+    public fn ref Side sideMut() { this.graphs = this.graphs + 1; return this.drawn.side; }
+    // Its state, its side among it, as the renderer reads it.
+    public const fn MaterialState state() { return this.drawn; }
 
     public const fn uint32 version() { return this.changes; }
     public const fn uint32 graphVersion() { return this.graphs; }

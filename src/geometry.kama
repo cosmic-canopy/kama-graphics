@@ -12,7 +12,7 @@ import {
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::IndexFormat,
     Renderer,
 };
-export { Geometry, BufferGeometry, BufferAttribute, AttributeArray, GeometryError, BoxGeometry, GeometryGroup };
+export { Geometry, BufferGeometry, BufferAttribute, AttributeArray, GeometryError, BoxGeometry, GeometryGroup, VertexLayout };
 
 // What every geometry is to the renderer: its buffers.
 type contract Geometry for resource {
@@ -44,6 +44,25 @@ type value GeometryGroup {
     public isize start;            // the first index of the run
     public isize count;            // how many indices
     public uint32 materialIndex;   // which of a mesh's materials draws it
+}
+
+// Which of a geometry's attributes the renderer binds beside its positions, the layout a material is compiled for and a
+// pipeline is keyed on (kyoten's rendering.md § Decided, area 3, item 3; 2026-12-14, the owner's entries on vertex
+// colours and flat normals): its `normal`, three values a vertex, and its `color`, three or four. A geometry's own
+// (`BufferGeometry.vertexLayout()`) says what it has, one for each vertex; a compiled material's says what its vertex
+// stage takes. A later attribute the renderer binds is a field added here.
+@generate(of)
+type value VertexLayout {
+    public bool normal;
+    public bool color;
+
+    // One number for it, the same for two layouts alike and for no others.
+    public const fn uint32 key() {
+        uint32 k = 0;
+        if (this.normal) { k = k | 1; }
+        if (this.color) { k = k | 2; }
+        return k;
+    }
 }
 
 // Why an attribute or an index was refused.
@@ -187,21 +206,24 @@ fn DynamicArray<T> gathered<T: Copyable<T>>(const ref DynamicArray<T> from, isiz
     return out;
 }
 
-// A geometry's buffers on each device that drew it, and the version each holds.
+// A geometry's buffers on each device that drew it, and the version each holds: its positions and its index, and its
+// normals and its colours where its layout has them.
 type resource GeometryGpu {
     DynamicArray<UnsafePtr> devices;
     DynamicArray<uint32> written;
     DynamicArray<Buffer> positionBuffers;
-    DynamicArray<Buffer> normalBuffers;
+    DynamicArray<Optional<Buffer>> normalBuffers;
+    DynamicArray<Optional<Buffer>> colorBuffers;
     DynamicArray<Buffer> indexBuffers;
 
-    friend BufferGeometry[devices, written, positionBuffers, normalBuffers, indexBuffers];
+    friend BufferGeometry[devices, written, positionBuffers, normalBuffers, colorBuffers, indexBuffers];
 
     public unsafe ctor make() {
         this.devices = DynamicArray.empty();
         this.written = DynamicArray.empty();
         this.positionBuffers = DynamicArray.empty();
         this.normalBuffers = DynamicArray.empty();
+        this.colorBuffers = DynamicArray.empty();
         this.indexBuffers = DynamicArray.empty();
     }
 }
@@ -213,9 +235,10 @@ type resource BufferGeometry implements Geometry {
     bool indexed = false;
     DynamicArray<GeometryGroup> groupList;
     uint32 changes = 0;
+    VertexLayout laidOut = VertexLayout.of(normal: false, color: false);
     GeometryGpu gpu;
 
-    friend Renderer::gatherFlat[entryOn, positionsOn, normalsOn, indicesOn, indexFormat, drawCount];
+    friend Renderer::gatherFlat[entryOn, positionsOn, normalsOn, colorsOn, indicesOn, indexFormat, drawCount];
     friend BoxBuilder[takeIndex];
 
     // An empty geometry, as three.js's `new BufferGeometry()`.
@@ -238,6 +261,7 @@ type resource BufferGeometry implements Geometry {
         if (at >= 0) { this.names[at] = give name; this.attrs[at] = give attribute; }
         else { this.names.add(item: give name); this.attrs.add(item: give attribute); }
         this.changes = this.changes + 1;
+        this.relayout();
     }
     public const fn bool hasAttribute(const ref string name) { return this.slotOf(name: name) >= 0; }
     // The attribute `name`, which must be there (`hasAttribute`).
@@ -260,6 +284,20 @@ type resource BufferGeometry implements Geometry {
         this.names = give keptNames;
         this.attrs = give kept;
         this.changes = this.changes + 1;
+        this.relayout();
+    }
+
+    // Which of its attributes the renderer binds beside its positions: its `normal` when that is three values for each
+    // vertex, and its `color` when that is three or four for each. One of another size, or for another number of
+    // vertices than the positions', is none the renderer can bind, and a material is compiled as for a geometry with none.
+    public const fn VertexLayout vertexLayout() { return this.laidOut; }
+    fn void relayout() {
+        isize n = this.vertexCount();
+        isize ns = this.slotOf(name: "normal");
+        isize cs = this.slotOf(name: "color");
+        bool normal = ns >= 0 && this.attrs[ns].itemSize() == 3 && this.attrs[ns].count() == n;
+        bool color = cs >= 0 && (this.attrs[cs].itemSize() == 3 || this.attrs[cs].itemSize() == 4) && this.attrs[cs].count() == n;
+        this.laidOut = VertexLayout.of(normal: normal, color: color);
     }
     // Its attributes' names, in the order they were first set.
     public const fn DynamicArray<string> attributeNames() { return copy this.names; }
@@ -367,7 +405,7 @@ type resource BufferGeometry implements Geometry {
     public fn ref BufferGeometry buffersMut() { return this; }
 
     // Its attribute `name` as bytes for a vertex buffer, `size` floats a vertex: zeros where it has none, or one of
-    // another size, so a mesh with no normal still binds one.
+    // another size, as positions of two values a vertex are.
     const fn DynamicArray<uint8> vertexBytes(const ref string name, isize size) {
         DynamicArray<uint8> bytes = DynamicArray.empty();
         isize at = this.slotOf(name: name);
@@ -381,6 +419,26 @@ type resource BufferGeometry implements Geometry {
             }
         } else {
             for (isize i = 0; i < n * size; i = i + 1) { putWord(into: ref bytes, bits: 0); }
+        }
+        return bytes;
+    }
+
+    // Its colours as bytes for a vertex buffer, four floats a vertex, a colour of three values taking an alpha of 1, as
+    // three.js binds an RGB colour to a vec4 input; each value as `getComponent` reads it, a normalized one over its
+    // type's maximum. Its layout has a colour.
+    const fn DynamicArray<uint8> colorBytes() {
+        DynamicArray<uint8> bytes = DynamicArray.empty();
+        isize at = this.slotOf(name: "color");
+        if (at < 0) { return bytes; }
+        isize n = this.vertexCount();
+        bool alpha = this.attrs[at].itemSize() == 4;
+        for (isize v = 0; v < n; v = v + 1) {
+            for (isize k = 0; k < 3; k = k + 1) {
+                float32 x = this.attrs[at].getComponent(index: v, component: k);
+                putWord(into: ref bytes, bits: bitcast<uint32>(x));
+            }
+            float32 a = alpha ? this.attrs[at].getComponent(index: v, component: 3) : 1.0;
+            putWord(into: ref bytes, bits: bitcast<uint32>(a));
         }
         return bytes;
     }
@@ -399,8 +457,8 @@ type resource BufferGeometry implements Geometry {
         return indices;
     }
 
-    // Its buffers on `device`, made the first time and written again once it has changed: the positions, the normals,
-    // and the index at 16 bits where it fits.
+    // Its buffers on `device`, made the first time and written again once it has changed: the positions, the normals
+    // and the colours where its layout has them, and the index at 16 bits where it fits.
     unsafe fn isize entryOn(ref Device device, ref Queue queue) {
         UnsafePtr at = device.raw();
         isize found = -1;
@@ -408,13 +466,22 @@ type resource BufferGeometry implements Geometry {
         if (found >= 0 && this.gpu.written[found] == this.changes) { return found; }
         Buffer p = holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "position", size: 3),
                            usage: BufferUsage::Vertex, name: "a geometry's positions");
-        Buffer n = holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "normal", size: 3),
-                           usage: BufferUsage::Vertex, name: "a geometry's normals");
+        Optional<Buffer> n = Optional::None;
+        if (this.laidOut.normal) {
+            n = Optional::Some(value: holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "normal", size: 3),
+                                              usage: BufferUsage::Vertex, name: "a geometry's normals"));
+        }
+        Optional<Buffer> c = Optional::None;
+        if (this.laidOut.color) {
+            c = Optional::Some(value: holding(device: ref device, queue: ref queue, bytes: this.colorBytes(),
+                                              usage: BufferUsage::Vertex, name: "a geometry's colours"));
+        }
         Buffer x = holding(device: ref device, queue: ref queue, bytes: this.indexBytes(), usage: BufferUsage::Index,
                            name: "a geometry's index");
         if (found >= 0) {
             this.gpu.positionBuffers[found] = give p;
             this.gpu.normalBuffers[found] = give n;
+            this.gpu.colorBuffers[found] = give c;
             this.gpu.indexBuffers[found] = give x;
             this.gpu.written[found] = this.changes;
             return found;
@@ -423,6 +490,7 @@ type resource BufferGeometry implements Geometry {
         this.gpu.written.add(item: this.changes);
         this.gpu.positionBuffers.add(item: give p);
         this.gpu.normalBuffers.add(item: give n);
+        this.gpu.colorBuffers.add(item: give c);
         this.gpu.indexBuffers.add(item: give x);
         return this.gpu.devices.length() - 1;
     }
@@ -430,9 +498,14 @@ type resource BufferGeometry implements Geometry {
         isize i = this.entryOn(device: ref device, queue: ref queue);
         return copy this.gpu.positionBuffers[i];
     }
-    unsafe fn Buffer normalsOn(ref Device device, ref Queue queue) {
+    // Its normals' buffer, and its colours', each None where its layout has none.
+    unsafe fn Optional<Buffer> normalsOn(ref Device device, ref Queue queue) {
         isize i = this.entryOn(device: ref device, queue: ref queue);
         return copy this.gpu.normalBuffers[i];
+    }
+    unsafe fn Optional<Buffer> colorsOn(ref Device device, ref Queue queue) {
+        isize i = this.entryOn(device: ref device, queue: ref queue);
+        return copy this.gpu.colorBuffers[i];
     }
     unsafe fn Buffer indicesOn(ref Device device, ref Queue queue) {
         isize i = this.entryOn(device: ref device, queue: ref queue);

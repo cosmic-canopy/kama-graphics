@@ -217,7 +217,8 @@ a resource the program owns.
     `standIn()` and `standInMut()`, a property pair, a `Shared<Material>`. By default it is the library's lit grey, a
     `MeshStandardMaterial` of #808080, roughness 1 and metalness 0, lit by the scene so a shape still reads; a
     program names its own, and a change takes effect at the next render. It is drawn by its general form with the
-    mesh's geometry and record, so one pair of pipelines serves every mesh, mirrored or not. A draw that misses asks
+    mesh's geometry and record, so one pair of pipelines serves every mesh of one vertex layout (§ Geometry), mirrored
+    or not: it is compiled for each layout it draws, as any material is. A draw that misses asks
     for it, and so does `compile(scene:, camera:)` where any mesh's way is `StandIn`; until it is ready, or where the
     device refused it, the draw is skipped. A material refused outright is not drawn by the stand-in: it is not
     compiling, and never draws;
@@ -298,6 +299,11 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
 - **A material whose compile is refused draws nothing** (§ The compiler): every mesh using it is skipped, and the renderer
   records the error once, of kind `GraphicsErrorKind::Material`, in the compile's words. It never compiles the material
   again, so it is reported once, however many frames draw.
+- **A material that reads a vertex attribute a geometry it draws does not have is drawn all the same,** a constant
+  read in its place (§ The compiler), and the renderer records it once for each such layout, of kind
+  `GraphicsErrorKind::Material`, in the compile's words ("a material reads the vertex attribute `normal`, which a
+  geometry it draws does not have: it reads (0, 1, 0) in its place"), where three.js r187 warns. The vertex colour
+  alone is read as white with no report, as r187's.
 - **A material whose pipeline the device refuses draws nothing,** such as one passing more values from its vertex
   stage to its fragment stage than the device's `maxInterStageShaderVariables`: every mesh drawing its WGSL is skipped,
   the meshes beside it draw, and the renderer records the error once, of kind `GraphicsErrorKind::Material`, its words
@@ -464,7 +470,8 @@ beside the tree's meshes, and its lights; a view draws any flat scene (§ Views)
 - **Each instance keeps its draw** (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's draw path): a renderer keeps,
   for each flat scene it draws, each record's pipeline, found again only when what it was found for changed: the
   record's draw version, which a new instance in it, another material or its mirror moves; its material's graph version;
-  and the renderer's samples a texel. A render that changes nothing copies no WGSL and compares none, where each render
+  the renderer's samples a texel; and its geometry's vertex layout (§ Geometry), which an attribute set or deleted
+  moves. A render that changes nothing copies no WGSL and compares none, where each render
   did for every mesh. Each renderer keeps its own, so two drawing one scene keep theirs apart, and it holds the scene
   weakly, so a scene dropped is let go.
 - **`LightInstance`, a light in a flat scene, as an engine places one** (kyoten's rendering.md § Decided, 2026-12-03,
@@ -656,10 +663,16 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     the index reaches past a shorter attribute's end, its groups kept.
   - **Every change moves its `version()`,** and a renderer writes its buffers again before the next draw on each device
     that drew it.
-  - **A renderer draws its position and its normal for now, each read as floats through `getComponent`;** every
-    attribute is drawn in its own WebGPU format with GFX-2's next step. A geometry with no normal draws one of zeros,
-    which an unlit material never reads. `positionAt`, `normalAt` and
-    `uvAt` read a vertex.
+  - **A renderer binds its position, its normal and its colour for now, each read as floats through `getComponent`;**
+    every attribute is drawn in its own WebGPU format with GFX-2's next step. `positionAt`, `normalAt` and `uvAt` read
+    a vertex.
+  - **`vertexLayout()` says which of them it has beside its positions, a `VertexLayout`** (kyoten's rendering.md §
+    Decided, area 3, item 3; 2026-12-14, the owner's entry on vertex colours): `normal`, when its `normal` is three
+    values for each vertex, and `color`, when its `color` is three or four for each. One of another size, or for
+    another number of vertices than the positions', is none the renderer can bind. `key()` is one number for a layout.
+    A material is compiled for each layout it draws (§ Materials), and a geometry uploads only what its layout has: its
+    colours as four floats a vertex, a colour of three values taking an alpha of 1, as three.js binds an RGB colour to
+    a `vec4` input.
 - **`BoxGeometry.make(width:, height:, depth:)` is three.js's box,** centred on the origin, and
   `BoxGeometry.withSegments(…)` cuts each face into a grid, a count below 1 taken as 1. Its faces are +X, -X, +Y, -Y,
   +Z, -Z, a group each with material indices 0 to 5, each vertex's UV 0 to 1 across its face, every triangle wound
@@ -680,9 +693,10 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
 - **A material's state is one value, `MaterialState`** (kyoten's rendering.md § Decided, 2026-12-14, a material's
   state): how it is drawn besides its nodes, each field holding three.js r187's default, as three.js's `Material` holds
   `side`, `blending`, `depthTest` and the rest for every material. `MaterialState.defaults()` is three.js's defaults. It
-  holds `side` now; a later state is a field added with three.js's default, so a program's own material, which answers
-  `state()` with `MaterialState.defaults()` or a `MaterialState` it holds, takes it unchanged. A library material keeps
-  three.js's property pair for each, `side()`/`sideMut()`, over the one it holds.
+  holds `side` and `vertexColors` now; a later state is a field added with three.js's default, so a program's own
+  material, which answers `state()` with `MaterialState.defaults()` or a `MaterialState` it holds, takes it unchanged.
+  A library material keeps three.js's property pair for each, `side()`/`sideMut()` and
+  `vertexColors()`/`vertexColorsMut()`, over the one it holds.
 - **Which faces a material draws is its state's `side`, a `Side`, three.js's `side`** (kyoten's rendering.md § Decided,
   2026-12-13, what GFX-2's loader core draws): `Side::Front`, the faces wound counter-clockwise as seen, three.js's `FrontSide` and the
   default; `Side::Back`, the others, `BackSide`; `Side::Double`, both, `DoubleSide`. Each pipeline culls as three.js
@@ -691,11 +705,23 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   (`normalWorld()`, § Typed nodes). Each library material has `side()`/`sideMut()`. A change moves `graphVersion()`, since
   three.js keys a pipeline on `side`, and its WGSL and pipelines are the side's. A program's own material answers its
   side through `state()` and moves its `graphVersion()` when that changes.
+- **Whether a material's colour takes the geometry's vertex colours is its state's `vertexColors`, three.js's
+  `vertexColors`, off by default** (kyoten's rendering.md § Decided, 2026-12-14, the owner's entry on vertex colours).
+  On, a library material multiplies its colour, the setting or the program's `colorNode`, by the geometry's `color`,
+  linear, where the geometry has one, as three.js r187's `NodeMaterial` (`this.vertexColors === true &&
+  geometry.hasAttribute( 'color' )`, then `colorNode.mul( vertexColor() )`) and glTF's `COLOR_0`, "an extra multiplier
+  for the base color value"; a geometry with no `color` is drawn as with it off. Off, a geometry's colours are not read.
+  An opaque material draws the colour's first three values; the fourth multiplies the material's alpha with its
+  transparency. Each library material has `vertexColors()`/`vertexColorsMut()`, and a change moves `graphVersion()`. A
+  program's own material reads `vertexColor()` (§ Typed nodes) where it wants it.
 - **A setting is a value, so changing one never compiles a shader,** and every mesh using the material draws with the
   change. The settings are declared apart from the nodes, so writing them after a change builds no node.
-- **A renderer compiles a material once for each graph:** the first time a mesh draws with it, and again before its next
-  draw once its `graphVersion()` has moved. It keeps the WGSL, and a program never says a material needs compiling. A
-  material whose compile is refused draws nothing (§ Misuse).
+- **A renderer compiles a material once for each graph and each vertex layout it draws** (§ Geometry; kyoten's
+  rendering.md § Decided, area 3, item 3, a pipeline keyed on the vertex layout, as three.js r187 keys a compile on the
+  geometry's attributes): the first time a mesh of that layout draws with it, and again before its next draw once its
+  `graphVersion()` has moved. It keeps the WGSL, and a program never says a material needs compiling. Two layouts it
+  compiles to the same WGSL for, as a material that reads neither the normal nor the colour does for every layout, share
+  one pair of pipelines. A material whose compile is refused draws nothing (§ Misuse).
 - **`MeshBasicMaterial` is unlit:** every fragment its `color()`/`colorMut()`, white by default, opaque. Its nodes are
   three.js's: the colour setting as the fragment's colour, on every mesh's vertex stage. Part 2's golden holds them to the
   bytes its hand-written WGSL drew.
@@ -740,7 +766,10 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
   - on any float type, the result its type: `max(a:, b:)`, `min(a:, b:)`, `saturate(x:)`, `sqrt(x:)`, `exp2(x:)`,
     `pow(x:, power:)`, and `mix(from:, to:, by:)`, whose `by` is a float.
 - **What the renderer gives every material,** as TSL's:
-  - `positionLocal()` and `normalLocal()`, the vertex's position and normal in its mesh;
+  - `positionLocal()` and `normalLocal()`, the vertex's position and normal in its mesh; over a geometry with no
+    normal, `normalLocal()` reads (0, 1, 0), as r187's, which the renderer reports (§ Misuse);
+  - `vertexColor()`, the vertex's colour, TSL's: the geometry's `color`, linear, a `Vec4Node`, its alpha 1 where the
+    geometry holds three values a vertex; white over a geometry with none, as r187's `VertexColorNode`;
   - `modelWorldMatrix()` and `modelNormalMatrix()`, the object's world matrix, relative to the camera's cell (§ The flat
     scene), and its normal matrix, read in the vertex stage alone;
   - `modelPreviousWorldMatrix()`, the object's world matrix as of the previous frame, in the same space, read in the
@@ -830,7 +859,17 @@ the material's nodes: `vertexPosition(node:)` and `fragmentColor(node:)`, as TSL
     `DirectionalLight`, its `direction` and `color`.
 
   A material that samples nothing, or reads no light, declares neither;
-- **the vertex's inputs:** its `position` at location 0 and its `normal` at location 1;
+- **the vertex's inputs:** its `position` at location 0, and its `normal` at location 1 and its `color`, a vec4f, at
+  location 2, each only where the vertex stage reads it and the geometry compiled for has it (§ Geometry's layout), as
+  r187 takes an attribute where a node uses it. `reads()` says which, a `VertexLayout`, once `wgsl()` has run: what a
+  pipeline of it binds;
+- **the geometry compiled for:** the renderer hands the builder the layout beside the material's state, and
+  `hasGeometryAttribute(name:)` answers for it, as TSL's, of the attributes the renderer binds: `position` always,
+  `normal` and `color` by the layout. A builder made with no renderer compiles for a geometry with a position and a
+  normal, and no colour. An attribute read that the geometry does not have is written as a constant in either stage,
+  as r187's: `vec4f(1.0)` for the colour; `vec3f(0.0, 1.0, 0.0)` for the normal; and zeros of its type for one the
+  renderer binds of no geometry, which a program's own `Expr` is. The last two are said in `warnings()`, each once,
+  where r187 warns, and the WGSL is still the material's;
 - **group 1, the material's settings:** one uniform block, `material`, which both stages may read.
   - `MaterialSettings` declares each setting with its value: `addFloat`, `addVec3` and `addColor` (linear).
   - It lays the block out by WGSL's rules for the uniform address space: an f32 on 4 bytes, a vec3f on 16, the block a
@@ -897,7 +936,8 @@ digits, which a float64 holds exactly. Measured over every float32 (kyoten's `.s
 - a function's parameter read outside its function;
 - a vertex attribute or a varying read inside a function;
 - two different functions of one name;
-- a function that would hide a WGSL built-in the shader calls;
+- a function that would hide a WGSL built-in the shader calls, and one named `color`, which the vertex stage's colour
+  input would hide;
 - a function, parameter or setting name that is not a WGSL name (a letter, then letters, digits and `_`), is a WGSL
   keyword, or is a name the compiler writes;
 - a setting read that the material never declared, or read as another type, and a setting declared twice;
@@ -1532,7 +1572,15 @@ Firefox's WebGPU does.
   `graphVersion()` with no GPU, then a quad drawn and read
   back on each leg, turned away under each side, facing the camera and mirrored under `BackSide`, lit from the camera's
   side under each side, a side changed after a render, and a program's own nodes reading `faceDirection()` in each
-  stage and `normalWorld()` in the vertex stage).
+  stage and `normalWorld()` in the vertex stage; and vertex colours and a material's layouts,
+  `tests/src/vertexcolors.kama`: `vertexColors`' default, pair, `state()` and `graphVersion()`, a geometry's
+  `vertexLayout()` for each shape of `normal` and `color`, and what a builder with no renderer writes, with no GPU;
+  then a quad drawn and read back on each leg, its flag off and on, a colour of three and of four values, times the
+  material's colour, as floats, normalized uint8 and normalized uint16 byte for byte, one material drawing a coloured
+  and a plain quad with two compiled forms and, its flag off, with one, a colour set after a render and deleted, a lit
+  `MeshStandardMaterial` held to a material of the product, a program's own `vertexColor()` and `normalLocal()` over a
+  geometry with and without each, the report of a missing normal made once, a mirrored copy drawn by its general form
+  in its colours, and a quad with no normals drawn by the stand-in).
 - **GFX-21's first part, an engine's instances in a flat scene, on each leg's GPU** (`tests/src/flat.kama`), in a
   scene's own flat scene beside its tree, a unit box seen from 4 away at 50 degrees across 64 x 48. A program's own
   material shows how far its object moved since the previous frame, the world matrix's origin less

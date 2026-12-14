@@ -18,10 +18,18 @@
 // different functions of one name, a name WGSL or the compiler already uses, a setting read that the material never
 // declared, a number WGSL cannot write, a light's value read outside the loop over the lights. The renderer draws nothing
 // with a material whose compile found one.
+//
+// A material is compiled for the vertex layout of the geometry it draws (kyoten's rendering.md § Decided, area 3, item
+// 3; 2026-12-14, the owner's entry on vertex colours), which the renderer hands the builder beside the material's state,
+// as three.js r187 keys a compile on the geometry's attributes. The vertex stage takes the position, and the normal and
+// the colour only where a node reads one and the geometry has it, each at its own location (0, 1 and 2). An attribute
+// read that the geometry does not have is written as a constant, as r187's: white for the colour, and (0, 1, 0) for the
+// normal, which is said in `warnings()`, where r187 warns. A builder made with no renderer compiles for a geometry with
+// a position and a normal, and no colour.
 
 import {
     std::collections::DynamicArray, std::memory::Shared, std::fmt::ParseError, std::fmt::Parseable,
-    Expr, ExprKind, ShaderFunction, FloatNode, Vec3Node, Vec4Node, Mat4Node, Color, Side, Renderer,
+    Expr, ExprKind, ShaderFunction, FloatNode, Vec3Node, Vec4Node, Mat4Node, Color, Side, MaterialState, VertexLayout, Renderer,
     vec3, vec4, constant, positionLocal, modelWorldMatrix, cameraViewProjectionMatrix,
 };
 export { MaterialSettings, NodeBuilder, wgslNumber };
@@ -281,6 +289,10 @@ type resource NodeBuilder {
     bool assembled = false;            // ...once `wgsl()` has run
     Side drawn = Side::Front;          // the material's side: which faces it draws
     bool facingRead = false;           // the fragment stage reads which face it draws (`faceDirection`)
+    VertexLayout laidOut = VertexLayout.of(normal: true, color: false);   // what the geometry drawn has beside its positions
+    bool normalRead = false;           // the vertex stage takes the geometry's normal...
+    bool colorRead = false;            // ...and its colour
+    DynamicArray<string> warned;       // what the compile wrote a constant for and says so, each once
 
     friend Renderer::compileNodes[draws];
 
@@ -290,10 +302,25 @@ type resource NodeBuilder {
         this.functionNames = DynamicArray.empty(); this.functionTexts = DynamicArray.empty();
         this.builtins = DynamicArray.empty(); this.found = DynamicArray.empty();
         this.sums = DynamicArray.empty(); this.dependKeys = DynamicArray.empty(); this.dependValues = DynamicArray.empty();
+        this.warned = DynamicArray.empty();
     }
 
-    // The material's side, which the renderer hands it before the material's nodes are written.
-    fn void draws(Side side) { this.drawn = side; }
+    // The material's state, its side, and the vertex layout of the geometry it is compiled for, which the renderer
+    // hands it before the material's nodes are written.
+    fn void draws(MaterialState state, VertexLayout layout) { this.drawn = state.side; this.laidOut = layout; }
+
+    // Whether the geometry this compile is for has the attribute `name`, as TSL's `builder.hasGeometryAttribute`, of
+    // those the renderer binds: `position`, always; `normal` and `color`, by the geometry's layout. A material asks
+    // before it reads one, as three.js's materials ask before they multiply by the vertex colour.
+    public const fn bool hasGeometryAttribute(const ref string name) {
+        if (name == "position") { return true; }
+        if (name == "normal") { return this.laidOut.normal; }
+        if (name == "color") { return this.laidOut.color; }
+        return false;
+    }
+    // Which of the geometry's attributes the vertex stage takes beside the position, once `wgsl()` has run: what the
+    // renderer binds for a pipeline of it.
+    public const fn VertexLayout reads() { return VertexLayout.of(normal: this.normalRead, color: this.colorRead); }
 
     // ---- what a material's nodes read and set ----
 
@@ -326,6 +353,9 @@ type resource NodeBuilder {
 
     // What the compile refused, each said once; empty when the WGSL is the material's.
     public const fn DynamicArray<string> problems() { return copy this.found; }
+    // What the compile wrote a constant for and says so, each once, the WGSL still the material's: the normal read over
+    // a geometry with none, where three.js r187 warns. The renderer reports each, and draws.
+    public const fn DynamicArray<string> warnings() { return copy this.warned; }
     // How many lets the WGSL holds, its functions' and its stages'.
     public const fn int32 letCount() { return this.letsMade; }
 
@@ -334,6 +364,10 @@ type resource NodeBuilder {
     fn void problem(string words) {
         for (isize i = 0; i < this.found.length(); i = i + 1) { if (this.found[i] == words) { return; } }
         this.found.add(item: give words);
+    }
+    fn void warning(string words) {
+        for (isize i = 0; i < this.warned.length(); i = i + 1) { if (this.warned[i] == words) { return; } }
+        this.warned.add(item: give words);
     }
 
     // Counts every use in `e`, not entering a called function's body, which is a scope of its own, nor, in the fragment
@@ -530,7 +564,20 @@ type resource NodeBuilder {
                     this.problem(words: "the vertex attribute `" + text + "` is read inside a shader function: hand it in as a parameter");
                     return text;
                 }
+                // one the geometry does not have: a constant in either stage, as r187's `VertexColorNode` writes white,
+                // its `normalLocal` vec3( 0, 1, 0 ) with a warning, and its `AttributeNode` zeros with a warning
+                if (!this.hasGeometryAttribute(name: text)) {
+                    if (text == "color") { return "vec4f(1.0)"; }
+                    if (text == "normal") {
+                        this.warning(words: "a material reads the vertex attribute `normal`, which a geometry it draws does not have: it reads (0, 1, 0) in its place");
+                        return "vec3f(0.0, 1.0, 0.0)";
+                    }
+                    this.warning(words: "a material reads the vertex attribute `" + text + "`, which the renderer binds of no geometry: it reads zeros in its place");
+                    return e.wgslType() + "()";
+                }
                 if (stageOf(where: where) == Scope::Fragment) { isize at = this.varyingOf(e: copy e); return "v.v${at}"; }
+                if (text == "normal") { this.normalRead = true; }
+                if (text == "color") { this.colorRead = true; }
                 return text;
             }
             case Varying: {
@@ -642,6 +689,8 @@ type resource NodeBuilder {
         };
         string named = nameProblem(name: name, what: "the shader function");
         if (!named.isEmpty()) { this.problem(words: copy named); }
+        // the vertex stage's colour input, which a function of its name would be hidden by; a setting may take the name
+        if (name == "color") { this.problem(words: "the shader function `color` is a name the compiler writes"); }
         Uses uses = Uses.make();
         this.countIn(uses: ref uses, e: copy body, where: Scope::Function);
         int32 outer = this.lets;
@@ -757,7 +806,12 @@ type resource NodeBuilder {
         written = written + this.functions;
         // the clip position @invariant: the depth prepass runs this vertex stage with no fragment stage, and the main pass
         // tests Equal against what it wrote, so both must compute it bit for bit (kyoten's rendering.md § Decided, part 4)
-        string vertex = "@vertex fn vs(@builtin(instance_index) object: u32, @location(0) position: vec3f, @location(1) normal: vec3f) -> Varyings {\n"
+        // the vertex stage's inputs: the position, and the normal and the colour where the stage reads one, each at its
+        // own location whatever the others
+        string inputs = "@location(0) position: vec3f";
+        if (this.normalRead) { inputs = inputs + ", @location(1) normal: vec3f"; }
+        if (this.colorRead) { inputs = inputs + ", @location(2) color: vec4f"; }
+        string vertex = "@vertex fn vs(@builtin(instance_index) object: u32, " + inputs + ") -> Varyings {\n"
             + "  var v: Varyings;\n" + vertLets + vertLoop + vertRest + "  v.clip = " + vertOut + ";\n" + varyingWrites;
         // every output kept at 0 or above, as three.js r187's (`vec4( outgoingLight, diffuseColor.a ).max( 0 )`, "force
         // unsigned floats"), which the 16-bit float scene would otherwise keep; then the light scaled by the camera's

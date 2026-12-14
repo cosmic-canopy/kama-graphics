@@ -30,6 +30,16 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     `state()`, a `MaterialState` holding the side and, later, each of three.js's other render states with its default,
     so a program's own material answers `MaterialState.defaults()` for what it drew before, and no later state breaks it
     again.
+  - Vertex colours, three.js's `vertexColors` (kyoten's rendering.md § Decided, 2026-12-14): `MaterialState.vertexColors`,
+    off by default, and `vertexColors()`/`vertexColorsMut()` on `MeshBasicMaterial` and `MeshStandardMaterial`, which
+    multiply their colour by the geometry's `color`, three or four values a vertex in any attribute type, where it has
+    one; and the node `vertexColor()`, white over a geometry with none.
+  - A material is compiled for each vertex layout it draws: `BufferGeometry.vertexLayout()`, a `VertexLayout`, says
+    whether a geometry has a `normal` and a `color` the renderer can bind, `NodeBuilder.hasGeometryAttribute(name:)`
+    answers for the geometry compiled for, and `reads()` and `warnings()` say what the vertex stage takes and what was
+    written as a constant. A geometry with no normal binds none, where it bound zeros: `normalLocal()` reads (0, 1, 0)
+    there, as three.js r187's, reported once as `GraphicsErrorKind::Material`. **A material's WGSL changes** where it
+    reads no normal: its vertex stage no longer takes one.
 - **Breaking, so the next version is 0.2.0** (the owner's "0.2.0 now"): a `DirectionalLight` is aimed by a `LightAim` (kyoten's rendering.md § Decided, 2026-12-13, the owner's
   "yes, one DirectionalLight with the typed LightAim enum"): `aim()`/`aimMut()` replace `target()`/`targetMut()`.
   `LightAim::AtPoint(target:)` is the target as it was, the default at the origin; `LightAim::AlongNegZ` shines along

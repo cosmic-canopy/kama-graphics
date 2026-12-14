@@ -10,8 +10,8 @@ import {
     std::collections::DynamicArray,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::BufferBinding,
     gpu::BindGroup, gpu::BindGroupDescriptor, gpu::BindGroupLayout, gpu::BindingResource,
-    Color, Renderer, MaterialSettings, NodeBuilder, Vec3Node, FloatNode, vec4, constant, normalWorld, lit,
-    PhysicalLightingModel,
+    Color, Renderer, MaterialSettings, NodeBuilder, Vec3Node, Vec4Node, FloatNode, vec4, constant, normalWorld, lit,
+    vertexColor, VertexLayout, PhysicalLightingModel,
 };
 export { Material, MaterialGpu, MaterialState, MeshBasicMaterial, MeshStandardMaterial, Side };
 
@@ -23,11 +23,13 @@ type enum Side { Front, Back, Double }
 
 // How a material is drawn besides its nodes, the state a pipeline is keyed on: each a field holding three.js r187's
 // default, as three.js's `Material` holds `side`, `blending`, `depthTest` and the rest for every material (kyoten's
-// rendering.md § Decided, 2026-12-14, a material's state). Its `side` is which faces it draws. A later state is a field
-// added here with three.js's default, so a program's own material, which hands back `MaterialState.defaults()` or one it
-// holds, takes it unchanged.
+// rendering.md § Decided, 2026-12-14, a material's state). Its `side` is which faces it draws, and its `vertexColors`
+// whether its colour is multiplied by the geometry's vertex colours, as three.js's, off by default (2026-12-14, the
+// owner's entry on vertex colours). A later state is a field added here with three.js's default, so a program's own
+// material, which hands back `MaterialState.defaults()` or one it holds, takes it unchanged.
 type value MaterialState {
     public Side side = Side::Front;
+    public bool vertexColors = false;
 
     // Three.js's defaults.
     public ctor defaults() { }
@@ -49,43 +51,67 @@ type contract Material for resource {
     fn ref MaterialGpu gpuMut();
 }
 
-// What a renderer keeps of a material: its WGSL and its general form's, compiled from the graph its `graphVersion()`
-// named then, or what that compile refused; and its settings on each device that drew it, a uniform buffer and its bind
-// group, written again when the material's version moved. Only a renderer reaches it.
+// A material's nodes compiled for one vertex layout: its WGSL and its general form's (NodeBuilder's `generalWgsl()`),
+// which of the geometry's attributes its vertex stage takes, and whether its compile refused it.
+type resource CompiledForm {
+    uint32 layout;      // the layout it was compiled for, by its key
+    string wgsl;
+    string general;
+    VertexLayout reads;
+    bool refused;
+
+    friend MaterialGpu[make, layout, wgsl, general, reads, refused];
+
+    ctor make(uint32 layout, string wgsl, string general, VertexLayout reads, bool refused) {
+        this.layout = layout;
+        this.wgsl = give wgsl;
+        this.general = give general;
+        this.reads = reads;
+        this.refused = refused;
+    }
+}
+
+// What a renderer keeps of a material: its nodes compiled for each vertex layout it drew (`CompiledForm`), from the
+// graph its `graphVersion()` named then, all let go when the graph moves; and its settings on each device that drew it,
+// a uniform buffer and its bind group, written again when the material's version moved. Only a renderer reaches it.
 type resource MaterialGpu {
     DynamicArray<UnsafePtr> devices;
     DynamicArray<Buffer> uniforms;
     DynamicArray<BindGroup> groups;
     DynamicArray<uint32> versions;
-    Optional<string> compiled = Optional::None;
-    string generalCompiled = "";   // its general form (NodeBuilder's `generalWgsl()`)
+    DynamicArray<CompiledForm> forms;
     uint32 compiledGraph = 0;
-    DynamicArray<string> refusals;
 
     friend Renderer::gatherFlat[groupOn, staleOn];
     friend Renderer::compileNodes[store];
-    friend Renderer::drawEntry[compiledAt, source, generalSource, refused];
-    friend Renderer::standInEntry[compiledAt, generalSource, refused];
+    friend Renderer::drawEntry[formAt, source, generalSource, reads, refused];
+    friend Renderer::standInEntry[formAt, generalSource, reads, refused];
 
     public unsafe ctor make() {
         this.devices = DynamicArray.empty();
         this.uniforms = DynamicArray.empty();
         this.groups = DynamicArray.empty();
         this.versions = DynamicArray.empty();
-        this.refusals = DynamicArray.empty();
+        this.forms = DynamicArray.empty();
     }
 
-    // Whether its WGSL is compiled from the graph numbered `graph`, so it is to be compiled again when not.
-    const fn bool compiledAt(uint32 graph) { return this.compiled.isSome() && this.compiledGraph == graph; }
-    fn void store(string wgsl, string general, DynamicArray<string> problems, uint32 graph) {
-        this.compiled = Optional::Some(value: give wgsl);
-        this.generalCompiled = give general;
-        this.compiledGraph = graph;
-        this.refusals = give problems;
+    // Its form compiled from the graph numbered `graph` for the layout whose key is `layout`; -1 when there is none, so
+    // it is to be compiled.
+    const fn isize formAt(uint32 graph, uint32 layout) {
+        if (this.compiledGraph != graph) { return -1; }
+        for (isize i = 0; i < this.forms.length(); i = i + 1) { if (this.forms[i].layout == layout) { return i; } }
+        return -1;
     }
-    const fn string source() { return match (this.compiled) { case Some(value: s): copy s; case None: ""; }; }
-    const fn string generalSource() { return copy this.generalCompiled; }
-    const fn DynamicArray<string> refused() { return copy this.refusals; }
+    // A form compiled from the graph numbered `graph`, kept; those of another graph are let go first.
+    fn void store(uint32 graph, uint32 layout, string wgsl, string general, VertexLayout reads, bool refused) {
+        if (this.compiledGraph != graph) { this.forms = DynamicArray.empty(); }
+        this.compiledGraph = graph;
+        this.forms.add(item: CompiledForm.make(layout: layout, wgsl: give wgsl, general: give general, reads: reads, refused: refused));
+    }
+    const fn string source(isize form) { return copy this.forms[form].wgsl; }
+    const fn string generalSource(isize form) { return copy this.forms[form].general; }
+    const fn VertexLayout reads(isize form) { return this.forms[form].reads; }
+    const fn bool refused(isize form) { return this.forms[form].refused; }
 
     // Whether `device` has no settings of this material's `version` yet, so they are to be written.
     unsafe const fn bool staleOn(const ref Device device, uint32 version) {
@@ -146,19 +172,33 @@ type resource MeshBasicMaterial implements Material {
     // Which faces it draws, `Side::Front` by default; a change compiles it again.
     public const fn Side side() { return this.drawn.side; }
     public fn ref Side sideMut() { this.graphs = this.graphs + 1; return this.drawn.side; }
-    // Its state, its side among it, as the renderer reads it.
+    // Whether its colour is multiplied by the geometry's vertex colours, as three.js's `vertexColors`, off by default; a
+    // change compiles it again. On, a geometry with no `color` is drawn as with it off.
+    public const fn bool vertexColors() { return this.drawn.vertexColors; }
+    public fn ref bool vertexColorsMut() { this.graphs = this.graphs + 1; return this.drawn.vertexColors; }
+    // Its state, its side and its vertex colours among it, as the renderer reads it.
     public const fn MaterialState state() { return this.drawn; }
 
     public const fn uint32 version() { return this.changes; }
-    // Its nodes change with its side alone.
+    // Its nodes change with its state alone.
     public const fn uint32 graphVersion() { return this.graphs; }
     // Its one setting, its colour, linear.
     public const fn void settings(ref MaterialSettings into) { into.addColor(name: "color", value: this.tint); }
-    // As three.js's: the colour, opaque, on every mesh's vertex stage.
+    // As three.js's: the colour, times the vertex's where it takes vertex colours, opaque, on every mesh's vertex stage.
     public fn void shade(ref NodeBuilder builder) {
-        Vec3Node colour = builder.uniformVec3(name: "color");
+        Vec3Node colour = tinted(builder: ref builder, colour: builder.uniformVec3(name: "color"), state: this.drawn);
         builder.fragmentColor(node: vec4(xyz: colour, w: constant(value: 1.0)));
     }
+}
+
+// `colour` times the vertex's colour, where `state` takes vertex colours and the geometry compiled for has one, as
+// three.js r187's `NodeMaterial.setupDiffuseColor` (`this.vertexColors === true && geometry.hasAttribute( 'color' )`,
+// then `colorNode.mul( vertexColor() )`); else `colour` as it is. The vertex's alpha multiplies the material's with its
+// transparency, which an opaque material leaves at 1.
+fn Vec3Node tinted(ref NodeBuilder builder, Vec3Node colour, MaterialState state) {
+    if (!state.vertexColors || !builder.hasGeometryAttribute(name: "color")) { return colour; }
+    Vec4Node painted = vertexColor();
+    return colour * painted.xyz();
 }
 
 // The light a standard material gives off: the program's `own` node when it set one, else emissive × emissiveIntensity
@@ -225,7 +265,11 @@ type resource MeshStandardMaterial implements Material {
     // Which faces it draws, `Side::Front` by default; a change compiles it again.
     public const fn Side side() { return this.drawn.side; }
     public fn ref Side sideMut() { this.graphs = this.graphs + 1; return this.drawn.side; }
-    // Its state, its side among it, as the renderer reads it.
+    // Whether its diffuse colour, `color` or its `colorNode`, is multiplied by the geometry's vertex colours, as
+    // three.js's `vertexColors`, off by default; a change compiles it again.
+    public const fn bool vertexColors() { return this.drawn.vertexColors; }
+    public fn ref bool vertexColorsMut() { this.graphs = this.graphs + 1; return this.drawn.vertexColors; }
+    // Its state, its side and its vertex colours among it, as the renderer reads it.
     public const fn MaterialState state() { return this.drawn; }
 
     public const fn uint32 version() { return this.changes; }
@@ -239,9 +283,11 @@ type resource MeshStandardMaterial implements Material {
         into.addFloat(name: "emissiveIntensity", value: this.glowIntensity);
     }
     // As three.js r187's `MeshStandardNodeMaterial`: its colour, roughness and metalness, each its slot's node or its
-    // setting, lit by the physical model at the surface's normal in world space, plus its emissive, opaque.
+    // setting, the colour times the vertex's where it takes vertex colours, lit by the physical model at the surface's
+    // normal in world space, plus its emissive, opaque.
     public fn void shade(ref NodeBuilder builder) {
-        Vec3Node colour = match (this.tintNode) { case Some(value: n): copy n; case None: builder.uniformVec3(name: "color"); };
+        Vec3Node own = match (this.tintNode) { case Some(value: n): copy n; case None: builder.uniformVec3(name: "color"); };
+        Vec3Node colour = tinted(builder: ref builder, colour: own, state: this.drawn);
         FloatNode roughness = match (this.roughNode) { case Some(value: n): copy n; case None: builder.uniformFloat(name: "roughness"); };
         FloatNode metalness = match (this.metalNode) { case Some(value: n): copy n; case None: builder.uniformFloat(name: "metalness"); };
         PhysicalLightingModel model = PhysicalLightingModel.make(diffuseColor: colour, roughness: roughness, metalness: metalness,

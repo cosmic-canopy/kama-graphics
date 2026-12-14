@@ -119,7 +119,7 @@ that kind needs.
 
 | Feature | Known as | Methods, best first (needs) | Status | Example | Test | Budget |
 |---|---|---|---|---|---|---|
-| Buffer geometry | `BufferGeometry`, attributes, index, groups | the index and groups of the library's shapes ✓ · a program's own attributes, each in its type, int8 to float32, normalized or not, its index and groups, its positions and normals drawn ✓ · every attribute drawn in its own format | partial | cube | geometry-buffer | 189.0 KB, the cube's |
+| Buffer geometry | `BufferGeometry`, attributes, index, groups | the index and groups of the library's shapes ✓ · a program's own attributes, each in its type, int8 to float32, normalized or not, its index and groups, its positions, normals and colours drawn, a material compiled for each layout ✓ · every attribute drawn in its own format | partial | cube | geometry-buffer | 189.0 KB, the cube's |
 | Primitive shapes | `BoxGeometry`, `SphereGeometry`, `PlaneGeometry`, `CylinderGeometry`, `ConeGeometry`, `TorusGeometry`, `TorusKnotGeometry`, `CapsuleGeometry`, `CircleGeometry`, `RingGeometry`, the polyhedra | the box, with segments ✓ · the other shapes | partial | cube | geometry-primitives | 189.0 KB, the cube's |
 | Shapes, extrusions, lathes and tubes | `Shape`, `ShapeGeometry`, `ExtrudeGeometry`, `LatheGeometry`, `TubeGeometry` | — | planned | dataviz | geometry-shapes | — |
 | Bounds | `Box3`, `Sphere`, `computeBoundingBox` | — | planned | level | bounds | — |
@@ -161,7 +161,7 @@ that kind needs.
 | Alpha: opaque, mask and blend | `transparent`, `alphaTest`, `alphaToCoverage`; glTF's `alphaMode` | alpha to coverage under MSAA · alpha test | planned | level | alpha | — |
 | Order-independent transparency | three.js's and Bevy's OIT | weighted blended · sorted per object | planned | asked | oit | — |
 | Transmission and refraction | `transmission`, `thickness`; glTF's `KHR_materials_transmission`, `KHR_materials_volume` | ray traced (rt) · screen space, from the opaque pass | planned | viewer | transmission | — |
-| Sides, flat shading and vertex colors | `side`, `flatShading`, `vertexColors` | a material's side, culled as three.js r187's and the normal turned to the camera ✓ · flat shading · vertex colors | partial | level | material-flags | 189.0 KB, the cube's |
+| Sides, flat shading and vertex colors | `side`, `flatShading`, `vertexColors` | a material's side, culled as three.js r187's and the normal turned to the camera ✓ · vertex colors, the material's colour times the geometry's, off by default ✓ · flat shading | partial | level | material-flags | 189.0 KB, the cube's |
 | Normal and bump maps | `normalMap`, `bumpMap` | — | planned | level | normal-maps | — |
 | Displacement | `displacementMap`; Unreal's Nanite tessellation | virtualized displacement (a64) · parallax occlusion mapping · vertex displacement | planned | asked | displacement | — |
 | Layered materials | Unreal's Substrate | layers and slabs over the standard model | planned | character | material-layered | — |

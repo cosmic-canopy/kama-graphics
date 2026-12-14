@@ -1,0 +1,440 @@
+// GFX-2's first part, step 1b: the glTF document read from bytes (kyoten's rendering.md § Decided, 2026-12-13, the
+// owner's entries on GFX-2's first part and on where `GLTFLoader` lives). With no GPU: a `.gltf`'s JSON and a `.glb`'s
+// chunks read into the document, its buffers taken from the BIN chunk, from data URIs and through the caller's
+// resolver, and each way a file can be wrong refused with the kind of error it is and the JSON pointer of the value at
+// fault.
+
+import {
+    std::collections::DynamicArray, std::collections::ConstView,
+    std::io::IoError, std::io::IoErrorKind,
+    graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError,
+    graphics::loaders::GLTFErrorKind, graphics::loaders::Resolver, graphics::loaders::NoFiles,
+    Verdicts,
+};
+export { gltfDocumentCases };
+
+// A resolver that hands out the files it holds by name, and keeps every name it is asked for.
+type resource FakeFiles implements Resolver {
+    DynamicArray<string> names;
+    DynamicArray<DynamicArray<uint8>> files;
+    DynamicArray<string> asked;
+
+    public ctor make() {
+        this.names = DynamicArray.empty();
+        this.files = DynamicArray.empty();
+        this.asked = DynamicArray.empty();
+    }
+    public fn void hold(string name, DynamicArray<uint8> bytes) {
+        this.names.add(item: give name);
+        this.files.add(item: give bytes);
+    }
+    public fn Result<DynamicArray<uint8>, IoError> read(const ref string uri) {
+        this.asked.add(item: copy uri);
+        for (isize i = 0; i < this.names.length(); i = i + 1) {
+            if (this.names[i] == uri) { return Result::Ok(value: copy this.files[i]); }
+        }
+        return Result::Err(error: IoError.make(kind: IoErrorKind::NotFound));
+    }
+    // Every name asked for, in order, `|` between two.
+    public const fn string askedFor() {
+        string all = "";
+        for (isize i = 0; i < this.asked.length(); i = i + 1) { all = i == 0 ? copy this.asked[i] : all + "|" + this.asked[i]; }
+        return all;
+    }
+}
+
+fn void putU32(ref DynamicArray<uint8> into, uint32 v) {
+    into.add(item: truncate<uint8>(v));
+    into.add(item: truncate<uint8>(v >> 8));
+    into.add(item: truncate<uint8>(v >> 16));
+    into.add(item: truncate<uint8>(v >> 24));
+}
+
+fn DynamicArray<uint8> textBytes(const ref string s) {
+    DynamicArray<uint8> b = DynamicArray.empty();
+    for (isize i = 0; i < s.length(); i = i + 1) { b.add(item: s[i]); }
+    return b;
+}
+
+fn DynamicArray<uint8> counting(isize n) {
+    DynamicArray<uint8> b = DynamicArray.empty();
+    for (isize i = 0; i < n; i = i + 1) { b.add(item: cast<uint8>(i + 1)); }
+    return b;
+}
+
+// A chunk of a .glb: its length, its type, and `data` padded to 4 bytes with `pad`.
+fn void putChunk(ref DynamicArray<uint8> into, uint32 kind, const ref DynamicArray<uint8> data, uint8 pad) {
+    isize padded = (data.length() + 3) / 4 * 4;
+    putU32(into: ref into, v: cast<uint32>(padded));
+    putU32(into: ref into, v: kind);
+    for (isize i = 0; i < padded; i = i + 1) { into.add(item: i < data.length() ? data[i] : pad); }
+}
+
+comptime uint32 JSON_CHUNK = 0x4E4F534A;
+comptime uint32 BIN_CHUNK = 0x004E4942;
+
+// A .glb of glTF `version`: its JSON chunk, then, unless `bin` is empty, a BIN chunk of it, with the header's length
+// the whole file's.
+fn DynamicArray<uint8> glbOf(const ref string json, const ref DynamicArray<uint8> bin, uint32 version) {
+    DynamicArray<uint8> chunks = DynamicArray.empty();
+    putChunk(into: ref chunks, kind: JSON_CHUNK, data: textBytes(s: json), pad: 0x20);
+    if (bin.length() > 0) { putChunk(into: ref chunks, kind: BIN_CHUNK, data: bin, pad: 0); }
+    DynamicArray<uint8> file = DynamicArray.empty();
+    putU32(into: ref file, v: 0x46546C67);
+    putU32(into: ref file, v: version);
+    putU32(into: ref file, v: cast<uint32>(12 + chunks.length()));
+    for (isize i = 0; i < chunks.length(); i = i + 1) { file.add(item: chunks[i]); }
+    return file;
+}
+
+fn DynamicArray<uint8> glb(const ref string json, const ref DynamicArray<uint8> bin) {
+    return glbOf(json: json, bin: bin, version: 2);
+}
+
+// The 32-bit word at `at` set to `v`.
+fn void setU32(ref DynamicArray<uint8> b, isize at, uint32 v) {
+    b[at] = truncate<uint8>(v);
+    b[at + 1] = truncate<uint8>(v >> 8);
+    b[at + 2] = truncate<uint8>(v >> 16);
+    b[at + 3] = truncate<uint8>(v >> 24);
+}
+
+fn string kindName(GLTFErrorKind k) {
+    return match (k) {
+        case Container: "Container";
+        case Json: "Json";
+        case Version: "Version";
+        case Invalid: "Invalid";
+        case Extension: "Extension";
+        case File: "File";
+    };
+}
+
+// "" when `r` was refused as `kind` at `pointer` with `word` in its message; else what it was.
+fn string refused(Result<GLTF, GLTFError> r, GLTFErrorKind kind, string pointer, string word) {
+    match (give r) {
+        case Ok(value: _): { return "it was read; "; }
+        case Err(error: e): {
+            string said = e.message();
+            string at = e.pointer();
+            string got = kindName(k: e.kind());
+            string want = kindName(k: kind);
+            if (got != want || at != pointer || !said.contains(substring: word)) {
+                return "refused as ${got} at '${at}', not ${want} at '${pointer}' naming '${word}': ${said}; ";
+            }
+            return "";
+        }
+    };
+}
+
+// "" when `r` was read; else why not.
+fn string read(const ref Result<GLTF, GLTFError> r) {
+    return match (r) {
+        case Ok(value: _): "";
+        case Err(error: e): "it was refused: " + e.message() + "; ";
+    };
+}
+
+// "" when buffer `index` of `r` is `want`, byte for byte.
+fn string bufferIs(const ref Result<GLTF, GLTFError> r, isize index, const ref DynamicArray<uint8> want) {
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message() + "; ";
+        case Ok(value: g): {
+            Result<DynamicArray<uint8>, GLTFError> b = g.parser().loadBuffer(bufferIndex: index);
+            match (b) {
+                case Err(error: e): { return "buffer ${index} was refused: " + e.message() + "; "; }
+                case Ok(value: bytes): {
+                    isize n = bytes.length();
+                    isize w = want.length();
+                    if (n != w) { return "buffer ${index} is ${n} bytes, not ${w}; "; }
+                    for (isize i = 0; i < n; i = i + 1) {
+                        if (bytes[i] != want[i]) { return "buffer ${index}'s byte ${i} differs; "; }
+                    }
+                    return "";
+                }
+            };
+        }
+    };
+}
+
+unsafe fn void gltfDocumentCases(ref Verdicts found) {
+    GLTFLoader loader = GLTFLoader.make();
+    NoFiles none = NoFiles.make();
+    DynamicArray<uint8> noBin = DynamicArray.empty();
+    // a .gltf
+    {
+        string json = "{\"asset\": {\"version\": \"2.0\", \"generator\": \"kama tests\", \"copyright\": \"CC0\"}}";
+        DynamicArray<uint8> bytes = textBytes(s: json);
+        Result<GLTF, GLTFError> r = loader.parse(bytes: bytes.view(), resolver: none);
+        string why = read(r: r);
+        match (r) {
+            case Ok(value: g): {
+                string v = g.asset().version();
+                string by = g.asset().generator();
+                string c = g.asset().copyright();
+                string m = g.asset().minVersion();
+                if (v != "2.0" || by != "kama tests" || c != "CC0" || !m.isEmpty()) {
+                    why = why + "its asset reads version '${v}', generator '${by}', copyright '${c}', minVersion '${m}'";
+                }
+            }
+            case Err(error: _): { }
+        };
+        found.add(name: "gltf: a .gltf's JSON is read, its asset's version, generator and copyright kept as three.js's gltf.asset",
+                  why: give why);
+    }
+    // a .glb
+    {
+        string json = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 8}]}";
+        DynamicArray<uint8> eight = counting(n: 8);
+        DynamicArray<uint8> bytes = glb(json: json, bin: eight);
+        Result<GLTF, GLTFError> r = loader.parse(bytes: bytes.view(), resolver: none);
+        found.add(name: "gltf: a .glb's JSON chunk is read, and its BIN chunk is its first buffer, its byteLength long",
+                  why: bufferIs(r: r, index: 0, want: eight));
+    }
+    // a data URI, base64 under both media types glTF names, and percent-encoded
+    {
+        string json = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": ["
+            + "{\"byteLength\": 4, \"uri\": \"data:application/octet-stream;base64,AQIDBA==\"},"
+            + "{\"byteLength\": 3, \"uri\": \"data:application/gltf-buffer;base64,AQID\"},"
+            + "{\"byteLength\": 2, \"uri\": \"data:application/octet-stream,%01%02\"}]}";
+        DynamicArray<uint8> bytes = textBytes(s: json);
+        Result<GLTF, GLTFError> r = loader.parse(bytes: bytes.view(), resolver: none);
+        string why = bufferIs(r: r, index: 0, want: counting(n: 4)) + bufferIs(r: r, index: 1, want: counting(n: 3))
+            + bufferIs(r: r, index: 2, want: counting(n: 2));
+        found.add(name: "gltf: a buffer's data URI is decoded, base64 under either media type glTF names, or percent-encoded",
+                  why: give why);
+    }
+    // a file, through the resolver
+    {
+        FakeFiles files = FakeFiles.make();
+        files.hold(name: "sub dir/a.bin", bytes: counting(n: 6));
+        string json = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 6, \"uri\": \"sub%20dir/a.bin\"}]}";
+        DynamicArray<uint8> bytes = textBytes(s: json);
+        Result<GLTF, GLTFError> r = loader.parse(bytes: bytes.view(), resolver: files);
+        string why = bufferIs(r: r, index: 0, want: counting(n: 6));
+        string asked = files.askedFor();
+        if (asked != "sub dir/a.bin") { why = why + "the resolver was asked for '${asked}'"; }
+        found.add(name: "gltf: a buffer's file is read through the caller's resolver, which is given its URI percent-decoded",
+                  why: give why);
+    }
+    // a buffer shorter than its byteLength
+    {
+        DynamicArray<uint8> five = counting(n: 5);
+        DynamicArray<uint8> inBin = glb(json: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 9}]}", bin: five);
+        string why = refused(r: loader.parse(bytes: inBin.view(), resolver: none), kind: GLTFErrorKind::Invalid,
+                             pointer: "/buffers/0/byteLength", word: "9");
+        DynamicArray<uint8> inUri = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 5, \"uri\": \"data:application/octet-stream;base64,AQIDBA==\"}]}");
+        why = why + refused(r: loader.parse(bytes: inUri.view(), resolver: none), kind: GLTFErrorKind::Invalid,
+                            pointer: "/buffers/0/byteLength", word: "4");
+        FakeFiles files = FakeFiles.make();
+        files.hold(name: "a.bin", bytes: counting(n: 2));
+        DynamicArray<uint8> inFile = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 3, \"uri\": \"a.bin\"}]}");
+        why = why + refused(r: loader.parse(bytes: inFile.view(), resolver: files), kind: GLTFErrorKind::Invalid,
+                            pointer: "/buffers/0/byteLength", word: "2");
+        found.add(name: "gltf: a buffer shorter than its byteLength is refused at its pointer, from the BIN chunk, a data URI or a file",
+                  why: give why);
+    }
+    // a file the resolver cannot read, and a data URI that does not decode
+    {
+        DynamicArray<uint8> missing = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 1, \"uri\": \"missing.bin\"}]}");
+        string why = refused(r: loader.parse(bytes: missing.view(), resolver: none), kind: GLTFErrorKind::File,
+                             pointer: "/buffers/0/uri", word: "missing.bin");
+        DynamicArray<uint8> broken = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 1, \"uri\": \"data:application/octet-stream;base64,A!==\"}]}");
+        why = why + refused(r: loader.parse(bytes: broken.view(), resolver: none), kind: GLTFErrorKind::Invalid,
+                            pointer: "/buffers/0/uri", word: "base64");
+        found.add(name: "gltf: a file the resolver cannot read is refused naming its URI, and a data URI that does not decode is refused, each at its pointer",
+                  why: give why);
+    }
+    // a uri that is not one
+    {
+        DynamicArray<uint8> noComma = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 1, \"uri\": \"data:application/octet-stream;base64\"}]}");
+        string why = refused(r: loader.parse(bytes: noComma.view(), resolver: none), kind: GLTFErrorKind::Invalid,
+                             pointer: "/buffers/0/uri", word: "`,`");
+        DynamicArray<uint8> badEscape = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 1, \"uri\": \"a%zz.bin\"}]}");
+        why = why + refused(r: loader.parse(bytes: badEscape.view(), resolver: none), kind: GLTFErrorKind::Invalid,
+                            pointer: "/buffers/0/uri", word: "percent");
+        DynamicArray<uint8> badDataEscape = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 1, \"uri\": \"data:application/octet-stream,%z\"}]}");
+        why = why + refused(r: loader.parse(bytes: badDataEscape.view(), resolver: none), kind: GLTFErrorKind::Invalid,
+                            pointer: "/buffers/0/uri", word: "percent");
+        DynamicArray<uint8> notText = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 1, \"uri\": \"%FF.bin\"}]}");
+        why = why + refused(r: loader.parse(bytes: notText.view(), resolver: none), kind: GLTFErrorKind::Invalid,
+                            pointer: "/buffers/0/uri", word: "UTF-8");
+        found.add(name: "gltf: a uri that is not one is refused at its pointer: a data URI with no comma, a percent-escape that does not decode, a path that is not UTF-8",
+                  why: give why);
+    }
+    // a .glb's framing
+    {
+        string json = "{\"asset\": {\"version\": \"2.0\"}}";
+        DynamicArray<uint8> one = glbOf(json: json, bin: noBin, version: 1);
+        string why = refused(r: loader.parse(bytes: one.view(), resolver: none), kind: GLTFErrorKind::Container,
+                             pointer: "", word: "version 1");
+        DynamicArray<uint8> tooLong = glb(json: json, bin: noBin);
+        setU32(b: ref tooLong, at: 8, v: cast<uint32>(tooLong.length() + 4));
+        why = why + refused(r: loader.parse(bytes: tooLong.view(), resolver: none), kind: GLTFErrorKind::Container,
+                            pointer: "", word: "past the file's end");
+        DynamicArray<uint8> binFirst = glb(json: json, bin: noBin);
+        setU32(b: ref binFirst, at: 16, v: BIN_CHUNK);
+        why = why + refused(r: loader.parse(bytes: binFirst.view(), resolver: none), kind: GLTFErrorKind::Container,
+                            pointer: "", word: "JSON");
+        DynamicArray<uint8> chunkPast = glb(json: json, bin: noBin);
+        setU32(b: ref chunkPast, at: 12, v: 4096);
+        why = why + refused(r: loader.parse(bytes: chunkPast.view(), resolver: none), kind: GLTFErrorKind::Container,
+                            pointer: "", word: "runs past");
+        DynamicArray<uint8> cut = DynamicArray.empty();
+        putU32(into: ref cut, v: 0x46546C67);
+        putU32(into: ref cut, v: 2);
+        why = why + refused(r: loader.parse(bytes: cut.view(), resolver: none), kind: GLTFErrorKind::Container,
+                            pointer: "", word: "12 bytes");
+        DynamicArray<uint8> headerOnly = glb(json: json, bin: noBin);
+        setU32(b: ref headerOnly, at: 8, v: 12);
+        why = why + refused(r: loader.parse(bytes: headerOnly.view(), resolver: none), kind: GLTFErrorKind::Container,
+                            pointer: "", word: "no room");
+        DynamicArray<uint8> cutHeader = glb(json: json, bin: noBin);
+        putU32(into: ref cutHeader, v: 0);
+        setU32(b: ref cutHeader, at: 8, v: cast<uint32>(cutHeader.length()));
+        why = why + refused(r: loader.parse(bytes: cutHeader.view(), resolver: none), kind: GLTFErrorKind::Container,
+                            pointer: "", word: "cut off");
+        DynamicArray<uint8> twoJson = glb(json: json, bin: noBin);
+        DynamicArray<uint8> again = textBytes(s: json);
+        putChunk(into: ref twoJson, kind: JSON_CHUNK, data: again, pad: 0x20);
+        setU32(b: ref twoJson, at: 8, v: cast<uint32>(twoJson.length()));
+        why = why + refused(r: loader.parse(bytes: twoJson.view(), resolver: none), kind: GLTFErrorKind::Container,
+                            pointer: "", word: "second JSON");
+        DynamicArray<uint8> four = counting(n: 4);
+        DynamicArray<uint8> twoBin = glb(json: json, bin: four);
+        putChunk(into: ref twoBin, kind: BIN_CHUNK, data: four, pad: 0);
+        setU32(b: ref twoBin, at: 8, v: cast<uint32>(twoBin.length()));
+        why = why + refused(r: loader.parse(bytes: twoBin.view(), resolver: none), kind: GLTFErrorKind::Container,
+                            pointer: "", word: "second BIN");
+        found.add(name: "gltf: a .glb is refused for its framing: a header cut short, a version other than 2, a length past the end or with no room for a chunk, a first chunk that is not JSON, a chunk past the file or cut off, a second JSON or BIN chunk",
+                  why: give why);
+    }
+    // a chunk of an unknown type
+    {
+        string json = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 3}]}";
+        DynamicArray<uint8> three = counting(n: 3);
+        DynamicArray<uint8> bytes = glb(json: json, bin: three);
+        DynamicArray<uint8> extra = counting(n: 8);
+        putChunk(into: ref bytes, kind: 0x12345678, data: extra, pad: 0);
+        setU32(b: ref bytes, at: 8, v: cast<uint32>(bytes.length()));
+        Result<GLTF, GLTFError> r = loader.parse(bytes: bytes.view(), resolver: none);
+        found.add(name: "gltf: a .glb's chunk of a type it does not know is skipped, as glTF asks",
+                  why: bufferIs(r: r, index: 0, want: three));
+    }
+    // not glTF at all
+    {
+        DynamicArray<uint8> nothing = DynamicArray.empty();
+        string why = refused(r: loader.parse(bytes: nothing.view(), resolver: none), kind: GLTFErrorKind::Json,
+                             pointer: "", word: "JSON");
+        DynamicArray<uint8> text = textBytes(s: "solid cube");
+        why = why + refused(r: loader.parse(bytes: text.view(), resolver: none), kind: GLTFErrorKind::Json,
+                            pointer: "", word: "JSON");
+        DynamicArray<uint8> binary = DynamicArray.empty();
+        binary.add(item: 0xff); binary.add(item: 0xfe); binary.add(item: 0x00);
+        why = why + refused(r: loader.parse(bytes: binary.view(), resolver: none), kind: GLTFErrorKind::Json,
+                            pointer: "", word: "UTF-8");
+        found.add(name: "gltf: what is not glTF is refused as JSON: no bytes, text that is not JSON, and bytes that are not UTF-8",
+                  why: give why);
+    }
+    // a value of the wrong type, and a member glTF requires left out
+    {
+        DynamicArray<uint8> typed = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": \"four\"}]}");
+        string why = refused(r: loader.parse(bytes: typed.view(), resolver: none), kind: GLTFErrorKind::Json,
+                             pointer: "/buffers/0/byteLength", word: "type");
+        DynamicArray<uint8> noAsset = textBytes(s: "{\"buffers\": []}");
+        why = why + refused(r: loader.parse(bytes: noAsset.view(), resolver: none), kind: GLTFErrorKind::Json,
+                            pointer: "/asset", word: "missing");
+        found.add(name: "gltf: a value of the wrong type, or a member glTF requires left out, is refused at its JSON pointer",
+                  why: give why);
+    }
+    // the asset's version
+    {
+        DynamicArray<uint8> one = textBytes(s: "{\"asset\": {\"version\": \"1.0\"}}");
+        string why = refused(r: loader.parse(bytes: one.view(), resolver: none), kind: GLTFErrorKind::Version,
+                             pointer: "/asset/version", word: "1.0");
+        DynamicArray<uint8> later = textBytes(s: "{\"asset\": {\"version\": \"2.1\", \"minVersion\": \"2.1\"}}");
+        why = why + refused(r: loader.parse(bytes: later.view(), resolver: none), kind: GLTFErrorKind::Version,
+                            pointer: "/asset/minVersion", word: "2.1");
+        DynamicArray<uint8> three = textBytes(s: "{\"asset\": {\"version\": \"3.0\"}}");
+        why = why + refused(r: loader.parse(bytes: three.view(), resolver: none), kind: GLTFErrorKind::Version,
+                            pointer: "/asset/version", word: "3.0");
+        DynamicArray<uint8> letter = textBytes(s: "{\"asset\": {\"version\": \"2.x\"}}");
+        why = why + refused(r: loader.parse(bytes: letter.view(), resolver: none), kind: GLTFErrorKind::Version,
+                            pointer: "/asset/version", word: "2.x");
+        DynamicArray<uint8> dotted = textBytes(s: "{\"asset\": {\"version\": \"2.\"}}");
+        why = why + refused(r: loader.parse(bytes: dotted.view(), resolver: none), kind: GLTFErrorKind::Version,
+                            pointer: "/asset/version", word: "'2.'");
+        DynamicArray<uint8> words = textBytes(s: "{\"asset\": {\"version\": \"two\"}}");
+        why = why + refused(r: loader.parse(bytes: words.view(), resolver: none), kind: GLTFErrorKind::Version,
+                            pointer: "/asset/version", word: "two");
+        DynamicArray<uint8> bare = textBytes(s: "{\"asset\": {\"version\": \"2\"}}");
+        why = why + refused(r: loader.parse(bytes: bare.view(), resolver: none), kind: GLTFErrorKind::Version,
+                            pointer: "/asset/version", word: "'2'");
+        DynamicArray<uint8> endless = textBytes(s: "{\"asset\": {\"version\": \"2.00000000000000000000\"}}");
+        why = why + refused(r: loader.parse(bytes: endless.view(), resolver: none), kind: GLTFErrorKind::Version,
+                            pointer: "/asset/version", word: "2.0000");
+        DynamicArray<uint8> minor = textBytes(s: "{\"asset\": {\"version\": \"2.1\"}}");
+        Result<GLTF, GLTFError> r = loader.parse(bytes: minor.view(), resolver: none);
+        why = why + read(r: r);
+        found.add(name: "gltf: an asset whose version is not two numbers with 2 first, or whose minVersion is past 2.0, is refused; 2.1 with no minVersion is read",
+                  why: give why);
+    }
+    // extensionsRequired
+    {
+        DynamicArray<uint8> draco = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"extensionsUsed\": [\"KHR_lights_punctual\", \"KHR_draco_mesh_compression\"], \"extensionsRequired\": [\"KHR_lights_punctual\", \"KHR_draco_mesh_compression\"]}");
+        string why = refused(r: loader.parse(bytes: draco.view(), resolver: none), kind: GLTFErrorKind::Extension,
+                             pointer: "/extensionsRequired/1", word: "KHR_draco_mesh_compression");
+        DynamicArray<uint8> lights = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"extensionsUsed\": [\"KHR_lights_punctual\"], \"extensionsRequired\": [\"KHR_lights_punctual\"]}");
+        Result<GLTF, GLTFError> r = loader.parse(bytes: lights.view(), resolver: none);
+        why = why + read(r: r);
+        found.add(name: "gltf: a required extension the loader does not read is refused by name at its pointer, and one it reads is not",
+                  why: give why);
+    }
+    // what the loader does not read
+    {
+        DynamicArray<uint8> bytes = textBytes(s: "{\"asset\": {\"version\": \"2.0\", \"extras\": {\"a\": [1, {\"b\": null}]}}, \"extensionsUsed\": [\"EXT_unknown\"], \"extensions\": {\"EXT_unknown\": {\"x\": true}}, \"somethingNew\": 3, \"buffers\": [{\"byteLength\": 0, \"uri\": \"data:application/octet-stream;base64,\", \"extras\": 1}]}");
+        Result<GLTF, GLTFError> r = loader.parse(bytes: bytes.view(), resolver: none);
+        found.add(name: "gltf: what the loader does not read, extras, unknown extensions and members, is skipped", why: read(r: r));
+    }
+    // values glTF forbids
+    {
+        DynamicArray<uint8> negative = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": -1, \"uri\": \"data:application/octet-stream;base64,\"}]}");
+        string why = refused(r: loader.parse(bytes: negative.view(), resolver: none), kind: GLTFErrorKind::Invalid,
+                             pointer: "/buffers/0/byteLength", word: "-1");
+        DynamicArray<uint8> noUri = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 1}]}");
+        why = why + refused(r: loader.parse(bytes: noUri.view(), resolver: none), kind: GLTFErrorKind::Invalid,
+                            pointer: "/buffers/0", word: "uri");
+        DynamicArray<uint8> noBinChunk = glb(json: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 1}]}", bin: noBin);
+        why = why + refused(r: loader.parse(bytes: noBinChunk.view(), resolver: none), kind: GLTFErrorKind::Invalid,
+                            pointer: "/buffers/0", word: "BIN");
+        DynamicArray<uint8> four = counting(n: 4);
+        DynamicArray<uint8> second = glb(json: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 4}, {\"byteLength\": 4}]}", bin: four);
+        why = why + refused(r: loader.parse(bytes: second.view(), resolver: none), kind: GLTFErrorKind::Invalid,
+                            pointer: "/buffers/1", word: "uri");
+        found.add(name: "gltf: a negative byteLength, a .gltf's buffer with no uri, and a .glb's with no BIN chunk or past the first are refused at their pointers",
+                  why: give why);
+    }
+    // a buffer past the last, and before the first
+    {
+        DynamicArray<uint8> bytes = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 1, \"uri\": \"data:application/octet-stream;base64,AQ==\"}]}");
+        Result<GLTF, GLTFError> r = loader.parse(bytes: bytes.view(), resolver: none);
+        string why = read(r: r);
+        match (r) {
+            case Ok(value: g): {
+                for (isize at = -1; at <= 1; at = at + 2) {
+                    Result<DynamicArray<uint8>, GLTFError> b = g.parser().loadBuffer(bufferIndex: at);
+                    match (b) {
+                        case Ok(value: _): { why = why + "buffer ${at} of one was given; "; }
+                        case Err(error: e): {
+                            string got = e.pointer();
+                            string want = "/buffers/${at}";
+                            if (got != want) { why = why + "refused at '${got}', not '${want}'; "; }
+                        }
+                    };
+                }
+            }
+            case Err(error: _): { }
+        };
+        found.add(name: "gltf: loadBuffer past the last buffer, or before the first, is refused at its pointer", why: give why);
+    }
+}

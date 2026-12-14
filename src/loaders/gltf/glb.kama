@@ -1,0 +1,82 @@
+// A .glb's framing (glTF 2.0 § 4.4, Binary glTF): a 12-byte header, then chunks, each its length, its type and its
+// bytes. The first chunk is the JSON; a BIN chunk may follow, the buffer a document's first buffer names by having no
+// uri; a chunk of any other type is skipped, as glTF asks. Every integer is little-endian and assembled a byte at a
+// time, so the reader means the same on any host and makes no unaligned load. Every length comes from the file, so each
+// is held to what the file has before anything is read past it: a hostile or cut file is refused, never read out of
+// bounds. From the-mallow-man's `engine::gltf::glb`, which refused a second chunk of any type; this skips one it does
+// not know.
+
+import { std::collections::ConstView };
+export { GLB_MAGIC, GlbLayout, GlbRefusal, readU32, readGlb };
+
+comptime uint32 GLB_MAGIC = 0x46546C67;    // "glTF"
+comptime uint32 GLB_JSON = 0x4E4F534A;     // "JSON"
+comptime uint32 GLB_BIN = 0x004E4942;      // "BIN\0"
+
+// The little-endian 32-bit word at `at`, which the caller has held inside `b`.
+fn uint32 readU32(ConstView<uint8> b, isize at) {
+    return cast<uint32>(b[at]) | (cast<uint32>(b[at + 1]) << 8) | (cast<uint32>(b[at + 2]) << 16)
+        | (cast<uint32>(b[at + 3]) << 24);
+}
+
+// Where the chunks are: offsets and lengths into the file, so nothing is copied until the reader takes them.
+type value GlbLayout {
+    public isize jsonStart;
+    public isize jsonLength;
+    public bool hasBin;
+    public isize binStart;
+    public isize binLength;
+
+    public ctor none() {
+        this.jsonStart = 0; this.jsonLength = 0;
+        this.hasBin = false; this.binStart = 0; this.binLength = 0;
+    }
+}
+
+// Why a .glb's framing was refused, in words.
+type resource GlbRefusal implements Error {
+    string why;
+
+    public ctor because(string why) { this.why = give why; }
+    public const fn string message() { return copy this.why; }
+}
+
+fn Result<GlbLayout, GlbRefusal> refusedGlb(string why) { return Result::Err(error: GlbRefusal.because(why: give why)); }
+
+// The chunks of the .glb `bytes`, whose first word the caller has found to be `GLB_MAGIC`.
+fn Result<GlbLayout, GlbRefusal> readGlb(ConstView<uint8> bytes) {
+    isize n = bytes.length();
+    if (n < 12) { return refusedGlb(why: "a .glb's header is 12 bytes, and the file is ${n}"); }
+    uint32 version = readU32(b: bytes, at: 4);
+    if (version != 2) { return refusedGlb(why: "a .glb of glTF version ${version}: this loader reads version 2"); }
+    isize total = cast<isize>(readU32(b: bytes, at: 8));
+    if (total > n) { return refusedGlb(why: "the header's length, ${total} bytes, is past the file's end at ${n}"); }
+    if (total < 20) { return refusedGlb(why: "the header's length, ${total} bytes, leaves no room for the JSON chunk"); }
+    GlbLayout lay = GlbLayout.none();
+    isize at = 12;
+    bool first = true;
+    while (at < total) {
+        if (at + 8 > total) { return refusedGlb(why: "the chunk header at byte ${at} is cut off by the file's length, ${total}"); }
+        isize length = cast<isize>(readU32(b: bytes, at: at));
+        uint32 kind = readU32(b: bytes, at: at + 4);
+        isize start = at + 8;
+        if (length > total - start) {
+            return refusedGlb(why: "the chunk at byte ${at}, ${length} bytes, runs past the file's length, ${total}");
+        }
+        if (first) {
+            if (kind != GLB_JSON) { return refusedGlb(why: "the first chunk is not JSON, as a .glb's must be"); }
+            lay.jsonStart = start;
+            lay.jsonLength = length;
+            first = false;
+        } else if (kind == GLB_JSON) {
+            return refusedGlb(why: "a second JSON chunk, at byte ${at}");
+        } else if (kind == GLB_BIN) {
+            if (lay.hasBin) { return refusedGlb(why: "a second BIN chunk, at byte ${at}"); }
+            lay.hasBin = true;
+            lay.binStart = start;
+            lay.binLength = length;
+        }
+        at = start + length;
+    }
+    return Result::Ok(value: lay);
+}

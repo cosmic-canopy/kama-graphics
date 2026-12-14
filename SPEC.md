@@ -932,6 +932,40 @@ first, a BGRA frame's channels put in RGBA's order.
 - **A read fails, at its first poll, on a renderer with no window** ("the renderer has no window"), on one whose GPU
   never came, and on one dropped before it drew the read's frame, which fails the reads it holds as it is dropped.
 
+## Loaders
+
+`graphics::loaders` holds the render-format loaders. A loader builds through the library's public API alone, so
+whatever it does, a program can do too. Its JSON schema is a child module no program imports.
+
+- **A loader never fetches.** A file a model names is read through the `Resolver` the program hands in: its
+  `read(uri:)` gives the file's bytes or an `IoError`. The URI is relative to the model and percent-decoded, so
+  `sub%20dir/a.bin` is asked for as `sub dir/a.bin`. A `data:` URI is never asked for, since the loader decodes it.
+  `NoFiles` refuses every read, for a model that names no file.
+- **`GLTFLoader.parse(bytes:, resolver:)` reads glTF 2.0, as three.js's `parse`,** from a `.gltf`'s JSON or a `.glb`.
+  It gives a `GLTF` or the `GLTFError` that says why not:
+  - **a `.glb`'s chunks:** the first is the JSON and a BIN chunk may follow, which is the first buffer when that buffer
+    has no `uri`. A chunk of any other type is skipped;
+  - **the JSON, read into a typed schema.** What the loader does not read (`extras`, an unknown extension or member)
+    is skipped;
+  - **the asset's version:** glTF 2, of any minor version, with no `minVersion` past 2.0;
+  - **`extensionsRequired`:** each must be one the loader reads, `KHR_lights_punctual` so far;
+  - **its buffers,** each from the BIN chunk, a data URI (base64, or percent-encoded) or a file through the resolver,
+    and each at least its `byteLength`.
+- **`GLTF` is what `parse` gives:** `asset()`, the asset's `version()`, `generator()`, `copyright()` and `minVersion()`
+  as three.js's `gltf.asset`, "" where the file gives none; and `parser()`, the `GLTFParser` that read it.
+  `loadBuffer(bufferIndex:)` gives a copy of a buffer's `byteLength` bytes, as three.js's gives its buffer.
+- **A `GLTFError` names its kind and the JSON pointer of the value at fault** (RFC 6901), "" for the file as a whole.
+  `message()` gives both: `glTF, at /buffers/0/byteLength: …`. The kinds are:
+  - `Container`: a `.glb`'s framing;
+  - `Json`: not UTF-8 JSON, a value of the wrong type, or a member glTF requires left out;
+  - `Version`: an asset of another glTF;
+  - `Invalid`: a value glTF forbids, such as a negative length, a buffer shorter than its `byteLength`, a `uri` that
+    is not one, or a buffer with no `uri` outside a `.glb`'s first;
+  - `Extension`: an extension the file requires that the loader does not read;
+  - `File`: a file the resolver could not read.
+- **A hostile file is refused, never read out of bounds.** Every length and index the file gives is held to what it
+  points into before anything is read through it.
+
 ## The example, `examples/cube`
 
 A lit cube spun in a window, natively and in a browser, from one source (GFX-1's part 6, step 2), a package of its own
@@ -1374,7 +1408,8 @@ Firefox's WebGPU does.
   compiles nothing) and `geometry-buffer:` (the box's index and groups, and a program's own geometry,
   `tests/src/geometry.kama`: its attributes, index, groups, normals and `toNonIndexed` with no GPU, then a quad made from
   attributes and read back on each leg, indexed, in vertex order, with no normal, and moved by a position set after a
-  render, which the next render draws).
+  render, which the next render draws) and `gltf:` (the loader's document, `tests/src/gltf_document.kama`: a `.gltf`
+  and a `.glb` read, buffers from each source, and each way a file can be wrong refused with its kind and pointer).
 - **GFX-21's first part, an engine's instances in a flat scene, on each leg's GPU** (`tests/src/flat.kama`), in a
   scene's own flat scene beside its tree, a unit box seen from 4 away at 50 degrees across 64 x 48. A program's own
   material shows how far its object moved since the previous frame, the world matrix's origin less

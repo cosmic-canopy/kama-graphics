@@ -1,0 +1,361 @@
+// glTF 2.0, read as three.js's `GLTFLoader` reads it (FEATURES' glTF 2.0 row; GFX-2's first part, the loader core,
+// kyoten's rendering.md § Decided, 2026-12-13). `GLTFLoader.parse(bytes:, resolver:)` takes a `.gltf`'s JSON or a
+// `.glb`, and gives a `GLTF` or the `GLTFError` that says why not. It never fetches: a file the model names is read
+// through the caller's `Resolver`. Step 1b reads the document: a .glb's chunks, the JSON into the typed schema, the
+// asset's version, the extensions it requires, and its buffers, from the BIN chunk, a data URI or a file. An error
+// names its kind and the JSON pointer of the value at fault (RFC 6901), so a broken export is fixed where it is broken.
+// The rules that keep a hostile file harmless are the-mallow-man's: every length and index the document gives is held
+// to what it points into before anything is read through it, and a wrong one is refused, never a trap.
+
+import {
+    std::collections::DynamicArray, std::collections::ConstView,
+    std::memory::Owned,
+    std::io::IoError,
+    std::encoding::utf8::decode as utf8Decode, std::encoding::utf8::Utf8Error,
+    std::encoding::base64::decode as base64Decode, std::encoding::base64::DecodeError as Base64Error,
+    std::encoding::percent::decode as percentDecode, std::encoding::percent::DecodeError as PercentError,
+    std::serialization::text::json::deserializeJsonBuffer,
+    graphics::loaders::gltf::GltfJson, graphics::loaders::gltf::GltfAssetJson, graphics::loaders::gltf::GltfBufferJson,
+    graphics::loaders::gltf::GLB_MAGIC, graphics::loaders::gltf::GlbLayout, graphics::loaders::gltf::GlbRefusal,
+    graphics::loaders::gltf::readU32, graphics::loaders::gltf::readGlb,
+    Resolver,
+};
+export { GLTFLoader, GLTF, GLTFAsset, GLTFParser, GLTFError, GLTFErrorKind };
+
+// What was wrong with a file.
+type enum GLTFErrorKind {
+    Container,   // a .glb's framing: its version, a length or a chunk
+    Json,        // not UTF-8 JSON, or a value of the wrong type, or a member glTF requires left out
+    Version,     // an asset of a glTF this loader does not read
+    Invalid,     // a value glTF forbids: a length, an index or a reference that does not fit what it points into
+    Extension,   // an extension the file requires and this loader does not read
+    File;        // a file the resolver could not read
+}
+
+// Why a file was not read: its kind, and the JSON pointer of the value at fault, "" for the file as a whole.
+type resource GLTFError implements Error {
+    GLTFErrorKind k;
+    string at;
+    string detail;
+
+    friend failed[raised];
+
+    ctor raised(GLTFErrorKind kind, string pointer, string detail) {
+        this.k = kind;
+        this.at = give pointer;
+        this.detail = give detail;
+    }
+
+    public const fn GLTFErrorKind kind() { return this.k; }
+    public const fn string pointer() { return copy this.at; }
+    // "glTF, at /buffers/0/byteLength: …", or "glTF: …" for the file as a whole.
+    public const fn string message() {
+        string where = copy this.at;
+        string what = copy this.detail;
+        if (where.isEmpty()) { return "glTF: ${what}"; }
+        return "glTF, at ${where}: ${what}";
+    }
+}
+
+fn GLTFError failed(GLTFErrorKind kind, string pointer, string detail) {
+    return GLTFError.raised(kind: kind, pointer: give pointer, detail: give detail);
+}
+
+// kama's path to a value, `buffers[0].byteLength`, as its JSON pointer, `/buffers/0/byteLength`.
+fn string pointerOf(const ref string path) {
+    if (path.isEmpty()) { return ""; }
+    string out = "/";
+    string run = "";
+    for (isize i = 0; i < path.length(); i = i + 1) {
+        uint8 c = path[i];
+        if (c == 0x2E || c == 0x5B) {          // `.` or `[`: a new step
+            if (!run.isEmpty()) { out = out + run + "/"; run = ""; }
+        } else if (c != 0x5D) {                 // not `]`
+            run = run + path.substring(start: i, end: i + 1);
+        }
+    }
+    if (out.endsWith(suffix: "/") && run.isEmpty()) { return out.substring(start: 0, end: out.length() - 1); }
+    return out + run;
+}
+
+// The number before and after the `.` of a glTF version, "2.0"; None when it is not two runs of digits.
+fn Optional<int64> versionPart(const ref string text, bool minor) {
+    Optional<isize> dot = text.find(substring: ".");
+    isize at = match (dot) { case Some(value: d): d; case None: -1; };
+    if (at <= 0 || at >= text.length() - 1) { return Optional::None; }
+    isize from = minor ? at + 1 : 0;
+    isize to = minor ? text.length() : at;
+    if (to - from > 9) { return Optional::None; }
+    int64 n = 0;
+    for (isize i = from; i < to; i = i + 1) {
+        uint8 c = text[i];
+        if (c < 0x30 || c > 0x39) { return Optional::None; }
+        n = n * 10 + cast<int64>(c - 0x30);
+    }
+    return Optional::Some(value: n);
+}
+
+// The extensions this loader reads, which a file may require.
+fn bool reads(const ref string extension) {
+    return extension == "KHR_lights_punctual";
+}
+
+// A file's asset, as three.js's `gltf.asset`: its glTF version, and the words that came with it, "" where none.
+type resource GLTFAsset {
+    string v;
+    string by;
+    string c;
+    string min;
+
+    friend built[from];
+
+    ctor from(const ref GltfAssetJson json) {
+        this.v = json.versionText();
+        this.by = match (json.generatorText()) { case Some(value: s): give s; case None: ""; };
+        this.c = match (json.copyrightText()) { case Some(value: s): give s; case None: ""; };
+        this.min = match (json.minVersionText()) { case Some(value: s): give s; case None: ""; };
+    }
+
+    public const fn string version() { return copy this.v; }
+    public const fn string generator() { return copy this.by; }
+    public const fn string copyright() { return copy this.c; }
+    public const fn string minVersion() { return copy this.min; }
+}
+
+// What a file is made into, as three.js's `GLTFParser`: the document and its buffers, which the later steps make
+// into meshes, materials and scenes.
+type resource GLTFParser {
+    GltfJson json;
+    DynamicArray<DynamicArray<uint8>> buffers;
+    DynamicArray<isize> lengths;
+
+    friend built[holding];
+
+    ctor holding(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths) {
+        this.json = give json;
+        this.buffers = give buffers;
+        this.lengths = give lengths;
+    }
+
+    // A copy of buffer `bufferIndex`'s bytes, its `byteLength` of them, as three.js's `loadBuffer` gives its buffer. The
+    // loader reads its buffers in place; this is for a program that looks at one.
+    public const fn Result<DynamicArray<uint8>, GLTFError> loadBuffer(isize bufferIndex) {
+        isize n = this.buffers.length();
+        if (bufferIndex < 0 || bufferIndex >= n) {
+            return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${bufferIndex}",
+                                             detail: "there is no buffer ${bufferIndex}: the file has ${n}"));
+        }
+        DynamicArray<uint8> bytes = DynamicArray.empty();
+        bytes.addAll(items: this.buffers[bufferIndex].slice(from: 0, count: this.lengths[bufferIndex]));
+        return Result::Ok(value: give bytes);
+    }
+}
+
+// What `parse` gives, as three.js's: the asset, and the parser that read it.
+type resource GLTF {
+    GLTFAsset a;
+    GLTFParser p;
+
+    friend built[made];
+
+    ctor made(GLTFAsset asset, GLTFParser parser) {
+        this.a = give asset;
+        this.p = give parser;
+    }
+
+    public const fn const ref GLTFAsset asset() { return this.a; }
+    public const fn const ref GLTFParser parser() { return this.p; }
+}
+
+fn GLTF built(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths) {
+    GLTFAsset asset = GLTFAsset.from(json: json.asset());
+    GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
+    return GLTF.made(asset: give asset, parser: give parser);
+}
+
+// Why a URI was refused, in words, which the loader gives with the URI's pointer.
+type resource Reason implements Error {
+    string why;
+
+    public ctor because(string why) { this.why = give why; }
+    public const fn string message() { return copy this.why; }
+}
+
+// A data URI's bytes: base64 after `;base64,`, else percent-encoded.
+fn Result<DynamicArray<uint8>, Reason> dataOf(const ref string uri) {
+    Optional<isize> comma = uri.find(substring: ",");
+    isize at = match (comma) { case Some(value: c): c; case None: -1; };
+    if (at < 0) { return Result::Err(error: Reason.because(why: "its data URI has no `,` before its data")); }
+    string header = uri.substring(start: 5, end: at);
+    string payload = uri.substring(start: at + 1, end: uri.length());
+    if (header.endsWith(suffix: ";base64")) {
+        Result<DynamicArray<uint8>, Base64Error> b = base64Decode(text: payload);
+        return match (give b) {
+            case Ok(value: bytes): Result::Ok(value: give bytes);
+            case Err(error: e): Result::Err(error: Reason.because(why: "its data URI is not base64: " + e.message()));
+        };
+    }
+    Result<DynamicArray<uint8>, PercentError> p = percentDecode(text: payload);
+    return match (give p) {
+        case Ok(value: bytes): Result::Ok(value: give bytes);
+        case Err(error: e): Result::Err(error: Reason.because(why: "its data URI's percent-escapes do not decode: " + e.message()));
+    };
+}
+
+// A relative URI as the path a resolver is asked for: its percent-escapes decoded, which must give UTF-8.
+fn Result<string, Reason> pathOf(const ref string uri) {
+    Result<DynamicArray<uint8>, PercentError> p = percentDecode(text: uri);
+    DynamicArray<uint8> bytes = match (give p) {
+        case Ok(value: b): give b;
+        case Err(error: e): { return Result::Err(error: Reason.because(why: "its uri's percent-escapes do not decode: " + e.message())); }
+    };
+    Result<string, Utf8Error> s = utf8Decode(bytes: bytes.view());
+    return match (give s) {
+        case Ok(value: text): Result::Ok(value: give text);
+        case Err(error: e): Result::Err(error: Reason.because(why: "its uri does not decode to UTF-8: " + e.message()));
+    };
+}
+
+// What reads glTF, as three.js's `GLTFLoader`.
+type resource GLTFLoader {
+    public ctor make() { }
+
+    // The `.gltf` JSON or `.glb` in `bytes`, its files read through `resolver`, as three.js's `parse`.
+    public fn Result<GLTF, GLTFError> parse(ConstView<uint8> bytes, Resolver resolver) {
+        // the container: a .glb's chunks, or the whole file as JSON
+        bool glb = bytes.length() >= 4 && readU32(b: bytes, at: 0) == GLB_MAGIC;
+        GlbLayout lay = GlbLayout.none();
+        if (glb) {
+            Result<GlbLayout, GlbRefusal> framed = readGlb(bytes: bytes);
+            match (framed) {
+                case Ok(value: l): { lay = l; }
+                case Err(error: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Container, pointer: "", detail: e.message())); }
+            };
+        } else {
+            lay.jsonLength = bytes.length();
+        }
+        Result<string, Utf8Error> text = utf8Decode(bytes: bytes.slice(from: lay.jsonStart, count: lay.jsonLength));
+        string source = match (give text) {
+            case Ok(value: s): give s;
+            case Err(error: e): {
+                return Result::Err(error: failed(kind: GLTFErrorKind::Json, pointer: "",
+                                                 detail: "the JSON is not UTF-8: " + e.message()));
+            }
+        };
+        // the document
+        Result<GltfJson, Owned<Error>> read = deserializeJsonBuffer::<GltfJson>(src: give source, strict: false);
+        GltfJson json = match (give read) {
+            case Ok(value: j): give j;
+            case Err(error: e): {
+                Optional<DeError> de = e.as<DeError>();
+                return match (give de) {
+                    case Some(value: d): {
+                        string path = match (d.field()) { case Some(value: f): give f; case None: ""; };
+                        string what = d.kind().message();
+                        if (path.isEmpty()) {
+                            return Result::Err(error: failed(kind: GLTFErrorKind::Json, pointer: "",
+                                                             detail: "the file is not a glTF document's JSON: " + what));
+                        }
+                        return Result::Err(error: failed(kind: GLTFErrorKind::Json, pointer: pointerOf(path: path), detail: give what));
+                    }
+                    case None: Result::Err(error: failed(kind: GLTFErrorKind::Json, pointer: "",
+                                                         detail: "the file is not a glTF document's JSON: " + e.message()));
+                };
+            }
+        };
+        // its version: glTF 2, any minor version with no minVersion past 2.0
+        string version = json.asset().versionText();
+        Optional<int64> major = versionPart(text: version, minor: false);
+        Optional<int64> minor = versionPart(text: version, minor: true);
+        bool two = match (major) { case Some(value: m): m == 2; case None: false; };
+        bool parsed = match (minor) { case Some(value: _): true; case None: false; };
+        if (!two || !parsed) {
+            return Result::Err(error: failed(kind: GLTFErrorKind::Version, pointer: "/asset/version",
+                                             detail: "the asset's version is '${version}': this loader reads glTF 2"));
+        }
+        match (json.asset().minVersionText()) {
+            case Some(value: least): {
+                Optional<int64> leastMajor = versionPart(text: least, minor: false);
+                Optional<int64> leastMinor = versionPart(text: least, minor: true);
+                bool fits = match (leastMajor) { case Some(value: m): m == 2; case None: false; }
+                    && match (leastMinor) { case Some(value: m): m == 0; case None: false; };
+                if (!fits) {
+                    return Result::Err(error: failed(kind: GLTFErrorKind::Version, pointer: "/asset/minVersion",
+                                                     detail: "the asset's minVersion is '${least}': this loader reads glTF 2.0"));
+                }
+            }
+            case None: { }
+        };
+        // the extensions it requires
+        for (isize i = 0; i < json.requiredCount(); i = i + 1) {
+            string name = json.requiredAt(at: i);
+            if (!reads(extension: name)) {
+                return Result::Err(error: failed(kind: GLTFErrorKind::Extension, pointer: "/extensionsRequired/${i}",
+                                                 detail: "the file requires ${name}, which this loader does not read"));
+            }
+        }
+        // its buffers
+        DynamicArray<DynamicArray<uint8>> buffers = DynamicArray.empty();
+        DynamicArray<isize> lengths = DynamicArray.empty();
+        for (isize i = 0; i < json.bufferCount(); i = i + 1) {
+            int64 declared = json.bufferAt(at: i).length();
+            if (declared < 0) {
+                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${i}/byteLength",
+                                                 detail: "its byteLength is ${declared}"));
+            }
+            DynamicArray<uint8> data = DynamicArray.empty();
+            string origin = "";
+            match (json.bufferAt(at: i).uriText()) {
+                case None: {
+                    if (!glb || i != 0) {
+                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${i}",
+                                                         detail: "buffer ${i} has no uri: only a .glb's first buffer may be its BIN chunk"));
+                    }
+                    if (!lay.hasBin) {
+                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/0",
+                                                         detail: "buffer 0 has no uri, and the .glb has no BIN chunk"));
+                    }
+                    data.addAll(items: bytes.slice(from: lay.binStart, count: lay.binLength));
+                    origin = "the BIN chunk";
+                }
+                case Some(value: uri): {
+                    if (uri.startsWith(prefix: "data:")) {
+                        Result<DynamicArray<uint8>, Reason> decoded = dataOf(uri: uri);
+                        match (give decoded) {
+                            case Ok(value: d): { data = give d; }
+                            case Err(error: why): {
+                                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${i}/uri", detail: why.message()));
+                            }
+                        };
+                        origin = "its data";
+                    } else {
+                        Result<string, Reason> path = pathOf(uri: uri);
+                        string file = match (give path) {
+                            case Ok(value: p): give p;
+                            case Err(error: why): {
+                                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${i}/uri", detail: why.message()));
+                            }
+                        };
+                        Result<DynamicArray<uint8>, IoError> got = resolver.read(uri: file);
+                        match (give got) {
+                            case Ok(value: d): { data = give d; }
+                            case Err(error: e): {
+                                return Result::Err(error: failed(kind: GLTFErrorKind::File, pointer: "/buffers/${i}/uri",
+                                                                 detail: "the resolver could not read '${file}': " + e.message()));
+                            }
+                        };
+                        origin = "its file";
+                    }
+                }
+            };
+            isize have = data.length();
+            if (declared > cast<int64>(have)) {
+                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${i}/byteLength",
+                                                 detail: "its byteLength is ${declared}, and ${origin} is ${have} bytes"));
+            }
+            buffers.add(item: give data);
+            lengths.add(item: cast<isize>(declared));
+        }
+        return Result::Ok(value: built(json: give json, buffers: give buffers, lengths: give lengths));
+    }
+}

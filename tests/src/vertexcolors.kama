@@ -9,8 +9,9 @@
 // - `MeshStandardMaterial` lit, held to a material whose `color` is the product;
 // - a program's own nodes: `vertexColor()` over a geometry with a colour and with none, `normalLocal()` over a geometry
 //   with normals and with none, which is reported once;
-// - a mirrored copy drawn by its material's general form, in its vertex colours; and a quad with no normals drawn by
-//   the stand-in.
+// - a mirrored copy drawn by its material's general form, in its vertex colours; and two mirrored quads, one with
+//   normals and one with none, each drawn by the stand-in compiled for its layout;
+// - a vertex colour's alpha, 1 over a colour of three values; and vertexColors turned on and off after a render.
 
 import {
     std::collections::DynamicArray,
@@ -90,9 +91,9 @@ fn string layoutWords(VertexLayout l) {
 }
 
 // What a program's own nodes read of a geometry: its colour, as it is; its normal in its mesh, as 0.5 + 0.5 × it; its
-// colour read inside a shader function, which is refused; a shader function named `color`, refused too; or an
-// attribute the renderer binds of no geometry, `uv`.
-type enum Shows { Colour, LocalNormal, ColourInFunction, FunctionNamedColor, Uv }
+// colour read inside a shader function, which is refused; a shader function named `color`, refused too; an attribute
+// the renderer binds of no geometry, `uv`; or its colour's alpha, as a grey.
+type enum Shows { Colour, LocalNormal, ColourInFunction, FunctionNamedColor, Uv, Alpha }
 
 type resource ShowAttribute implements Material {
     Shows shows;
@@ -122,6 +123,7 @@ type resource ShowAttribute implements Material {
             case ColourInFunction: called(function: f, body: inside.xyz() * k);
             case FunctionNamedColor: called(function: named, body: half * nk);
             case Uv: vec3(x: uv.x(), y: uv.y(), z: constant(value: 0.0));
+            case Alpha: vec3(x: painted.w(), y: painted.w(), z: painted.w());
         };
         builder.fragmentColor(node: vec4(xyz: colour, w: constant(value: 1.0)));
     }
@@ -207,6 +209,19 @@ unsafe fn void vertexColorCases(ref Verdicts found) {
     found.add(name: "geometry-buffer: a colour of two values a vertex, or for fewer vertices than the positions, is not in its layout",
               why: !two.color && !fewer.color ? "" : "one is");
 
+    // ...and so is a normal of two values a vertex, or for fewer vertices
+    Shared<BufferGeometry> bent = quad(normals: false);
+    DynamicArray<float32> flatPairs = DynamicArray.empty();
+    for (isize i = 0; i < 8; i = i + 1) { flatPairs.add(item: 0.0); }
+    bent.setAttribute(name: "normal", attribute: taken(made: BufferAttribute.ofFloat32(array: give flatPairs, itemSize: 2)));
+    VertexLayout twoNormal = bent.vertexLayout();
+    DynamicArray<float32> threeOnly = DynamicArray.empty();
+    for (isize i = 0; i < 9; i = i + 1) { threeOnly.add(item: 0.0); }
+    bent.setAttribute(name: "normal", attribute: taken(made: BufferAttribute.ofFloat32(array: give threeOnly, itemSize: 3)));
+    VertexLayout fewerNormals = bent.vertexLayout();
+    found.add(name: "geometry-buffer: a normal of two values a vertex, or for fewer vertices than the positions, is not in its layout",
+              why: !twoNormal.normal && !fewerNormals.normal ? "" : "one is");
+
     // a builder with no renderer compiles for a geometry with a position and a normal, and no colour
     NodeBuilder alone = NodeBuilder.make(settings: MaterialSettings.make());
     bool p = alone.hasGeometryAttribute(name: "position");
@@ -273,6 +288,7 @@ type resource VertexColorsRun {
     Optional<Shared<PerspectiveCamera>> eye = Optional::None;
     Optional<Shared<BufferGeometry>> subject = Optional::None;
     Optional<CompileRequest> compiling = Optional::None;
+    Optional<Shared<MeshBasicMaterial>> kept = Optional::None;   // the material whose flag is changed after a render
     RenderInfo said = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0,
                                     skipped: 0, general: 0, standIn: 0, waited: 0);
     int32 one = 0;                      // the pipelines a first render of one mesh compiles
@@ -329,10 +345,11 @@ type resource VertexColorsRun {
         this.drawWith(r: gpuResolved(device: copy this.device, queue: copy this.queue), s: s, backdrop: 0x000000);
     }
 
-    // A mesh of `geometry` and `look`, half the size, `x` to the side; mirrored on x with `mirrored`.
-    unsafe fn Shared<Mesh> small(Shared<BufferGeometry> geometry, Shared<Material> look, float32 x, bool mirrored) {
+    // A mesh of `geometry` and `look`, half the size, `x` to the side and `y` up; mirrored on x with `mirrored`. At
+    // x = -0.45 its centre is texel column 8, at 0.45 column 23; at y = 0.45 row 8, at 0 row 16, at -0.45 row 23.
+    unsafe fn Shared<Mesh> small(Shared<BufferGeometry> geometry, Shared<Material> look, float32 x, float32 y, bool mirrored) {
         Shared<Mesh> m = new Mesh.make(geometry: give geometry, material: give look);
-        m.positionMut() = F32Vec3.of(x: x, y: 0.0, z: 0.0);
+        m.positionMut() = F32Vec3.of(x: x, y: y, z: 0.0);
         m.scaleMut() = F32Vec3.of(x: mirrored ? -0.5 : 0.5, y: 0.5, z: 0.5);
         return m;
     }
@@ -342,8 +359,8 @@ type resource VertexColorsRun {
         Shared<BufferGeometry> coloured = quad(normals: true);
         paint(into: copy coloured, red: 1.0, green: 0.0, blue: 0.0);
         Shared<Scene> s = new Scene.make();
-        s.add(object: this.small(geometry: give coloured, look: copy look, x: -0.45, mirrored: false));
-        s.add(object: this.small(geometry: quad(normals: true), look: give look, x: 0.45, mirrored: false));
+        s.add(object: this.small(geometry: give coloured, look: copy look, x: -0.45, y: 0.0, mirrored: false));
+        s.add(object: this.small(geometry: quad(normals: true), look: give look, x: 0.45, y: 0.0, mirrored: false));
         this.drawWith(r: gpuResolved(device: copy this.device, queue: copy this.queue), s: s, backdrop: 0x000000);
     }
 
@@ -396,6 +413,15 @@ type resource VertexColorsRun {
         bool near = gr >= r - slack && gr <= r + slack && gg >= g - slack && gg <= g + slack && gb >= b - slack && gb <= b + slack;
         return near ? "" : "the texel at (${x}, ${y}) is ${gr} ${gg} ${gb}, not ${r} ${g} ${b}";
     }
+    // "" when the texel at (`x`, `y`) is a grey that is not black: the stand-in's, lit.
+    const fn string greyAt(const ref DynamicArray<uint8> frame, isize x, isize y) {
+        isize at = (y * cast<isize>(EDGE) + x) * 4;
+        if (frame.length() < at + 3) { return "too few bytes read"; }
+        uint8 r = frame[at];
+        uint8 g = frame[at + 1];
+        uint8 b = frame[at + 2];
+        return r != 0 && r == g && g == b ? "" : "the texel at (${x}, ${y}) is ${r} ${g} ${b}, not the stand-in's grey";
+    }
     const fn string centreIs(const ref DynamicArray<uint8> frame, int32 r, int32 g, int32 b, int32 slack) {
         return this.texelIs(frame: frame, x: cast<isize>(EDGE) / 2, y: cast<isize>(EDGE) / 2, r: r, g: g, b: b, slack: slack);
     }
@@ -436,16 +462,18 @@ type resource VertexColorsRun {
         return match (s) { case Ready: 1; case Pending: 0; };
     }
 
-    // A renderer drawing `way` while a pipeline compiles, a scene of one small quad on the left, and its pipelines asked
-    // for ahead: the quad coloured red under a material with vertexColors on, or, `plain`, with no normals and no
-    // colour under a white unlit one, an ambient light beside it.
+    // A renderer drawing `way` while a pipeline compiles, a scene on the left, and its pipelines asked for ahead: one
+    // small quad coloured red under a material with vertexColors on; or, `plain`, two under a white unlit one, the
+    // upper with normals and the lower with none, an ambient light beside them.
     unsafe fn void compileAhead(WhileCompiling way, bool plain) {
         Renderer r = Renderer.withDevice(device: copy this.device, queue: copy this.queue);
         r.whileCompilingMut() = way;
         r.antialiasingMut() = Antialiasing::Msaa4;
         Shared<Scene> s = new Scene.make();
         if (plain) {
-            s.add(object: this.small(geometry: quad(normals: false), look: this.basic(vertexColors: false, colour: 0xffffff), x: -0.45, mirrored: false));
+            Shared<MeshBasicMaterial> white = this.basic(vertexColors: false, colour: 0xffffff);
+            s.add(object: this.small(geometry: quad(normals: true), look: copy white, x: -0.45, y: 0.45, mirrored: false));
+            s.add(object: this.small(geometry: quad(normals: false), look: white, x: -0.45, y: -0.45, mirrored: false));
             Shared<AmbientLight> sky = new AmbientLight.make();
             sky.intensityMut() = 1.0;
             s.add(object: sky);
@@ -454,7 +482,7 @@ type resource VertexColorsRun {
             paint(into: copy coloured, red: 1.0, green: 0.0, blue: 0.0);
             Shared<MeshBasicMaterial> look = this.basic(vertexColors: true, colour: 0xffffff);
             this.subject = Optional::Some(value: copy coloured);
-            s.add(object: this.small(geometry: give coloured, look: look, x: -0.45, mirrored: false));
+            s.add(object: this.small(geometry: give coloured, look: look, x: -0.45, y: 0.0, mirrored: false));
         }
         Shared<PerspectiveCamera> cam = this.camera();
         this.compiling = Optional::Some(value: r.compile(scene: copy s, camera: copy cam));
@@ -464,10 +492,14 @@ type resource VertexColorsRun {
         this.began = monotonicNow();
     }
 
-    // `m` added to the scene kept, which is then drawn once over `backdrop`, and its read started.
-    unsafe fn void addAndDraw(Shared<Mesh> m, uint32 backdrop) {
+    // `m` added to the scene kept.
+    unsafe fn void addHeld(Shared<Mesh> m) {
         Shared<Scene> s = match (this.held) { case Some(value: x): copy x; case None: { panic(msg: "a scene is kept before a mesh is added to it"); } };
         s.add(object: give m);
+    }
+    // ...which is then drawn once over `backdrop`, and its read started.
+    unsafe fn void addAndDraw(Shared<Mesh> m, uint32 backdrop) {
+        this.addHeld(m: give m);
         match (this.renderer) { case Some(value: r): { r.clearColorMut() = Color.fromHex(hex: backdrop); } case None: { } };
         this.again();
     }
@@ -489,12 +521,14 @@ type resource VertexColorsRun {
                 Shared<BufferGeometry> same = match (this.subject) { case Some(value: g): copy g; case None: quad(normals: true); };
                 Shared<MeshBasicMaterial> look = this.basic(vertexColors: true, colour: 0xffffff);
                 // the copy's material is its own, so only its general form's WGSL, the first quad's too, is compiled
-                this.addAndDraw(m: this.small(geometry: same, look: look, x: 0.45, mirrored: true), backdrop: 0x000000);
+                this.addAndDraw(m: this.small(geometry: same, look: look, x: 0.45, y: 0.0, mirrored: true), backdrop: 0x000000);
             } else {
-                this.found.add(name: "pipeline-cache: compile(scene:, camera:) of a quad with no normals under StandIn comes to Ready", why: ready ? "" : "it is still pending");
-                // mirrored, so its own pipelines are new, where a plain copy would find the first quad's, their WGSL the same
-                this.addAndDraw(m: this.small(geometry: quad(normals: false), look: this.basic(vertexColors: false, colour: 0xff0000), x: 0.45, mirrored: true),
-                                backdrop: 0x336699);
+                this.found.add(name: "pipeline-cache: compile(scene:, camera:) of a quad with normals and one with none under StandIn comes to Ready", why: ready ? "" : "it is still pending");
+                // mirrored, so their own pipelines are new, where a plain copy would find the first quads', their WGSL the
+                // same; the one with normals first, so a stand-in found for it alone would be handed the other
+                Shared<MeshBasicMaterial> red = this.basic(vertexColors: false, colour: 0xff0000);
+                this.addHeld(m: this.small(geometry: quad(normals: true), look: copy red, x: 0.45, y: 0.45, mirrored: true));
+                this.addAndDraw(m: this.small(geometry: quad(normals: false), look: red, x: 0.45, y: -0.45, mirrored: true), backdrop: 0x336699);
             }
             this.stage = this.stage + 1;
             return false;
@@ -653,25 +687,55 @@ type resource VertexColorsRun {
             this.found.add(name: "pipeline-cache: ...one miss, drawn by the general form compiled for its layout",
                            why: g == 1 && m == 1 ? "" : "info() says ${g} drawn by the general form and ${m} misses");
             this.compileAhead(way: WhileCompiling::StandIn, plain: true);
-        } else {
-            // the stand-in's lit grey under an ambient light alone, which needs no normal: neither the backdrop nor red
-            isize at = (16 * cast<isize>(EDGE) + 23) * 4;
-            if (why.isEmpty() && frame.length() >= at + 3) {
-                uint8 r = frame[at];
-                uint8 g = frame[at + 1];
-                uint8 b = frame[at + 2];
-                if (r == 0 || r != g || g != b) { why = "the texel at (23, 16) is ${r} ${g} ${b}, not the stand-in's grey"; }
-            }
-            if (why.isEmpty()) { why = this.texelIs(frame: frame, x: 8, y: 16, r: 255, g: 255, b: 255, slack: 0); }
-            this.found.add(name: "geometry-buffer: a mirrored quad with no normals whose pipelines are compiling is drawn by the stand-in, compiled for its layout", why: give why);
+        } else if (this.stage == 25) {
+            // the stand-in's lit grey under an ambient light alone, which reads no normal's direction: neither the
+            // backdrop nor red, on the right; the first quads white, on the left
+            if (why.isEmpty()) { why = this.greyAt(frame: frame, x: 23, y: 8); }
+            if (why.isEmpty()) { why = this.greyAt(frame: frame, x: 23, y: 23); }
+            if (why.isEmpty()) { why = this.texelIs(frame: frame, x: 8, y: 8, r: 255, g: 255, b: 255, slack: 0); }
+            if (why.isEmpty()) { why = this.texelIs(frame: frame, x: 8, y: 23, r: 255, g: 255, b: 255, slack: 0); }
+            this.found.add(name: "geometry-buffer: two mirrored quads whose pipelines are compiling, one with normals and one with none, are each drawn by the stand-in, compiled for its layout", why: give why);
             int32 s = this.said.standIn;
-            this.found.add(name: "pipeline-cache: ...one mesh drawn by the stand-in", why: s == 1 ? "" : "info() says ${s}");
+            this.found.add(name: "pipeline-cache: ...two meshes drawn by the stand-in", why: s == 2 ? "" : "info() says ${s}");
+            Shared<ShowAttribute> look = new ShowAttribute.make(shows: Shows::Alpha);
+            Shared<BufferGeometry> opaque = quad(normals: true);
+            paint(into: copy opaque, red: 0.0, green: 0.0, blue: 0.0);
+            this.draw(geometry: opaque, look: look, lit: false);
+        } else if (this.stage == 26) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 255, b: 255, slack: 0); }
+            this.found.add(name: "nodes: vertexColor()'s alpha is 1 over a colour of three values a vertex, as three.js binds an RGB colour", why: give why);
+            Shared<ShowAttribute> look = new ShowAttribute.make(shows: Shows::Alpha);
+            Shared<BufferGeometry> faint = quad(normals: true);
+            paintWithAlpha(into: copy faint, red: 0.0, green: 0.0, blue: 0.0, alpha: 0.25);
+            this.draw(geometry: faint, look: look, lit: false);
+        } else if (this.stage == 27) {
+            // 0.25 linear is 137 in sRGB
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 137, g: 137, b: 137, slack: 2); }
+            this.found.add(name: "nodes: ...and the colour's fourth value over one of four", why: give why);
+            Shared<BufferGeometry> red = quad(normals: true);
+            paint(into: copy red, red: 1.0, green: 0.0, blue: 0.0);
+            Shared<MeshBasicMaterial> look = this.basic(vertexColors: false, colour: 0xffffff);
+            this.kept = Optional::Some(value: copy look);
+            this.draw(geometry: red, look: look, lit: false);
+        } else if (this.stage == 28) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 255, b: 255, slack: 0); }
+            this.found.add(name: "material-flags: a red quad under a material whose vertexColors is off, before it is turned on, is white", why: give why);
+            match (this.kept) { case Some(value: m): { m.vertexColorsMut() = true; } case None: { } };
+            this.again();
+        } else if (this.stage == 29) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 0, b: 0, slack: 0); }
+            this.found.add(name: "material-flags: vertexColors turned on after a render is drawn by the next", why: give why);
+            match (this.kept) { case Some(value: m): { m.vertexColorsMut() = false; } case None: { } };
+            this.again();
+        } else {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 255, b: 255, slack: 0); }
+            this.found.add(name: "material-flags: ...and turned off again, the next draws the material's colour", why: give why);
             DeviceErrors errs = this.device.takeErrors();
             isize nerr = errs.reports().length();
             string firstError = nerr > 0 ? errs.reports()[0].message() : "";
             this.found.add(name: "material-flags: the vertex colours' frames raise no WebGPU error",
                            why: errs.isEmpty() ? "" : "the channel holds ${nerr} error(s), the first: " + firstError);
-            this.stage = 26;
+            this.stage = 31;
             return true;
         }
         this.stage = this.stage + 1;

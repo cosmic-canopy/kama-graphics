@@ -32,10 +32,13 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
     view matrix in the frame block that it reads: 0 on a flat face, so it comes with the first geometry whose normals
     vary, which a test can hold (SPEC § Typed nodes, `getRoughness`).
 - **It needs** `@kama/gpu`'s timestamps (GPU-6), indirect draws and render bundles (GPU-7), and texture uploads (GPU-8).
+- **Its first part, the loader core** (kyoten's rendering.md § Decided, 2026-12-13): `GLTFLoader.parse(bytes:, resolver:)`
+  and `load(path:)` over it, with no textures: `.gltf` and `.glb`, buffers, accessors, meshes, nodes and scenes,
+  metal-roughness factors and alpha modes, cameras and punctual lights, held to Khronos' sample models under CC0-1.0 or
+  CC-BY-4.0 alone, vendored in `tests/`. Textures, images and the material maps are the second part.
 - **Questions for when it comes up:**
   - the native image decoder, given that it reads untrusted files, and its license;
   - Basis Universal's transcoder and meshoptimizer's decoder as vendored C;
-  - Khronos' glTF sample models as the loader's test corpus, under each model's own license;
   - a flat scene past 699,050 records: they are bound whole, WebGPU's default `maxStorageBufferBindingSize`, 128 MiB,
     holds 699,050 of them, past which the bind group is refused, and the renderer asks for the default limits (found
     building the scatter, kyoten's sixty-second session): the adapter's own limit asked for, or the records split

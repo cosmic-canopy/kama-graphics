@@ -1146,7 +1146,7 @@ type resource NodePart {
     // `parent` or `child.isAncestorOf(object: parent)`, so a program can ask before it adds.
     public unsafe const fn bool isAncestorOf(Shared<Object3D> object) {
         if (sameObject(a: copy this.anch, b: copy object.node().anch)) { return false; }
-        return object.node().inside(other: this);
+        return object.nodeMut().inside(other: this);
     }
 
     // Removes a child, as three.js's `remove`; a node that is not a child is left alone.
@@ -1174,14 +1174,30 @@ type resource NodePart {
     // `getObjectByName` after it checks the node itself. That check waits for kama's KR-395, since a node cannot hand
     // back the `Shared` that holds it (kyoten's KY-58; rendering.md § Decided, 2026-12-13, the owner's second entry).
     public unsafe const fn Optional<Shared<Object3D>> getObjectByName(const ref string name) {
+        DynamicArray<isize> path = DynamicArray.empty();
+        if (!this.pathToName(name: name, path: ref path)) { return Optional::None; }
+        return this.followPath(path: path, from: 0);
+    }
+
+    // `getObjectByName`'s search: the index of each child on the way down to the first node below this one named
+    // `name`, appended to `path`, each child before its own children. Each child is only read, so since kama 0.9.1156
+    // (KR-531) it is held `const`, and the node found is handed back by `followPath`, read through `this`.
+    unsafe const fn bool pathToName(const ref string name, ref DynamicArray<isize> path) {
         isize n = this.anch.count();
         for (isize i = 0; i < n; i = i + 1) {
-            Shared<Object3D> kid = this.anch.at(i: i);
-            if (kid.node().name() == name) { return Optional::Some(value: give kid); }
-            Optional<Shared<Object3D>> below = kid.node().getObjectByName(name: name);
-            if (below.isSome()) { return give below; }
+            const Shared<Object3D> kid = this.anch.at(i: i);
+            path.add(item: i);
+            if (kid.node().name() == name) { return true; }
+            if (kid.node().pathToName(name: name, path: ref path)) { return true; }
+            path.pop();
         }
-        return Optional::None;
+        return false;
+    }
+
+    // The node `path` leads to from its index `from` on, below this one.
+    unsafe const fn Optional<Shared<Object3D>> followPath(const ref DynamicArray<isize> path, isize from) {
+        if (from == path.length() - 1) { return Optional::Some(value: this.anch.at(i: path[from])); }
+        return this.anch.at(i: path[from]).node().followPath(path: path, from: from + 1);
     }
 
     // ---- the walk ----
@@ -1193,8 +1209,9 @@ type resource NodePart {
         markAbove(start: this.anch.upLink());
     }
 
-    // Whether `other`'s node is this one, or an ancestor of it.
-    const fn bool inside(const ref NodePart other) {
+    // Whether `other`'s node is this one, or an ancestor of it. Not a `const fn` since kama 0.9.1156 (KR-531): a parent
+    // link read through a `const` place cannot be followed, until kama's KR-532 gives a handle that stays read-only.
+    fn bool inside(const ref NodePart other) {
         if (sameObject(a: copy this.anch, b: copy other.anch)) { return true; }
         Optional<Weak<Anchor>> at = this.anch.upLink();
         bool going = true;

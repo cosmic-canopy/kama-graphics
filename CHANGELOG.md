@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Changed: `renderViews(views:)` and `compileViews(views:)` take the views by `ref`** (2026-12-14, kama 0.9.1126 and
+  0.9.1165), where they took `const ref`, so the package compiles on kama 0.9.1156 and later, whose KR-531 makes `const`
+  deep through a copied `Shared`. Write `renderer.renderViews(views: ref views)`. `renderViews` writes each view's
+  `drawn()`, which `const ref` hid behind the handle, so it keeps `ref`. `compileViews` only reads the views but keeps
+  a handle to each one's scene, which a `const` place cannot give: a stopgap until kama's KR-532 gives a read-only
+  handle that can be kept, when it takes `const ref` again. `getObjectByName` and `isAncestorOf` answer as before.
 - `Renderer::layout(view:, width:, height:)`: what a render of a view into a target that size would say it drew, its
   `drawn()`, with nothing drawn, no renderer and no GPU, bit for bit, for a program with no frame to show that still
   turns a pointer through its views (kyoten's rendering.md § Decided, 2026-12-12). A render's own `drawn()` is made by

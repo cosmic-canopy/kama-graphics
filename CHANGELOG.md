@@ -58,6 +58,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `light.aimMut() = LightAim::AtPoint(target: p)`.
 - Fixed: two `lit()` sums handed to the fragment stage by `varying()` shared one varying when their terms differed,
   so the second drew the first; a light sum's shape now carries its term.
+- Fixed: a compile's time doubled with each level of a graph whose nodes are each read twice by the next, so one 32
+  operations deep did not compile in 20 seconds, where the graph was handed on by `varying()`, went through a shader
+  function called in the vertex stage, was part of a lighting model's term that depends on a light, or was a shader
+  function reading in its body a call it is also handed. Each node is now looked into once, and each shader function
+  written once.
 - The compiler takes less of the stack to write a graph: 384 bytes a nested node in a debug web build, where it took
   about 4.4 KB, so a graph nested 256 operations deep compiles on the web's 256 KiB stack. The standard material's own
   graph, about 49 deep, overflowed it in a debug web build once flat shading was in, which no version had.

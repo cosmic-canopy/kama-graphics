@@ -960,6 +960,10 @@ they are used.
 operations deep compiles in every build, a debug web build on its 256 KiB stack too (§ Tests). One nested past what the
 stack takes overflows it.
 
+**Each node is looked into once, however many read it, and a shader function is written once,** so a compile's work
+is counted in a graph's nodes and never in the ways through it: a graph whose every node is read twice by the next
+compiles as fast as a chain.
+
 **A stage that reads the lights is written with one loop over the scene's directional lights,** for every light sum it
 reads (the owner's (A) of 2026-11-16), in either stage:
 - first a `let` for each part of the sums' terms that depends on no light, such as the surface's normal or a setting, so
@@ -1342,7 +1346,12 @@ Firefox's WebGPU does.
     with a let both stages' values share;
   - every operator and built-in spelled: a float's, a vector's and a vec4's;
   - a graph nested 256 operations deep, each of its 128 rounds a `let`, which a debug web build compiles on its
-    256 KiB stack;
+    256 KiB stack; and, each a compile that looks into a node once for every way it is reached would never end: the
+    same graph handed on by `varying()`, through a shader function as deep that the vertex stage calls, and in a
+    lighting model's term, what depends on a light inside the loop and what depends on none before it; and 32 shader
+    functions, each reading in its body the call it is also handed, each written once; one derivative, and one sample,
+    each read by the bodies of two shader functions the vertex stage calls, each function refused by its name; and a
+    light sum read by both stages, what depends on no light written before each stage's own loop;
   - each refusal of § The compiler, in its words.
 - **Part 3, on each leg's GPU** (`tests/src/shaders.kama`):
   - every module the node cases wrote, compiled by the leg's own WGSL compiler (naga natively and in Firefox, Tint in

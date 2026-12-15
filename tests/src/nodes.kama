@@ -11,7 +11,8 @@ import {
     graphics::modelWorldMatrix, graphics::cameraViewProjectionMatrix, graphics::wgslNumber,
     graphics::MeshBasicMaterial, graphics::Color, graphics::Node, graphics::Mat4Node, graphics::Mat3Node,
     graphics::normalLocal, graphics::modelNormalMatrix, graphics::normalWorld, graphics::positionWorld, graphics::faceDirection,
-    graphics::MeshStandardMaterial,
+    graphics::MeshStandardMaterial, graphics::ReflectedLight, graphics::LightingModel, graphics::lit as underLights,
+    graphics::dFdx, graphics::dfg,
     Verdicts,
 };
 export { nodeCases, ShaderCase, nodeShaders };
@@ -723,10 +724,54 @@ unsafe fn void refusalCases(ref Verdicts found) {
 // A graph nested deep. The builder walks a graph a level a node, so the depth it takes is held to the stack's: the
 // web's is 256 KiB, and a debug build's frames are its largest. 128 rounds of x * x + 0.25 nest 256 operations, each
 // round's value read twice by the next, so each is a let and the WGSL stays flat, as a material's own does.
-fn FloatNode nested(ref NodeBuilder b) {
-    FloatNode x = b.uniformFloat(name: "r");
+fn FloatNode rounds(FloatNode from) {
+    FloatNode x = from;
     for (isize i = 0; i < 128; i = i + 1) { x = x * x + 0.25; }
     return x;
+}
+fn FloatNode nested(ref NodeBuilder b) { return rounds(from: b.uniformFloat(name: "r")); }
+// A shader function whose body is the rounds over its parameter.
+fn FloatNode deep(FloatNode value) {
+    Shared<ShaderFunction> f = new ShaderFunction.make(name: "deep");
+    FloatNode a = param(function: f, name: "a", value: value);
+    return called(function: f, body: rounds(from: a));
+}
+// 32 shader functions, each reading in its body the value it is also handed, the call of the one before: a walk
+// that wrote a function once for each way its call is reached would write the first 2^31 times.
+fn FloatNode stacked() {
+    Shared<ShaderFunction> first = new ShaderFunction.make(name: "f0");
+    FloatNode x = called(function: first, body: constant(value: 0.5));
+    for (int32 k = 1; k < 32; k = k + 1) {
+        Shared<ShaderFunction> f = new ShaderFunction.make(name: "f${k}");
+        FloatNode a = param(function: f, name: "a", value: x);
+        x = called(function: f, body: a + x);
+    }
+    return x;
+}
+// A shader function `name` whose body adds `by`, a value from outside it, to its parameter.
+fn FloatNode adding(string name, FloatNode by) {
+    Shared<ShaderFunction> f = new ShaderFunction.make(name: give name);
+    FloatNode a = param(function: f, name: "a", value: constant(value: 1.0));
+    return called(function: f, body: a + by);
+}
+// A lighting model whose terms are a light's colour times `by`, which depends on no light.
+type resource Dimmed implements LightingModel {
+    FloatNode by;
+    public ctor make(FloatNode by) { this.by = give by; }
+    public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
+        return ReflectedLight.of(diffuse: lightColor * this.by, specular: lightColor * this.by);
+    }
+    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: irradiance); }
+}
+// A lighting model whose term is the rounds over a light's values, times `steady`, which depends on no light.
+type resource DeepLit implements LightingModel {
+    FloatNode steady;
+    public ctor make(FloatNode steady) { this.steady = give steady; }
+    public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
+        FloatNode x = rounds(from: dot(a: lightDirection, b: lightColor));
+        return ReflectedLight.of(diffuse: lightColor * x * this.steady, specular: lightColor * x);
+    }
+    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: irradiance); }
 }
 unsafe fn void depthCases(ref Verdicts found, ref DynamicArray<ShaderCase> shaders) {
     {
@@ -741,6 +786,136 @@ unsafe fn void depthCases(ref Verdicts found, ref DynamicArray<ShaderCase> shade
         found.add(name: "NodeBuilder: a graph nested 256 operations deep compiles, each round a let, on the web's 256 KiB stack in a debug build too",
                   why: np == 0 && lets == 128 && written ? "" : "${np} problem(s), ${lets} let(s), its first and last ${written}");
         shaders.add(item: ShaderCase.make(name: "nested 256 deep", wgsl: give got));
+    }
+    // Each node of such a graph is read twice by the next, so a walk that looked into a node once for each way it is
+    // reached would take 2^128 steps. Every walk the builder makes looks into a node once: a value's shape, taken for
+    // a varying; whether a value samples or takes a derivative, asked of a function the vertex stage calls; and the
+    // parts of a light's term.
+    {
+        NodeBuilder b = NodeBuilder.make(settings: rcd());
+        FloatNode x = varying(value: nested(b: ref b));
+        b.fragmentColor(node: vec4(xyz: vec3(x: x, y: x, z: x), w: constant(value: 1.0)));
+        string got = b.wgsl();
+        isize np = b.problems().length();
+        int32 lets = b.letCount();
+        // the vertex stage's lets, its clip position, then the varying, the last round written in place
+        bool written = got.contains(substring: "  let n126 = ((n125 * n125) + 0.25);\n  v.clip = ")
+            && got.contains(substring: ";\n  v.v0 = ((n126 * n126) + 0.25);\n  return v;\n")
+            && got.contains(substring: "vec4f(vec3f(v.v0, v.v0, v.v0), 1.0)");
+        found.add(name: "NodeBuilder: ...and handed to the fragment stage by varying(), the vertex stage writing it, its shape taken once a node",
+                  why: np == 0 && lets == 127 && written ? "" : "${np} problem(s), ${lets} let(s), written ${written}");
+        shaders.add(item: ShaderCase.make(name: "nested 256 deep, a varying", wgsl: give got));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: rcd());
+        FloatNode x = varying(value: deep(value: nested(b: ref b)));
+        b.fragmentColor(node: vec4(xyz: vec3(x: x, y: x, z: x), w: constant(value: 1.0)));
+        string got = b.wgsl();
+        isize np = b.problems().length();
+        int32 lets = b.letCount();
+        bool written = got.contains(substring: "fn deep(a: f32) -> f32 {\n  let n0 = ((a * a) + 0.25);\n")
+            && got.contains(substring: "  let n126 = ((n125 * n125) + 0.25);\n  return ((n126 * n126) + 0.25);\n}\n")
+            && got.contains(substring: "  let n126 = ((n125 * n125) + 0.25);\n  v.clip = ")
+            && got.contains(substring: ";\n  v.v0 = deep(((n126 * n126) + 0.25));\n  return v;\n");
+        found.add(name: "NodeBuilder: ...and through a shader function as deep that the vertex stage calls, each asked once whether it samples or takes a derivative",
+                  why: np == 0 && lets == 254 && written ? "" : "${np} problem(s), ${lets} let(s), written ${written}");
+        shaders.add(item: ShaderCase.make(name: "nested 256 deep, a function", wgsl: give got));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: rcd());
+        DeepLit model = DeepLit.make(steady: nested(b: ref b));
+        b.fragmentColor(node: vec4(xyz: underLights(model: ref model), w: constant(value: 1.0)));
+        string got = b.wgsl();
+        isize np = b.problems().length();
+        int32 lets = b.letCount();
+        // what depends on no light, before the loop; the two sums and the loop's index; the term inside the loop
+        bool written = got.contains(substring: "  let n127 = ((n126 * n126) + 0.25);\n  var n128 = vec3f();\n  var n129 = vec3f();\n"
+                + "  for (var n130 = 0u; n130 < frame.directionalCount; n130 = n130 + 1u) {\n"
+                + "    let n131 = dot(directionalLights[n130].direction, directionalLights[n130].color);\n"
+                + "    let n132 = ((n131 * n131) + 0.25);\n")
+            && got.contains(substring: "    let n259 = ((n258 * n258) + 0.25);\n"
+                + "    n128 = n128 + ((directionalLights[n130].color * n259) * n127);\n"
+                + "    n129 = n129 + (directionalLights[n130].color * n259);\n  }\n");
+        found.add(name: "NodeBuilder: ...and in a lighting model's term, what depends on a light inside the loop and what depends on none before it, each part looked into once",
+                  why: np == 0 && lets == 257 && written ? "" : "${np} problem(s), ${lets} let(s), written ${written}");
+        shaders.add(item: ShaderCase.make(name: "nested 256 deep, a light's term", wgsl: give got));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: rcd());
+        FloatNode x = stacked();
+        b.fragmentColor(node: vec4(xyz: vec3(x: x, y: x, z: x), w: constant(value: 1.0)));
+        string got = b.wgsl();
+        isize np = b.problems().length();
+        int32 lets = b.letCount();
+        // callees first, each function once, a call written over its argument's
+        bool written = got.contains(substring: "fn f0() -> f32 {\n  return 0.5;\n}\nfn f1(a: f32) -> f32 {\n  return (a + f0());\n}\n"
+                + "fn f2(a: f32) -> f32 {\n  return (a + f1(f0()));\n}\nfn f3(a: f32) -> f32 {\n  return (a + f2(f1(f0())));\n}\n")
+            && got.contains(substring: "fn f31(a: f32) -> f32 {\n  return (a + f30(f29(f28(")
+            && got.contains(substring: "  let n0 = f31(f30(f29(f28(")
+            && got.contains(substring: "vec4f(vec3f(n0, n0, n0), 1.0)");
+        found.add(name: "NodeBuilder: ...and 32 shader functions, each reading in its body the call it is also handed, are each written once",
+                  why: np == 0 && lets == 1 && written ? "" : "${np} problem(s), ${lets} let(s), written ${written}");
+        shaders.add(item: ShaderCase.make(name: "32 functions, each over the one before", wgsl: give got));
+    }
+    // What is kept of a node asked once is that node's answer: one derivative, and one sample, each read by the bodies
+    // of two shader functions the vertex stage calls, has both functions refused, each by its name.
+    {
+        NodeBuilder b = NodeBuilder.make(settings: rcd());
+        FloatNode slope = dFdx(v: b.uniformFloat(name: "r"));
+        FloatNode both = adding(name: "one", by: slope) + adding(name: "two", by: slope);
+        b.vertexPosition(node: vec4(xyz: positionLocal() * both, w: constant(value: 1.0)));
+        string got = b.wgsl();
+        DynamicArray<string> said = b.problems();
+        string first = said.length() > 0 ? copy said[0] : "";
+        string second = said.length() > 1 ? copy said[1] : "";
+        isize np = said.length();
+        found.add(name: "NodeBuilder: one derivative read by the bodies of two shader functions the vertex stage calls has each refused, by its name",
+                  why: np == 2 && first == "the shader function `one` takes a derivative and is called in the vertex stage, where WGSL's dpdx and dpdy cannot run: call it in the fragment stage"
+                      && second == "the shader function `two` takes a derivative and is called in the vertex stage, where WGSL's dpdx and dpdy cannot run: call it in the fragment stage"
+                      ? "" : "${np} problem(s): " + first + "; " + second);
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: rcd());
+        FloatNode r = b.uniformFloat(name: "r");
+        FloatNode texel = dfg(roughness: r, dotNV: r).x();
+        FloatNode both = adding(name: "one", by: texel) + adding(name: "two", by: texel);
+        b.vertexPosition(node: vec4(xyz: positionLocal() * both, w: constant(value: 1.0)));
+        string got = b.wgsl();
+        DynamicArray<string> said = b.problems();
+        string first = said.length() > 0 ? copy said[0] : "";
+        string second = said.length() > 1 ? copy said[1] : "";
+        isize np = said.length();
+        found.add(name: "NodeBuilder: ...and one sample, read through the DFG table's function by two such bodies, has each refused, by its name",
+                  why: np == 2 && first == "the shader function `one` samples a texture and is called in the vertex stage, where WGSL's textureSample cannot run: call it in the fragment stage"
+                      && second == "the shader function `two` samples a texture and is called in the vertex stage, where WGSL's textureSample cannot run: call it in the fragment stage"
+                      ? "" : "${np} problem(s): " + first + "; " + second);
+    }
+    // What a stage keeps of its light sums is that stage's: the fragment stage reads two models' light, and the vertex
+    // stage the first's again, handed on by varying(). Each stage writes what depends on no light before its own loop,
+    // the vertex stage the first model's part alone.
+    {
+        NodeBuilder b = NodeBuilder.make(settings: rcd());
+        FloatNode r = b.uniformFloat(name: "r");
+        Dimmed first = Dimmed.make(by: r * 2.0);
+        Dimmed second = Dimmed.make(by: r * 3.0);
+        Vec3Node lightOfFirst = underLights(model: ref first);
+        Vec3Node lightOfSecond = underLights(model: ref second);
+        b.fragmentColor(node: vec4(xyz: lightOfFirst + lightOfSecond + varying(value: lightOfFirst), w: constant(value: 1.0)));
+        string got = b.wgsl();
+        isize np = b.problems().length();
+        bool vertexWritten = got.contains(substring: "  var v: Varyings;\n  let n0 = (material.r * 2.0);\n  var n1 = vec3f();\n  var n2 = vec3f();\n"
+                + "  for (var n3 = 0u; n3 < frame.directionalCount; n3 = n3 + 1u) {\n"
+                + "    n1 = n1 + (directionalLights[n3].color * n0);\n    n2 = n2 + (directionalLights[n3].color * n0);\n  }\n  v.clip = ")
+            && got.contains(substring: ";\n  v.v0 = ((n1 + frame.ambient) + (n2 + frame.ambient));\n  return v;\n");
+        bool fragmentWritten = got.contains(substring: " -> @location(0) vec4f {\n  let n0 = (material.r * 2.0);\n  let n1 = (material.r * 3.0);\n"
+                + "  var n2 = vec3f();\n  var n3 = vec3f();\n  var n4 = vec3f();\n  var n5 = vec3f();\n"
+                + "  for (var n6 = 0u; n6 < frame.directionalCount; n6 = n6 + 1u) {\n"
+                + "    n2 = n2 + (directionalLights[n6].color * n0);\n    n3 = n3 + (directionalLights[n6].color * n0);\n"
+                + "    n4 = n4 + (directionalLights[n6].color * n1);\n    n5 = n5 + (directionalLights[n6].color * n1);\n  }\n"
+                + "  let shaded = max(vec4f(((((n2 + frame.ambient) + (n3 + frame.ambient)) + ((n4 + frame.ambient) + (n5 + frame.ambient))) + v.v0), 1.0), vec4f(0.0));\n");
+        found.add(name: "NodeBuilder: a light sum read by both stages is looped over in each, what depends on no light written before each stage's own loop and no other stage's",
+                  why: np == 0 && vertexWritten && fragmentWritten ? "" : "${np} problem(s), the vertex stage ${vertexWritten}, the fragment stage ${fragmentWritten}: " + got);
+        shaders.add(item: ShaderCase.make(name: "a light sum in both stages", wgsl: give got));
     }
 }
 

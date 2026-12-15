@@ -1365,8 +1365,9 @@ Firefox's WebGPU does.
   - a camera inside a room, a box not mirrored, seeing a box outside it through the walls it does not draw, which a depth
     prepass that wrote them would hide (part 4).
 - **Part 3's second part, with no GPU** (`tests/src/nodes.kama`): `normalWorld()` and `positionWorld()` spelled, two
-  reads of the normal sharing one varying, and two varyings alike but for their operator kept apart; the normal matrix
-  refused in the fragment stage; `Mat3Node`'s type and operators; and `normal` and `mat3x3f` refused as names.
+  reads of the normal sharing one varying, and two varyings alike but for their operator, for the member they read or
+  for the built-in they call kept apart; the normal matrix refused in the fragment stage; `Mat3Node`'s type and
+  operators; and `normal` and `mat3x3f` refused as names.
 - **Part 3's second part, on each leg's GPU** (`tests/src/normals.kama`): a box turned 25 degrees about x and 35 about
   y under a parent scaled (2, 0.5, 1), a shear, drawn by a program's own material showing `normalWorld()` as a colour.
   Every texel is held, within 2 steps, to a face's normal worked in float64 as S⁻¹ R n and encoded as the sRGB target

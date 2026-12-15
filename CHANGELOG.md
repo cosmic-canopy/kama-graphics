@@ -64,8 +64,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   function reading in its body a call it is also handed. Each node is now looked into once, and each shader function
   written once.
 - The compiler takes less of the stack to write a graph: 384 bytes a nested node in a debug web build, where it took
-  about 4.4 KB, so a graph nested 256 operations deep compiles on the web's 256 KiB stack. The standard material's own
-  graph, about 49 deep, overflowed it in a debug web build once flat shading was in, which no version had.
+  about 4.4 KB, so a graph nested 256 operations deep compiles on the web's 256 KiB stack. A material of the tests'
+  own, 40 to 52 values summed, about 50 levels deep, overflowed it in a debug web build once flat shading was in, which
+  no version had; the library's own materials go 15 levels deep at most.
 - Every node has three.js's `name()`/`nameMut()`, `""` until a program names it, and `getObjectByName(name:)`, the first
   node below it so named, its children depth-first (kyoten's rendering.md § Decided, 2026-12-13). three.js's also checks
   the node itself first, which joins when kama's KR-395 lets a node hand back the `Shared` that holds it.

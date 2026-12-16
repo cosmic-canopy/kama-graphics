@@ -189,6 +189,16 @@ unsafe fn string isDefault(const Shared<MeshStandardMaterial> m, string name) {
     return why;
 }
 
+// Attribute `name` of `geo`: its type, its item size and whether it is normalized, or "none" where it is not there, so a
+// loader that drops one fails a case rather than ending the run in `getAttribute`'s panic.
+unsafe fn string kindOf(const Shared<BufferGeometry> geo, string name) {
+    if (!geo.hasAttribute(name: name)) { return "none"; }
+    string t = typeOf(a: geo.getAttribute(name: name));
+    isize size = geo.getAttribute(name: name).itemSize();
+    string normal = geo.getAttribute(name: name).normalized() ? "normalized" : "not normalized";
+    return "${t} of ${size}, ${normal}";
+}
+
 unsafe fn void attributeCases(ref Verdicts found) {
     // one triangle, every attribute glTF names and two it does not
     Bin bin = Bin.make();
@@ -226,18 +236,12 @@ unsafe fn void attributeCases(ref Verdicts found) {
                     if (all != "position, normal, tangent, uv, uv1, color, skinIndex, skinWeight, _custom, foo") {
                         why = why + "its attributes are ${all}; ";
                     }
-                    string colour = typeOf(a: geo.getAttribute(name: "color"));
-                    isize colourSize = geo.getAttribute(name: "color").itemSize();
-                    bool colourNormalized = geo.getAttribute(name: "color").normalized();
-                    if (colour != "uint8" || colourSize != 4 || !colourNormalized) {
-                        why = why + "its colour is ${colour} of ${colourSize}, normalized ${colourNormalized}; ";
-                    }
-                    string second = typeOf(a: geo.getAttribute(name: "uv1"));
-                    bool secondNormalized = geo.getAttribute(name: "uv1").normalized();
-                    if (second != "uint16" || !secondNormalized) { why = why + "its uv1 is ${second}, normalized ${secondNormalized}; "; }
-                    string joints = typeOf(a: geo.getAttribute(name: "skinIndex"));
-                    bool jointsNormalized = geo.getAttribute(name: "skinIndex").normalized();
-                    if (joints != "uint8" || jointsNormalized) { why = why + "its skinIndex is ${joints}, normalized ${jointsNormalized}; "; }
+                    string colour = kindOf(geo: copy geo, name: "color");
+                    if (colour != "uint8 of 4, normalized") { why = why + "its colour is ${colour}; "; }
+                    string second = kindOf(geo: copy geo, name: "uv1");
+                    if (second != "uint16 of 2, normalized") { why = why + "its uv1 is ${second}; "; }
+                    string joints = kindOf(geo: copy geo, name: "skinIndex");
+                    if (joints != "uint8 of 4, not normalized") { why = why + "its skinIndex is ${joints}; "; }
                     isize vertices = geo.vertexCount();
                     if (vertices != 3) { why = why + "it has ${vertices} vertices; "; }
                     string index = indexOf(g: copy geo);
@@ -425,9 +429,13 @@ unsafe fn void materialCases(ref Verdicts found) {
     DynamicArray<uint16> tri = DynamicArray.empty();
     tri.add(item: 0); tri.add(item: 1); tri.add(item: 2);
     isize i4 = bin4.u16s(values: tri, shape: "SCALAR", size: 1, normalized: false);
+    isize q4 = bin4.floats(values: positions(n: 4), shape: "VEC3", size: 3);
+    isize n4 = bin4.floats(values: floatsOf(n: 12, from: 0.0), shape: "VEC3", size: 3);
     string rest4 = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p4}}, \"indices\": ${i4}}]}, "
         + "{\"primitives\": [{\"attributes\": {\"POSITION\": ${p4}}, \"indices\": ${i4}, \"mode\": 4}, "
-        + "{\"attributes\": {\"POSITION\": ${p4}}, \"indices\": ${i4}, \"mode\": 5}, {\"attributes\": {\"POSITION\": ${p4}}}]}]";
+        + "{\"attributes\": {\"POSITION\": ${p4}}, \"indices\": ${i4}, \"mode\": 5}, {\"attributes\": {\"POSITION\": ${p4}}}]}, "
+        + "{\"primitives\": [{\"attributes\": {\"POSITION\": ${p4}, \"NORMAL\": ${n4}}}, {\"attributes\": {\"NORMAL\": ${n4}, \"POSITION\": ${p4}}}, "
+        + "{\"attributes\": {\"POSITION\": ${q4}}, \"indices\": ${i4}}]}]";
     Result<GLTF, GLTFError> r4 = parsedFile(file: bin4.file(rest: rest4));
     string why4 = "";
     match (r4) {
@@ -437,9 +445,13 @@ unsafe fn void materialCases(ref Verdicts found) {
             if (!sameObject(a: copy a, b: g.meshes()[1].primitives()[0].geometry())) { why4 = why4 + "the same primitive twice is two geometries; "; }
             if (sameObject(a: copy a, b: g.meshes()[1].primitives()[1].geometry())) { why4 = why4 + "a strip shares a triangle list's geometry; "; }
             if (sameObject(a: copy a, b: g.meshes()[1].primitives()[2].geometry())) { why4 = why4 + "a primitive with no index shares one with an index; "; }
+            if (!sameObject(a: g.meshes()[2].primitives()[0].geometry(), b: g.meshes()[2].primitives()[1].geometry())) {
+                why4 = why4 + "the same attributes listed in another order are two geometries; ";
+            }
+            if (sameObject(a: copy a, b: g.meshes()[2].primitives()[2].geometry())) { why4 = why4 + "a POSITION of another accessor shares one; "; }
         }
     };
-    found.add(name: "glTF meshes: primitives of the same accessors, index and mode share one geometry, as r187's `createPrimitiveKey`",
+    found.add(name: "glTF meshes: primitives of the same accessors, in any order, index and mode share one geometry, as r187's `createPrimitiveKey`",
               why: give why4);
 }
 
@@ -487,6 +499,15 @@ unsafe fn void refusalCases(ref Verdicts found) {
     prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"material\": 0");
     pointers.add(item: "/meshes/0/primitives/0/material"); words.add(item: "no material 0");
     names.add(item: "a material the file does not have");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}, \"NORMAL\": -1}");
+    pointers.add(item: "/meshes/0/primitives/0/attributes/NORMAL"); words.add(item: "no accessor -1");
+    names.add(item: "an attribute naming accessor -1");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": -1");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "no accessor -1");
+    names.add(item: "an index naming accessor -1");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"material\": -1");
+    pointers.add(item: "/meshes/0/primitives/0/material"); words.add(item: "no material -1");
+    names.add(item: "material -1");
     prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"mode\": 7");
     pointers.add(item: "/meshes/0/primitives/0/mode"); words.add(item: "its mode is 7");
     names.add(item: "a mode past glTF's seven");
@@ -500,25 +521,25 @@ unsafe fn void refusalCases(ref Verdicts found) {
     pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its index 2 is 4");
     names.add(item: "an index past the last vertex");
     prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${ir}");
-    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "primitive restart");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its index 2 is 65535, the largest a uint16 holds, which glTF reserves for primitive restart");
     names.add(item: "a uint16 index of 65535, primitive restart's value");
     prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${ir8}");
-    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its index 1 is 255");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its index 1 is 255, the largest a uint8 holds, which glTF reserves for primitive restart");
     names.add(item: "a uint8 index of 255, primitive restart's value");
     prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${ir32}");
-    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its index 0 is 4294967295");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its index 0 is 4294967295, the largest a uint32 holds, which glTF reserves for primitive restart");
     names.add(item: "a uint32 index of 4294967295, primitive restart's value");
     prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${ifloat}");
-    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "unsigned integer");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its accessor ${ifloat} is not one unsigned integer an item");
     names.add(item: "a float index");
     prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${inorm}");
-    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "unsigned integer");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its accessor ${inorm} is not one unsigned integer an item");
     names.add(item: "a normalized index");
     prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${ivec}");
-    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "unsigned integer");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its accessor ${ivec} is not one unsigned integer an item");
     names.add(item: "an index of two values an item");
     prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${isigned}");
-    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "unsigned integer");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its accessor ${isigned} is not one unsigned integer an item");
     names.add(item: "a signed index");
     for (isize i = 0; i < prims.length(); i = i + 1) {
         string rest = "\"meshes\": [{\"primitives\": [{" + prims[i] + "}]}]";
@@ -550,6 +571,8 @@ unsafe fn void refusalCases(ref Verdicts found) {
     mpointers.add(item: "/materials/0/pbrMetallicRoughness/baseColorFactor/1"); mnames.add(item: "a factor past float32's range");
     mats.add(item: "{\"pbrMetallicRoughness\": {\"metallicFactor\": -1e300}}");
     mpointers.add(item: "/materials/0/pbrMetallicRoughness/metallicFactor"); mnames.add(item: "a metallicFactor past float32's range");
+    mats.add(item: "{\"pbrMetallicRoughness\": {\"roughnessFactor\": 1e39}}");
+    mpointers.add(item: "/materials/0/pbrMetallicRoughness/roughnessFactor"); mnames.add(item: "a roughnessFactor past float32's range");
     for (isize i = 0; i < mats.length(); i = i + 1) {
         string rest = "\"materials\": [" + mats[i] + "]";
         string why = refusedAt(r: parsedFile(file: bin.file(rest: rest)), pointer: copy mpointers[i], word: "");

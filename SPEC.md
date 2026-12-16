@@ -1390,7 +1390,9 @@ Firefox's WebGPU does.
     `let`; the rounds handed on by `varying()`, the vertex stage writing their lets; the rounds as a lighting model's
     term, inside the loop over the lights; and each kind of node at the bound, rounds over it nesting 33 levels so a
     level more or less for the kind moves the `let`: a negative number, an absent colour's `vec4f(1.0)` and its member,
-    the normal on each side, `dFdx` and `dFdy`, and a varying inside a varying's source;
+    the normal on each side, `dFdx` and `dFdy`, and a varying inside a varying's source; a `let` read twice, its
+    second read nesting none; and a program's own name, written where it is read however deep its text, as every leaf
+    is, its text counted as WebKit counts;
   - graphs freed with no level of the stack a node: a chain 300,000 deep, 50,000 shader functions each called in the
     body of the next or holding the call of the one before as a value only it holds, a function whose body is 300,000
     deep, and a function two calls alone hold, which keeps its values and body when one goes;

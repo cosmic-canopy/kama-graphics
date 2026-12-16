@@ -5,6 +5,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Fixed: a graph of any depth is freed** (kyoten's rendering.md § Decided, 2026-12-16, part 1), where letting a node
+  go freed its arguments by recursion, so a chain past about 3,250 nodes ended a debug web build's run when it was let
+  go, and past 7,800 a release one's ("Maximum call stack size exceeded"). A node lets go of what it holds from a
+  to-do list: before a handle is let go, what its node holds is taken out of it, a `Weak` saying after whether the node
+  went, and what one still held elsewhere holds is put back. kama's `Shared` cannot say whether a handle is the last, as
+  Rust's `Rc::into_inner` does (kyoten's KY-88). The tests' web build grows its memory, as the cube's and every game's
+  on kyoten do, so its cases can hold a graph past 16 MB.
 - **Fixed: a program's own node made with `Expr.make`, of a kind that takes arguments, is refused in words** (kyoten's
   rendering.md § Decided, the entry of 2026-12-14 on the compiler's walk, which found it), where the compile panicked
   with an index out of bounds since 0.1.0: an operator, a member, a varying, a derivative, a normal turned to the face

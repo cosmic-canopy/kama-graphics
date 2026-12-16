@@ -7,7 +7,7 @@
 // The library's own shader functions are typed nodes too (`ShaderFunction`, as TSL's `Fn(…).setLayout(…)`): a kama
 // function whose body is built from its parameters, written into a material's WGSL once where the material reaches it.
 
-import { std::collections::DynamicArray, std::memory::Shared };
+import { std::collections::DynamicArray, std::memory::Shared, std::memory::Weak, std::memory::swap };
 export {
     Node, Expr, ExprKind, FloatNode, Vec2Node, Vec3Node, Vec4Node, Mat3Node, Mat4Node, ShaderFunction, param, called,
     constant, vec2, vec3, vec4, dfg, dot, normalize, max, min, mix, saturate, sqrt, exp2, pow, varying,
@@ -64,10 +64,85 @@ type resource Expr {
     public const fn isize argCount() { return this.args.length(); }
     public const fn Shared<Expr> argAt(isize i) { return copy this.args[i]; }
     public const fn Optional<Shared<ShaderFunction>> calledFunction() { return copy this.callee; }
+    // Its arguments and the function it calls exchanged with `args` and `callee`: taken out of it, or put back.
+    fn void unlinkInto(ref DynamicArray<Shared<Expr>> args, ref Optional<Shared<ShaderFunction>> callee) {
+        swap(a: ref this.args, b: ref args);
+        swap(a: ref this.callee, b: ref callee);
+    }
+    // What it holds is let go from a to-do list (`unlinked`), so a graph of any depth is freed with no level of the stack
+    // a node, where letting each argument go in turn freed a chain by recursion (kyoten's rendering.md § Decided,
+    // 2026-12-16, part 1).
+    ~Expr() {
+        DynamicArray<Shared<Expr>> exprs = DynamicArray.empty();
+        Optional<Shared<ShaderFunction>> function = Optional::None;
+        this.unlinkInto(args: ref exprs, callee: ref function);
+        functionLetGo(from: ref function, exprs: ref exprs);
+        unlinked(exprs: ref exprs);
+    }
 
     friend withArgs[arg];
     friend called[arg, calls];
+    friend letGoOfExpr[unlinkInto];
 }
+
+// Lets go of `exprs`, and of all that only they hold, one handle at a time. Before a handle is let go, what its node
+// holds is taken out of it, so a node freed then finds nothing to free; a `Weak` taken first says, by not upgrading
+// after, whether it went, and what a node still held elsewhere holds is put back. A shader function a node called is
+// taken apart the same way when the node goes, its values and its body joining the list. kama's `Shared` cannot say
+// whether a handle is the last, as Rust's `Rc::into_inner` does, which would make this one step.
+fn void unlinked(ref DynamicArray<Shared<Expr>> exprs) {
+    while (exprs.length() > 0) {
+        Optional<Shared<Expr>> next = exprs.pop();
+        match (give next) { case Some(value: e): { letGoOfExpr(e: give e, exprs: ref exprs); } case None: { } };
+    }
+}
+fn void letGoOfExpr(Shared<Expr> e, ref DynamicArray<Shared<Expr>> exprs) {
+    Weak<Expr> seen = e.downgrade();
+    DynamicArray<Shared<Expr>> args = DynamicArray.empty();
+    Optional<Shared<ShaderFunction>> callee = Optional::None;
+    e.unlinkInto(args: ref args, callee: ref callee);
+    letGo::<Shared<Expr>>(handle: give e);
+    Optional<Shared<Expr>> still = seen.tryUpgrade();
+    match (give still) {
+        case Some(value: held): { held.unlinkInto(args: ref args, callee: ref callee); }
+        case None: { joined(from: ref args, exprs: ref exprs); functionLetGo(from: ref callee, exprs: ref exprs); }
+    };
+}
+// The function `from` holds, if any, let go: taken apart first, its values and body joining `exprs`, as a node is.
+fn void functionLetGo(ref Optional<Shared<ShaderFunction>> from, ref DynamicArray<Shared<Expr>> exprs) {
+    Optional<Shared<ShaderFunction>> taken = Optional::None;
+    swap(a: ref from, b: ref taken);
+    match (give taken) {
+        case Some(value: f): {
+            Weak<ShaderFunction> seen = f.downgrade();
+            DynamicArray<Shared<Expr>> values = DynamicArray.empty();
+            Optional<Shared<Expr>> body = Optional::None;
+            f.unlinkInto(values: ref values, body: ref body);
+            letGo::<Shared<ShaderFunction>>(handle: give f);
+            Optional<Shared<ShaderFunction>> still = seen.tryUpgrade();
+            match (give still) {
+                case Some(value: held): { held.unlinkInto(values: ref values, body: ref body); }
+                case None: { joined(from: ref values, exprs: ref exprs); bodyJoined(from: ref body, exprs: ref exprs); }
+            };
+        }
+        case None: { }
+    };
+}
+// Each node of `from` moved to the end of `exprs`, `from` left empty.
+fn void joined(ref DynamicArray<Shared<Expr>> from, ref DynamicArray<Shared<Expr>> exprs) {
+    while (from.length() > 0) {
+        Optional<Shared<Expr>> next = from.pop();
+        bodyJoined(from: ref next, exprs: ref exprs);
+    }
+}
+// The node `from` holds, if any, moved to the end of `exprs`, `from` left empty.
+fn void bodyJoined(ref Optional<Shared<Expr>> from, ref DynamicArray<Shared<Expr>> exprs) {
+    Optional<Shared<Expr>> taken = Optional::None;
+    swap(a: ref from, b: ref taken);
+    match (give taken) { case Some(value: x): { exprs.add(item: give x); } case None: { } };
+}
+// Takes `handle` and lets it go: its object is freed here if it was the last.
+fn void letGo<T>(T handle) { }
 
 fn Shared<Expr> exprOf(ExprKind kind, string text, string wgslType) {
     Shared<Expr> e = new Expr.make(kind: kind, text: give text, wgslType: give wgslType, amount: 0.0);
@@ -383,9 +458,17 @@ type resource ShaderFunction {
     fn void finish(Shared<Expr> e) { this.body = Optional::Some(value: give e); }
     const fn isize valueCount() { return this.values.length(); }
     const fn Shared<Expr> valueAt(isize i) { return copy this.values[i]; }
+    // Its values and its body exchanged with `values` and `body`: taken out of it, or put back. A function needs no
+    // destructor of its own: one freed by its last handle lets go of its values and body, each an `Expr`, which frees
+    // all below it from a to-do list.
+    fn void unlinkInto(ref DynamicArray<Shared<Expr>> values, ref Optional<Shared<Expr>> body) {
+        swap(a: ref this.values, b: ref values);
+        swap(a: ref this.body, b: ref body);
+    }
 
     friend param[declare];
     friend called[finish, valueCount, valueAt];
+    friend functionLetGo[unlinkInto];
 }
 
 // A parameter of `function` named `name`, taking `value` at this call: in the body, a node of `value`'s type.

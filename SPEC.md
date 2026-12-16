@@ -778,6 +778,9 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
   serves every type.
 - **A node is a reference, as TSL's are.** Handing one on shares it, since each is `Copyable(bare: copy)` over a shared
   expression, so a node used twice is one expression.
+- **A graph of any depth is freed,** from a to-do list and never a level of the stack a node, so a chain built in a loop
+  is as long as memory takes: what a node holds, and a shader function's values and body, are taken out of it before
+  its handle is let go.
 - **Operators by operand type, as WGSL's:**
   - `+ - * /` between two nodes of a type;
   - a vector with a float, a float times a vector, and a number less a vec3;

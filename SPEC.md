@@ -1763,10 +1763,11 @@ Firefox's WebGPU does.
   way a mesh or a material cannot be drawn as the file means it refused at its pointer, and what only breaks the
   validator's rules read as three.js reads it); `glTF mesh nodes:` and `glTF draws:` (a node's mesh in its scene,
   `tests/src/gltf_mesh_nodes.kama`: a node that is its mesh's `Mesh` or `Group`, a point primitive's stand-in, each
-  object named as three.js names it, `_instance_` copies, a node in two scenes, `meshIndexOf` and `primitiveIndexOf`;
-  then on the GPU, a loaded quad drawn byte for byte as the same quad built by hand, plain and in vertex colours, a
-  mesh two nodes use drawn at each, and a mesh of a triangle list and a strip drawn each in its material, front faces
-  alone, beside a point primitive that draws nothing yet); and `material-flags:` (a
+  object named as three.js names it, `_instance_` copies counted on at each use, a node in two scenes, `meshIndexOf`
+  and `primitiveIndexOf`; then on the GPU, a loaded quad drawn byte for byte as the same quad built by hand, plain and
+  in vertex colours, a mesh two nodes use drawn at each, a mesh of a triangle list and a strip drawn each in its
+  material, front faces alone, beside a point primitive that draws nothing yet, and a fan drawn as both its triangles
+  beside a line, a line loop and a line strip that draw nothing yet); and `material-flags:` (a
   material's side, `tests/src/sides.kama`: its default, `MaterialState.defaults()`'s, `sideMut()`, `state()` and
   `graphVersion()` with no GPU, then a quad drawn and read
   back on each leg, turned away under each side, facing the camera and mirrored under `BackSide`, lit from the camera's

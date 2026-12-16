@@ -135,6 +135,17 @@ type resource Wrapped implements LightingModel {
     public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
 }
 
+// The same function read twice inside the loop, so the loop writes a let of its own after writing the function.
+type resource WrappedTwice implements LightingModel {
+    int32 made = 0;
+    public ctor make() { }
+    public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
+        FloatNode falloff = wrapped(x: dot(a: normalWorld(), b: lightDirection));
+        return ReflectedLight.of(diffuse: lightColor * falloff, specular: lightColor * (falloff * 0.25));
+    }
+    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+}
+
 // A model whose direct() scales each light's colour by `k`, and gives nothing from the ambient light: two of them sum
 // over the lights two terms that differ in `k` alone.
 type resource Scaled implements LightingModel {
@@ -189,6 +200,27 @@ type resource Nested implements LightingModel {
     public ctor make() { }
     public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
         Toon inner = Toon.make();
+        Vec3Node again = lit(model: ref inner);
+        return ReflectedLight.of(diffuse: again, specular: black());
+    }
+    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+}
+
+// A model whose terms read no light, and one whose direct() sums it: the sum inside the loop reads no light of its own.
+type resource Unlit implements LightingModel {
+    int32 made = 0;
+    public ctor make() { }
+    public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
+        return ReflectedLight.of(diffuse: vec3(x: constant(value: 0.5), y: constant(value: 0.5), z: constant(value: 0.5)),
+                                 specular: black());
+    }
+    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+}
+type resource NestedUnlit implements LightingModel {
+    int32 made = 0;
+    public ctor make() { }
+    public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
+        Unlit inner = Unlit.make();
         Vec3Node again = lit(model: ref inner);
         return ReflectedLight.of(diffuse: again, specular: black());
     }
@@ -405,6 +437,23 @@ unsafe fn void lightCases(ref Verdicts found) {
     }
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
+        WrappedTwice wrap = WrappedTwice.make();
+        b.fragmentColor(node: vec4(xyz: lit(model: ref wrap), w: constant(value: 1.0)));
+        string all = b.wgsl();
+        DynamicArray<string> problems = b.problems();
+        string text = "fn wrap(a: f32) -> f32 {\n  let n0 = ((a * 0.5) + 0.5);\n  return (n0 * n0);\n}\n";
+        string loop = "  for (var n3 = 0u; n3 < frame.directionalCount; n3 = n3 + 1u) {\n"
+            + "    let n4 = wrap(dot(n0, directionalLights[n3].direction));\n"
+            + "    n1 = n1 + (directionalLights[n3].color * n4);\n";
+        string why = "";
+        if (problems.length() > 0) { why = "refused: " + problems[0]; }
+        else if (!all.contains(substring: text)) { why = "the function is not written so: " + all; }
+        else if (!all.contains(substring: loop)) { why = "the loop's let is not written so: " + all; }
+        found.add(name: "lit(): ...and read twice there, the loop's let of its call, written after the function, at the loop's indent",
+                  why: give why);
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         Toon first = Toon.make();
         Vec3Node before = lit(model: ref first);
         Reader reader = Reader.make(prior: before);
@@ -434,6 +483,14 @@ unsafe fn void lightCases(ref Verdicts found) {
         b.fragmentColor(node: vec4(xyz: lit(model: ref nested), w: constant(value: 1.0)));
         string all = b.wgsl();
         found.add(name: "lit(): a model whose direct() calls lit() again is refused",
+                  why: holds(problems: b.problems(), want: "the scene's lights are summed inside a lighting model's direct(), by lit() called there or its result read there, and direct() is itself written inside the loop over the lights"));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
+        NestedUnlit nested = NestedUnlit.make();
+        b.fragmentColor(node: vec4(xyz: lit(model: ref nested), w: constant(value: 1.0)));
+        string all = b.wgsl();
+        found.add(name: "lit(): ...and so is one whose direct() sums a model whose terms read no light",
                   why: holds(problems: b.problems(), want: "the scene's lights are summed inside a lighting model's direct(), by lit() called there or its result read there, and direct() is itself written inside the loop over the lights"));
     }
     {

@@ -1362,13 +1362,14 @@ Firefox's WebGPU does.
     same graph handed on by `varying()`, through a shader function as deep that the vertex stage calls, and in a
     lighting model's term, what depends on a light inside the loop and what depends on none before it; and 32 shader
     functions, each reading in its body the call it is also handed, each written once; one derivative, and one sample,
-    each read by the bodies of two shader functions the vertex stage calls, each function refused by its name; and a
-    light sum read by both stages, what depends on no light written before each stage's own loop;
+    each read by the bodies of two shader functions the vertex stage calls, each function refused by its name, and a
+    program's own sample read so, each body reading it after a part that samples nothing; and a light sum read by both
+    stages, what depends on no light written before each stage's own loop;
   - a compile's time growing with its graph's size (`tests/src/growth.kama`): a graph of 32,000 parts compiled in under
     6 times as long as 32 of 1,000, each side timed as one interval, the fastest of three runs, the ratio the machine's
-    own, for each shape that met all it had met again: parts each read once, each read twice, a sum handed on by
-    `varying()`, the body of a shader function the vertex stage calls, a shader function a part, and a lighting model's
-    term;
+    own, for each shape that met all it had met again: parts each read once, each read twice, a let each, long beside
+    the compile's work on its node, a sum handed on by `varying()`, the body of a shader function the vertex stage
+    calls, a shader function a part, and a lighting model's term;
   - graphs walked on the compiler's own lists (`tests/src/deep.kama`), each 100,000 rounds of x * x + 0.25 deep, each
     round a `let`: in the fragment stage, handed on by `varying()`, as the body of a shader function the vertex stage
     calls, and in a lighting model's term; and 30,000 shader functions, each calling the next in its body, written

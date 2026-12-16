@@ -1016,7 +1016,15 @@ digits, which a float64 holds exactly. Measured over every float32 (kyoten's `.s
 - a light's direction or colour read outside the loop over the lights, as a model that keeps one from `direct` for later
   would, or a program's own light value made with `Expr.make`;
 - the lights summed inside a model's `direct()`, by `lit()` called there or an earlier `lit()`'s result read there, and
-  the lights read inside a shader function.
+  the lights read inside a shader function;
+- a module a browser would refuse for its nesting: its first line nesting past 128 levels as Chrome's parser (Tint)
+  counts them or as Safari's (WebKit) does, named with both counts and its first 48 characters. Both count a level at
+  each open brace and at each statement. Inside a statement Tint counts one at each parenthesis, call, index, template
+  list and unary operator, and WebKit one at each parenthesis, index and unary operator, two at a call, and one at an
+  `array`'s count, every other template argument being a type to it. The module is read as both parsers read it, its
+  comments and blank space counting nothing and its template lists found as WGSL's spec finds them. Since a node the
+  compiler writes is a `let` past 32 levels (above), only a program's own name can nest so deep. The general form's
+  deep lines are the module's own, so the module alone is counted.
 
 WGSL's reserved words beyond its keywords are refused by the GPU's own compile, reported as every WGSL error is.
 
@@ -1393,6 +1401,15 @@ Firefox's WebGPU does.
     the normal on each side, `dFdx` and `dFdy`, and a varying inside a varying's source; a `let` read twice, its
     second read nesting none; and a program's own name, written where it is read however deep its text, as every leaf
     is, its text counted as WebKit counts;
+  - a module a browser would refuse for its nesting refused, its line named with both counts (`tests/src/nesting.kama`),
+    and each module the compile accepts compiled on the leg's GPU, at the bound both ways: returned by a shader
+    function, 126 parentheses nesting 128 and 127 refused, 63 calls nesting 128 as WebKit counts and 64 refused, 126
+    unary operators and 127; inside the loop over the lights, a term over 124 parentheses and 125; and the module read
+    as the parsers read it, `&&` one operator, a block comment holding another, a line comment and WGSL's blank space
+    past ASCII counting nothing, a `<` after a number a comparison and one after a name a template list, spaced or not,
+    an `array`'s count a level in as WebKit counts, an array's type inside an array's template list none to WebKit, a
+    count inside a count one more, and calls of `f32(` and of a program's own `f_2X(` each a call; and a refused line's
+    start cut at a character's start;
   - graphs freed with no level of the stack a node: a chain 300,000 deep, 50,000 shader functions each called in the
     body of the next or holding the call of the one before as a value only it holds, a function whose body is 300,000
     deep, and a function two calls alone hold, which keeps its values and body when one goes;

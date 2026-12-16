@@ -22,6 +22,25 @@
 // over a subtraction, nesting 31 as WebKit counts, the call closed and the binary minus adding nothing. A sample is the
 // one kind not here: the library samples only in DFGLUT's body, over its two
 // parameters, four levels, so no graph puts one at the bound.
+//
+// Part 5 (the same entry): each module the compiler writes is counted as Tint's parser counts it, Chrome's, and as
+// WebKit's, Safari's, and one either would refuse is refused, its line named. Both count a level at each open brace
+// and at each statement, and inside it Tint one at each parenthesis, call, index, template list and unary operator,
+// WebKit one at each parenthesis, index and unary operator, two at a call and one at an array's count; each refuses past
+// 128. A program's own name is the node whose text can nest that deep, written where it is read, as every leaf is:
+// - returned by a shader function, 126 parentheses nest 128 both ways and compile on each leg's GPU, 127 are refused;
+// - 63 calls nest 128 as WebKit counts and 65 as Tint does, and compile; 64 are refused, Safari's count alone past;
+// - 126 unary operators nest 128 both ways and compile, 127 are refused;
+// - inside the loop over the lights, two braces deep, a lighting model's term reading a name of 124 parentheses, a
+//   let (part 4), nests 128 and compiles, and one of 125 is refused;
+// - the module is read as both parsers read it, token by token: `&&` is one operator, never `&` over its operand; a
+//   comment counts nothing, a block comment holding another nor a line comment; a `<` after a number compares, and one
+//   after a name opens a template list, spaced or not, found as WGSL's spec finds them; and WebKit reads a template
+//   list's arguments as types, but for an array's count, an expression a level in, so an array's type inside an array's
+//   template list is no level to it, and an array's count inside a count one more. Each is held at the bound, a module
+//   accepted compiling on each leg's GPU, and one refused with its counts.
+// A refused module goes to no GPU; one the compile accepts goes to each, so a count that let one too deep through
+// would be refused there too, by Chrome's own parser.
 
 import {
     std::collections::DynamicArray, std::memory::Shared,
@@ -150,6 +169,77 @@ fn string nestedAs(ref NodeBuilder b, int32 lets, const ref DynamicArray<string>
         if (!got.contains(substring: lines[i])) { why = "it does not write: " + lines[i]; }
     }
     shaders.add(item: ShaderCase.make(name: give name, wgsl: give got));
+    return why;
+}
+
+// `count` unary minus signs, each before the next, over 1.0.
+fn string negations(isize count) {
+    string out = "";
+    for (isize i = 0; i < count; i = i + 1) { out = out + "- "; }
+    return out + "1.0";
+}
+// A shader function `name` with no parameter returning a program's own name written `text`.
+fn FloatNode returning(string name, string text) {
+    Shared<ShaderFunction> f = new ShaderFunction.make(name: give name);
+    Shared<Expr> e = new Expr.make(kind: ExprKind::Name, text: give text, wgslType: "f32", amount: 0.0);
+    return called(function: give f, body: FloatNode.of(e: give e));
+}
+// A lighting model whose diffuse term is each light's colour times a program's own name written `text`.
+type resource NamedTerm implements LightingModel {
+    string text;
+    public ctor make(string text) { this.text = give text; }
+    public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
+        Shared<Expr> e = new Expr.make(kind: ExprKind::Name, text: copy this.text, wgslType: "f32", amount: 0.0);
+        Vec3Node none = vec3(x: constant(value: 0.0), y: constant(value: 0.0), z: constant(value: 0.0));
+        return ReflectedLight.of(diffuse: lightColor * FloatNode.of(e: give e), specular: none);
+    }
+    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: irradiance); }
+}
+// "" when `b` compiled with no problem and wrote `line`; its module kept in `shaders` as `name`, for each leg's GPU.
+fn string acceptedAs(ref NodeBuilder b, string line, string name, ref DynamicArray<ShaderCase> shaders) {
+    string got = b.wgsl();
+    DynamicArray<string> problems = b.problems();
+    string why = "";
+    if (problems.length() > 0) { why = "refused: " + problems[0]; }
+    else if (!got.contains(substring: line)) { why = "it does not write: " + line; }
+    shaders.add(item: ShaderCase.make(name: give name, wgsl: give got));
+    return why;
+}
+// "" when `b`'s compile was refused, its one problem naming the line `line` of its module, nesting `tint` levels as
+// Tint counts and `webkit` as WebKit does. A module the compile accepts is kept in `shaders` as `name`, so each leg's
+// GPU says what it makes of it.
+fn string refusedAs(ref NodeBuilder b, string line, int32 tint, int32 webkit, string name,
+                    ref DynamicArray<ShaderCase> shaders) {
+    string got = b.wgsl();
+    DynamicArray<string> problems = b.problems();
+    // the line's number, counted from 1, and its text as the problem shows it: its first 48 characters, past its indent
+    isize number = 0;
+    isize at = 0;
+    isize lines = 1;
+    string start = "";
+    while (at < got.length() && number == 0) {
+        isize end = at;
+        while (end < got.length() && got[end] != 10) { end = end + 1; }
+        string here = got.substring(start: at, end: end);
+        if (here == line) {
+            number = lines;
+            string trimmed = here.trimStart();
+            start = trimmed.length() > 48 ? trimmed.substring(start: 0, end: 48) + "…" : copy trimmed;
+        }
+        at = end + 1;
+        lines = lines + 1;
+    }
+    string want = "line ${number} of the WGSL nests ${tint} levels as Chrome's parser counts them (Tint) and ${webkit} as "
+        + "Safari's (WebKit), where each takes 128: " + start;
+    string why = "";
+    if (number == 0) { why = "it does not write: " + line; }
+    else if (problems.length() != 1) {
+        isize n = problems.length();
+        string first = n > 0 ? copy problems[0] : "none";
+        why = "${n} problems, not one: " + first;
+    }
+    else if (problems[0] != want) { why = "it says: " + problems[0] + ", not: " + want; }
+    if (problems.length() == 0) { shaders.add(item: ShaderCase.make(name: copy name, wgsl: copy got)); }
     return why;
 }
 
@@ -333,5 +423,170 @@ fn void nestingCases(ref Verdicts found, ref DynamicArray<ShaderCase> shaders) {
         lines.add(item: "  let shaded = max(vec4f(n0, 1.0), vec4f(0.0));\n");
         found.add(name: "...and a program's own name whose text closes a call, then nests 31 parentheses over a subtraction, nests 31",
                   why: nestedAs(b: ref b, lets: 1, lines: lines, name: "a name's text counted", shaders: ref shaders));
+    }
+    // part 5: a module a browser would refuse
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = wrappedText(prefix: "(", from: "1.0", count: 126);
+        b.fragmentColor(node: coloured(x: returning(name: "parens", text: copy text)));
+        found.add(name: "a module nesting 128 levels as Tint and WebKit count is written: 126 parentheses returned by a shader function",
+                  why: acceptedAs(b: ref b, line: "  return " + text + ";", name: "126 parentheses", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = wrappedText(prefix: "(", from: "1.0", count: 127);
+        b.fragmentColor(node: coloured(x: returning(name: "parens", text: copy text)));
+        found.add(name: "...and one nesting 129 is refused, its line named: 127",
+                  why: refusedAs(b: ref b, line: "  return " + text + ";", tint: 129, webkit: 129, name: "127 parentheses",
+                                 shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = wrappedText(prefix: "abs(", from: "1.0", count: 63);
+        b.fragmentColor(node: coloured(x: returning(name: "calls", text: copy text)));
+        found.add(name: "...63 calls, two levels each as WebKit counts and one as Tint does, nest 128 and 65 and are written",
+                  why: acceptedAs(b: ref b, line: "  return " + text + ";", name: "63 calls", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = wrappedText(prefix: "abs(", from: "1.0", count: 64);
+        b.fragmentColor(node: coloured(x: returning(name: "calls", text: copy text)));
+        found.add(name: "...and 64 are refused, past Safari's count alone",
+                  why: refusedAs(b: ref b, line: "  return " + text + ";", tint: 66, webkit: 130, name: "64 calls",
+                                 shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = negations(count: 126);
+        b.fragmentColor(node: coloured(x: returning(name: "negated", text: copy text)));
+        found.add(name: "...126 unary operators nest 128 and are written",
+                  why: acceptedAs(b: ref b, line: "  return " + text + ";", name: "126 unary operators", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = negations(count: 127);
+        b.fragmentColor(node: coloured(x: returning(name: "negated", text: copy text)));
+        found.add(name: "...and 127 are refused",
+                  why: refusedAs(b: ref b, line: "  return " + text + ";", tint: 129, webkit: 129, name: "127 unary operators",
+                                 shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = wrappedText(prefix: "(", from: "1.0", count: 124);
+        NamedTerm model = NamedTerm.make(text: copy text);
+        b.fragmentColor(node: vec4(xyz: lit(model: ref model), w: constant(value: 1.0)));
+        found.add(name: "...inside the loop over the lights, two braces deep, a term over 124 parentheses nests 128 and is written",
+                  why: acceptedAs(b: ref b, line: "    let n4 = (directionalLights[n3].color * " + text + ");",
+                                  name: "124 parentheses in the loop", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = wrappedText(prefix: "(", from: "1.0", count: 125);
+        NamedTerm model = NamedTerm.make(text: copy text);
+        b.fragmentColor(node: vec4(xyz: lit(model: ref model), w: constant(value: 1.0)));
+        found.add(name: "...and one over 125 is refused",
+                  why: refusedAs(b: ref b, line: "    let n4 = (directionalLights[n3].color * " + text + ");", tint: 129,
+                                 webkit: 129, name: "125 parentheses in the loop", shaders: ref shaders));
+    }
+    // part 5: the modules counted token by token, as the parsers take them
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = wrappedText(prefix: "f32(", from: "1.0", count: 64);
+        b.fragmentColor(node: coloured(x: returning(name: "converted", text: copy text)));
+        found.add(name: "...a call of a name with a digit in it is a call as well: 64 of `f32(` are refused",
+                  why: refusedAs(b: ref b, line: "  return " + text + ";", tint: 66, webkit: 130, name: "64 conversions",
+                                 shaders: ref shaders));
+    }
+    {
+        // a program's own function, called once by the graph so it is declared, then 64 deep in a name's text
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = wrappedText(prefix: "f_2X(", from: "1.0", count: 64);
+        b.fragmentColor(node: coloured(x: roundsFunction(name: "f_2X", value: constant(value: 1.0), count: 1)
+                                          + returning(name: "deep", text: copy text)));
+        found.add(name: "...as is a call of a program's own function named with `_`, a digit and a capital: 64 of `f_2X(` are refused",
+                  why: refusedAs(b: ref b, line: "  return " + text + ";", tint: 66, webkit: 130, name: "64 calls of f_2X",
+                                 shaders: ref shaders));
+    }
+    {
+        // the line's 48th byte inside a character: the line's start is cut before it
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string xs = "";
+        for (isize i = 0; i < 37; i = i + 1) { xs = xs + "x"; }
+        b.fragmentColor(node: coloured(x: returning(name: "cut", text: "/* " + xs + "é */ " + wrappedText(prefix: "(", from: "1.0", count: 127))));
+        string got = b.wgsl();
+        DynamicArray<string> problems = b.problems();
+        string want = "(Tint) and 129 as Safari's (WebKit), where each takes 128: return /* " + xs + "…";
+        string why = "";
+        if (problems.length() != 1) {
+            isize n = problems.length();
+            why = "${n} problems, not one";
+        } else if (!problems[0].endsWith(suffix: want)) { why = "it says: " + problems[0]; }
+        found.add(name: "...and a refused line's start is cut at a character's start, its 48th byte inside one", why: give why);
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = "select(0.0, 1.0, true && " + wrappedText(prefix: "(", from: "true", count: 124) + ")";
+        b.fragmentColor(node: coloured(x: returning(name: "both", text: copy text)));
+        found.add(name: "...`&&` is one operator, never `&` over its operand: 124 parentheses after it inside a call nest 127 and 128 and are written",
+                  why: acceptedAs(b: ref b, line: "  return " + text + ";", name: "&& over 124 parentheses", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string deep = wrappedText(prefix: "(", from: "1.0", count: 126);
+        // WGSL's blank space past ASCII after `return`, each ending a name: NEL, the two direction marks, and the line
+        // and paragraph separators
+        string blank = "\u{85}\u{200E}\u{200F}\u{2028}\u{2029}";
+        b.fragmentColor(node: coloured(x: returning(name: "commented", text: blank + "/* ( /* ( */ ( */ // (\n" + deep)));
+        found.add(name: "...a comment counts nothing, a block comment holding another nor a line comment, and WGSL's blank space past ASCII is no name: 126 parentheses after them nest 128 and are written",
+                  why: acceptedAs(b: ref b, line: "\n" + deep + ";", name: "126 parentheses after comments", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = "select(0.0, 1.0, 0.5<array<f32, " + wrappedText(prefix: "(", from: "1", count: 123) + ">(1.0)[0])";
+        b.fragmentColor(node: coloured(x: returning(name: "counted", text: copy text)));
+        found.add(name: "...a `<` after a number compares, and one after a name opens a template list, a level as Tint counts, and an array's count inside it one more as WebKit does: 123 parentheses there nest 127 and 128 and are written",
+                  why: acceptedAs(b: ref b, line: "  return " + text + ";", name: "an array's count 123 deep", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = "select(0.0, 1.0, 0.5<array<f32, " + wrappedText(prefix: "(", from: "1", count: 124) + ">(1.0)[0])";
+        b.fragmentColor(node: coloured(x: returning(name: "counted", text: copy text)));
+        found.add(name: "...and 124 are refused, past Safari's count alone",
+                  why: refusedAs(b: ref b, line: "  return " + text + ";", tint: 128, webkit: 129, name: "an array's count 124 deep",
+                                 shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = "select(0.0, 1.0, 0.5 < array <f32, " + wrappedText(prefix: "(", from: "1", count: 124) + ">(1.0)[0])";
+        b.fragmentColor(node: coloured(x: returning(name: "spaced", text: copy text)));
+        found.add(name: "...as are they written with spaces, a template list whatever the blank space before its `<`",
+                  why: refusedAs(b: ref b, line: "  return " + text + ";", tint: 128, webkit: 129, name: "a spaced array's count 124 deep",
+                                 shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = "select(0.0, 1.0, 0.5<array<array<f32, " + wrappedText(prefix: "(", from: "1", count: 123)
+            + ">, 1>(array<f32, 1>(1.0))[0][0])";
+        b.fragmentColor(node: coloured(x: returning(name: "nested", text: copy text)));
+        found.add(name: "...an array's type inside an array's template list is a level as Tint counts and none as WebKit does, which reads it as a type: its count 123 deep nests 128 both ways and is written",
+                  why: acceptedAs(b: ref b, line: "  return " + text + ";", name: "an array type's count 123 deep", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = "select(0.0, 1.0, 0.5<array<array<f32, " + wrappedText(prefix: "(", from: "1", count: 124)
+            + ">, 1>(array<f32, 1>(1.0))[0][0])";
+        b.fragmentColor(node: coloured(x: returning(name: "nested", text: copy text)));
+        found.add(name: "...and one 124 deep is refused",
+                  why: refusedAs(b: ref b, line: "  return " + text + ";", tint: 129, webkit: 129, name: "an array type's count 124 deep",
+                                 shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        string text = "select(0.0, 1.0, 0.5<array<f32, array<u32, " + wrappedText(prefix: "(", from: "1", count: 123)
+            + ">(1u)[0]>(1.0)[0])";
+        b.fragmentColor(node: coloured(x: returning(name: "counts", text: copy text)));
+        found.add(name: "...and an array's count inside an array's count is an expression in one, a level more as WebKit counts: 123 deep is refused",
+                  why: refusedAs(b: ref b, line: "  return " + text + ";", tint: 128, webkit: 129, name: "an array's count in a count 123 deep",
+                                 shaders: ref shaders));
     }
 }

@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a module a browser would refuse for its nesting is refused by the compile** (kyoten's rendering.md §
+  Decided, 2026-12-16, part 5), where it reached the GPU and failed there, in Chrome or in Safari alone. Each module
+  the compiler writes is counted as Chrome's parser (Tint) and Safari's (WebKit) count it, and its first line past 128
+  levels either way is a problem in `problems()`, naming the line, both counts and its first 48 characters, and the
+  material draws nothing. Only a program's own name can nest that deep, since a node the compiler writes is a `let`
+  past 32 levels; no module the tests wrote before is refused.
 - **Fixed: a deep graph's WGSL is parsed by every browser** (kyoten's rendering.md § Decided, 2026-12-16, part 4),
   where a node read once was always written inside the one reading it, so a graph read once all the way down nested
   its WGSL as deep as it was, and Chrome refused a statement past 127 levels, Safari past 128 and Firefox past about 200.

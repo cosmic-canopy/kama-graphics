@@ -168,6 +168,278 @@ fn int32 nestingOf(const ref string text) {
     return deepest;
 }
 
+// Whether `c` begins a WGSL name: a letter, `_`, or a byte of a character past ASCII, as a name's XID characters are.
+fn bool nameStart(uint8 c) { return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95 || c >= 128; }
+// Whether `c` continues one: those, and a digit.
+fn bool nameChar(uint8 c) { return nameStart(c: c) || (c >= 48 && c <= 57); }
+// Whether `text` from `start` to `end` is `word`.
+fn bool isWord(const ref string text, isize start, isize end, const ref string word) {
+    if (end - start != word.length()) { return false; }
+    for (isize i = 0; i < word.length(); i = i + 1) { if (text[start + i] != word[i]) { return false; } }
+    return true;
+}
+// Whether the name in `text` from `start` to `end` is a keyword an expression follows, so that a `(` after it groups and
+// a `-` after it negates: `return`, `case`, `const_assert`, and the statements' `if`, `for`, `while` and `switch`.
+fn bool beforeExpression(const ref string text, isize start, isize end) {
+    return isWord(text: text, start: start, end: end, word: "return") || isWord(text: text, start: start, end: end, word: "if")
+        || isWord(text: text, start: start, end: end, word: "for") || isWord(text: text, start: start, end: end, word: "while")
+        || isWord(text: text, start: start, end: end, word: "switch") || isWord(text: text, start: start, end: end, word: "case")
+        || isWord(text: text, start: start, end: end, word: "const_assert");
+}
+
+// The end of the blank space or the comment at `at` in `text`, as WGSL has them, or `at` when there is none: a blank
+// character, a line comment up to its line feed, or a block comment with any nested in it.
+fn isize blankEnd(const ref string text, isize at) {
+    isize n = text.length();
+    uint8 c = text[at];
+    if (c == 32 || (c >= 9 && c <= 13)) { return at + 1; }   // space, and tab, line feed, VT, FF and carriage return
+    if (c == 194 && at + 1 < n && text[at + 1] == 133) { return at + 2; }   // U+0085
+    if (c == 226 && at + 2 < n && text[at + 1] == 128
+        && (text[at + 2] == 142 || text[at + 2] == 143 || text[at + 2] == 168 || text[at + 2] == 169)) {
+        return at + 3;   // U+200E, U+200F, U+2028 and U+2029
+    }
+    if (c != 47 || at + 1 >= n || (text[at + 1] != 47 && text[at + 1] != 42)) { return at; }
+    isize end = at + 2;
+    if (text[at + 1] == 47) {
+        while (end < n && text[end] != 10) { end = end + 1; }
+        return end;
+    }
+    int32 open = 1;
+    while (end < n && open > 0) {
+        if (text[end] == 47 && end + 1 < n && text[end + 1] == 42) { open = open + 1; end = end + 2; }
+        else if (text[end] == 42 && end + 1 < n && text[end + 1] == 47) { open = open - 1; end = end + 2; }
+        else { end = end + 1; }
+    }
+    return end;
+}
+
+// The end of the token at `at` in `text`, where no blank space or comment is, as Tint's and WebKit's lexers take it: a
+// name, a number, or an operator, the longest first, but for `>`, always alone, since a template list may end at the
+// first `>` of a `>>`, a `>=` or a `>>=`.
+fn isize tokenEnd(const ref string text, isize at) {
+    isize n = text.length();
+    uint8 c = text[at];
+    isize end = at + 1;
+    if (nameStart(c: c)) {
+        while (end < n && nameChar(c: text[end])) { end = end + 1; }
+        return end;
+    }
+    if ((c >= 48 && c <= 57) || (c == 46 && end < n && text[end] >= 48 && text[end] <= 57)) {
+        // a number: its digits, point, exponent and suffix, and a sign after its exponent's letter, a hexadecimal one's `p`
+        bool hex = c == 48 && end < n && (text[end] == 120 || text[end] == 88);
+        while (end < n) {
+            uint8 d = text[end];
+            uint8 before = text[end - 1];
+            bool exponent = hex ? (before == 112 || before == 80) : (before == 101 || before == 69);
+            if (!nameChar(c: d) && d != 46 && !((d == 43 || d == 45) && exponent)) { break; }
+            end = end + 1;
+        }
+        return end;
+    }
+    if (end >= n) { return end; }
+    uint8 d = text[end];
+    if (c == 60 && d == 60) { return end + 1 < n && text[end + 1] == 61 ? end + 2 : end + 1; }   // `<<` and `<<=`
+    if ((c == 38 && (d == 38 || d == 61)) || (c == 124 && (d == 124 || d == 61))              // `&&` `&=` `||` `|=`
+        || (c == 45 && (d == 62 || d == 45 || d == 61)) || (c == 43 && (d == 43 || d == 61))  // `->` `--` `-=` `++` `+=`
+        || (d == 61 && (c == 60 || c == 33 || c == 61 || c == 42 || c == 47 || c == 37 || c == 94))) {   // `<=` `!=` `==`...
+        return end + 1;
+    }
+    return end;
+}
+
+// WGSL's template list discovery (the WGSL spec § Template Lists, read at gpuweb a2614fdd7c), as Tint's lexer and
+// WebKit's parser run it: a mark for each byte of `module`, 1 at a `<` that opens a template list and 2 at the `>` that
+// closes it. A `<` after a name is a candidate, closed by the first `>` at its depth of parentheses and brackets; a `;`, a
+// `{`, a `:` or an assignment's `=` drops every candidate, and a `)`, a `]`, `&&` or `||` those at its own depth.
+fn DynamicArray<uint8> templateLists(const ref string module) {
+    DynamicArray<uint8> marks = DynamicArray.empty();
+    for (isize i = 0; i < module.length(); i = i + 1) { marks.add(item: 0); }
+    DynamicArray<isize> starts = DynamicArray.empty();   // each candidate's `<`...
+    DynamicArray<int32> depths = DynamicArray.empty();   // ...and its depth
+    int32 depth = 0;
+    bool afterName = false;
+    isize i = 0;
+    while (i < module.length()) {
+        isize blank = blankEnd(text: module, at: i);
+        if (blank > i) { i = blank; continue; }
+        isize end = tokenEnd(text: module, at: i);
+        uint8 c = module[i];
+        bool single = end - i == 1;
+        if (single && c == 60 && afterName) {
+            starts.add(item: i);
+            depths.add(item: depth);
+        } else if (single && c == 62) {
+            if (depths.length() > 0 && depths[depths.length() - 1] == depth) {
+                popped(stack: ref depths);
+                isize start = popped(stack: ref starts);
+                marks[start] = 1;
+                marks[i] = 2;
+            } else if (end < module.length() && module[end] == 61) {
+                end = end + 1;   // `>=`, whose `=` is no assignment
+            }
+        } else if (single && (c == 40 || c == 91)) {
+            depth = depth + 1;
+        } else if ((single && (c == 41 || c == 93)) || isWord(text: module, start: i, end: end, word: "&&")
+                   || isWord(text: module, start: i, end: end, word: "||")) {
+            while (depths.length() > 0 && depths[depths.length() - 1] == depth) {
+                popped(stack: ref depths);
+                popped(stack: ref starts);
+            }
+            if (single && depth > 0) { depth = depth - 1; }
+        } else if (single && (c == 59 || c == 123 || c == 58 || c == 61)) {
+            depth = 0;
+            starts = DynamicArray.empty();
+            depths = DynamicArray.empty();
+        }
+        afterName = nameStart(c: c);
+        i = end;
+    }
+    return marks;
+}
+
+// At the line feed at `at` in `module`, or its end: the problem for the line it ends when that nests past 128 levels
+// either way, `tint` as Tint counts them and `webkit` as WebKit does, and else "", the next line begun.
+fn string lineEnded(const ref string module, isize at, ref int32 line, ref isize lineStart, ref int32 tint,
+                    ref int32 webkit) {
+    if (tint > 128 || webkit > 128) {
+        isize from = lineStart;
+        while (from < at && (module[from] == 32 || module[from] == 9)) { from = from + 1; }
+        isize cut = at - from > 48 ? from + 48 : at;
+        // back to the start of a character
+        while (cut > from && cut < at && module[cut] >= 128 && module[cut] < 192) { cut = cut - 1; }
+        string start = module.substring(start: from, end: cut);
+        if (cut < at) { start = start + "…"; }
+        int32 number = line;
+        int32 tints = tint;
+        int32 webkits = webkit;
+        return "line ${number} of the WGSL nests ${tints} levels as Chrome's parser counts them (Tint) and "
+            + "${webkits} as Safari's (WebKit), where each takes 128: " + start;
+    }
+    line = line + 1;
+    lineStart = at + 1;
+    tint = 0;
+    webkit = 0;
+    return "";
+}
+
+// The WGSL `module` as Chrome's and Safari's parsers take it: the problem for its first line either would refuse, or ""
+// (kyoten's rendering.md § Decided, 2026-12-16, part 5). Each parser recurses, a level for each construct nested, and
+// refuses past 128 levels: Tint's, Chrome's (src/tint/lang/wgsl/reader/parser/parser.cc, kMaxParseDepth, read at Dawn
+// 6072b70), and WebKit's, Safari's (Source/WebGPU/WGSL/Parser.cpp, CHECK_RECURSION, at 3a4560452f). Both count a level
+// at each open brace and at each statement. Inside a statement Tint counts one at each parenthesis, call, index,
+// template list and unary operator. WebKit counts one at each parenthesis, index and unary operator, two at a call, its
+// argument list and the argument in it, and none at a template list, whose arguments it reads as types, but for an
+// `array`'s count, an expression, one level in (its own type nesting it counts apart, to 15). A unary operator's level
+// lasts to the end of its operand. The module is read as both lexers read it, its comments and blank space counting
+// nothing and its template lists found as WGSL's spec finds them (`templateLists`). Measured on Chrome for Testing 157:
+// 126 parentheses returned by a shader function compile and 127 are refused, as are 127 unary operators and, inside the
+// loop over the lights, 125 parentheses. One pass over the text, each open group on a list, so a module of any depth is
+// counted.
+fn string tooDeep(const ref string module) {
+    DynamicArray<uint8> marks = templateLists(module: module);
+    int32 braces = 0;
+    int32 tint = 0;                                       // the open groups' levels as Tint counts them...
+    int32 webkit = 0;                                     // ...and as WebKit counts them
+    DynamicArray<uint8> closers = DynamicArray.empty();   // each open group: what closes it, `)`, `]` or `>`
+    DynamicArray<int32> tints = DynamicArray.empty();     // its levels as Tint counts them
+    DynamicArray<int32> webkits = DynamicArray.empty();   // and as WebKit does
+    DynamicArray<bool> types = DynamicArray.empty();      // whether it is an `array`'s template list, before its count
+    DynamicArray<int32> unary = DynamicArray.empty();     // the unary operators pending: the statement's, then each group's
+    unary.add(item: 0);
+    int32 pending = 0;                                    // all of them
+    int32 line = 1;
+    isize lineStart = 0;
+    int32 lineTint = 0;
+    int32 lineWebkit = 0;
+    bool operand = false;                                 // whether the last token ended an operand
+    bool callee = false;                                  // and whether a `(` after it calls: a name, or a template list
+    isize nameAt = 0;                                     // the last name
+    isize nameEnd = 0;
+    isize i = 0;
+    while (i < module.length()) {
+        isize blank = blankEnd(text: module, at: i);
+        if (blank > i) {
+            for (isize k = i; k < blank; k = k + 1) {
+                if (module[k] == 10) {
+                    string refused = lineEnded(module: module, at: k, line: ref line, lineStart: ref lineStart,
+                                               tint: ref lineTint, webkit: ref lineWebkit);
+                    if (!refused.isEmpty()) { return refused; }
+                }
+            }
+            i = blank;
+            continue;
+        }
+        isize end = tokenEnd(text: module, at: i);
+        uint8 c = module[i];
+        bool single = end - i == 1;
+        int32 under = braces + 1 + pending;              // the statement's levels, and its unary operators'
+        bool afterOperand = operand;
+        bool afterCallee = callee;
+        operand = false;
+        callee = false;
+        if (nameStart(c: c) || (c >= 48 && c <= 57) || (c == 46 && !single)) {
+            // a name or a number: an operand, at the levels open
+            if (under + tint > lineTint) { lineTint = under + tint; }
+            if (under + webkit > lineWebkit) { lineWebkit = under + webkit; }
+            bool keyword = nameStart(c: c) && beforeExpression(text: module, start: i, end: end);
+            operand = !keyword;
+            callee = nameStart(c: c) && !keyword;
+            if (nameStart(c: c)) {
+                nameAt = i;
+                nameEnd = end;
+            }
+        } else if ((single && (c == 40 || c == 91)) || marks[i] == 1) {
+            // a group opened: a call's arguments, a grouping, an index, or a template list
+            bool call = c == 40 && afterCallee;
+            int32 w = marks[i] == 1 ? 0 : call ? 2 : 1;
+            closers.add(item: marks[i] == 1 ? 62 : c == 40 ? 41 : 93);
+            tints.add(item: 1);
+            webkits.add(item: w);
+            types.add(item: marks[i] == 1 && isWord(text: module, start: nameAt, end: nameEnd, word: "array"));
+            unary.add(item: 0);
+            tint = tint + 1;
+            webkit = webkit + w;
+            if (under + tint > lineTint) { lineTint = under + tint; }
+            int32 listed = under + webkit - (call ? 1 : 0);   // a call's argument list, a level before its argument
+            if (listed > lineWebkit) { lineWebkit = listed; }
+        } else if ((single && (c == 41 || c == 93)) || marks[i] == 2) {
+            if (closers.length() > 0) {
+                popped(stack: ref closers);
+                popped(stack: ref types);
+                tint = tint - popped(stack: ref tints);
+                webkit = webkit - popped(stack: ref webkits);
+                pending = pending - popped(stack: ref unary);
+            }
+            operand = true;
+            callee = marks[i] == 2;
+        } else if (!afterOperand && ((single && (c == 45 || c == 33 || c == 126 || c == 42 || c == 38))
+                                     || isWord(text: module, start: i, end: end, word: "--"))) {
+            // a unary operator, its level lasting to its operand's end; `--` before an operand is two negations, as
+            // both parsers split it
+            int32 count = single ? 1 : 2;
+            unary[unary.length() - 1] = unary[unary.length() - 1] + count;
+            pending = pending + count;
+            if (under + count + tint > lineTint) { lineTint = under + count + tint; }
+            if (under + count + webkit > lineWebkit) { lineWebkit = under + count + webkit; }
+        } else if (!(single && (c == 46 || c == 64))) {
+            // anything but a member's `.` and an attribute's `@` ends an operand, and its unary operators with it
+            pending = pending - unary[unary.length() - 1];
+            unary[unary.length() - 1] = 0;
+            if (single && c == 123) { braces = braces + 1; }
+            if (single && c == 125) { braces = braces - 1; }
+            if (single && c == 44 && types.length() > 0 && types[types.length() - 1]) {
+                // an `array`'s comma in its template list: its count next, an expression, a level in as WebKit counts
+                types[types.length() - 1] = false;
+                webkits[webkits.length() - 1] = webkits[webkits.length() - 1] + 1;
+                webkit = webkit + 1;
+            }
+        }
+        i = end;
+    }
+    return lineEnded(module: module, at: module.length(), line: ref line, lineStart: ref lineStart, tint: ref lineTint,
+                     webkit: ref lineWebkit);
+}
+
 // A question asked of a node, itself or through what it reads: whether it reads a light, takes a derivative, or
 // samples a texture.
 type enum Asked { Light, Derivative, Sample }
@@ -1301,6 +1573,8 @@ type resource NodeBuilder {
             + "@fragment fn fs(v: Varyings, @builtin(front_facing) facing: bool) -> @location(0) vec4f {\n" + generalFacingLet + shading + culled + exposed
             + "@fragment fn fsCull(v: Varyings, @builtin(front_facing) facing: bool) {\n" + culled + "}\n";
         this.assembled = true;
+        string refused = tooDeep(module: written);
+        if (!refused.isEmpty()) { this.problem(words: copy refused); }
         return written;
     }
 }

@@ -959,9 +959,11 @@ calls no built-in of its own, so a program's function may be named `determinant`
 as written by hand. A number, a name, a parameter, an attribute and a varying read in the fragment stage are written where
 they are used.
 
-**A graph is walked a call a nested node,** so its depth is taken from the program's stack. A graph nested 256
-operations deep compiles in every build, a debug web build on its 256 KiB stack too (§ Tests). One nested past what the
-stack takes overflows it.
+**A graph is walked on lists the compiler keeps, never on the program's stack,** so a graph is as deep as the heap
+takes: counting a scope's uses, taking a node's shape, asking whether a node reads a light, takes a derivative or
+samples a texture, and writing the WGSL each keep the nodes still to do on a list of their own. A graph 200,000
+operations deep, and 30,000 shader functions each calling the next in its body, compile in every build, a debug web
+build on its 256 KiB stack too (§ Tests).
 
 **Each node is looked into once, however many read it, and a shader function is written once,** so a compile's work
 is counted in a graph's nodes and never in the ways through it: a graph whose every node is read twice by the next
@@ -1364,8 +1366,13 @@ Firefox's WebGPU does.
     light sum read by both stages, what depends on no light written before each stage's own loop;
   - a compile's time growing with its graph's size (`tests/src/growth.kama`): a graph of 32,000 parts compiled in under
     6 times as long as 32 of 1,000, each side timed as one interval, the fastest of three runs, the ratio the machine's
-    own, for each shape that met all it had met again: parts each read once, each read twice, a sum handed on by `varying()`, the body of a
-    shader function the vertex stage calls, a shader function a part, and a lighting model's term;
+    own, for each shape that met all it had met again: parts each read once, each read twice, a sum handed on by
+    `varying()`, the body of a shader function the vertex stage calls, a shader function a part, and a lighting model's
+    term;
+  - graphs walked on the compiler's own lists (`tests/src/deep.kama`), each 100,000 rounds of x * x + 0.25 deep, each
+    round a `let`: in the fragment stage, handed on by `varying()`, as the body of a shader function the vertex stage
+    calls, and in a lighting model's term; and 30,000 shader functions, each calling the next in its body, written
+    callees first;
   - graphs freed with no level of the stack a node: a chain 300,000 deep, 50,000 shader functions each called in the
     body of the next or holding the call of the one before as a value only it holds, a function whose body is 300,000
     deep, and a function two calls alone hold, which keeps its values and body when one goes;

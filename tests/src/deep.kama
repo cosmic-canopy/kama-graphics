@@ -1,0 +1,151 @@
+// GFX-2's first part: the compiler's walks keep their own stack, so a graph is as deep as the heap takes (kyoten's
+// rendering.md § Decided, 2026-12-16, part 3). Walked a call a nested node, a graph took the program's stack: about 620
+// levels on a debug web build's 256 KiB, and natively 8,192 to 16,384 in a debug build on 8 MiB. Each case is a graph
+// `ROUNDS` rounds of x * x + 0.25 deep, 200,000 operations, each round's value read twice by the next, so each round is a
+// let and the WGSL stays flat, as the 256-deep cases of tests/src/nodes.kama are, held to the same lines:
+// - in the fragment stage: a scope's uses counted, and the stage written;
+// - handed to the fragment stage by `varying()`: its shape taken, and the vertex stage writing it;
+// - the body of a shader function the vertex stage calls: asked whether it takes a derivative and samples, and written;
+// - in a lighting model's term: what depends on a light looked into, and what depends on none written before the loop;
+// - and `CHAIN` shader functions, each calling the next in its body, so writing the first writes them all, callees first.
+
+import {
+    std::collections::DynamicArray, std::memory::Shared,
+    graphics::NodeBuilder, graphics::MaterialSettings, graphics::FloatNode, graphics::Vec3Node,
+    graphics::vec3, graphics::vec4, graphics::constant, graphics::varying, graphics::dot, graphics::ShaderFunction,
+    graphics::param, graphics::called, graphics::ReflectedLight, graphics::LightingModel, graphics::lit,
+    Verdicts,
+};
+export { deepCases };
+
+comptime isize ROUNDS = 100000;
+comptime isize CHAIN = 30000;
+
+// `count` rounds of x * x + 0.25 over `from`.
+fn FloatNode roundsOf(FloatNode from, isize count) {
+    FloatNode x = from;
+    for (isize i = 0; i < count; i = i + 1) { x = x * x + 0.25; }
+    return x;
+}
+fn MaterialSettings justR() {
+    MaterialSettings s = MaterialSettings.make();
+    s.addFloat(name: "r", value: 0.5);
+    return s;
+}
+// A shader function `deep` whose body is the rounds over its parameter, handed `value`.
+fn FloatNode deepFunction(FloatNode value) {
+    Shared<ShaderFunction> f = new ShaderFunction.make(name: "deep");
+    FloatNode a = param(function: copy f, name: "a", value: value);
+    return called(function: give f, body: roundsOf(from: a, count: ROUNDS));
+}
+// A lighting model whose term is the rounds over the light's own values, times `steady`, which depends on none.
+type resource DeepTerm implements LightingModel {
+    FloatNode steady;
+    public ctor make(FloatNode steady) { this.steady = give steady; }
+    public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
+        FloatNode x = roundsOf(from: dot(a: lightDirection, b: lightColor), count: ROUNDS);
+        return ReflectedLight.of(diffuse: lightColor * x * this.steady, specular: lightColor * x);
+    }
+    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: irradiance); }
+}
+// `count` shader functions, c0 to c<count - 1>, each handed its own parameter by the one before, which calls it: c<k>
+// returns c<k + 1>(a) + a, and the last a * 2. The call of c0, handed 1.0.
+fn FloatNode chained(isize count) {
+    DynamicArray<Shared<ShaderFunction>> functions = DynamicArray.empty();
+    DynamicArray<FloatNode> params = DynamicArray.empty();
+    FloatNode handed = constant(value: 1.0);
+    for (isize k = 0; k < count; k = k + 1) {
+        Shared<ShaderFunction> f = new ShaderFunction.make(name: "c${k}");
+        FloatNode a = param(function: copy f, name: "a", value: handed);
+        handed = copy a;
+        functions.add(item: give f);
+        params.add(item: give a);
+    }
+    FloatNode inner = params[count - 1] * 2.0;
+    for (isize k = count - 1; k >= 0; k = k - 1) {
+        FloatNode body = k == count - 1 ? copy inner : inner + params[k];
+        inner = called(function: copy functions[k], body: body);
+    }
+    return inner;
+}
+
+// "" when `b` compiled with no problem, `lets` lets, and `lines` each in its WGSL; else what differs.
+fn string compiledAs(ref NodeBuilder b, int32 lets, const ref DynamicArray<string> lines) {
+    string got = b.wgsl();
+    DynamicArray<string> problems = b.problems();
+    if (problems.length() > 0) { return "refused: " + problems[0]; }
+    int32 made = b.letCount();
+    if (made != lets) { return "${made} lets, not ${lets}"; }
+    for (isize i = 0; i < lines.length(); i = i + 1) {
+        if (!got.contains(substring: lines[i])) { return "it does not write: " + lines[i]; }
+    }
+    return "";
+}
+fn string roundLet(string pad, isize at) {
+    isize before = at - 1;
+    return pad + "let n${at} = ((n${before} * n${before}) + 0.25);\n";
+}
+
+fn void deepCases(ref Verdicts found) {
+    isize r = ROUNDS;
+    isize last = r - 1;
+    isize beforeLast = r - 2;
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        FloatNode x = roundsOf(from: b.uniformFloat(name: "r"), count: ROUNDS);
+        b.fragmentColor(node: vec4(xyz: vec3(x: x, y: x, z: x), w: constant(value: 1.0)));
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: "  let n0 = ((material.r * material.r) + 0.25);\n");
+        lines.add(item: roundLet(pad: "  ", at: last));
+        found.add(name: "a graph 200,000 operations deep compiles, each round a let, its walks on their own stack",
+                  why: compiledAs(b: ref b, lets: cast<int32>(r), lines: lines));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        FloatNode x = varying(value: roundsOf(from: b.uniformFloat(name: "r"), count: ROUNDS));
+        b.fragmentColor(node: vec4(xyz: vec3(x: x, y: x, z: x), w: constant(value: 1.0)));
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: roundLet(pad: "  ", at: beforeLast) + "  v.clip = ");
+        lines.add(item: ";\n  v.v0 = ((n${beforeLast} * n${beforeLast}) + 0.25);\n  return v;\n");
+        lines.add(item: "vec4f(vec3f(v.v0, v.v0, v.v0), 1.0)");
+        found.add(name: "...handed to the fragment stage by varying(), its shape taken",
+                  why: compiledAs(b: ref b, lets: cast<int32>(r - 1), lines: lines));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        FloatNode x = varying(value: deepFunction(value: roundsOf(from: b.uniformFloat(name: "r"), count: ROUNDS)));
+        b.fragmentColor(node: vec4(xyz: vec3(x: x, y: x, z: x), w: constant(value: 1.0)));
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: "fn deep(a: f32) -> f32 {\n  let n0 = ((a * a) + 0.25);\n");
+        lines.add(item: roundLet(pad: "  ", at: beforeLast) + "  return ((n${beforeLast} * n${beforeLast}) + 0.25);\n}\n");
+        lines.add(item: ";\n  v.v0 = deep(((n${beforeLast} * n${beforeLast}) + 0.25));\n  return v;\n");
+        found.add(name: "...the body of a shader function the vertex stage calls, asked whether it takes a derivative and samples",
+                  why: compiledAs(b: ref b, lets: cast<int32>(2 * (r - 1)), lines: lines));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        DeepTerm model = DeepTerm.make(steady: roundsOf(from: b.uniformFloat(name: "r"), count: ROUNDS));
+        b.fragmentColor(node: vec4(xyz: lit(model: ref model), w: constant(value: 1.0)));
+        isize total = r;
+        isize index = r + 2;
+        isize lastInLoop = 2 * r + 3;
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: roundLet(pad: "  ", at: last) + "  var n${total} = vec3f();\n");
+        lines.add(item: roundLet(pad: "    ", at: lastInLoop) + "    n${total} = n${total} + ((directionalLights[n${index}].color * n${lastInLoop}) * n${last});\n");
+        found.add(name: "...in a lighting model's term, what depends on a light inside the loop and what depends on none before it",
+                  why: compiledAs(b: ref b, lets: cast<int32>(2 * r + 1), lines: lines));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        FloatNode x = chained(count: CHAIN);
+        b.fragmentColor(node: vec4(xyz: vec3(x: x, y: x, z: x), w: constant(value: 1.0)));
+        isize end = CHAIN - 1;
+        isize nextToEnd = CHAIN - 2;
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: "fn c${end}(a: f32) -> f32 {\n  return (a * 2.0);\n}\nfn c${nextToEnd}(a: f32) -> f32 {\n  return (c${end}(a) + a);\n}\n");
+        lines.add(item: "fn c0(a: f32) -> f32 {\n  return (c1(a) + a);\n}\n");
+        lines.add(item: "  let n0 = c0(1.0);\n");
+        found.add(name: "...and 30,000 shader functions, each calling the next in its body, written callees first",
+                  why: compiledAs(b: ref b, lets: 1, lines: lines));
+    }
+}

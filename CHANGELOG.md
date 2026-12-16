@@ -5,6 +5,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Fixed: a graph of any depth compiles** (kyoten's rendering.md § Decided, 2026-12-16, part 3), where each of the
+  compiler's walks went a level of the program's stack for each nested node, so a graph past about 620 levels ended a
+  debug web build's run, and natively 8,192 to 16,384 a debug build's. Each walk keeps the nodes still to do on a list
+  of its own: counting a scope's uses, taking a node's shape, asking whether a node reads a light, takes a derivative
+  or samples a texture, and writing the WGSL. The WGSL is byte for byte what it was.
 - **Fixed: a compile's time grows with its graph's size, not its square** (kyoten's rendering.md § Decided, 2026-12-16,
   part 2), where the compiler looked through all it had met for each node it met, and copied all it had written for
   each let and each function it wrote: a graph of 8,000 parts took 1.7 to 4.3 seconds natively in debug, and now 25 to

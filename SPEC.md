@@ -1408,8 +1408,13 @@ Firefox's WebGPU does.
     as the parsers read it, `&&` one operator, a block comment holding another, a line comment and WGSL's blank space
     past ASCII counting nothing, a `<` after a number a comparison and one after a name a template list, spaced or not,
     an `array`'s count a level in as WebKit counts, an array's type inside an array's template list none to WebKit, a
-    count inside a count one more, and calls of `f32(` and of a program's own `f_2X(` each a call; and a refused line's
-    start cut at a character's start;
+    count inside a count one more, and calls of `f32(` and of a program's own `for_2X(` each a call; a refused line's
+    start cut at a character's start; and each rule of the reading at the bound, in a module WGSL takes: a candidate
+    `<` dropped after a number, by `<<`, by `||`, by its parentheses' `)` and at a `>` of another depth; `<=`, `>=`,
+    `!=` and `==` each one operator inside an array's count; four arrays deep, Tint's count past WebKit's, 128 written
+    and 129 refused after a line WebKit counts 128; a call with no argument; an index no call; a unary operator's level
+    lasting past a comment and through a member, and ending with its operand; a template list's name a callee; `--` two
+    negations; `*` and `&` unary operators; and an array's count's level ending with its template list;
   - graphs freed with no level of the stack a node: a chain 300,000 deep, 50,000 shader functions each called in the
     body of the next or holding the call of the one before as a value only it holds, a function whose body is 300,000
     deep, and a function two calls alone hold, which keeps its values and body when one goes;

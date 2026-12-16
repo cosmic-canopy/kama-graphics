@@ -5,6 +5,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Fixed: a program's own node made with `Expr.make`, of a kind that takes arguments, is refused in words** (kyoten's
+  rendering.md § Decided, the entry of 2026-12-14 on the compiler's walk, which found it), where the compile panicked
+  with an index out of bounds since 0.1.0: an operator, a member, a varying, a derivative, a normal turned to the face
+  drawn, a surface's normal and a sum over the lights each take arguments only the library's functions give, and a call
+  of a shader function made so names none. A sample with no coordinate was refused already.
 - **Changed: `renderViews(views:)` and `compileViews(views:)` take the views by `ref`** (2026-12-14, kama 0.9.1126 and
   0.9.1165), where they took `const ref`, so the package compiles on kama 0.9.1156 and later, whose KR-531 makes `const`
   deep through a copied `Shared`. Write `renderer.renderViews(views: ref views)`. `renderViews` writes each view's

@@ -984,6 +984,10 @@ digits, which a float64 holds exactly. Measured over every float32 (kyoten's `.s
 - a derivative taken in the vertex stage, itself or by a function the vertex stage calls, where WGSL's `dpdx` and
   `dpdy` cannot run;
 - a texture the renderer does not bind, and a sample with no coordinate, which a program's own `Expr` is;
+- a program's own node of any other kind that takes arguments, made with `Expr.make`, which can give it none (an
+  operator, a member, a varying, a derivative, a normal turned to the face drawn, a surface's normal and a sum over the
+  lights), and a call of a shader function made so, which names none, each refused in words wherever the compile meets
+  it first, where its arguments would have been read past their end;
 - a function's parameter read outside its function;
 - a vertex attribute or a varying read inside a function;
 - two different functions of one name;

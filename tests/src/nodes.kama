@@ -12,7 +12,7 @@ import {
     graphics::MeshBasicMaterial, graphics::Color, graphics::Node, graphics::Mat4Node, graphics::Mat3Node,
     graphics::normalLocal, graphics::modelNormalMatrix, graphics::normalWorld, graphics::positionWorld, graphics::faceDirection,
     graphics::MeshStandardMaterial, graphics::ReflectedLight, graphics::LightingModel, graphics::lit as underLights,
-    graphics::dFdx, graphics::dfg,
+    graphics::dFdx, graphics::dfg, graphics::Expr, graphics::ExprKind,
     Verdicts,
 };
 export { nodeCases, ShaderCase, nodeShaders };
@@ -937,6 +937,56 @@ unsafe fn void depthCases(ref Verdicts found, ref DynamicArray<ShaderCase> shade
     }
 }
 
+// A program's own node of a kind that takes arguments, made with `Expr.make`, which can give it none: refused in words,
+// its arguments never read past their end, wherever the compile meets it first: a stage, the vertex stage's walk of a
+// varying's or a surface normal's source, or the body of a shader function asked whether it takes a derivative.
+fn string misshapen(string label, int32 takes) {
+    string counted = takes == 1 ? "1 argument" : "${takes} arguments";
+    return label + " takes " + counted + " and has 0: a node that takes arguments is made by the library's functions, never by Expr.make";
+}
+unsafe fn void ownNodeOf(ref Verdicts found, ExprKind kind, string text, bool inVertex, string want, string name) {
+    NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
+    Shared<Expr> e = new Expr.make(kind: kind, text: give text, wgslType: "vec4f", amount: 0.0);
+    if (inVertex) { b.vertexPosition(node: Vec4Node.of(e: give e)); } else { b.fragmentColor(node: Vec4Node.of(e: give e)); }
+    string all = b.wgsl();
+    found.add(name: give name, why: sameProblems(problems: b.problems(), want: one(a: give want)));
+}
+unsafe fn void ownNodeCases(ref Verdicts found) {
+    ownNodeOf(found: ref found, kind: ExprKind::Binary, text: "+", inVertex: false, want: misshapen(label: "the operator `+`", takes: 2),
+              name: "NodeBuilder refuses a program's own operator made with Expr.make, which has no operands, in words");
+    ownNodeOf(found: ref found, kind: ExprKind::Unary, text: "-", inVertex: false, want: misshapen(label: "the operator `-`", takes: 1),
+              name: "...and a unary operator");
+    ownNodeOf(found: ref found, kind: ExprKind::Member, text: "x", inVertex: false, want: misshapen(label: "the member `.x`", takes: 1),
+              name: "...and a member");
+    ownNodeOf(found: ref found, kind: ExprKind::Varying, text: "", inVertex: false, want: misshapen(label: "a varying", takes: 1),
+              name: "...and a varying, read in the fragment stage");
+    ownNodeOf(found: ref found, kind: ExprKind::Varying, text: "", inVertex: true, want: misshapen(label: "a varying", takes: 1),
+              name: "...and a varying, whose source the vertex stage walks");
+    ownNodeOf(found: ref found, kind: ExprKind::OnSide, text: "", inVertex: false, want: misshapen(label: "a normal turned to the face drawn", takes: 1),
+              name: "...and a normal turned to the face drawn");
+    ownNodeOf(found: ref found, kind: ExprKind::Derivative, text: "dpdx", inVertex: false, want: misshapen(label: "the derivative `dpdx`", takes: 1),
+              name: "...and a derivative");
+    ownNodeOf(found: ref found, kind: ExprKind::SurfaceNormal, text: "", inVertex: false, want: misshapen(label: "a surface's normal", takes: 2),
+              name: "...and a surface's normal, in the fragment stage");
+    ownNodeOf(found: ref found, kind: ExprKind::SurfaceNormal, text: "", inVertex: true, want: misshapen(label: "a surface's normal", takes: 2),
+              name: "...and a surface's normal, in the vertex stage");
+    ownNodeOf(found: ref found, kind: ExprKind::LightSum, text: "", inVertex: false, want: misshapen(label: "a sum over the scene's lights", takes: 1),
+              name: "...and a sum over the scene's lights, which a stage loops over");
+    ownNodeOf(found: ref found, kind: ExprKind::FnCall, text: "mine", inVertex: false,
+              want: "the call of `mine` names no shader function: a call is made by called(), never by Expr.make",
+              name: "...and a call of a shader function, which names none");
+    {
+        NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
+        Shared<ShaderFunction> f = new ShaderFunction.make(name: "turned");
+        Shared<Expr> e = new Expr.make(kind: ExprKind::SurfaceNormal, text: "", wgslType: "vec4f", amount: 0.0);
+        Vec4Node call = called(function: f, body: Vec4Node.of(e: give e));
+        b.fragmentColor(node: call);
+        string all = b.wgsl();
+        found.add(name: "...and in a shader function's body, asked whether it takes a derivative before the body is written",
+                  why: sameProblems(problems: b.problems(), want: one(a: misshapen(label: "a surface's normal", takes: 2))));
+    }
+}
+
 // The cases, and the modules they compiled, for the GPU stage.
 unsafe fn void nodeCases(ref Verdicts found, ref DynamicArray<ShaderCase> shaders) {
     numberCases(found: ref found);
@@ -945,6 +995,7 @@ unsafe fn void nodeCases(ref Verdicts found, ref DynamicArray<ShaderCase> shader
     compileCases(found: ref found, shaders: ref shaders);
     depthCases(found: ref found, shaders: ref shaders);
     refusalCases(found: ref found);
+    ownNodeCases(found: ref found);
 }
 
 // The modules alone, for a stage that runs without the cases' verdicts.

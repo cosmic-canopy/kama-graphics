@@ -164,6 +164,50 @@ fn void shapeArg(ref string args, int32 shape) {
     args = args + "#${shape}";
 }
 
+// How many arguments a node of `kind` takes, or -1 for a kind whose count is not checked here: a leaf, which takes
+// none and can be given none, a built-in's call, which takes any, and a sample, whose coordinate `sampleAlone` checks.
+fn isize argumentsOf(ExprKind kind) {
+    return match (kind) {
+        case Binary: 2;
+        case SurfaceNormal: 2;
+        case Unary: 1;
+        case Member: 1;
+        case Varying: 1;
+        case OnSide: 1;
+        case Derivative: 1;
+        case LightSum: 1;
+        case _: -1;
+    };
+}
+// Whether `e`'s arguments are as its kind takes them, and a call of a shader function names one. Only the library's
+// functions give a node its arguments, so a program's own node, made with `Expr.make`, of a kind that takes some has
+// none, and the compile refuses it in words where it would read past their end.
+fn bool shapedWell(const ref Expr e) {
+    if (e.exprKind() == ExprKind::FnCall) { return e.calledFunction().isSome(); }
+    isize takes = argumentsOf(kind: e.exprKind());
+    return takes < 0 || e.argCount() == takes;
+}
+// What a node `shapedWell` says no of is refused with.
+fn string misshapen(const ref Expr e) {
+    string text = e.name();
+    string what = match (e.exprKind()) {
+        case FnCall: "";
+        case Binary: "the operator `" + text + "`";
+        case Unary: "the operator `" + text + "`";
+        case Member: "the member `." + text + "`";
+        case Varying: "a varying";
+        case OnSide: "a normal turned to the face drawn";
+        case Derivative: "the derivative `" + text + "`";
+        case SurfaceNormal: "a surface's normal";
+        case _: "a sum over the scene's lights";   // `LightSum`, the last kind `argumentsOf` counts
+    };
+    if (what.isEmpty()) { return "the call of `" + text + "` names no shader function: a call is made by called(), never by Expr.make"; }
+    isize takes = argumentsOf(kind: e.exprKind());
+    isize has = e.argCount();
+    string counted = takes == 1 ? "1 argument" : "${takes} arguments";
+    return what + " takes " + counted + " and has ${has}: a node that takes arguments is made by the library's functions, never by Expr.make";
+}
+
 // A node's identity: where its expression lives, as a number. Two nodes are one when they share an expression.
 unsafe fn usize identity(const ref Expr e) { return cast<usize>(addr(of: e)); }
 // A shader function's, the same way.
@@ -405,6 +449,7 @@ type resource NodeBuilder {
     fn void countIn(ref Uses uses, Shared<Expr> e, Scope where) {
         usize at = identity(e: e.deref());
         if (!uses.count(at: at)) { return; }
+        if (!shapedWell(e: e.deref())) { this.problem(words: misshapen(e: e.deref())); return; }
         ExprKind kind = e.exprKind();
         if (stageOf(where: where) == Scope::Fragment && (kind == ExprKind::Varying || kind == ExprKind::Attribute)) { return; }
         if (kind == ExprKind::LightSum) {
@@ -571,7 +616,8 @@ type resource NodeBuilder {
         isize known = this.deriveKeys.indexOf(item: at);
         if (known >= 0) { return this.deriveValues[known]; }
         bool taken = this.derivesItself(e: copy e);
-        isize count = e.exprKind() == ExprKind::SurfaceNormal ? 1 : e.argCount();
+        // a node misshapen is looked into no further: the compile refuses it where it writes it
+        isize count = !shapedWell(e: e.deref()) ? 0 : e.exprKind() == ExprKind::SurfaceNormal ? 1 : e.argCount();
         for (isize i = 0; i < count && !taken; i = i + 1) { taken = this.derives(e: e.argAt(i: i)); }
         this.deriveKeys.add(item: at);
         this.deriveValues.add(item: taken);
@@ -654,6 +700,7 @@ type resource NodeBuilder {
     // argument or a read refused. False when its arguments are to be walked, with what the kind asks first done: a
     // shader function written, a built-in noted.
     fn bool alone(ref string out, Shared<Expr> e, Scope where) {
+        if (!shapedWell(e: e.deref())) { this.problem(words: misshapen(e: e.deref())); out = e.wgslType() + "()"; return true; }
         match (e.exprKind()) {
             case Number: { this.numberText(out: ref out, e: give e); return true; }
             case Name: { out = e.name(); return true; }

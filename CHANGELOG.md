@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Fixed: a deep graph's WGSL is parsed by every browser** (kyoten's rendering.md § Decided, 2026-12-16, part 4),
+  where a node read once was always written inside the one reading it, so a graph read once all the way down nested
+  its WGSL as deep as it was, and Chrome refused a statement past 127 levels, Safari past 128 and Firefox past about 200.
+  A node read once is now a `let` once its WGSL would nest past 32 levels, as WebKit's parser counts them, a call two
+  levels and a parenthesis, an index or a unary operator one, ThreeNative's rule and number. A graph nesting 32 levels
+  or less is written as it was.
 - **Fixed: a graph of any depth compiles** (kyoten's rendering.md § Decided, 2026-12-16, part 3), where each of the
   compiler's walks went a level of the program's stack for each nested node, so a graph past about 620 levels ended a
   debug web build's run, and natively 8,192 to 16,384 a debug build's. Each walk keeps the nodes still to do on a list

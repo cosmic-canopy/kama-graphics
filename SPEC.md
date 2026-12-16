@@ -959,6 +959,14 @@ calls no built-in of its own, so a program's function may be named `determinant`
 as written by hand. A number, a name, a parameter, an attribute and a varying read in the fragment stage are written where
 they are used.
 
+**A node used once is written inside the one that reads it, and a `let` once its WGSL would nest past 32 levels,** as
+WebKit's parser counts them: a parenthesis, an index and a unary operator one level each, and a call two, its argument
+list and the argument in it. Each browser refuses a statement nested past a depth of its own, WebKit's past 128, Tint's
+(Chromium's) past 127 and naga's (Firefox's) about 200, and a graph read once all the way down would nest as deep as
+it is. Past 32 so counted the node is a `let`, ThreeNative's rule and number, so no statement the compiler writes nests
+near any browser's limit, however deep the graph: 300 rounds of `x + 0.25` are a `let` each 33 rounds, 99 nested
+calls one each 17. A shader function's body and the lets inside the loop over the lights are written by the same rule.
+
 **A graph is walked on lists the compiler keeps, never on the program's stack,** so a graph is as deep as the heap
 takes: counting a scope's uses, taking a node's shape, asking whether a node reads a light, takes a derivative or
 samples a texture, and writing the WGSL each keep the nodes still to do on a list of their own. A graph 200,000
@@ -1361,7 +1369,8 @@ Firefox's WebGPU does.
     256 KiB stack; and, each a compile that looks into a node once for every way it is reached would never end: the
     same graph handed on by `varying()`, through a shader function as deep that the vertex stage calls, and in a
     lighting model's term, what depends on a light inside the loop and what depends on none before it; and 32 shader
-    functions, each reading in its body the call it is also handed, each written once; one derivative, and one sample,
+    functions, each reading in its body the call it is also handed, each written once, a `let` where their calls nest
+    past 32 levels; one derivative, and one sample,
     each read by the bodies of two shader functions the vertex stage calls, each function refused by its name, and a
     program's own sample read so, each body reading it after a part that samples nothing; and a light sum read by both
     stages, what depends on no light written before each stage's own loop;
@@ -1374,6 +1383,14 @@ Firefox's WebGPU does.
     round a `let`: in the fragment stage, handed on by `varying()`, as the body of a shader function the vertex stage
     calls, and in a lighting model's term; and 30,000 shader functions, each calling the next in its body, written
     callees first;
+  - values read once nesting past 32 levels as WebKit's parser counts, each a `let` (`tests/src/nesting.kama`), each
+    module held to 64 levels so counted and compiled on the leg's GPU: 300 rounds of x + 0.25, a `let` each 33; 99
+    nested calls and 99 negations, one each 17; at the bound, 28 rounds inside the stage's `vec3f` and `vec4f` as they
+    are and 29 making the `vec4f` a `let`; a shader function's body of 32 rounds returned as it is and one of 33 a
+    `let`; the rounds handed on by `varying()`, the vertex stage writing their lets; the rounds as a lighting model's
+    term, inside the loop over the lights; and each kind of node at the bound, rounds over it nesting 33 levels so a
+    level more or less for the kind moves the `let`: a negative number, an absent colour's `vec4f(1.0)` and its member,
+    the normal on each side, `dFdx` and `dFdy`, and a varying inside a varying's source;
   - graphs freed with no level of the stack a node: a chain 300,000 deep, 50,000 shader functions each called in the
     body of the next or holding the call of the one before as a value only it holds, a function whose body is 300,000
     deep, and a function two calls alone hold, which keeps its values and body when one goes;

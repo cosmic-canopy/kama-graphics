@@ -132,6 +132,42 @@ fn isize placeIn<K: Hashable + Equatable<K>>(const ref Map<K, isize> places, con
 // (kyoten's rendering.md § Decided, 2026-12-16, part 3).
 fn T popped<T>(ref DynamicArray<T> stack) { return stack.remove(index: stack.length() - 1); }
 
+// How deep a value read once may nest before it is written as a let, as WebKit's parser counts (its
+// Source/WebGPU/WGSL/Parser.cpp, CHECK_RECURSION): a parenthesis, an index and a unary operator one level each, a call
+// two, its argument list and the argument in it. Each browser refuses a statement nested past a depth of its own,
+// WebKit's past 128, Tint's past 127 and naga's about 200, and a value read once is written inside the one that reads
+// it, so a graph's depth would be its WGSL's. Past 32 levels the value is a let, ThreeNative's rule and number
+// (threenative-engine#915), so no statement nests near any browser's limit (kyoten's rendering.md § Decided,
+// 2026-12-16, part 4).
+comptime int32 NESTING = 32;
+
+// How deep `text`, a node written with no argument walked, nests, as WebKit counts (`NESTING`): a parenthesis opening a
+// call, after a name, two levels (`objectWorld(object)`), any other parenthesis or index one (`objects[object]`), and a
+// unary operator on a number or a name one more where it stands (`-1.0`).
+fn int32 nestingOf(const ref string text) {
+    int32 nested = 0;
+    int32 deepest = 0;
+    DynamicArray<int32> open = DynamicArray.empty();
+    uint8 previous = 32;
+    for (isize i = 0; i < text.length(); i = i + 1) {
+        uint8 c = text[i];
+        bool named = (previous >= 48 && previous <= 57) || (previous >= 65 && previous <= 90)
+            || (previous >= 97 && previous <= 122) || previous == 95;
+        if (c == 40 || c == 91) {                                   // ( [
+            int32 cost = c == 40 && named ? 2 : 1;
+            open.add(item: cost);
+            nested = nested + cost;
+            if (nested > deepest) { deepest = nested; }
+        } else if ((c == 41 || c == 93) && open.length() > 0) {     // ) ]
+            nested = nested - popped(stack: ref open);
+        } else if ((c == 45 || c == 33) && !named && previous != 41 && previous != 93 && previous != 46) {   // - !
+            if (nested + 1 > deepest) { deepest = nested + 1; }
+        }
+        if (c != 32) { previous = c; }
+    }
+    return deepest;
+}
+
 // A question asked of a node, itself or through what it reads: whether it reads a light, takes a derivative, or
 // samples a texture.
 type enum Asked { Light, Derivative, Sample }
@@ -780,6 +816,7 @@ type resource NodeBuilder {
         DynamicArray<Shared<ShaderFunction>> functions = DynamicArray.empty();  // each function to reach or end
         DynamicArray<Reached> callers = DynamicArray.empty();                   // each function being written
         DynamicArray<string> parts = DynamicArray.empty();
+        DynamicArray<int32> depths = DynamicArray.empty();                     // beside each part: how deep it nests
         steps.add(item: Step::Enter);
         nodes.add(item: give e);
         while (steps.length() > 0) {
@@ -789,13 +826,15 @@ type resource NodeBuilder {
             if (step == Step::Enter) {
                 Shared<Expr> n = popped(stack: ref nodes);
                 isize u = uses.find(at: identity(e: n.deref()));
-                if (u >= 0 && uses.named(i: u)) { parts.add(item: uses.nameOf(i: u)); continue; }
+                if (u >= 0 && uses.named(i: u)) { parts.add(item: uses.nameOf(i: u)); depths.add(item: 0); continue; }
                 string plain = "";
                 if (this.alone(out: ref plain, e: copy n, where: where)) {
                     bool leaf = this.leafIn(e: give n, where: where);
+                    int32 depth = nestingOf(text: plain);
                     string asRead = this.read(uses: ref uses, letsOut: ref letsOut, u: u, leaf: leaf, forced: forced,
-                                              plain: give plain);
+                                              depth: ref depth, plain: give plain);
                     parts.add(item: give asRead);
+                    depths.add(item: depth);
                     continue;
                 }
                 steps.add(item: Step::Leave);
@@ -815,15 +854,20 @@ type resource NodeBuilder {
                 Shared<Expr> n = popped(stack: ref nodes);
                 isize count = n.exprKind() == ExprKind::SurfaceNormal ? 1 : n.argCount();
                 DynamicArray<string> args = DynamicArray.empty();
+                DynamicArray<int32> under = DynamicArray.empty();
                 isize from = parts.length() - count;
-                for (isize i = 0; i < count; i = i + 1) { args.add(item: parts.remove(index: from)); }
+                for (isize i = 0; i < count; i = i + 1) {
+                    args.add(item: parts.remove(index: from));
+                    under.add(item: depths.remove(index: from));
+                }
                 isize u = uses.find(at: identity(e: n.deref()));
                 bool leaf = this.leafIn(e: copy n, where: where);
                 string plain = "";
-                this.over(out: ref plain, e: give n, where: where, parts: ref args);
+                int32 depth = this.over(out: ref plain, e: give n, where: where, parts: ref args, depths: under);
                 string asRead = this.read(uses: ref uses, letsOut: ref letsOut, u: u, leaf: leaf, forced: forced,
-                                          plain: give plain);
+                                          depth: ref depth, plain: give plain);
                 parts.add(item: give asRead);
+                depths.add(item: depth);
             } else if (step == Step::Reach) {
                 Shared<ShaderFunction> f = popped(stack: ref functions);
                 Optional<Shared<Expr>> toWrite = this.bodyToWrite(f: copy f);
@@ -848,6 +892,7 @@ type resource NodeBuilder {
             } else {
                 Shared<ShaderFunction> f = popped(stack: ref functions);
                 string result = popped(stack: ref parts);
+                popped(stack: ref depths);
                 Reached caller = popped(stack: ref callers);
                 caller.exchange(uses: ref uses, letsOut: ref letsOut);
                 this.lets = caller.nextLet();
@@ -859,10 +904,13 @@ type resource NodeBuilder {
         }
         return popped(stack: ref parts);
     }
-    // `plain`, a node written, as it is read: when it is read more than once (`u` of `uses`) and is no `leaf`, or when
-    // `forced`, a let written into `letsOut`, and its name; else itself.
-    fn string read(ref Uses uses, ref Formatter letsOut, isize u, bool leaf, bool forced, string plain) {
-        if (forced || (u >= 0 && uses.usesOf(i: u) > 1 && !leaf)) {
+    // `plain`, a node written, which nests `depth` levels, as it is read: when it is no `leaf` and is read more than
+    // once (`u` of `uses`) or nests past `NESTING`, or when `forced`, a let written into `letsOut`, and its name, which
+    // nests none; else itself.
+    fn string read(ref Uses uses, ref Formatter letsOut, isize u, bool leaf, bool forced, ref int32 depth,
+                   string plain) {
+        if (forced || (u >= 0 && !leaf && (uses.usesOf(i: u) > 1 || depth > NESTING))) {
+            depth = 0;
             return this.named(uses: ref uses, letsOut: ref letsOut, u: u, plain: give plain);
         }
         return plain;
@@ -1034,26 +1082,41 @@ type resource NodeBuilder {
         this.builtins.put(key: give name, value: order);
     }
 
-    // `e` written into `out` over `parts`, its arguments as WGSL, each walked.
-    fn void over(ref string out, Shared<Expr> e, Scope where, ref DynamicArray<string> parts) {
+    // `e` written into `out` over `parts`, its arguments as WGSL, each walked, which nest `depths` levels: how deep
+    // what it writes nests, as WebKit counts (`NESTING`), a parenthesis one level, a unary operator one, a call two.
+    fn int32 over(ref string out, Shared<Expr> e, Scope where, ref DynamicArray<string> parts,
+                  const ref DynamicArray<int32> depths) {
         string text = e.name();
+        int32 deepest = 0;
+        for (isize i = 0; i < depths.length(); i = i + 1) { if (depths[i] > deepest) { deepest = depths[i]; } }
         match (e.exprKind()) {
-            case Binary: { out = "(" + parts[0] + " " + text + " " + parts[1] + ")"; }
-            case Unary: { out = "(" + text + parts[0] + ")"; }
-            case Member: { out = parts[0] + "." + text; }
+            case Binary: { out = "(" + parts[0] + " " + text + " " + parts[1] + ")"; return deepest + 1; }
+            case Unary: { out = "(" + text + parts[0] + ")"; return deepest + 2; }
+            case Member: { out = parts[0] + "." + text; return deepest; }
             // in the vertex stage a varying is its source, and a surface's normal is the one of its two walked
-            case Varying: { out = copy parts[0]; }
-            case SurfaceNormal: { out = copy parts[0]; }
-            case Sample: { out = "textureSample(" + text + ", " + text + "_sampler, " + parts[0] + ")"; }
+            case Varying: { out = copy parts[0]; return deepest; }
+            case SurfaceNormal: { out = copy parts[0]; return deepest; }
+            case Sample: {
+                out = "textureSample(" + text + ", " + text + "_sampler, " + parts[0] + ")";
+                return deepest + 2;
+            }
             case OnSide: {
-                if (this.drawn == Side::Back) { out = "(-" + parts[0] + ")"; return; }
+                if (this.drawn == Side::Back) { out = "(-" + parts[0] + ")"; return deepest + 2; }
                 // in the vertex stage, or in a shader function, which refuses the varying a normal is read through
-                if (this.drawn == Side::Front || stageOf(where: where) != Scope::Fragment) { out = copy parts[0]; return; }
+                if (this.drawn == Side::Front || stageOf(where: where) != Scope::Fragment) {
+                    out = copy parts[0];
+                    return deepest;
+                }
                 this.facingRead = true;
                 out = "(" + parts[0] + " * faceDirection)";
+                return deepest + 1;
             }
-            // dFdy counts up the screen, and WGSL's dpdy down it
-            case Derivative: { out = text == "dpdy" ? "(-dpdy(" + parts[0] + "))" : "dpdx(" + parts[0] + ")"; }
+            // dFdy counts up the screen, and WGSL's dpdy down it: a parenthesis, a unary operator and a call
+            case Derivative: {
+                if (text == "dpdy") { out = "(-dpdy(" + parts[0] + "))"; return deepest + 4; }
+                out = "dpdx(" + parts[0] + ")";
+                return deepest + 2;
+            }
             // a call, of a built-in or a shader function: its name over its arguments
             case _: {
                 string written = text + "(";
@@ -1062,6 +1125,7 @@ type resource NodeBuilder {
                     written = written + parts[i];
                 }
                 out = written + ")";
+                return deepest + 2;
             }
         };
     }

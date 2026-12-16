@@ -1,0 +1,302 @@
+// GFX-2's first part: a value read once whose WGSL would nest past 32 levels, counted as WebKit counts, is written as a
+// let, as a value read twice is (kyoten's rendering.md § Decided, 2026-12-16, part 4). A value read once is written
+// inside the one that reads it, a level or two a node, and each browser's parser refuses a statement nested past a
+// depth of its own: WebKit's, Safari's, past 128, Tint's, Chromium's, past 127, and naga's, Firefox's, about 200.
+// WebKit counts a parenthesis, an index and a unary operator one level each and a call two, its argument list and the
+// argument in it; past 32 so counted, the value is a let, ThreeNative's rule and number (threenative-engine#915), so
+// no statement nests near any browser's limit. Each case's module is compiled on each leg's GPU too
+// (tests/src/shaders.kama) and held here to 64 levels, half of WebKit's 128, room for the statements around it, as
+// ThreeNative's test holds its emitter's:
+// - 300 rounds of x + 0.25, a parenthesis a level: a let each 33 rounds;
+// - 99 nested sqrt's, a call two levels, and 99 negations, a unary operator and its parenthesis two: a let each 17;
+// - at the bound: 28 rounds inside the stage's vec3f and vec4f nest 32 and stay as they are, 29 make the vec4f a let;
+//   as a shader function's body, 32 rounds are returned as they are, and 33 are one let;
+// - the rounds handed to the fragment stage by varying(), the vertex stage writing their lets;
+// - and the rounds as a lighting model's term, written inside the loop over the lights, its lets indented as its own.
+// Then each kind of node at the bound, rounds over it, or under it and over it, nesting 33 levels where the last round
+// is a let, so a level more or less for the kind moves the let: a negative number, a unary operator in a leaf's own
+// text; an absent colour's vec4f(1.0), a call in one, and a member; the normal on each side, its face's normal and a
+// unary operator or a product over a call; a derivative each way; and a varying inside a varying's source, in the
+// vertex stage its source. A sample is the one kind not here: the library samples only in DFGLUT's body, over its two
+// parameters, four levels, so no graph puts one at the bound.
+
+import {
+    std::collections::DynamicArray, std::memory::Shared,
+    graphics::NodeBuilder, graphics::MaterialSettings, graphics::FloatNode, graphics::Vec3Node, graphics::Vec4Node,
+    graphics::vec3, graphics::vec4, graphics::constant, graphics::varying, graphics::sqrt, graphics::dot,
+    graphics::ShaderFunction, graphics::param, graphics::called, graphics::ReflectedLight, graphics::LightingModel,
+    graphics::lit, graphics::vertexColor, graphics::normalWorld, graphics::dFdx, graphics::dFdy,
+    graphics::MaterialState, graphics::Side, graphics::VertexLayout,
+    Verdicts, ShaderCase,
+};
+export { nestingCases, webkitDepth };
+
+// The deepest a statement of `code` nests, counted as WebKit's parser counts (its Source/WebGPU/WGSL/Parser.cpp,
+// CHECK_RECURSION): a statement inside each brace one level, and inside it a parenthesis or an index one and a call
+// two; a parenthesis opening on a unary operator, as the compiler writes one, `(-x)`, two. ThreeNative's counter, its
+// unary operator added.
+fn int32 webkitDepth(const ref string code) {
+    int32 braces = 0;
+    int32 nested = 0;
+    int32 deepest = 0;
+    DynamicArray<int32> open = DynamicArray.empty();
+    uint8 previous = 32;
+    for (isize i = 0; i < code.length(); i = i + 1) {
+        uint8 c = code[i];
+        if (c == 123) { braces = braces + 1; }                 // {
+        else if (c == 125) { braces = braces - 1; }            // }
+        else if (c == 40 || c == 91) {                          // ( [
+            bool named = (previous >= 48 && previous <= 57) || (previous >= 65 && previous <= 90)
+                || (previous >= 97 && previous <= 122) || previous == 95 || previous == 62;
+            bool unary = c == 40 && i + 1 < code.length() && (code[i + 1] == 45 || code[i + 1] == 33);   // (- (!
+            int32 cost = c == 40 && named ? 2 : unary ? 2 : 1;
+            open.add(item: cost);
+            nested = nested + cost;
+            int32 here = braces + 1 + nested;
+            if (here > deepest) { deepest = here; }
+        } else if ((c == 41 || c == 93) && open.length() > 0) { // ) ]
+            nested = nested - open.remove(index: open.length() - 1);
+        }
+        if (c != 32 && c != 10) { previous = c; }
+    }
+    return deepest;
+}
+
+fn MaterialSettings justR() {
+    MaterialSettings s = MaterialSettings.make();
+    s.addFloat(name: "r", value: 0.5);
+    return s;
+}
+// `count` rounds of x + 0.25 over `from`, each read once.
+fn FloatNode added(FloatNode from, isize count) {
+    FloatNode x = from;
+    for (isize i = 0; i < count; i = i + 1) { x = x + 0.25; }
+    return x;
+}
+// The same as WGSL with no let: `count` parentheses over `from`.
+fn string addedText(string from, isize count) {
+    string open = "";
+    string close = "";
+    for (isize i = 0; i < count; i = i + 1) {
+        open = open + "(";
+        close = close + " + 0.25)";
+    }
+    return open + from + close;
+}
+// `count` calls of `name`, each over the one before, as WGSL: `prefix` opened `count` times over `from`.
+fn string wrappedText(string prefix, string from, isize count) {
+    string open = "";
+    string close = "";
+    for (isize i = 0; i < count; i = i + 1) {
+        open = open + prefix;
+        close = close + ")";
+    }
+    return open + from + close;
+}
+// The fragment stage's colour over `x`, read once: vec4f(vec3f(x, 1.0, 1.0), 1.0), four levels over `x`.
+fn Vec4Node coloured(FloatNode x) {
+    FloatNode one = constant(value: 1.0);
+    return vec4(xyz: vec3(x: x, y: copy one, z: copy one), w: one);
+}
+// A shader function `name` whose body is `count` rounds over its parameter, handed `value`.
+fn FloatNode roundsFunction(string name, FloatNode value, isize count) {
+    Shared<ShaderFunction> f = new ShaderFunction.make(name: give name);
+    FloatNode a = param(function: copy f, name: "a", value: value);
+    return called(function: give f, body: added(from: a, count: count));
+}
+// A lighting model whose diffuse term is the light's colour times 300 rounds over the light's own values, each read
+// once, and whose specular term is none.
+type resource RoundsTerm implements LightingModel {
+    public ctor make() { }
+    public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
+        FloatNode x = added(from: dot(a: lightDirection, b: copy lightColor), count: 300);
+        Vec3Node none = vec3(x: constant(value: 0.0), y: constant(value: 0.0), z: constant(value: 0.0));
+        return ReflectedLight.of(diffuse: lightColor * x, specular: none);
+    }
+    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: irradiance); }
+}
+
+// A builder for `justR`'s material drawn on `side`.
+fn NodeBuilder onSide(Side side) {
+    MaterialState state = MaterialState.defaults();
+    state.side = side;
+    return NodeBuilder.drawing(settings: justR(), state: state, layout: VertexLayout.of(normal: true, color: false));
+}
+// "" when `b`, its fragment stage colouring `top`, which nests 33 levels, makes it one let, `n0`, written as `text`.
+fn string atTheBound(ref NodeBuilder b, FloatNode top, string text, string name, ref DynamicArray<ShaderCase> shaders) {
+    b.fragmentColor(node: coloured(x: top));
+    DynamicArray<string> lines = DynamicArray.empty();
+    lines.add(item: "  let n0 = " + text + ";\n");
+    lines.add(item: "  let shaded = max(vec4f(vec3f(n0, 1.0, 1.0), 1.0), vec4f(0.0));\n");
+    return nestedAs(b: ref b, lets: 1, lines: lines, name: give name, shaders: ref shaders);
+}
+
+// "" when `b` compiled with no problem, made `lets` lets, wrote each of `lines` and nests 64 or less as WebKit counts;
+// else what differs. Its module is kept in `shaders` as `name`, for each leg's GPU.
+fn string nestedAs(ref NodeBuilder b, int32 lets, const ref DynamicArray<string> lines, string name,
+                   ref DynamicArray<ShaderCase> shaders) {
+    string got = b.wgsl();
+    DynamicArray<string> problems = b.problems();
+    string why = "";
+    int32 made = b.letCount();
+    int32 depth = webkitDepth(code: got);
+    if (problems.length() > 0) { why = "refused: " + problems[0]; }
+    else if (made != lets) { why = "${made} lets, not ${lets}"; }
+    else if (depth > 64) { why = "it nests ${depth} levels as WebKit counts, past 64"; }
+    for (isize i = 0; i < lines.length() && why.isEmpty(); i = i + 1) {
+        if (!got.contains(substring: lines[i])) { why = "it does not write: " + lines[i]; }
+    }
+    shaders.add(item: ShaderCase.make(name: give name, wgsl: give got));
+    return why;
+}
+
+fn void nestingCases(ref Verdicts found, ref DynamicArray<ShaderCase> shaders) {
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        b.fragmentColor(node: coloured(x: added(from: b.uniformFloat(name: "r"), count: 300)));
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: "  let n0 = " + addedText(from: "material.r", count: 33) + ";\n");
+        lines.add(item: "  let n8 = " + addedText(from: "n7", count: 33) + ";\n");
+        lines.add(item: "  let shaded = max(vec4f(vec3f(" + addedText(from: "n8", count: 3) + ", 1.0, 1.0), 1.0), vec4f(0.0));\n");
+        found.add(name: "a value read once nesting past 32 levels as WebKit counts is a let: 300 rounds of x + 0.25, one each 33",
+                  why: nestedAs(b: ref b, lets: 9, lines: lines, name: "300 rounds read once", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        FloatNode x = b.uniformFloat(name: "r");
+        for (isize i = 0; i < 99; i = i + 1) { x = sqrt(x: x); }
+        b.fragmentColor(node: coloured(x: x));
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: "  let n0 = " + wrappedText(prefix: "sqrt(", from: "material.r", count: 17) + ";\n");
+        lines.add(item: "  let n4 = " + wrappedText(prefix: "sqrt(", from: "n3", count: 17) + ";\n");
+        lines.add(item: "vec4f(vec3f(" + wrappedText(prefix: "sqrt(", from: "n4", count: 14) + ", 1.0, 1.0), 1.0)");
+        found.add(name: "...99 nested sqrt's, a call two levels, one each 17",
+                  why: nestedAs(b: ref b, lets: 5, lines: lines, name: "99 calls read once", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        FloatNode x = b.uniformFloat(name: "r");
+        for (isize i = 0; i < 99; i = i + 1) { x = -x; }
+        b.fragmentColor(node: coloured(x: x));
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: "  let n0 = " + wrappedText(prefix: "(-", from: "material.r", count: 17) + ";\n");
+        lines.add(item: "  let n4 = " + wrappedText(prefix: "(-", from: "n3", count: 17) + ";\n");
+        lines.add(item: "vec4f(vec3f(" + wrappedText(prefix: "(-", from: "n4", count: 14) + ", 1.0, 1.0), 1.0)");
+        found.add(name: "...99 negations, a unary operator and its parenthesis two levels, one each 17",
+                  why: nestedAs(b: ref b, lets: 5, lines: lines, name: "99 negations read once", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        b.fragmentColor(node: coloured(x: added(from: b.uniformFloat(name: "r"), count: 28)));
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: "  let shaded = max(vec4f(vec3f(" + addedText(from: "material.r", count: 28) + ", 1.0, 1.0), 1.0), vec4f(0.0));\n");
+        found.add(name: "...and at the bound: 28 rounds inside the stage's vec3f and vec4f nest 32 and are as they were",
+                  why: nestedAs(b: ref b, lets: 0, lines: lines, name: "32 levels read once", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        b.fragmentColor(node: coloured(x: added(from: b.uniformFloat(name: "r"), count: 29)));
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: "  let n0 = vec4f(vec3f(" + addedText(from: "material.r", count: 29) + ", 1.0, 1.0), 1.0);\n");
+        lines.add(item: "  let shaded = max(n0, vec4f(0.0));\n");
+        found.add(name: "...29 nest 33, and the vec4f is a let",
+                  why: nestedAs(b: ref b, lets: 1, lines: lines, name: "33 levels read once", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        FloatNode r = b.uniformFloat(name: "r");
+        b.fragmentColor(node: coloured(x: roundsFunction(name: "shallow", value: copy r, count: 32)
+                                          + roundsFunction(name: "deep", value: r, count: 33)));
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: "fn shallow(a: f32) -> f32 {\n  return " + addedText(from: "a", count: 32) + ";\n}\n");
+        lines.add(item: "fn deep(a: f32) -> f32 {\n  let n0 = " + addedText(from: "a", count: 33) + ";\n  return n0;\n}\n");
+        found.add(name: "...as a shader function's body, 32 rounds returned as they are, and 33 one let",
+                  why: nestedAs(b: ref b, lets: 1, lines: lines, name: "a function's body at the bound", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        b.fragmentColor(node: coloured(x: varying(value: added(from: b.uniformFloat(name: "r"), count: 300))));
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: "  let n8 = " + addedText(from: "n7", count: 33) + ";\n");
+        lines.add(item: "  v.v0 = " + addedText(from: "n8", count: 3) + ";\n");
+        lines.add(item: "  let shaded = max(vec4f(vec3f(v.v0, 1.0, 1.0), 1.0), vec4f(0.0));\n");
+        found.add(name: "...300 rounds handed to the fragment stage by varying(), the vertex stage writing their lets",
+                  why: nestedAs(b: ref b, lets: 9, lines: lines, name: "300 rounds through a varying", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        RoundsTerm model = RoundsTerm.make();
+        b.fragmentColor(node: vec4(xyz: lit(model: ref model), w: constant(value: 1.0)));
+        DynamicArray<string> lines = DynamicArray.empty();
+        // the term nests 3 levels before its first round, a call over two indexes: a let at 30 rounds, then each 33
+        lines.add(item: "  let n0 = vec3f(0.0, 0.0, 0.0);\n");
+        lines.add(item: "    let n4 = " + addedText(from: "dot(directionalLights[n3].direction, directionalLights[n3].color)", count: 30) + ";\n");
+        lines.add(item: "    let n12 = " + addedText(from: "n11", count: 33) + ";\n");
+        lines.add(item: "    n1 = n1 + (directionalLights[n3].color * " + addedText(from: "n12", count: 6) + ");\n    n2 = n2 + n0;\n");
+        found.add(name: "...and 300 rounds in a lighting model's term, written inside the loop over the lights, its lets indented as its own",
+                  why: nestedAs(b: ref b, lets: 10, lines: lines, name: "300 rounds in a light's term", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        found.add(name: "...at the bound, each kind of node: 32 rounds over a negative number, its unary operator a level",
+                  why: atTheBound(b: ref b, top: added(from: constant(value: -0.5), count: 32),
+                                  text: addedText(from: "-0.5", count: 32), name: "a negative number at the bound",
+                                  shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        found.add(name: "...31 over the w of an absent colour's vec4f(1.0), a call in a leaf two levels and a member none",
+                  why: atTheBound(b: ref b, top: added(from: vertexColor().w(), count: 31),
+                                  text: addedText(from: "vec4f(1.0).w", count: 31), name: "an absent colour at the bound",
+                                  shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = onSide(side: Side::Front);
+        found.add(name: "...31 over the x of the normal on a front side: its call two levels, the normal and the side none",
+                  why: atTheBound(b: ref b, top: added(from: normalWorld().x(), count: 31),
+                                  text: addedText(from: "normalize(v.v0).x", count: 31), name: "the front's normal at the bound",
+                                  shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = onSide(side: Side::Back);
+        found.add(name: "...29 over the x of the normal on a back side, turned by a unary operator, two levels more",
+                  why: atTheBound(b: ref b, top: added(from: normalWorld().x(), count: 29),
+                                  text: addedText(from: "(-normalize(v.v0)).x", count: 29), name: "the back's normal at the bound",
+                                  shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = onSide(side: Side::Double);
+        found.add(name: "...30 over the x of the normal on both sides, turned by a product, one level more",
+                  why: atTheBound(b: ref b, top: added(from: normalWorld().x(), count: 30),
+                                  text: addedText(from: "(normalize(v.v0) * faceDirection).x", count: 30),
+                                  name: "both sides' normal at the bound", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        FloatNode under = added(from: b.uniformFloat(name: "r"), count: 16);
+        found.add(name: "...15 over dFdx of 16, its call two levels",
+                  why: atTheBound(b: ref b, top: added(from: dFdx(v: under), count: 15),
+                                  text: addedText(from: "dpdx(" + addedText(from: "material.r", count: 16) + ")", count: 15),
+                                  name: "dFdx at the bound", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        FloatNode under = added(from: b.uniformFloat(name: "r"), count: 16);
+        found.add(name: "...13 over dFdy of 16, written -dpdy, its parenthesis, unary operator and call four levels",
+                  why: atTheBound(b: ref b, top: added(from: dFdy(v: under), count: 13),
+                                  text: addedText(from: "(-dpdy(" + addedText(from: "material.r", count: 16) + "))", count: 13),
+                                  name: "dFdy at the bound", shaders: ref shaders));
+    }
+    {
+        NodeBuilder b = NodeBuilder.make(settings: justR());
+        FloatNode inner = varying(value: added(from: b.uniformFloat(name: "r"), count: 16));
+        b.fragmentColor(node: coloured(x: varying(value: added(from: inner, count: 17))));
+        DynamicArray<string> lines = DynamicArray.empty();
+        lines.add(item: "  let n0 = " + addedText(from: addedText(from: "material.r", count: 16), count: 17) + ";\n");
+        lines.add(item: "  v.v0 = n0;\n");
+        lines.add(item: "  let shaded = max(vec4f(vec3f(v.v0, 1.0, 1.0), 1.0), vec4f(0.0));\n");
+        found.add(name: "...and 17 over a varying of 16 inside a varying's source, which the vertex stage writes as its source",
+                  why: nestedAs(b: ref b, lets: 1, lines: lines, name: "a varying inside a varying at the bound",
+                                shaders: ref shaders));
+    }
+}

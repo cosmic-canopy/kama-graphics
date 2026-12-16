@@ -5,6 +5,19 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: the glTF loader reads each mesh's primitives and each material** (kyoten's rendering.md § Decided,
+  2026-12-16, the owner's two entries on GFX-2's meshes), reached at the file's index as Bevy's `Gltf` and Godot's
+  `GLTFState` give them: `GLTF.materials()`, each a `MeshStandardMaterial` of glTF's factors, linear;
+  `GLTF.defaultMaterial()`, glTF's default, for a primitive naming none; and `GLTF.meshes()`, each a `GLTFMesh` of its
+  name and its `GLTFPrimitive`s, each primitive's `geometry()` of its accessors under three.js r187's names, a strip or
+  a fan made triangles, its `material()`, `vertexColors` on where it has `COLOR_0`, and its `mode()`. Primitives of
+  the same accessors, index and mode share a geometry, and every primitive naming a material draws that one object.
+  A mesh is refused only where it cannot be drawn as the file means it: a reference to what the file does not have,
+  attributes of different counts, an index that is not one unsigned integer an item, holds primitive restart's value
+  or is past the last vertex, and a mode glTF does not have; and a material where a factor has the wrong count of
+  numbers or is past float32's range, or its `alphaMode` is not glTF's. The rest is read as three.js reads it. A node
+  naming a mesh is not yet drawn, nor is a point or line primitive, nor a material's alpha. `Color.fromLinear(r:, g:,
+  b:)` takes numbers already linear.
 - **Added: a module a browser would refuse for its nesting is refused by the compile** (kyoten's rendering.md §
   Decided, 2026-12-16, part 5), where it reached the GPU and failed there, in Chrome or in Safari alone. Each module
   the compiler writes is counted as Chrome's parser (Tint) and Safari's (WebKit) count it, and its first line past 128

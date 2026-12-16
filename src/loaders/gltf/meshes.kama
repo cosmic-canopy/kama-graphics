@@ -1,0 +1,219 @@
+// A glTF file's meshes and materials as three.js r187's `GLTFLoader` reads them, refused only where the file cannot be
+// drawn as it means (kyoten's rendering.md § Decided, 2026-12-16, the owner's entry on what the loader refuses): a
+// reference to what the file does not have, a mode glTF does not have, a factor of the wrong length, an alpha mode glTF
+// does not have, or a number past float32's range. What only breaks a rule glTF-Validator holds (its `main` at 40a561d)
+// is read as three.js reads it.
+
+import {
+    std::collections::DynamicArray, std::collections::OrderedMap,
+    graphics::MeshStandardMaterial, graphics::Color, graphics::Side,
+    GltfJson, GltfMaterialJson, GltfPbrJson, GltfPrimitiveJson, Refusal, refused, fitsFloat32,
+};
+export { threeName, keyed, primitiveKey, meshesRefusal, materialOf, defaultMaterialOf };
+
+// The name three.js gives a glTF attribute, r187's `ATTRIBUTES`, and any other lowercased, as its
+// `ATTRIBUTES[ gltfAttributeName ] || gltfAttributeName.toLowerCase()`. kama lowers ASCII alone, where JavaScript lowers
+// every letter: glTF's own names are ASCII, and a program's own name keeps any other letter as it is.
+fn string threeName(const ref string name) {
+    if (name == "POSITION") { return "position"; }
+    if (name == "NORMAL") { return "normal"; }
+    if (name == "TANGENT") { return "tangent"; }
+    if (name == "TEXCOORD_0") { return "uv"; }
+    if (name == "TEXCOORD_1") { return "uv1"; }
+    if (name == "TEXCOORD_2") { return "uv2"; }
+    if (name == "TEXCOORD_3") { return "uv3"; }
+    if (name == "COLOR_0") { return "color"; }
+    if (name == "WEIGHTS_0") { return "skinWeight"; }
+    if (name == "JOINTS_0") { return "skinIndex"; }
+    return name.toLower();
+}
+
+// A key as a JSON pointer writes it (RFC 6901): `~` as `~0` and `/` as `~1`.
+fn string keyed(const ref string key) {
+    string out = "";
+    isize from = 0;
+    for (isize i = 0; i < key.length(); i = i + 1) {
+        uint8 c = key[i];
+        if (c == 0x7E || c == 0x2F) {
+            out = out + key.substring(start: from, end: i) + (c == 0x7E ? "~0" : "~1");
+            from = i + 1;
+        }
+    }
+    return out + key.substring(start: from, end: key.length());
+}
+
+// Whether `a` sorts before `b`, byte by byte, as JavaScript's `sort` orders ASCII names.
+fn bool before(const ref string a, const ref string b) {
+    isize n = a.length() < b.length() ? a.length() : b.length();
+    for (isize i = 0; i < n; i = i + 1) {
+        if (a[i] != b[i]) { return a[i] < b[i]; }
+    }
+    return a.length() < b.length();
+}
+
+// What makes two primitives one geometry, as r187's `createPrimitiveKey`: their index, their attributes sorted by name,
+// and their mode, an absent mode the same as 4, which r187's key tells apart.
+unsafe fn string primitiveKey(const ref GltfPrimitiveJson p) {
+    string key = match (p.indexAccessor()) { case Some(value: i): "${i}"; case None: "-"; };
+    DynamicArray<string> names = DynamicArray.empty();
+    foreach (string name in p.attributeMap()) { names.add(item: give name); }
+    // sorted, as r187's `Object.keys( attributes ).sort()`
+    for (isize i = 1; i < names.length(); i = i + 1) {
+        isize j = i;
+        while (j > 0 && before(a: names[j], b: names[j - 1])) {
+            string held = copy names[j];
+            names[j] = copy names[j - 1];
+            names[j - 1] = give held;
+            j = j - 1;
+        }
+    }
+    key = key + ":";
+    for (isize i = 0; i < names.length(); i = i + 1) {
+        int64 accessor = match (p.attributeMap().get(key: names[i])) { case Some(value: a): a; case None: -1; };
+        string name = copy names[i];
+        key = key + "${name}:${accessor};";
+    }
+    int64 mode = p.modeNumber();
+    return key + ":${mode}";
+}
+
+// The meshes' references, each to an accessor or a material the file has, and each primitive's mode one of glTF's: 0
+// points, 1 lines, 2 a line loop, 3 a line strip, 4 triangles, 5 a triangle strip or 6 a triangle fan. And each node's
+// mesh one the file has.
+unsafe fn Optional<Refusal> meshesRefusal(const ref GltfJson json) {
+    int64 accessors = cast<int64>(json.accessorCount());
+    int64 materials = cast<int64>(json.materialCount());
+    int64 meshes = cast<int64>(json.meshCount());
+    for (isize m = 0; m < json.meshCount(); m = m + 1) {
+        for (isize j = 0; j < json.meshAt(at: m).primitiveList().length(); j = j + 1) {
+            string at = "/meshes/${m}/primitives/${j}";
+            foreach (string name in json.meshAt(at: m).primitiveList()[j].attributeMap()) {
+                int64 a = match (json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
+                    case Some(value: v): v;
+                    case None: -1;
+                };
+                if (a < 0 || a >= accessors) {
+                    return refused(pointer: at + "/attributes/" + keyed(key: name),
+                                   why: "there is no accessor ${a}: the file has ${accessors}");
+                }
+            }
+            match (json.meshAt(at: m).primitiveList()[j].indexAccessor()) {
+                case Some(value: a): {
+                    if (a < 0 || a >= accessors) {
+                        return refused(pointer: at + "/indices", why: "there is no accessor ${a}: the file has ${accessors}");
+                    }
+                }
+                case None: { }
+            };
+            match (json.meshAt(at: m).primitiveList()[j].materialIndex()) {
+                case Some(value: x): {
+                    if (x < 0 || x >= materials) {
+                        return refused(pointer: at + "/material", why: "there is no material ${x}: the file has ${materials}");
+                    }
+                }
+                case None: { }
+            };
+            int64 mode = json.meshAt(at: m).primitiveList()[j].modeNumber();
+            if (mode < 0 || mode > 6) {
+                return refused(pointer: at + "/mode",
+                    why: "its mode is ${mode}: glTF's modes are 0 to 6, points, lines, a line loop, a line strip, triangles, a triangle strip and a triangle fan");
+            }
+        }
+    }
+    for (isize k = 0; k < json.nodeCount(); k = k + 1) {
+        match (json.nodeAt(at: k).meshIndex()) {
+            case Some(value: x): {
+                if (x < 0 || x >= meshes) {
+                    return refused(pointer: "/nodes/${k}/mesh", why: "there is no mesh ${x}: the file has ${meshes}");
+                }
+            }
+            case None: { }
+        };
+    }
+    return Optional::None;
+}
+
+// A factor's numbers, `want` of them, each within float32's range: Some(why not) when they are not.
+fn Optional<Refusal> factorRefusal(const ref DynamicArray<float64> values, isize want, string at, string member) {
+    isize n = values.length();
+    if (n != want) { return refused(pointer: give at, why: "its ${member} has ${n} numbers: glTF gives it ${want}"); }
+    for (isize i = 0; i < n; i = i + 1) {
+        float64 v = values[i];
+        if (!fitsFloat32(v: v)) {
+            return refused(pointer: at + "/${i}", why: "its ${member}'s number ${i} is ${v}, past float32's range");
+        }
+    }
+    return Optional::None;
+}
+
+// glTF's default material, as r187's `createDefaultMaterial`: white, metalness 1, roughness 1, no emission, front faces.
+unsafe fn Shared<MeshStandardMaterial> defaultMaterialOf() {
+    Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
+    m.colorMut() = Color.fromLinear(r: 1.0, g: 1.0, b: 1.0);
+    m.metalnessMut() = 1.0;
+    m.roughnessMut() = 1.0;
+    m.emissiveMut() = Color.fromLinear(r: 0.0, g: 0.0, b: 0.0);
+    return m;
+}
+
+// Material `index` as r187's `loadMaterial` makes it, of glTF's factors, linear, each absent one glTF's default:
+// `baseColorFactor` its colour, `metallicFactor` and `roughnessFactor`, 1 each by default, `emissiveFactor`, and
+// `doubleSided` both sides. Its alpha is read with the alpha modes. Refused at a factor of the wrong length or past
+// float32's range, and at an alpha mode glTF does not have.
+unsafe fn Result<Shared<MeshStandardMaterial>, Refusal> materialOf(const ref GltfMaterialJson json, isize index) {
+    string at = "/materials/${index}";
+    Shared<MeshStandardMaterial> m = defaultMaterialOf();
+    match (json.pbr()) {
+        case Some(value: pbr): {
+            match (pbr.baseColor()) {
+                case Some(value: f): {
+                    Optional<Refusal> bad = factorRefusal(values: f, want: 4, at: at + "/pbrMetallicRoughness/baseColorFactor",
+                                                          member: "baseColorFactor");
+                    match (give bad) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+                    m.colorMut() = Color.fromLinear(r: cast<float32>(f[0]), g: cast<float32>(f[1]), b: cast<float32>(f[2]));
+                }
+                case None: { }
+            };
+            match (pbr.metallic()) {
+                case Some(value: v): {
+                    if (!fitsFloat32(v: v)) {
+                        return Result::Err(error: Refusal.refusing(pointer: at + "/pbrMetallicRoughness/metallicFactor",
+                                                                   why: "its metallicFactor is ${v}, past float32's range"));
+                    }
+                    m.metalnessMut() = cast<float32>(v);
+                }
+                case None: { }
+            };
+            match (pbr.roughness()) {
+                case Some(value: v): {
+                    if (!fitsFloat32(v: v)) {
+                        return Result::Err(error: Refusal.refusing(pointer: at + "/pbrMetallicRoughness/roughnessFactor",
+                                                                   why: "its roughnessFactor is ${v}, past float32's range"));
+                    }
+                    m.roughnessMut() = cast<float32>(v);
+                }
+                case None: { }
+            };
+        }
+        case None: { }
+    };
+    match (json.emissive()) {
+        case Some(value: f): {
+            Optional<Refusal> bad = factorRefusal(values: f, want: 3, at: at + "/emissiveFactor", member: "emissiveFactor");
+            match (give bad) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
+            m.emissiveMut() = Color.fromLinear(r: cast<float32>(f[0]), g: cast<float32>(f[1]), b: cast<float32>(f[2]));
+        }
+        case None: { }
+    };
+    match (json.alphaModeText()) {
+        case Some(value: mode): {
+            if (mode != "OPAQUE" && mode != "MASK" && mode != "BLEND") {
+                return Result::Err(error: Refusal.refusing(pointer: at + "/alphaMode",
+                                                           why: "its alphaMode is '${mode}': glTF's are OPAQUE, MASK and BLEND"));
+            }
+        }
+        case None: { }
+    };
+    if (json.isDoubleSided()) { m.sideMut() = Side::Double; }
+    return Result::Ok(value: give m);
+}

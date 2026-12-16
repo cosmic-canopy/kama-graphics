@@ -1,0 +1,637 @@
+// GFX-2's first part, step 1d's second part's last piece, its first half: a glTF file's meshes and materials, typed
+// (kyoten's rendering.md § Decided, 2026-12-16, the owner's two entries). With no GPU: `meshes()` gives each mesh's
+// primitives, each a `BufferGeometry` of its accessors under three.js r187's names, its index, a strip or a fan made
+// triangles, and its material; `materials()` gives each material of glTF's factors, and `defaultMaterial()` glTF's
+// default; a material or a geometry two primitives use is one object, and a material a primitive with `COLOR_0` draws
+// has `vertexColors` on. A mesh is refused only where it cannot be drawn as the file means it, each refusal `Invalid` at
+// its JSON pointer, and a file that only breaks a rule glTF-Validator holds is read.
+
+import {
+    std::collections::DynamicArray,
+    std::math::abs,
+    std::memory::sameObject,
+    graphics::BufferGeometry, graphics::BufferAttribute, graphics::MeshStandardMaterial, graphics::Side, graphics::Color,
+    graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFMesh,
+    graphics::loaders::GLTFPrimitive, graphics::loaders::GLTFMode, graphics::loaders::NoFiles,
+    Verdicts, glb, putU32, kindName, typeOf,
+};
+export { gltfMeshCases };
+
+// A .glb's BIN chunk being written, with the bufferViews and accessors that read it: each run of values its own view,
+// 4-byte aligned, and its accessor.
+type resource Bin {
+    DynamicArray<uint8> bytes;
+    DynamicArray<string> views;
+    DynamicArray<string> accessors;
+
+    public ctor make() {
+        this.bytes = DynamicArray.empty();
+        this.views = DynamicArray.empty();
+        this.accessors = DynamicArray.empty();
+    }
+
+    // A view of `data`, `stride` apart where it is above 0, and an accessor of it: `count` elements of `shape`,
+    // `componentType`, normalized as said. Its index.
+    public fn isize add(const ref DynamicArray<uint8> data, int64 componentType, string shape, isize count,
+                        bool normalized, isize stride) {
+        while (this.bytes.length() % 4 != 0) { this.bytes.add(item: 0); }
+        isize start = this.bytes.length();
+        isize length = data.length();
+        for (isize i = 0; i < length; i = i + 1) { this.bytes.add(item: data[i]); }
+        isize v = this.views.length();
+        string view = "{\"buffer\": 0, \"byteOffset\": ${start}, \"byteLength\": ${length}";
+        if (stride > 0) { view = view + ", \"byteStride\": ${stride}"; }
+        this.views.add(item: view + "}");
+        isize a = this.accessors.length();
+        string accessor = "{\"bufferView\": ${v}, \"componentType\": ${componentType}, \"count\": ${count}, \"type\": \"${shape}\"";
+        if (normalized) { accessor = accessor + ", \"normalized\": true"; }
+        this.accessors.add(item: accessor + "}");
+        return a;
+    }
+
+    public fn isize floats(const ref DynamicArray<float32> values, string shape, isize size) {
+        DynamicArray<uint8> data = DynamicArray.empty();
+        for (isize i = 0; i < values.length(); i = i + 1) { putU32(into: ref data, v: bitcast<uint32>(values[i])); }
+        return this.add(data: data, componentType: 5126, shape: give shape, count: values.length() / size,
+                        normalized: false, stride: 0);
+    }
+    public fn isize u8s(const ref DynamicArray<uint8> values, string shape, isize size, bool normalized, isize stride) {
+        return this.add(data: values, componentType: 5121, shape: give shape, count: values.length() / size,
+                        normalized: normalized, stride: stride);
+    }
+    public fn isize u16s(const ref DynamicArray<uint16> values, string shape, isize size, bool normalized) {
+        DynamicArray<uint8> data = DynamicArray.empty();
+        for (isize i = 0; i < values.length(); i = i + 1) {
+            data.add(item: truncate<uint8>(values[i]));
+            data.add(item: truncate<uint8>(values[i] >> 8));
+        }
+        return this.add(data: data, componentType: 5123, shape: give shape, count: values.length() / size,
+                        normalized: normalized, stride: 0);
+    }
+    public fn isize u32s(const ref DynamicArray<uint32> values) {
+        DynamicArray<uint8> data = DynamicArray.empty();
+        for (isize i = 0; i < values.length(); i = i + 1) { putU32(into: ref data, v: values[i]); }
+        return this.add(data: data, componentType: 5125, shape: "SCALAR", count: values.length(), normalized: false,
+                        stride: 0);
+    }
+
+    // The file: its buffer, views and accessors, and `rest`, the members after them (`"meshes": […]` and the like).
+    public fn DynamicArray<uint8> file(const ref string rest) {
+        while (this.bytes.length() % 4 != 0) { this.bytes.add(item: 0); }
+        isize n = this.bytes.length();
+        string json = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": ${n}}], \"bufferViews\": ["
+            + joined(items: this.views) + "], \"accessors\": [" + joined(items: this.accessors) + "]";
+        if (!rest.isEmpty()) { json = json + ", " + rest; }
+        return glb(json: json + "}", bin: this.bytes);
+    }
+}
+
+fn string joined(const ref DynamicArray<string> items) {
+    string all = "";
+    for (isize i = 0; i < items.length(); i = i + 1) { all = i == 0 ? copy items[i] : all + ", " + items[i]; }
+    return all;
+}
+
+fn Result<GLTF, GLTFError> parsedFile(const ref DynamicArray<uint8> file) {
+    GLTFLoader loader = GLTFLoader.make();
+    NoFiles none = NoFiles.make();
+    return loader.parse(bytes: file.view(), resolver: none);
+}
+
+fn DynamicArray<float32> floatsOf(isize n, float32 from) {
+    DynamicArray<float32> out = DynamicArray.empty();
+    for (isize i = 0; i < n; i = i + 1) { out.add(item: from + cast<float32>(i)); }
+    return out;
+}
+
+// `n` vertices' positions: (i, 0, 0) for vertex i.
+fn DynamicArray<float32> positions(isize n) {
+    DynamicArray<float32> out = DynamicArray.empty();
+    for (isize i = 0; i < n; i = i + 1) { out.add(item: cast<float32>(i)); out.add(item: 0.0); out.add(item: 0.0); }
+    return out;
+}
+
+fn DynamicArray<uint8> bytesOf(isize n, uint8 value) {
+    DynamicArray<uint8> out = DynamicArray.empty();
+    for (isize i = 0; i < n; i = i + 1) { out.add(item: value); }
+    return out;
+}
+
+// "" when `r` was refused as Invalid at `pointer` with `word` in its message; else what it was.
+fn string refusedAt(Result<GLTF, GLTFError> r, string pointer, string word) {
+    match (give r) {
+        case Ok(value: _): { return "it was read, not refused at ${pointer}; "; }
+        case Err(error: e): {
+            string said = e.message();
+            string at = e.pointer();
+            string got = kindName(k: e.kind());
+            if (got != "Invalid" || at != pointer || !said.contains(substring: word)) {
+                return "refused as ${got} at '${at}', not Invalid at '${pointer}' naming '${word}': ${said}; ";
+            }
+            return "";
+        }
+    };
+}
+
+// "" when `r` was read; else why not.
+fn string readOf(const ref Result<GLTF, GLTFError> r) {
+    return match (r) { case Ok(value: _): ""; case Err(error: e): "it was refused: " + e.message() + "; "; };
+}
+
+fn bool near(float32 a, float32 b) { return abs(x: a - b) < 0.000001; }
+
+// "" when `c` is (r, g, b) in the linear working space.
+fn string linearIs(Color c, float32 r, float32 g, float32 b, string name) {
+    float32 lr = c.linearR();
+    float32 lg = c.linearG();
+    float32 lb = c.linearB();
+    if (!near(a: lr, b: r) || !near(a: lg, b: g) || !near(a: lb, b: b)) {
+        return "${name} is linear (${lr}, ${lg}, ${lb}), not (${r}, ${g}, ${b}); ";
+    }
+    return "";
+}
+
+fn string sideName(Side s) { return match (s) { case Front: "Front"; case Back: "Back"; case Double: "Double"; }; }
+
+fn string modeName(GLTFMode m) {
+    return match (m) {
+        case Points: "Points";
+        case Lines: "Lines";
+        case LineLoop: "LineLoop";
+        case LineStrip: "LineStrip";
+        case Triangles: "Triangles";
+        case TriangleStrip: "TriangleStrip";
+        case TriangleFan: "TriangleFan";
+    };
+}
+
+// The geometry's index, comma-separated, "none" without one.
+unsafe fn string indexOf(const Shared<BufferGeometry> g) {
+    if (!g.hasIndex()) { return "none"; }
+    string all = "";
+    for (isize i = 0; i < g.indexCount(); i = i + 1) {
+        uint32 v = g.indexAt(at: i);
+        all = i == 0 ? "${v}" : all + ",${v}";
+    }
+    return all;
+}
+
+// "" when the material is glTF's default: white, metalness 1, roughness 1, no emission, front faces.
+unsafe fn string isDefault(const Shared<MeshStandardMaterial> m, string name) {
+    string why = linearIs(c: m.color(), r: 1.0, g: 1.0, b: 1.0, name: name + "'s colour");
+    why = why + linearIs(c: m.emissive(), r: 0.0, g: 0.0, b: 0.0, name: name + "'s emissive");
+    float32 metal = m.metalness();
+    float32 rough = m.roughness();
+    string side = sideName(s: m.side());
+    if (metal != 1.0 || rough != 1.0 || side != "Front") {
+        why = why + "${name} has metalness ${metal}, roughness ${rough}, side ${side}; ";
+    }
+    return why;
+}
+
+unsafe fn void attributeCases(ref Verdicts found) {
+    // one triangle, every attribute glTF names and two it does not
+    Bin bin = Bin.make();
+    isize pos = bin.floats(values: positions(n: 3), shape: "VEC3", size: 3);
+    isize nrm = bin.floats(values: floatsOf(n: 9, from: 0.0), shape: "VEC3", size: 3);
+    isize tan = bin.floats(values: floatsOf(n: 12, from: 0.0), shape: "VEC4", size: 4);
+    isize uv0 = bin.floats(values: floatsOf(n: 6, from: 0.0), shape: "VEC2", size: 2);
+    DynamicArray<uint16> uvs = DynamicArray.empty();
+    for (isize i = 0; i < 6; i = i + 1) { uvs.add(item: cast<uint16>(i * 1000)); }
+    isize uv1 = bin.u16s(values: uvs, shape: "VEC2", size: 2, normalized: true);
+    isize col = bin.u8s(values: bytesOf(n: 12, value: 200), shape: "VEC4", size: 4, normalized: true, stride: 0);
+    isize jnt = bin.u8s(values: bytesOf(n: 12, value: 1), shape: "VEC4", size: 4, normalized: false, stride: 0);
+    isize wgt = bin.floats(values: floatsOf(n: 12, from: 0.0), shape: "VEC4", size: 4);
+    isize cus = bin.floats(values: floatsOf(n: 3, from: 0.0), shape: "SCALAR", size: 1);
+    isize foo = bin.floats(values: floatsOf(n: 3, from: 0.0), shape: "SCALAR", size: 1);
+    string mesh = "\"meshes\": [{\"name\": \"every\", \"primitives\": [{\"attributes\": {\"POSITION\": ${pos}, \"NORMAL\": ${nrm}, "
+        + "\"TANGENT\": ${tan}, \"TEXCOORD_0\": ${uv0}, \"TEXCOORD_1\": ${uv1}, \"COLOR_0\": ${col}, \"JOINTS_0\": ${jnt}, "
+        + "\"WEIGHTS_0\": ${wgt}, \"_CUSTOM\": ${cus}, \"Foo\": ${foo}}}]}]";
+    Result<GLTF, GLTFError> r = parsedFile(file: bin.file(rest: mesh));
+    string why = "";
+    match (r) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            isize meshes = g.meshes().length();
+            if (meshes != 1) { why = "it has ${meshes} meshes; "; }
+            else {
+                string name = g.meshes()[0].name();
+                if (name != "every") { why = why + "its mesh is named '${name}'; "; }
+                isize prims = g.meshes()[0].primitives().length();
+                if (prims != 1) { why = why + "its mesh has ${prims} primitives; "; }
+                else {
+                    const Shared<BufferGeometry> geo = g.meshes()[0].primitives()[0].geometry();
+                    DynamicArray<string> names = geo.attributeNames();
+                    string all = joined(items: names);
+                    if (all != "position, normal, tangent, uv, uv1, color, skinIndex, skinWeight, _custom, foo") {
+                        why = why + "its attributes are ${all}; ";
+                    }
+                    string colour = typeOf(a: geo.getAttribute(name: "color"));
+                    isize colourSize = geo.getAttribute(name: "color").itemSize();
+                    bool colourNormalized = geo.getAttribute(name: "color").normalized();
+                    if (colour != "uint8" || colourSize != 4 || !colourNormalized) {
+                        why = why + "its colour is ${colour} of ${colourSize}, normalized ${colourNormalized}; ";
+                    }
+                    string second = typeOf(a: geo.getAttribute(name: "uv1"));
+                    bool secondNormalized = geo.getAttribute(name: "uv1").normalized();
+                    if (second != "uint16" || !secondNormalized) { why = why + "its uv1 is ${second}, normalized ${secondNormalized}; "; }
+                    string joints = typeOf(a: geo.getAttribute(name: "skinIndex"));
+                    bool jointsNormalized = geo.getAttribute(name: "skinIndex").normalized();
+                    if (joints != "uint8" || jointsNormalized) { why = why + "its skinIndex is ${joints}, normalized ${jointsNormalized}; "; }
+                    isize vertices = geo.vertexCount();
+                    if (vertices != 3) { why = why + "it has ${vertices} vertices; "; }
+                    string index = indexOf(g: copy geo);
+                    if (index != "none") { why = why + "it has an index, ${index}; "; }
+                    string mode = modeName(m: g.meshes()[0].primitives()[0].mode());
+                    if (mode != "Triangles") { why = why + "its mode is ${mode}; "; }
+                }
+            }
+        }
+    };
+    found.add(name: "glTF meshes: a primitive's accessors under three.js r187's names, in the file's order, each in its own type, any other name lowercased",
+              why: give why);
+
+    // an index, kept in its type
+    Bin bin2 = Bin.make();
+    isize p2 = bin2.floats(values: positions(n: 4), shape: "VEC3", size: 3);
+    DynamicArray<uint16> quad = DynamicArray.empty();
+    quad.add(item: 0); quad.add(item: 1); quad.add(item: 2); quad.add(item: 2); quad.add(item: 1); quad.add(item: 3);
+    isize i2 = bin2.u16s(values: quad, shape: "SCALAR", size: 1, normalized: false);
+    string m2 = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p2}}, \"indices\": ${i2}, \"mode\": 4}]}]";
+    Result<GLTF, GLTFError> r2 = parsedFile(file: bin2.file(rest: m2));
+    string why2 = "";
+    match (r2) {
+        case Err(error: e): { why2 = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            const Shared<BufferGeometry> geo = g.meshes()[0].primitives()[0].geometry();
+            string index = indexOf(g: copy geo);
+            if (index != "0,1,2,2,1,3") { why2 = why2 + "its index is ${index}; "; }
+            else {
+                string t = typeOf(a: geo.getIndex());
+                if (t != "uint16") { why2 = why2 + "its index is ${t}; "; }
+            }
+            string name = g.meshes()[0].name();
+            if (!name.isEmpty()) { why2 = why2 + "an unnamed mesh is named '${name}'; "; }
+        }
+    };
+    found.add(name: "glTF meshes: a primitive's `indices` its geometry's index, in its type, and an unnamed mesh's name \"\"",
+              why: give why2);
+
+    // a strip and a fan of five vertices, each made triangles that keep its winding
+    Bin bin3 = Bin.make();
+    isize p3 = bin3.floats(values: positions(n: 5), shape: "VEC3", size: 3);
+    string m3 = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p3}}, \"mode\": 5}, "
+        + "{\"attributes\": {\"POSITION\": ${p3}}, \"mode\": 6}]}]";
+    Result<GLTF, GLTFError> r3 = parsedFile(file: bin3.file(rest: m3));
+    string why3 = "";
+    match (r3) {
+        case Err(error: e): { why3 = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            string strip = indexOf(g: g.meshes()[0].primitives()[0].geometry());
+            string fan = indexOf(g: g.meshes()[0].primitives()[1].geometry());
+            if (strip != "0,1,2,3,2,1,2,3,4") { why3 = why3 + "the strip's index is ${strip}; "; }
+            if (fan != "0,1,2,0,2,3,0,3,4") { why3 = why3 + "the fan's index is ${fan}; "; }
+            string sm = modeName(m: g.meshes()[0].primitives()[0].mode());
+            string fm = modeName(m: g.meshes()[0].primitives()[1].mode());
+            if (sm != "TriangleStrip" || fm != "TriangleFan") { why3 = why3 + "their modes are ${sm} and ${fm}; "; }
+        }
+    };
+    found.add(name: "glTF meshes: a strip and a fan made triangles, as r187's `loadGeometries` makes them, each keeping its mode",
+              why: give why3);
+
+    // points and lines: read, each its mode
+    Bin bin4 = Bin.make();
+    isize p4 = bin4.floats(values: positions(n: 4), shape: "VEC3", size: 3);
+    string m4 = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p4}}, \"mode\": 0}, "
+        + "{\"attributes\": {\"POSITION\": ${p4}}, \"mode\": 1}, {\"attributes\": {\"POSITION\": ${p4}}, \"mode\": 2}, "
+        + "{\"attributes\": {\"POSITION\": ${p4}}, \"mode\": 3}]}]";
+    Result<GLTF, GLTFError> r4 = parsedFile(file: bin4.file(rest: m4));
+    string why4 = "";
+    match (r4) {
+        case Err(error: e): { why4 = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            string modes = "";
+            for (isize i = 0; i < g.meshes()[0].primitives().length(); i = i + 1) {
+                string m = modeName(m: g.meshes()[0].primitives()[i].mode());
+                modes = i == 0 ? copy m : modes + "," + m;
+                isize v = g.meshes()[0].primitives()[i].geometry().vertexCount();
+                if (v != 4) { why4 = why4 + "primitive ${i} has ${v} vertices; "; }
+            }
+            if (modes != "Points,Lines,LineLoop,LineStrip") { why4 = why4 + "their modes are ${modes}; "; }
+        }
+    };
+    found.add(name: "glTF meshes: point and line primitives read, each its mode, for the fourth part to report as not drawn yet",
+              why: give why4);
+}
+
+unsafe fn void materialCases(ref Verdicts found) {
+    // two materials, one of every factor and one of none
+    Bin bin = Bin.make();
+    isize p = bin.floats(values: positions(n: 3), shape: "VEC3", size: 3);
+    string rest = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorFactor\": [0.5, 0.25, 0.125, 1.0], "
+        + "\"metallicFactor\": 0.3, \"roughnessFactor\": 0.6}, \"emissiveFactor\": [0.1, 0.2, 0.4], \"doubleSided\": true}, {}], "
+        + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"material\": 0}, "
+        + "{\"attributes\": {\"POSITION\": ${p}}, \"material\": 1}, {\"attributes\": {\"POSITION\": ${p}}, \"material\": 0, \"mode\": 0}]}]";
+    Result<GLTF, GLTFError> r = parsedFile(file: bin.file(rest: rest));
+    string why = "";
+    match (r) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            isize n = g.materials().length();
+            if (n != 2) { why = "it has ${n} materials; "; }
+            else {
+                const Shared<MeshStandardMaterial> a = copy g.materials()[0];
+                why = why + linearIs(c: a.color(), r: 0.5, g: 0.25, b: 0.125, name: "material 0's colour");
+                why = why + linearIs(c: a.emissive(), r: 0.1, g: 0.2, b: 0.4, name: "material 0's emissive");
+                float32 metal = a.metalness();
+                float32 rough = a.roughness();
+                if (!near(a: metal, b: 0.3) || !near(a: rough, b: 0.6)) { why = why + "material 0 has metalness ${metal}, roughness ${rough}; "; }
+                string side = sideName(s: a.side());
+                if (side != "Double") { why = why + "material 0, double-sided, is ${side}; "; }
+                why = why + isDefault(m: copy g.materials()[1], name: "material 1, of no factor,");
+                if (!sameObject(a: g.meshes()[0].primitives()[0].material(), b: copy g.materials()[0])
+                    || !sameObject(a: g.meshes()[0].primitives()[2].material(), b: copy g.materials()[0])) {
+                    why = why + "primitives 0 and 2 do not draw materials()[0] itself; ";
+                }
+                if (!sameObject(a: g.meshes()[0].primitives()[1].material(), b: copy g.materials()[1])) {
+                    why = why + "primitive 1 does not draw materials()[1] itself; ";
+                }
+                Optional<Shared<MeshStandardMaterial>> d = g.defaultMaterial();
+                if (d.isSome()) { why = why + "it has a default material, where every primitive names one; "; }
+            }
+        }
+    };
+    found.add(name: "glTF materials: materials() each of glTF's factors, linear, or glTF's defaults, metalness and roughness 1, each the object its primitives draw",
+              why: give why);
+
+    // primitives naming no material draw glTF's default material, one for the file
+    Bin bin2 = Bin.make();
+    isize p2 = bin2.floats(values: positions(n: 3), shape: "VEC3", size: 3);
+    string rest2 = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p2}}}]}, "
+        + "{\"primitives\": [{\"attributes\": {\"POSITION\": ${p2}}, \"mode\": 5}]}]";
+    Result<GLTF, GLTFError> r2 = parsedFile(file: bin2.file(rest: rest2));
+    string why2 = "";
+    match (r2) {
+        case Err(error: e): { why2 = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            isize n = g.materials().length();
+            if (n != 0) { why2 = "it has ${n} materials; "; }
+            Optional<Shared<MeshStandardMaterial>> d = g.defaultMaterial();
+            match (d) {
+                case None: { why2 = why2 + "it has no default material; "; }
+                case Some(value: m): {
+                    why2 = why2 + isDefault(m: copy m, name: "the default material");
+                    if (!sameObject(a: g.meshes()[0].primitives()[0].material(), b: copy m)
+                        || !sameObject(a: g.meshes()[1].primitives()[0].material(), b: copy m)) {
+                        why2 = why2 + "a primitive naming no material does not draw defaultMaterial() itself; ";
+                    }
+                    if (m.vertexColors()) { why2 = why2 + "the default material has vertexColors on with no colour drawn; "; }
+                }
+            };
+        }
+    };
+    found.add(name: "glTF materials: a primitive naming no material draws glTF's default, as r187's `createDefaultMaterial`, one for the file",
+              why: give why2);
+
+    // a material a primitive with COLOR_0 draws has vertexColors on; one drawn by none has it off
+    Bin bin3 = Bin.make();
+    isize p3 = bin3.floats(values: positions(n: 3), shape: "VEC3", size: 3);
+    isize c3 = bin3.floats(values: floatsOf(n: 9, from: 0.0), shape: "VEC3", size: 3);
+    string rest3 = "\"materials\": [{}, {}], \"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p3}, \"COLOR_0\": ${c3}}, \"material\": 0}, "
+        + "{\"attributes\": {\"POSITION\": ${p3}}, \"material\": 0}, {\"attributes\": {\"POSITION\": ${p3}}, \"material\": 1}, "
+        + "{\"attributes\": {\"POSITION\": ${p3}, \"COLOR_0\": ${c3}}}]}]";
+    Result<GLTF, GLTFError> r3 = parsedFile(file: bin3.file(rest: rest3));
+    string why3 = "";
+    match (r3) {
+        case Err(error: e): { why3 = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            bool on = g.materials()[0].vertexColors();
+            bool off = g.materials()[1].vertexColors();
+            if (!on) { why3 = why3 + "material 0, drawn with COLOR_0, has vertexColors off; "; }
+            if (off) { why3 = why3 + "material 1, drawn by no colour, has vertexColors on; "; }
+            Optional<Shared<MeshStandardMaterial>> d = g.defaultMaterial();
+            match (d) {
+                case None: { why3 = why3 + "it has no default material; "; }
+                case Some(value: m): { if (!m.vertexColors()) { why3 = why3 + "the default material, drawn with COLOR_0, has vertexColors off; "; } }
+            };
+        }
+    };
+    found.add(name: "glTF materials: one material a glTF material, its vertexColors on when a primitive drawing it has COLOR_0, the default's too",
+              why: give why3);
+
+    // two primitives of the same accessors, index and mode share one geometry; a different mode does not
+    Bin bin4 = Bin.make();
+    isize p4 = bin4.floats(values: positions(n: 4), shape: "VEC3", size: 3);
+    DynamicArray<uint16> tri = DynamicArray.empty();
+    tri.add(item: 0); tri.add(item: 1); tri.add(item: 2);
+    isize i4 = bin4.u16s(values: tri, shape: "SCALAR", size: 1, normalized: false);
+    string rest4 = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p4}}, \"indices\": ${i4}}]}, "
+        + "{\"primitives\": [{\"attributes\": {\"POSITION\": ${p4}}, \"indices\": ${i4}, \"mode\": 4}, "
+        + "{\"attributes\": {\"POSITION\": ${p4}}, \"indices\": ${i4}, \"mode\": 5}, {\"attributes\": {\"POSITION\": ${p4}}}]}]";
+    Result<GLTF, GLTFError> r4 = parsedFile(file: bin4.file(rest: rest4));
+    string why4 = "";
+    match (r4) {
+        case Err(error: e): { why4 = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            const Shared<BufferGeometry> a = g.meshes()[0].primitives()[0].geometry();
+            if (!sameObject(a: copy a, b: g.meshes()[1].primitives()[0].geometry())) { why4 = why4 + "the same primitive twice is two geometries; "; }
+            if (sameObject(a: copy a, b: g.meshes()[1].primitives()[1].geometry())) { why4 = why4 + "a strip shares a triangle list's geometry; "; }
+            if (sameObject(a: copy a, b: g.meshes()[1].primitives()[2].geometry())) { why4 = why4 + "a primitive with no index shares one with an index; "; }
+        }
+    };
+    found.add(name: "glTF meshes: primitives of the same accessors, index and mode share one geometry, as r187's `createPrimitiveKey`",
+              why: give why4);
+}
+
+unsafe fn void refusalCases(ref Verdicts found) {
+    Bin bin = Bin.make();
+    isize p = bin.floats(values: positions(n: 4), shape: "VEC3", size: 3);
+    isize fewer = bin.floats(values: floatsOf(n: 9, from: 0.0), shape: "VEC3", size: 3);
+    DynamicArray<uint16> past = DynamicArray.empty();
+    past.add(item: 0); past.add(item: 1); past.add(item: 4);
+    isize ip = bin.u16s(values: past, shape: "SCALAR", size: 1, normalized: false);
+    DynamicArray<uint16> restart = DynamicArray.empty();
+    restart.add(item: 0); restart.add(item: 1); restart.add(item: 65535);
+    isize ir = bin.u16s(values: restart, shape: "SCALAR", size: 1, normalized: false);
+    DynamicArray<uint8> restart8 = DynamicArray.empty();
+    restart8.add(item: 0); restart8.add(item: 255); restart8.add(item: 1);
+    isize ir8 = bin.u8s(values: restart8, shape: "SCALAR", size: 1, normalized: false, stride: 0);
+    DynamicArray<uint32> restart32 = DynamicArray.empty();
+    restart32.add(item: 4294967295); restart32.add(item: 0); restart32.add(item: 1);
+    isize ir32 = bin.u32s(values: restart32);
+    isize ifloat = bin.floats(values: floatsOf(n: 3, from: 0.0), shape: "SCALAR", size: 1);
+    DynamicArray<uint16> norm = DynamicArray.empty();
+    norm.add(item: 0); norm.add(item: 1); norm.add(item: 2);
+    isize inorm = bin.u16s(values: norm, shape: "SCALAR", size: 1, normalized: true);
+    DynamicArray<uint16> pairs = DynamicArray.empty();
+    pairs.add(item: 0); pairs.add(item: 1); pairs.add(item: 2); pairs.add(item: 3);
+    isize ivec = bin.u16s(values: pairs, shape: "VEC2", size: 2, normalized: false);
+    DynamicArray<uint8> bytes8 = DynamicArray.empty();
+    bytes8.add(item: 0); bytes8.add(item: 1); bytes8.add(item: 2);
+    isize isigned = bin.add(data: bytes8, componentType: 5120, shape: "SCALAR", count: 3, normalized: false, stride: 0);
+
+    // each, a primitive of these members
+    DynamicArray<string> prims = DynamicArray.empty();
+    DynamicArray<string> pointers = DynamicArray.empty();
+    DynamicArray<string> words = DynamicArray.empty();
+    DynamicArray<string> names = DynamicArray.empty();
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}, \"NORMAL\": 99}");
+    pointers.add(item: "/meshes/0/primitives/0/attributes/NORMAL"); words.add(item: "no accessor 99");
+    names.add(item: "an attribute naming an accessor the file does not have");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}, \"A/B~C\": 99}");
+    pointers.add(item: "/meshes/0/primitives/0/attributes/A~1B~0C"); words.add(item: "no accessor 99");
+    names.add(item: "the same, its name escaped in the pointer as RFC 6901 has it");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": 99");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "no accessor 99");
+    names.add(item: "an index naming an accessor the file does not have");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"material\": 0");
+    pointers.add(item: "/meshes/0/primitives/0/material"); words.add(item: "no material 0");
+    names.add(item: "a material the file does not have");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"mode\": 7");
+    pointers.add(item: "/meshes/0/primitives/0/mode"); words.add(item: "its mode is 7");
+    names.add(item: "a mode past glTF's seven");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"mode\": -1");
+    pointers.add(item: "/meshes/0/primitives/0/mode"); words.add(item: "its mode is -1");
+    names.add(item: "a mode below glTF's seven");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}, \"NORMAL\": ${fewer}}");
+    pointers.add(item: "/meshes/0/primitives/0/attributes/NORMAL"); words.add(item: "3 elements");
+    names.add(item: "attributes of different counts");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${ip}");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its index 2 is 4");
+    names.add(item: "an index past the last vertex");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${ir}");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "primitive restart");
+    names.add(item: "a uint16 index of 65535, primitive restart's value");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${ir8}");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its index 1 is 255");
+    names.add(item: "a uint8 index of 255, primitive restart's value");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${ir32}");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "its index 0 is 4294967295");
+    names.add(item: "a uint32 index of 4294967295, primitive restart's value");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${ifloat}");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "unsigned integer");
+    names.add(item: "a float index");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${inorm}");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "unsigned integer");
+    names.add(item: "a normalized index");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${ivec}");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "unsigned integer");
+    names.add(item: "an index of two values an item");
+    prims.add(item: "\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${isigned}");
+    pointers.add(item: "/meshes/0/primitives/0/indices"); words.add(item: "unsigned integer");
+    names.add(item: "a signed index");
+    for (isize i = 0; i < prims.length(); i = i + 1) {
+        string rest = "\"meshes\": [{\"primitives\": [{" + prims[i] + "}]}]";
+        string why = refusedAt(r: parsedFile(file: bin.file(rest: rest)), pointer: copy pointers[i], word: copy words[i]);
+        found.add(name: "glTF meshes refused: " + names[i], why: give why);
+    }
+
+    // a node naming a mesh the file does not have, past the last and below the first
+    string one = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}}]}], ";
+    string past3 = refusedAt(r: parsedFile(file: bin.file(rest: one + "\"nodes\": [{\"mesh\": 0}, {\"mesh\": 3}]")),
+                             pointer: "/nodes/1/mesh", word: "no mesh 3");
+    string below = refusedAt(r: parsedFile(file: bin.file(rest: one + "\"nodes\": [{\"mesh\": -1}]")),
+                             pointer: "/nodes/0/mesh", word: "no mesh -1");
+    string none = refusedAt(r: parsedFile(file: bin.file(rest: "\"nodes\": [{\"mesh\": 0}]")),
+                            pointer: "/nodes/0/mesh", word: "the file has 0");
+    found.add(name: "glTF meshes refused: a node naming a mesh the file does not have", why: past3 + below + none);
+
+    // a material's factors
+    DynamicArray<string> mats = DynamicArray.empty();
+    DynamicArray<string> mpointers = DynamicArray.empty();
+    DynamicArray<string> mnames = DynamicArray.empty();
+    mats.add(item: "{\"pbrMetallicRoughness\": {\"baseColorFactor\": [1.0, 1.0, 1.0]}}");
+    mpointers.add(item: "/materials/0/pbrMetallicRoughness/baseColorFactor"); mnames.add(item: "a baseColorFactor of three values");
+    mats.add(item: "{\"emissiveFactor\": [1.0, 1.0, 1.0, 1.0]}");
+    mpointers.add(item: "/materials/0/emissiveFactor"); mnames.add(item: "an emissiveFactor of four values");
+    mats.add(item: "{\"alphaMode\": \"SHINY\"}");
+    mpointers.add(item: "/materials/0/alphaMode"); mnames.add(item: "an alphaMode glTF does not have");
+    mats.add(item: "{\"pbrMetallicRoughness\": {\"baseColorFactor\": [1.0, 1e300, 1.0, 1.0]}}");
+    mpointers.add(item: "/materials/0/pbrMetallicRoughness/baseColorFactor/1"); mnames.add(item: "a factor past float32's range");
+    mats.add(item: "{\"pbrMetallicRoughness\": {\"metallicFactor\": -1e300}}");
+    mpointers.add(item: "/materials/0/pbrMetallicRoughness/metallicFactor"); mnames.add(item: "a metallicFactor past float32's range");
+    for (isize i = 0; i < mats.length(); i = i + 1) {
+        string rest = "\"materials\": [" + mats[i] + "]";
+        string why = refusedAt(r: parsedFile(file: bin.file(rest: rest)), pointer: copy mpointers[i], word: "");
+        found.add(name: "glTF materials refused: " + mnames[i], why: give why);
+    }
+}
+
+// What glTF-Validator holds and a file can be drawn by all the same: read, as three.js reads it.
+unsafe fn void drawnCases(ref Verdicts found) {
+    Bin bin = Bin.make();
+    isize p = bin.floats(values: positions(n: 4), shape: "VEC3", size: 3);
+    DynamicArray<float32> off = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) { off.add(item: 0.0); off.add(item: 0.0); off.add(item: 2.0); }
+    isize longNormal = bin.floats(values: off, shape: "VEC3", size: 3);
+    isize rgb8 = bin.u8s(values: bytesOf(n: 16, value: 9), shape: "VEC3", size: 4, normalized: true, stride: 4);
+    isize packedRgb8 = bin.u8s(values: bytesOf(n: 12, value: 9), shape: "VEC3", size: 3, normalized: true, stride: 0);
+    DynamicArray<float32> bright = DynamicArray.empty();
+    for (isize i = 0; i < 12; i = i + 1) { bright.add(item: 3.0); }
+    isize brightColour = bin.floats(values: bright, shape: "VEC3", size: 3);
+    isize bytePos = bin.u8s(values: bytesOf(n: 16, value: 1), shape: "VEC3", size: 4, normalized: false, stride: 4);
+    DynamicArray<uint16> four = DynamicArray.empty();
+    four.add(item: 0); four.add(item: 1); four.add(item: 2); four.add(item: 3);
+    isize fourIndices = bin.u16s(values: four, shape: "SCALAR", size: 1, normalized: false);
+
+    DynamicArray<string> rests = DynamicArray.empty();
+    DynamicArray<string> names = DynamicArray.empty();
+    rests.add(item: "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}, \"NORMAL\": ${longNormal}}}]}]");
+    names.add(item: "a normal off unit length");
+    rests.add(item: "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}, \"COLOR_0\": ${brightColour}}}]}]");
+    names.add(item: "a float colour past 1");
+    rests.add(item: "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}, \"COLOR_0\": ${packedRgb8}}}]}]");
+    names.add(item: "a byte colour of three values packed with no stride, not aligned to 4 bytes");
+    rests.add(item: "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}, \"COLOR_0\": ${rgb8}}}]}]");
+    names.add(item: "a byte colour of three values, strided to 4 bytes");
+    rests.add(item: "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${bytePos}}}]}]");
+    names.add(item: "a POSITION of bytes, a format glTF allows only under KHR_mesh_quantization");
+    rests.add(item: "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}, \"COLOR_3\": ${p}, \"texcoord_0\": ${p}}}]}]");
+    names.add(item: "attribute names glTF does not define");
+    rests.add(item: "\"meshes\": [{\"primitives\": [{\"attributes\": {\"NORMAL\": ${longNormal}}}]}]");
+    names.add(item: "a primitive with no POSITION");
+    rests.add(item: "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${fourIndices}}]}]");
+    names.add(item: "a triangle list of four indices");
+    rests.add(item: "\"meshes\": [{\"primitives\": []}]");
+    names.add(item: "a mesh of no primitive");
+    rests.add(item: "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorFactor\": [2.0, -1.0, 0.5, 1.0], \"metallicFactor\": 1.5, "
+        + "\"roughnessFactor\": -0.5}, \"emissiveFactor\": [3.0, 0.0, 0.0], \"alphaMode\": \"OPAQUE\", \"alphaCutoff\": 0.25}]");
+    names.add(item: "factors outside 0 to 1, and an alphaCutoff for an opaque material");
+    for (isize i = 0; i < rests.length(); i = i + 1) {
+        Result<GLTF, GLTFError> r = parsedFile(file: bin.file(rest: rests[i]));
+        found.add(name: "glTF meshes read, as three.js reads them: " + names[i], why: readOf(r: r));
+    }
+
+    // what such a file is read as
+    Result<GLTF, GLTFError> named = parsedFile(file: bin.file(rest: rests[5]));
+    string why = "";
+    match (named) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            string all = joined(items: g.meshes()[0].primitives()[0].geometry().attributeNames());
+            if (all != "position, color_3, texcoord_0") { why = "its attributes are ${all}"; }
+        }
+    };
+    found.add(name: "glTF meshes read: an attribute name glTF does not define kept lowercased, as three.js keeps it", why: give why);
+    Result<GLTF, GLTFError> outside = parsedFile(file: bin.file(rest: rests[9]));
+    string why2 = "";
+    match (outside) {
+        case Err(error: e): { why2 = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            const Shared<MeshStandardMaterial> m = copy g.materials()[0];
+            why2 = linearIs(c: m.color(), r: 2.0, g: -1.0, b: 0.5, name: "its colour");
+            float32 metal = m.metalness();
+            float32 rough = m.roughness();
+            if (metal != 1.5 || rough != -0.5) { why2 = why2 + "it has metalness ${metal}, roughness ${rough}; "; }
+            why2 = why2 + linearIs(c: m.emissive(), r: 3.0, g: 0.0, b: 0.0, name: "its emissive");
+        }
+    };
+    found.add(name: "glTF materials read: factors outside 0 to 1 kept as written, as three.js keeps them", why: give why2);
+}
+
+unsafe fn void gltfMeshCases(ref Verdicts found) {
+    attributeCases(found: ref found);
+    materialCases(found: ref found);
+    refusalCases(found: ref found);
+    drawnCases(found: ref found);
+}

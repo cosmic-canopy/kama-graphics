@@ -59,7 +59,8 @@ a resource the program owns.
 
 - **`Color` is written in sRGB and held linear** (kyoten's rendering.md § Decided, area 2, item 4), by three.js's sRGB
   curve. `Color.fromHex(hex: 0x336699)` takes `0xRRGGBB`. `Color.make(r:, g:, b:)` takes sRGB numbers, 0 to 1 for a
-  displayable colour and beyond for a brighter one.
+  displayable colour and beyond for a brighter one. `Color.fromLinear(r:, g:, b:)` takes numbers already linear, as
+  three.js's `setRGB(r, g, b, LinearSRGBColorSpace)`: what glTF gives a material's factors in.
 - `hex()` reads it back as sRGB, each channel rounded and held to 0 to 255. Every 8-bit value written reads back
   unchanged.
 - `linearR()`, `linearG()` and `linearB()` are the linear working space a shader computes in. Black is exactly 0 and white
@@ -1148,7 +1149,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   file's order as a `Group` holding its root nodes, since three.js's `loadScene` gives a `Group`, not a `Scene`.
   `scene()` gives the scene the file's `scene` names, or with none the first, and `None` for a file with no scenes. A
   program adds one to its own `Scene`. Only nodes a scene reaches are built, as in three.js. Each node is a `Group`
-  holding its children in the file's order; a node's mesh, camera and light join in GFX-2's next steps. Each node is:
+  holding its children in the file's order; a node's mesh, camera and light join it in GFX-2's next steps. Each node
+  is:
   - **placed as three.js places it:** by its `translation`, `rotation` and `scale`, with glTF's defaults where it gives
     none; or by its `matrix`, taken apart as three.js's `Matrix4.decompose` takes it, a negative determinant negating
     the x scale, and the rotation taken as its `Quaternion.setFromRotationMatrix` takes it, sign and all. A rotation is
@@ -1165,6 +1167,51 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   answers for every scene's objects, clones included. three.js keeps the last scene's alone, since each `loadScene`
   replaces `parser.associations` with its own scene's, and keeps none for a node it cloned. It searches the objects
   built, since kama has no map key for a handle's identity.
+- **`GLTF` gives the file's meshes and materials, each at the file's index,** as Bevy's `Gltf.meshes` and
+  `Gltf.materials`, Godot's `GLTFState.get_meshes()` and `get_materials()`, and glTFast's `GetMeshes()` and
+  `GetMaterial(index)` give them:
+  - **`materials()`:** material i at i, a `MeshStandardMaterial` of its factors as three.js's `loadMaterial` makes it,
+    each the one object every primitive naming it draws, so a change to it reaches each. `baseColorFactor` is its
+    `color` and `emissiveFactor` its `emissive`, both linear, as `Color.fromLinear` takes them; `metallicFactor` and
+    `roughnessFactor` are its `metalness` and `roughness`, 1 each where the file gives none; `doubleSided` makes its
+    side `Double`, else `Front`. Its alpha, `alphaMode` and `alphaCutoff` are read and not yet drawn: every material
+    draws opaque until the renderer draws transparency. **`vertexColors` is on** for a material a primitive with
+    `COLOR_0` draws, where three.js draws a copy of it made for that primitive's flags (`assignFinalMaterial`). A
+    geometry with no `color` draws as with it off, so one material serves both;
+  - **`defaultMaterial()`:** glTF's default material, as three.js's `createDefaultMaterial` makes it (white, metalness
+    1, roughness 1, no emission, front faces), one for the file, which every primitive naming no material draws.
+    `None` when every primitive names one;
+  - **`meshes()`:** mesh i at i, a `GLTFMesh`: its `name()` as the file gives it, "" where none, and its
+    `primitives()` in order. Each `GLTFPrimitive` gives its `geometry()`, its `material()` and its `mode()`, a
+    `GLTFMode` of glTF's seven, `Points` to `TriangleFan`.
+
+  A primitive's geometry is made as three.js's `addPrimitiveAttributes` makes it: each attribute its accessor, read by
+  `loadAccessor`, under three.js's name (`POSITION` `position`, `NORMAL` `normal`, `TANGENT` `tangent`, `TEXCOORD_0`
+  `uv`, `TEXCOORD_1` to `TEXCOORD_3` `uv1` to `uv3`, `COLOR_0` `color`, `WEIGHTS_0` `skinWeight`, `JOINTS_0`
+  `skinIndex`, and any other name lowercased, its ASCII letters alone, where JavaScript lowers every letter); and its
+  `indices` its index. Two names three.js names alike are both
+  set, so the later in the file is kept, as three.js sets each once its accessor loads. A strip or a fan is made
+  triangles by `toTrianglesDrawMode`, and its `mode()` still says what the file gave. A point or line primitive is read
+  and kept, and not yet drawn. Primitives of the same attributes, index and mode share one geometry, as three.js's
+  `primitiveCache` keyed by `createPrimitiveKey`; a primitive with no `mode` shares with one whose mode is 4, which
+  three.js's key tells apart. **Departure:** an accessor two geometries use is copied into each, where three.js shares
+  one `BufferAttribute`, until step 2 binds a buffer of the file's own.
+- **A mesh is refused only where it cannot be drawn as the file means it** (kyoten's rendering.md § Decided,
+  2026-12-16), each refusal `Invalid` at its pointer:
+  - an attribute or `indices` naming an accessor the file does not have, or a `material` naming a material it does
+    not have, and a node's `mesh` naming a mesh it does not have. An attribute's name is escaped in its pointer as
+    RFC 6901 escapes it, `~` as `~0` and `/` as `~1`;
+  - a primitive's attributes of different counts;
+  - an index that is not one unsigned integer an item (uint8, uint16 or uint32, not normalized), an index holding its
+    type's largest value, which glTF reserves for primitive restart, or an index past the last vertex;
+  - a `mode` outside glTF's 0 to 6;
+  - a material's `baseColorFactor` of other than four numbers or `emissiveFactor` of other than three, a factor past
+    float32's range, as a node's transform is refused, and an `alphaMode` other than `OPAQUE`, `MASK` and `BLEND`.
+
+  What only breaks a rule glTF-Validator holds is read as three.js reads it: a normal off unit length, a colour outside
+  0 to 1, a `POSITION` with no `min` and `max` or none at all, data not aligned to 4 bytes, an attribute name glTF does
+  not define, an accessor of a format glTF does not allow for its attribute, an index count that is not a multiple of
+  3, and a factor outside 0 to 1.
 - **The nodes and scenes are held to glTF's rules as glTF-Validator holds them** (its `main` at 40a561d). Every node is
   checked, whether a scene reaches it or not, and each refusal is `Invalid` at its pointer:
   - a child or a scene's node that is not a node of the file, or that is listed twice;
@@ -1696,7 +1743,12 @@ Firefox's WebGPU does.
   short matrix's padded columns, a strided view, zeros and sparse values, and each way an accessor, its bufferView or
   its sparse part can be wrong refused at its pointer); `glTF scenes:`, `glTF nodes:`, `glTF names:` and `glTF
   associations:` (the scenes and their nodes, `tests/src/gltf_scene.kama`: each scene and node built, placed and named,
-  each node's glTF index, and each way a scene or a node can be wrong refused at its pointer); and `material-flags:` (a
+  each node's glTF index, and each way a scene or a node can be wrong refused at its pointer); `glTF meshes:` and `glTF
+  materials:` (the meshes and materials, `tests/src/gltf_meshes.kama`, on files it writes: each attribute under its
+  name in its own type, an index, a strip and a fan made triangles, point and line primitives kept, each factor or its
+  default, glTF's default material, `vertexColors` on where `COLOR_0` is drawn, a geometry and a material shared, each
+  way a mesh or a material cannot be drawn as the file means it refused at its pointer, and what only breaks the
+  validator's rules read as three.js reads it); and `material-flags:` (a
   material's side, `tests/src/sides.kama`: its default, `MaterialState.defaults()`'s, `sideMut()`, `state()` and
   `graphVersion()` with no GPU, then a quad drawn and read
   back on each leg, turned away under each side, facing the camera and mirrored under `BackSide`, lit from the camera's

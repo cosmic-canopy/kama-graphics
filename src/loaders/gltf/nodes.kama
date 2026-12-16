@@ -8,14 +8,15 @@ import {
     std::math::F32Vec3, std::math::F32Quat, std::math::sqrt, std::math::abs,
     GltfJson, GltfNodeJson,
 };
-export { NodeRefusal, parentsOf, scenesRefusal, NodeTransform, transformOf, UniqueNames };
+export { Refusal, refused, fitsFloat32, parentsOf, scenesRefusal, NodeTransform, transformOf, UniqueNames };
 
 comptime float64 UNIT_SLACK = 0.00769;     // glTF-Validator's unitLengthThresholdVec4, how far a rotation may be off unit
 comptime float64 TRS_SLACK = 0.00005;      // glTF-Validator's isTrsDecomposable, how far a matrix may compose back
 comptime float64 FLOAT32_MAX = 3.4028234663852886e38;
 
-// Why the nodes or scenes were refused: the JSON pointer of the value at fault, and why.
-type resource NodeRefusal implements Error {
+// Why a part of the file was refused, its nodes, scenes, meshes or materials: the JSON pointer of the value at fault,
+// and why.
+type resource Refusal implements Error {
     string at;
     string why;
 
@@ -28,8 +29,8 @@ type resource NodeRefusal implements Error {
     public const fn string message() { return copy this.why; }
 }
 
-fn Optional<NodeRefusal> refused(string pointer, string why) {
-    return Optional::Some(value: NodeRefusal.refusing(pointer: give pointer, why: give why));
+fn Optional<Refusal> refused(string pointer, string why) {
+    return Optional::Some(value: Refusal.refusing(pointer: give pointer, why: give why));
 }
 
 // Whether `v` stays finite as a float32, the GPU's number: past float32's range a cast makes it infinite.
@@ -39,7 +40,7 @@ fn bool fitsFloat32(float64 v) {
 }
 
 // A transform member's numbers held to the count glTF gives it and to float32's range.
-fn Optional<NodeRefusal> listRefusal(const ref DynamicArray<float64> values, isize want, const ref string at,
+fn Optional<Refusal> listRefusal(const ref DynamicArray<float64> values, isize want, const ref string at,
                                      const ref string member) {
     isize n = values.length();
     if (n != want) { return refused(pointer: copy at, why: "its ${member} has ${n} numbers: glTF gives it ${want}"); }
@@ -133,12 +134,12 @@ fn float64 recomposedError(const ref DynamicArray<float64> m, float64 det) {
 // Node `i`'s transform held to glTF's rules: each member's count and float32's range; a rotation's values from -1 to 1
 // and the rotation unit within glTF-Validator's 0.00769; a matrix alone, never beside a translation, rotation or scale;
 // and a matrix that decomposes into them, as the validator's `isTrsDecomposable` decides.
-fn Optional<NodeRefusal> transformRefusal(const ref GltfNodeJson node, isize i) {
+fn Optional<Refusal> transformRefusal(const ref GltfNodeJson node, isize i) {
     string at = "/nodes/${i}";
     bool hasMatrix = false;
     match (node.matrixOf()) {
         case Some(value: m): {
-            Optional<NodeRefusal> bad = listRefusal(values: m, want: 16, at: at + "/matrix", member: "matrix");
+            Optional<Refusal> bad = listRefusal(values: m, want: 16, at: at + "/matrix", member: "matrix");
             if (bad.isSome()) { return give bad; }
             hasMatrix = true;
         }
@@ -147,7 +148,7 @@ fn Optional<NodeRefusal> transformRefusal(const ref GltfNodeJson node, isize i) 
     bool hasTrs = false;
     match (node.translationOf()) {
         case Some(value: t): {
-            Optional<NodeRefusal> bad = listRefusal(values: t, want: 3, at: at + "/translation", member: "translation");
+            Optional<Refusal> bad = listRefusal(values: t, want: 3, at: at + "/translation", member: "translation");
             if (bad.isSome()) { return give bad; }
             hasTrs = true;
         }
@@ -155,7 +156,7 @@ fn Optional<NodeRefusal> transformRefusal(const ref GltfNodeJson node, isize i) 
     };
     match (node.rotationOf()) {
         case Some(value: q): {
-            Optional<NodeRefusal> bad = listRefusal(values: q, want: 4, at: at + "/rotation", member: "rotation");
+            Optional<Refusal> bad = listRefusal(values: q, want: 4, at: at + "/rotation", member: "rotation");
             if (bad.isSome()) { return give bad; }
             for (isize k = 0; k < 4; k = k + 1) {
                 float64 v = q[k];
@@ -174,7 +175,7 @@ fn Optional<NodeRefusal> transformRefusal(const ref GltfNodeJson node, isize i) 
     };
     match (node.scaleOf()) {
         case Some(value: s): {
-            Optional<NodeRefusal> bad = listRefusal(values: s, want: 3, at: at + "/scale", member: "scale");
+            Optional<Refusal> bad = listRefusal(values: s, want: 3, at: at + "/scale", member: "scale");
             if (bad.isSome()) { return give bad; }
             hasTrs = true;
         }
@@ -219,12 +220,12 @@ fn DynamicArray<isize> filled(isize n, isize v) {
 // Each node's parent, -1 for one with none, once every node's transform and children are held to glTF's rules: each
 // child a node of the file, listed once, with one parent; and no node its own ancestor, which glTF-Validator reports
 // as NODE_LOOP at the first such node. glTF's node hierarchy is a set of disjoint trees.
-fn Result<DynamicArray<isize>, NodeRefusal> parentsOf(const ref GltfJson json) {
+fn Result<DynamicArray<isize>, Refusal> parentsOf(const ref GltfJson json) {
     isize n = json.nodeCount();
     DynamicArray<isize> parent = filled(n: n, v: -1);
     DynamicArray<isize> listedBy = filled(n: n, v: -1);   // the node whose children last listed it, to find a repeat
     for (isize i = 0; i < n; i = i + 1) {
-        Optional<NodeRefusal> bad = transformRefusal(node: json.nodeAt(at: i), i: i);
+        Optional<Refusal> bad = transformRefusal(node: json.nodeAt(at: i), i: i);
         match (give bad) {
             case Some(value: e): { return Result::Err(error: give e); }
             case None: { }
@@ -234,15 +235,15 @@ fn Result<DynamicArray<isize>, NodeRefusal> parentsOf(const ref GltfJson json) {
             int64 c = json.nodeAt(at: i).kids()[k];
             string at = "/nodes/${i}/children/${k}";
             if (c < 0 || c >= cast<int64>(n)) {
-                return Result::Err(error: NodeRefusal.refusing(pointer: give at, why: "there is no node ${c}: the file has ${n}"));
+                return Result::Err(error: Refusal.refusing(pointer: give at, why: "there is no node ${c}: the file has ${n}"));
             }
             isize child = cast<isize>(c);
             if (listedBy[child] == i) {
-                return Result::Err(error: NodeRefusal.refusing(pointer: give at, why: "it lists node ${c} twice"));
+                return Result::Err(error: Refusal.refusing(pointer: give at, why: "it lists node ${c} twice"));
             }
             isize had = parent[child];
             if (had >= 0) {
-                return Result::Err(error: NodeRefusal.refusing(pointer: give at,
+                return Result::Err(error: Refusal.refusing(pointer: give at,
                     why: "node ${c} already has a parent, node ${had}, and this would be its second parent: a node has one"));
             }
             parent[child] = i;
@@ -275,7 +276,7 @@ fn Result<DynamicArray<isize>, NodeRefusal> parentsOf(const ref GltfJson json) {
         }
     }
     if (first >= 0) {
-        return Result::Err(error: NodeRefusal.refusing(pointer: "/nodes/${first}",
+        return Result::Err(error: Refusal.refusing(pointer: "/nodes/${first}",
             why: "it is its own ancestor, through its children: glTF's nodes are trees, never a loop"));
     }
     return Result::Ok(value: give parent);
@@ -283,7 +284,7 @@ fn Result<DynamicArray<isize>, NodeRefusal> parentsOf(const ref GltfJson json) {
 
 // The scenes held to glTF's rules: the `scene` the file names one of its scenes, and each scene's nodes nodes of the
 // file, each listed once, and each a root, with no parent.
-fn Optional<NodeRefusal> scenesRefusal(const ref GltfJson json, const ref DynamicArray<isize> parents) {
+fn Optional<Refusal> scenesRefusal(const ref GltfJson json, const ref DynamicArray<isize> parents) {
     isize scenes = json.sceneCount();
     match (json.sceneIndex()) {
         case Some(value: s): {

@@ -5,13 +5,16 @@
 // asset's version, the extensions it requires, and its buffers, from the BIN chunk, a data URI or a file. Step 1c reads
 // an accessor into a `BufferAttribute` of its own component type, as three.js's `loadAccessor`. Step 1d builds the
 // scenes: each a `Group` of its nodes, each node a `Group` placed and named as three.js's `loadNode` and
-// `createUniqueName` make it, with which node each object came from. An error
-// names its kind and the JSON pointer of the value at fault (RFC 6901), so a broken export is fixed where it is broken.
-// The rules that keep a hostile file harmless are the-mallow-man's: every length and index the document gives is held
-// to what it points into before anything is read through it, and a wrong one is refused, never a trap.
+// `createUniqueName` make it, with which node each object came from. Its second part reads the meshes and materials,
+// typed by the file's index (kyoten's rendering.md § Decided, 2026-12-16): each primitive a `BufferGeometry` of its
+// accessors under three.js's names, and a `MeshStandardMaterial` of glTF's factors. An error names its kind and the
+// JSON pointer of the value at fault (RFC 6901), so a broken export is fixed where it is broken. A mesh is refused only
+// where it cannot be drawn as the file means it (rendering.md § Decided, 2026-12-16), and the rest is drawn as three.js
+// draws it. The rules that keep a hostile file harmless are the-mallow-man's: every length and index the document gives
+// is held to what it points into before anything is read through it, and a wrong one is refused, never a trap.
 
 import {
-    std::collections::DynamicArray, std::collections::ConstView,
+    std::collections::DynamicArray, std::collections::ConstView, std::collections::Map,
     std::memory::Owned, std::memory::AllocError, std::memory::sameObject,
     std::io::IoError,
     std::encoding::utf8::decode as utf8Decode, std::encoding::utf8::Utf8Error,
@@ -20,15 +23,19 @@ import {
     std::serialization::text::json::deserializeJsonBuffer,
     graphics::loaders::gltf::GltfJson, graphics::loaders::gltf::GltfAssetJson, graphics::loaders::gltf::GltfBufferJson,
     graphics::loaders::gltf::GltfBufferViewJson, graphics::loaders::gltf::GltfAccessorJson,
-    graphics::loaders::gltf::GltfSparseJson,
+    graphics::loaders::gltf::GltfSparseJson, graphics::loaders::gltf::GltfPrimitiveJson,
+    graphics::loaders::gltf::threeName, graphics::loaders::gltf::keyed, graphics::loaders::gltf::primitiveKey,
+    graphics::loaders::gltf::meshesRefusal, graphics::loaders::gltf::materialOf,
+    graphics::loaders::gltf::defaultMaterialOf,
+    graphics::BufferGeometry, graphics::MeshStandardMaterial, graphics::TrianglesDrawMode, graphics::toTrianglesDrawMode,
     graphics::BufferAttribute, graphics::AttributeArray, graphics::GeometryError, graphics::Group, graphics::Object3D,
-    graphics::loaders::gltf::NodeRefusal, graphics::loaders::gltf::parentsOf, graphics::loaders::gltf::scenesRefusal,
+    graphics::loaders::gltf::Refusal, graphics::loaders::gltf::parentsOf, graphics::loaders::gltf::scenesRefusal,
     graphics::loaders::gltf::NodeTransform, graphics::loaders::gltf::transformOf, graphics::loaders::gltf::UniqueNames,
     graphics::loaders::gltf::GLB_MAGIC, graphics::loaders::gltf::GlbLayout, graphics::loaders::gltf::GlbRefusal,
     graphics::loaders::gltf::readU32, graphics::loaders::gltf::readGlb,
     Resolver,
 };
-export { GLTFLoader, GLTF, GLTFAsset, GLTFParser, GLTFError, GLTFErrorKind };
+export { GLTFLoader, GLTF, GLTFAsset, GLTFParser, GLTFError, GLTFErrorKind, GLTFMesh, GLTFPrimitive, GLTFMode };
 
 // What was wrong with a file.
 type enum GLTFErrorKind {
@@ -258,6 +265,93 @@ type value Run {
     public isize stride;
 }
 
+// A primitive's mode, glTF's seven, as three.js's `WEBGL_CONSTANTS` number them from `POINTS`, 0, to `TRIANGLE_FAN`, 6.
+type enum GLTFMode { Points, Lines, LineLoop, LineStrip, Triangles, TriangleStrip, TriangleFan }
+
+fn GLTFMode modeOf(int64 mode) {
+    if (mode == 0) { return GLTFMode::Points; }
+    if (mode == 1) { return GLTFMode::Lines; }
+    if (mode == 2) { return GLTFMode::LineLoop; }
+    if (mode == 3) { return GLTFMode::LineStrip; }
+    if (mode == 5) { return GLTFMode::TriangleStrip; }
+    if (mode == 6) { return GLTFMode::TriangleFan; }
+    return GLTFMode::Triangles;
+}
+
+// One primitive of a glTF mesh, as Bevy's `GltfPrimitive` holds it: its geometry, a strip or a fan made triangles, its
+// material, and the mode the file gave it. Its geometry and material are the objects every node drawing it draws, so a
+// change reaches each of them.
+type resource GLTFPrimitive {
+    Shared<BufferGeometry> geo;
+    Shared<MeshStandardMaterial> look;
+    GLTFMode m;
+
+    friend GLTFParser[holding];
+
+    unsafe ctor holding(Shared<BufferGeometry> geometry, Shared<MeshStandardMaterial> material, GLTFMode mode) {
+        this.geo = geometry;
+        this.look = material;
+        this.m = mode;
+    }
+
+    public unsafe const fn Shared<BufferGeometry> geometry() { return copy this.geo; }
+    public unsafe const fn Shared<MeshStandardMaterial> material() { return copy this.look; }
+    public const fn GLTFMode mode() { return this.m; }
+}
+
+// One glTF mesh, as Bevy's `GltfMesh`: its name as the file gives it, "" where none, and its primitives in order.
+type resource GLTFMesh {
+    string n;
+    DynamicArray<GLTFPrimitive> prims;
+
+    friend GLTFParser[holding];
+
+    ctor holding(string name, DynamicArray<GLTFPrimitive> primitives) {
+        this.n = give name;
+        this.prims = give primitives;
+    }
+
+    public const fn string name() { return copy this.n; }
+    public const fn const ref DynamicArray<GLTFPrimitive> primitives() { return this.prims; }
+}
+
+// A file's meshes and materials as the loader built them, and glTF's default material where a primitive names none.
+type resource BuiltMeshes {
+    DynamicArray<GLTFMesh> meshes;
+    DynamicArray<Shared<MeshStandardMaterial>> materials;
+    Optional<Shared<MeshStandardMaterial>> fallback;
+
+    friend GLTFParser[holding];
+    friend GLTF[meshList, materialList, defaultOne];
+
+    ctor holding(DynamicArray<GLTFMesh> meshes, DynamicArray<Shared<MeshStandardMaterial>> materials,
+                 Optional<Shared<MeshStandardMaterial>> fallback) {
+        this.meshes = give meshes;
+        this.materials = give materials;
+        this.fallback = give fallback;
+    }
+
+    const fn const ref DynamicArray<GLTFMesh> meshList() { return this.meshes; }
+    const fn const ref DynamicArray<Shared<MeshStandardMaterial>> materialList() { return this.materials; }
+    unsafe const fn Optional<Shared<MeshStandardMaterial>> defaultOne() { return copy this.fallback; }
+}
+
+// The largest value an index of this attribute's type holds, glTF's primitive restart, or None for an attribute that is
+// not one unsigned integer an item, not normalized.
+fn Optional<uint32> restartOf(const ref BufferAttribute a) {
+    if (a.itemSize() != 1 || a.normalized()) { return Optional::None; }
+    return match (a.array()) {
+        case Uint8(values: _): Optional::Some(value: 255);
+        case Uint16(values: _): Optional::Some(value: 65535);
+        case Uint32(values: _): Optional::Some(value: 4294967295);
+        case Int8(values: _): Optional::None;
+        case Int16(values: _): Optional::None;
+        case Float32(values: _): Optional::None;
+    };
+}
+
+fn string typeWord(uint32 restart) { return restart == 255 ? "uint8" : restart == 65535 ? "uint16" : "uint32"; }
+
 // What a file is made into, as three.js's `GLTFParser`: the document and its buffers, which the later steps make
 // into meshes, materials and scenes.
 type resource GLTFParser {
@@ -265,7 +359,7 @@ type resource GLTFParser {
     DynamicArray<DynamicArray<uint8>> buffers;
     DynamicArray<isize> lengths;
 
-    friend built[holding];
+    friend built[holding, buildMeshes];
 
     ctor holding(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths) {
         this.json = give json;
@@ -429,6 +523,130 @@ type resource GLTFParser {
             case Ok(value: a): Result::Ok(value: give a);
             case Err(error: e): Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: copy where, detail: e.message()));
         };
+    }
+
+    // Primitive `j` of mesh `m` as a geometry, as r187's `addPrimitiveAttributes` and `loadGeometries` make it: each
+    // attribute its accessor under three.js's name, in the file's order, its `indices` its index, and a strip or a fan
+    // made triangles. Refused where it cannot be drawn as the file means it: attributes of different counts, or an index
+    // that is not one unsigned integer an item, holds primitive restart's value or is past the last vertex.
+    const fn Result<BufferGeometry, GLTFError> geometryOf(isize m, isize j) {
+        string at = "/meshes/${m}/primitives/${j}";
+        BufferGeometry g = BufferGeometry.make();
+        isize vertices = -1;
+        string first = "";
+        foreach (string name in this.json.meshAt(at: m).primitiveList()[j].attributeMap()) {
+            int64 a = match (this.json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
+                case Some(value: v): v;
+                case None: -1;
+            };
+            Result<BufferAttribute, GLTFError> read = this.loadAccessor(accessorIndex: cast<isize>(a));
+            BufferAttribute attribute = match (give read) {
+                case Ok(value: x): give x;
+                case Err(error: e): { return Result::Err(error: give e); }
+            };
+            isize n = attribute.count();
+            if (vertices < 0) {
+                vertices = n;
+                first = copy name;
+            } else if (n != vertices) {
+                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/attributes/" + keyed(key: name),
+                    detail: "its accessor ${a} has ${n} elements, where ${first}'s has ${vertices}: a primitive's attributes have one count"));
+            }
+            g.setAttribute(name: threeName(name: name), attribute: give attribute);
+        }
+        if (vertices < 0) { vertices = 0; }
+        match (this.json.meshAt(at: m).primitiveList()[j].indexAccessor()) {
+            case Some(value: x): {
+                Result<BufferAttribute, GLTFError> read = this.loadAccessor(accessorIndex: cast<isize>(x));
+                BufferAttribute index = match (give read) {
+                    case Ok(value: v): give v;
+                    case Err(error: e): { return Result::Err(error: give e); }
+                };
+                uint32 restart = match (restartOf(a: index)) {
+                    case Some(value: r): r;
+                    case None: {
+                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/indices",
+                            detail: "its accessor ${x} is not one unsigned integer an item, uint8, uint16 or uint32, and not normalized"));
+                    }
+                };
+                Result<Unit, GeometryError> set = g.setIndex(index: give index);
+                match (set) {
+                    case Ok(value: _): { }
+                    case Err(error: e): {
+                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/indices", detail: e.message()));
+                    }
+                };
+                for (isize k = 0; k < g.indexCount(); k = k + 1) {
+                    uint32 v = g.indexAt(at: k);
+                    if (v == restart) {
+                        string word = typeWord(restart: restart);
+                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/indices",
+                            detail: "its index ${k} is ${v}, the largest a ${word} holds, which glTF reserves for primitive restart"));
+                    }
+                    if (cast<isize>(v) >= vertices) {
+                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/indices",
+                            detail: "its index ${k} is ${v}, past the primitive's ${vertices} vertices"));
+                    }
+                }
+            }
+            case None: { }
+        };
+        int64 mode = this.json.meshAt(at: m).primitiveList()[j].modeNumber();
+        if (mode == 5) { toTrianglesDrawMode(geometry: ref g, drawMode: TrianglesDrawMode::TriangleStrip); }
+        if (mode == 6) { toTrianglesDrawMode(geometry: ref g, drawMode: TrianglesDrawMode::TriangleFan); }
+        return Result::Ok(value: give g);
+    }
+
+    // Every material and mesh of the file, as Bevy's `Gltf` holds them by index: each material of glTF's factors, each
+    // primitive's geometry, one for primitives of the same accessors, index and mode, as r187's `primitiveCache`, and
+    // glTF's default material, one for the file, where a primitive names none. A material a primitive with `COLOR_0`
+    // draws has `vertexColors` on, where r187 draws a copy of it: a geometry with no colour draws as with it off.
+    unsafe const fn Result<BuiltMeshes, GLTFError> buildMeshes() {
+        DynamicArray<Shared<MeshStandardMaterial>> materials = DynamicArray.empty();
+        for (isize i = 0; i < this.json.materialCount(); i = i + 1) {
+            Result<Shared<MeshStandardMaterial>, Refusal> made = materialOf(json: this.json.materialAt(at: i), index: i);
+            match (give made) {
+                case Ok(value: x): { materials.add(item: give x); }
+                case Err(error: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
+            };
+        }
+        Optional<Shared<MeshStandardMaterial>> fallback = Optional::None;
+        Map<string, isize> keys = Map.empty();
+        DynamicArray<Shared<BufferGeometry>> geometries = DynamicArray.empty();
+        DynamicArray<GLTFMesh> meshes = DynamicArray.empty();
+        for (isize m = 0; m < this.json.meshCount(); m = m + 1) {
+            DynamicArray<GLTFPrimitive> prims = DynamicArray.empty();
+            for (isize j = 0; j < this.json.meshAt(at: m).primitiveList().length(); j = j + 1) {
+                string key = primitiveKey(p: this.json.meshAt(at: m).primitiveList()[j]);
+                isize slot = match (keys.get(key: key)) { case Some(value: k): k; case None: -1; };
+                if (slot < 0) {
+                    Result<BufferGeometry, GLTFError> made = this.geometryOf(m: m, j: j);
+                    BufferGeometry g = match (give made) {
+                        case Ok(value: x): give x;
+                        case Err(error: e): { return Result::Err(error: give e); }
+                    };
+                    Shared<BufferGeometry> held = new BufferGeometry.make();
+                    held.derefMut() = give g;
+                    slot = geometries.length();
+                    keys.put(key: copy key, value: slot);
+                    geometries.add(item: give held);
+                }
+                Shared<BufferGeometry> geometry = copy geometries[slot];
+                bool coloured = this.json.meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "COLOR_0");
+                Optional<int64> named = this.json.meshAt(at: m).primitiveList()[j].materialIndex();
+                if (named.isNone() && fallback.isNone()) { fallback = Optional::Some(value: defaultMaterialOf()); }
+                Shared<MeshStandardMaterial> material = match (named) {
+                    case Some(value: x): copy materials[cast<isize>(x)];
+                    case None: match (fallback) { case Some(value: d): copy d; case None: defaultMaterialOf(); };
+                };
+                if (coloured) { material.vertexColorsMut() = true; }
+                GLTFMode mode = modeOf(mode: this.json.meshAt(at: m).primitiveList()[j].modeNumber());
+                prims.add(item: GLTFPrimitive.holding(geometry: give geometry, material: give material, mode: mode));
+            }
+            string name = match (this.json.meshAt(at: m).nameText()) { case Some(value: t): give t; case None: ""; };
+            meshes.add(item: GLTFMesh.holding(name: give name, primitives: give prims));
+        }
+        return Result::Ok(value: BuiltMeshes.holding(meshes: give meshes, materials: give materials, fallback: give fallback));
     }
 
     // Bufferview `v` held to its buffer: Some(why not) when it does not fit.
@@ -632,13 +850,15 @@ type resource GLTF {
     GLTFAsset a;
     GLTFParser p;
     BuiltScenes s;
+    BuiltMeshes ms;
 
     friend built[made];
 
-    ctor made(GLTFAsset asset, GLTFParser parser, BuiltScenes scenes) {
+    ctor made(GLTFAsset asset, GLTFParser parser, BuiltScenes scenes, BuiltMeshes meshes) {
         this.a = give asset;
         this.p = give parser;
         this.s = give scenes;
+        this.ms = give meshes;
     }
 
     public const fn const ref GLTFAsset asset() { return this.a; }
@@ -653,24 +873,44 @@ type resource GLTF {
     // scene's own `Group` or an object the file did not make. three.js keeps the last scene's alone, and none for a
     // node it cloned into a second scene. A search of the objects built, as kama has no key by a handle's identity.
     public const fn Optional<isize> nodeIndexOf(Shared<Object3D> object) { return this.s.nodeOf(object: object); }
+
+    // The file's meshes, mesh i at i, each its primitives with their geometries and materials, as Bevy's `Gltf.meshes`
+    // and Godot's `GLTFState.get_meshes()` give them (kyoten's rendering.md § Decided, 2026-12-16).
+    public const fn const ref DynamicArray<GLTFMesh> meshes() { return this.ms.meshList(); }
+    // The file's materials, material i at i, each the object every primitive naming it draws, as Bevy's
+    // `Gltf.materials` and three.js's `parser.getDependency( 'material', i )` give them.
+    public const fn const ref DynamicArray<Shared<MeshStandardMaterial>> materials() { return this.ms.materialList(); }
+    // glTF's default material, which every primitive naming no material draws, as r187's `createDefaultMaterial` and
+    // glTFast's `GetDefaultMaterial()`; None when every primitive names one.
+    public unsafe const fn Optional<Shared<MeshStandardMaterial>> defaultMaterial() { return this.ms.defaultOne(); }
 }
 
 // The file as a `GLTF`, once its nodes and scenes are held to glTF's rules: a refusal is `Invalid` at its pointer.
 unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths) {
-    Result<DynamicArray<isize>, NodeRefusal> held = parentsOf(json: json);
+    Result<DynamicArray<isize>, Refusal> held = parentsOf(json: json);
     DynamicArray<isize> parents = match (give held) {
         case Ok(value: p): give p;
         case Err(error: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
     };
-    Optional<NodeRefusal> bad = scenesRefusal(json: json, parents: parents);
+    Optional<Refusal> bad = scenesRefusal(json: json, parents: parents);
     match (give bad) {
+        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
+        case None: { }
+    };
+    Optional<Refusal> badMesh = meshesRefusal(json: json);
+    match (give badMesh) {
         case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
         case None: { }
     };
     BuiltScenes scenes = scenesOf(json: json);
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
     GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
-    return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes));
+    Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes();
+    BuiltMeshes kept = match (give meshes) {
+        case Ok(value: x): give x;
+        case Err(error: e): { return Result::Err(error: give e); }
+    };
+    return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept));
 }
 
 // Why a URI was refused, in words, which the loader gives with the URI's pointer.

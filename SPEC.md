@@ -1811,10 +1811,11 @@ Firefox's WebGPU does.
   material, front faces alone, beside a point primitive that draws nothing yet, and a fan drawn as both its triangles
   beside a line, a line loop and a line strip that draw nothing yet); `glTF cameras:`, `glTF lights:` and `glTF view:` (a
   node's camera and light, `tests/src/gltf_cameras_lights.kama`: a node that is its camera or its light, a `Group` of a
-  mesh, a camera and a light in three.js's order, each named as three.js names it, `_instance_` copies, an unplaced
-  camera's name, glTF's numbers and defaults, the stand-ins, each switch off, `cameras()`, `directionalLights()`,
-  `cameraIndexOf` and `lightIndexOf`, each way a camera or a light cannot be drawn as the file means it refused at its
-  pointer, its switch off too, and what only breaks the validator's rules read as three.js reads it; then on the GPU,
+  mesh, a camera and a light in three.js's order, each named as three.js names it, `_instance_` copies counted on at
+  each use, an unplaced camera's name, glTF's numbers and defaults, the stand-ins, each switch off, `cameras()`,
+  `directionalLights()`, `cameraIndexOf`, `lightIndexOf` and a `Group`'s mesh's primitive, each way a camera or a light
+  cannot be drawn as the file means it refused at its pointer, each number past float32's range among them, its switch
+  off too, and what only breaks the validator's rules read as three.js reads it, a spot's cone out to π/2; then on the GPU,
   a quad drawn through a file's camera byte for byte as through the same camera built by hand, with and without its
   `zfar` and `aspectRatio`, lit by a file's sun on a turned node byte for byte as by the same sun built by hand, and lit
   by nothing with `loadLights()` off); and `material-flags:` (a

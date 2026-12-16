@@ -1,0 +1,390 @@
+// GFX-2's first part, step 1d's second part's last piece, its second half: a node's mesh in its scene, as three.js r187's
+// `_loadNodeShallow`, `loadMesh` and `_getNodeRef` build it (kyoten's rendering.md § Decided, 2026-12-16, the owner's
+// entry on reaching what the loader built). With no GPU: a node of a mesh of one primitive is that primitive's `Mesh`,
+// and of several a `Group` of them, unnamed, each primitive's `Mesh` in it; a point or line primitive is a `Group`
+// standing in for three.js's `Points` or `Line`, placed and named as it would be. Each is named as r187 names it: its
+// mesh's name, or `mesh_` and its index, through `createUniqueName` after every scene's and node's name, a node's own
+// name over it, and `_instance_` and a count of uses, in the walk's order, where more than one node of the file uses the
+// mesh. A node in two scenes is built in each under its names. `meshIndexOf` and `primitiveIndexOf` say which mesh and
+// primitive an object was built from, as r187's `parser.associations` give `meshes` and `primitives`.
+
+import {
+    std::collections::DynamicArray,
+    std::memory::sameObject,
+    std::math::F32Vec3, std::math::radians,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue,
+    graphics::Object3D, graphics::Group, graphics::Scene, graphics::Mesh, graphics::Color, graphics::Renderer,
+    graphics::RenderTarget, graphics::PerspectiveCamera, graphics::ToneMapping, graphics::DirectionalLight,
+    graphics::PixelRead, graphics::PixelStatus, graphics::BufferGeometry, graphics::MeshStandardMaterial,
+    graphics::loaders::GLTF, graphics::loaders::GLTFError,
+    Verdicts, Bin, parsedFile, positions, quad, paintBytes, gpuResolved,
+};
+export { gltfMeshNodeCases, GltfDrawRun };
+
+fn string idx(Optional<isize> v) { return match (v) { case Some(value: x): "${x}"; case None: "-"; }; }
+
+// What `o` is to the file: its name, the node, mesh and primitive it was built from ("-" for none), and its count of
+// children, as `'N' n0 m0 p0 k0`.
+unsafe fn string whatIs(const ref GLTF g, const Shared<Object3D> o) {
+    string name = copy o.node().name();
+    string n = idx(v: g.nodeIndexOf(object: copy o));
+    string m = idx(v: g.meshIndexOf(object: copy o));
+    string p = idx(v: g.primitiveIndexOf(object: copy o));
+    isize k = o.node().childCount();
+    return "'${name}' n${n} m${m} p${p} k${k}";
+}
+
+// `o` and what it holds, each as `whatIs` says, its children in brackets after it.
+unsafe fn string tree(const ref GLTF g, const Shared<Object3D> o) {
+    string out = whatIs(g: g, o: copy o);
+    isize k = o.node().childCount();
+    if (k > 0) {
+        out = out + " [";
+        for (isize i = 0; i < k; i = i + 1) {
+            const Shared<Object3D> c = o.node().child(index: i);
+            string below = tree(g: g, o: copy c);
+            out = out + (i == 0 ? " " : ", ") + below;
+        }
+        out = out + " ]";
+    }
+    return out;
+}
+
+// Scene `s` of the file of `rest` as `tree` says it, or why not.
+unsafe fn string sceneTree(ref Bin bin, const ref string rest, isize s) {
+    Result<GLTF, GLTFError> r = parsedFile(file: bin.file(rest: rest));
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            isize n = g.scenes().length();
+            if (s >= n) { return "it has ${n} scenes"; }
+            const Shared<Object3D> root = copy g.scenes()[s];
+            := tree(g: g, o: copy root);
+        }
+    };
+}
+
+// "" when `got` is `want`, else both.
+fn string expect(const ref string got, const ref string want) {
+    return got == want ? "" : "it is " + got + ", not " + want + "; ";
+}
+
+unsafe fn void gltfMeshNodeCases(ref Verdicts found) {
+    Bin bin = Bin.make();
+    isize p = bin.floats(values: positions(n: 4), shape: "VEC3", size: 3);
+    string one = "{\"attributes\": {\"POSITION\": ${p}}}";
+    string point = "{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 0}";
+
+    // a node of one primitive is its Mesh, placed, its children under it
+    string rest = "\"meshes\": [{\"name\": \"Box\", \"primitives\": [" + one + "]}], "
+        + "\"nodes\": [{\"name\": \"N\", \"mesh\": 0, \"children\": [1]}, {\"name\": \"C\"}], \"scenes\": [{\"nodes\": [0]}]";
+    found.add(name: "glTF mesh nodes: a node of a mesh of one primitive is its Mesh, named by the node, its children under it",
+              why: expect(got: sceneTree(bin: ref bin, rest: rest, s: 0), want: "'' n- m- p- k1 [ 'N' n0 m0 p0 k1 [ 'C' n1 m- p- k0 ] ]"));
+
+    // an unnamed node takes its mesh's name, and an unnamed mesh is `mesh_` and its index
+    rest = "\"meshes\": [{\"name\": \"Box\", \"primitives\": [" + one + "]}, {\"primitives\": [" + one + "]}], "
+        + "\"nodes\": [{\"mesh\": 0}, {\"mesh\": 1}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    found.add(name: "glTF mesh nodes: an unnamed node is named by its mesh, an unnamed mesh `mesh_` and its index, as r187's `loadMesh`",
+              why: expect(got: sceneTree(bin: ref bin, rest: rest, s: 0), want: "'' n- m- p- k2 [ 'Box' n0 m0 p0 k0, 'mesh_1' n1 m1 p0 k0 ]"));
+
+    // several primitives: an unnamed Group of each primitive's Mesh, each named by the mesh, made unique
+    rest = "\"meshes\": [{\"name\": \"Car\", \"primitives\": [" + one + ", " + one + "]}], "
+        + "\"nodes\": [{\"name\": \"N\", \"mesh\": 0}, {\"mesh\": 0}], \"scenes\": [{\"nodes\": [0]}, {\"nodes\": [1]}]";
+    // ...used by two nodes, each a copy of the Group, `_instance_` on the Group alone, its Meshes keeping their names
+    string several = expect(got: sceneTree(bin: ref bin, rest: rest, s: 0), want: "'' n- m- p- k1 [ 'N' n0 m0 p- k2 [ 'Car' n- m0 p0 k0, 'Car_1' n- m0 p1 k0 ] ]")
+        + expect(got: sceneTree(bin: ref bin, rest: rest, s: 1), want: "'' n- m- p- k1 [ '_instance_1' n1 m0 p- k2 [ 'Car' n- m0 p0 k0, 'Car_1' n- m0 p1 k0 ] ]");
+    rest = "\"meshes\": [{\"name\": \"Car\", \"primitives\": [" + one + ", " + one + "]}], "
+        + "\"nodes\": [{\"mesh\": 0}], \"scenes\": [{\"nodes\": [0]}]";
+    several = several + expect(got: sceneTree(bin: ref bin, rest: rest, s: 0), want: "'' n- m- p- k1 [ '' n0 m0 p- k2 [ 'Car' n- m0 p0 k0, 'Car_1' n- m0 p1 k0 ] ]");
+    found.add(name: "glTF mesh nodes: a mesh of several primitives is an unnamed Group of their Meshes, each named by the mesh",
+              why: give several);
+
+    // a mesh's names are taken after every scene's and node's
+    rest = "\"meshes\": [{\"name\": \"M\", \"primitives\": [" + one + "]}], "
+        + "\"nodes\": [{\"name\": \"M\", \"children\": [1]}, {\"mesh\": 0}], \"scenes\": [{\"name\": \"M\", \"nodes\": [0]}]";
+    found.add(name: "glTF mesh nodes: a mesh's name is taken after every scene's and node's, as r187's `loadMesh` resolves after them",
+              why: expect(got: sceneTree(bin: ref bin, rest: rest, s: 0), want: "'M' n- m- p- k1 [ 'M_1' n0 m- p- k1 [ 'M_2' n1 m0 p0 k0 ] ]"));
+
+    // a mesh more than one node uses: a copy for each, `_instance_` and its use, counted over every node of the file
+    rest = "\"meshes\": [{\"name\": \"W\", \"primitives\": [" + one + "]}], "
+        + "\"nodes\": [{\"mesh\": 0}, {\"name\": \"Named\", \"mesh\": 0}, {\"mesh\": 0}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    string twice = expect(got: sceneTree(bin: ref bin, rest: rest, s: 0), want: "'' n- m- p- k2 [ 'W_instance_0' n0 m0 p0 k0, 'Named' n1 m0 p0 k0 ]");
+    rest = "\"meshes\": [{\"name\": \"W\", \"primitives\": [" + one + "]}], "
+        + "\"nodes\": [{\"mesh\": 0}, {\"mesh\": 0}], \"scenes\": [{\"nodes\": [0]}]";
+    twice = twice + expect(got: sceneTree(bin: ref bin, rest: rest, s: 0), want: "'' n- m- p- k1 [ 'W_instance_0' n0 m0 p0 k0 ]");
+    rest = "\"meshes\": [{\"name\": \"W\", \"primitives\": [" + one + "]}], "
+        + "\"nodes\": [{\"mesh\": 0}, {\"mesh\": 0}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    Result<GLTF, GLTFError> r = parsedFile(file: bin.file(rest: rest));
+    match (r) {
+        case Err(error: e): { twice = twice + "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            const Shared<Group> scene = copy g.scenes()[0];
+            const Shared<Object3D> a = scene.node().child(index: 0);
+            const Shared<Object3D> b = scene.node().child(index: 1);
+            if (sameObject(a: copy a, b: copy b)) { twice = twice + "two nodes of one mesh are one object; "; }
+        }
+    };
+    found.add(name: "glTF mesh nodes: a mesh two nodes use is a copy at each, named `_instance_` and its use, as r187's `_getNodeRef`",
+              why: give twice);
+
+    // a node in two scenes is built in each, under its names
+    rest = "\"meshes\": [{\"name\": \"S\", \"primitives\": [" + one + "]}], "
+        + "\"nodes\": [{\"mesh\": 0}], \"scenes\": [{\"nodes\": [0]}, {\"nodes\": [0]}]";
+    string both = expect(got: sceneTree(bin: ref bin, rest: rest, s: 0), want: "'' n- m- p- k1 [ 'S' n0 m0 p0 k0 ]")
+        + expect(got: sceneTree(bin: ref bin, rest: rest, s: 1), want: "'' n- m- p- k1 [ 'S' n0 m0 p0 k0 ]");
+    found.add(name: "glTF mesh nodes: a node of a mesh in two scenes is built in each under its names, as r187 clones it",
+              why: give both);
+
+    // a point primitive stands as a Group, and a mesh of no primitive is an empty one
+    rest = "\"meshes\": [{\"name\": \"P\", \"primitives\": [" + point + "]}, {\"name\": \"Q\", \"primitives\": [" + one + ", " + point + "]}, "
+        + "{\"name\": \"E\", \"primitives\": []}], "
+        + "\"nodes\": [{\"mesh\": 0}, {\"mesh\": 1}, {\"mesh\": 2}], \"scenes\": [{\"nodes\": [0, 1, 2]}]";
+    found.add(name: "glTF mesh nodes: a point primitive stands as a Group named and placed as three.js's Points, and a mesh of no primitive is an empty Group",
+              why: expect(got: sceneTree(bin: ref bin, rest: rest, s: 0),
+                           want: "'' n- m- p- k3 [ 'P' n0 m0 p0 k0, '' n1 m1 p- k2 [ 'Q' n- m1 p0 k0, 'Q_1' n- m1 p1 k0 ], '' n2 m2 p- k0 ]"));
+
+    // an object the file did not make
+    rest = "\"meshes\": [{\"name\": \"Box\", \"primitives\": [" + one + "]}], \"nodes\": [{\"mesh\": 0}], \"scenes\": [{\"nodes\": [0]}]";
+    Result<GLTF, GLTFError> r2 = parsedFile(file: bin.file(rest: rest));
+    string foreign = "";
+    match (r2) {
+        case Err(error: e): { foreign = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            Shared<Group> mine = new Group.make();
+            foreign = expect(got: whatIs(g: g, o: copy mine), want: "'' n- m- p- k0");
+        }
+    };
+    found.add(name: "glTF mesh nodes: meshIndexOf and primitiveIndexOf give None for an object the file did not make", why: give foreign);
+}
+
+comptime int64 SETTLE_MS = 10000;
+comptime uint32 EDGE = 32;
+
+// Four corners, `x0` to `x1` and `y0` to `y1` at z = 0, counter-clockwise seen from +z: as a quad's triangle list takes
+// them, or, `strip`, as a triangle strip does.
+fn DynamicArray<float32> corners(float32 x0, float32 x1, float32 y0, float32 y1, bool strip) {
+    DynamicArray<float32> out = DynamicArray.empty();
+    out.add(item: x0); out.add(item: y0); out.add(item: 0.0);
+    out.add(item: x1); out.add(item: y0); out.add(item: 0.0);
+    if (strip) {
+        out.add(item: x0); out.add(item: y1); out.add(item: 0.0);
+        out.add(item: x1); out.add(item: y1); out.add(item: 0.0);
+    } else {
+        out.add(item: x1); out.add(item: y1); out.add(item: 0.0);
+        out.add(item: x0); out.add(item: y1); out.add(item: 0.0);
+    }
+    return out;
+}
+
+// A file's scene drawn, read back, and held to what the same scene built by hand draws: a step a tick.
+type resource GltfDrawRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<PixelRead> reading = Optional::None;
+    DynamicArray<uint8> kept;           // the centre texel of the last loaded quad, to hold the one built by hand to
+
+    public ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        this.kept = DynamicArray.empty();
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    // `s` drawn over black from z = 2, with a sun at z = 5 where `lit`, and its read started.
+    unsafe fn void draw(Shared<Scene> s, bool lit) {
+        if (lit) {
+            Shared<DirectionalLight> sun = new DirectionalLight.make();
+            sun.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 5.0);
+            sun.intensityMut() = 2.0;
+            s.add(object: sun);
+        }
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.clearColorMut() = Color.fromHex(hex: 0x000000);
+        Shared<RenderTarget> t = new RenderTarget.make(width: EDGE, height: EDGE);
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 2.0);
+        cam.targetMut() = Optional::Some(value: copy t);
+        r.render(scene: copy s, camera: copy cam);
+        this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy t));
+        this.renderer = Optional::Some(value: give r);
+        this.began = monotonicNow();
+    }
+
+    // The file of `rest` drawn as its scene, or why not, which then fails the case the stage holds.
+    unsafe fn string drawFile(ref Bin bin, const ref string rest, bool lit) {
+        Result<GLTF, GLTFError> r = parsedFile(file: bin.file(rest: rest));
+        match (r) {
+            case Err(error: e): { return "it was refused: " + e.message(); }
+            case Ok(value: g): {
+                Optional<Shared<Group>> root = g.scene();
+                match (give root) {
+                    case Some(value: x): {
+                        Shared<Scene> s = new Scene.make();
+                        s.add(object: give x);
+                        this.draw(s: s, lit: lit);
+                        return "";
+                    }
+                    case None: { return "it has no scene"; }
+                };
+            }
+        };
+    }
+
+    // The read's texels once it answers; false while pending.
+    unsafe fn bool polled(ref DynamicArray<uint8> frame, ref string why) {
+        PixelStatus s = match (this.reading) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
+        bool pending = match (s) { case Pending: true; case _: false; };
+        if (pending && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+        this.reading = Optional::None;
+        match (give s) {
+            case Ready(image: img): {
+                borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { frame.add(item: px[i]); } }
+            }
+            case Failed(error: e): { why = "the read failed: " + e.message(); }
+            case Pending: { why = "the read was still pending after ${SETTLE_MS} ms"; }
+        };
+        return true;
+    }
+
+    // The texel at (`x`, `y`)'s three bytes.
+    fn DynamicArray<uint8> texelOf(const ref DynamicArray<uint8> frame, isize x, isize y) {
+        DynamicArray<uint8> out = DynamicArray.empty();
+        isize at = (y * cast<isize>(EDGE) + x) * 4;
+        if (frame.length() < at + 3) { return out; }
+        out.add(item: frame[at]); out.add(item: frame[at + 1]); out.add(item: frame[at + 2]);
+        return out;
+    }
+    // "" when the texel at (`x`, `y`) is `r` `g` `b`, each within `slack`.
+    fn string texelIs(const ref DynamicArray<uint8> frame, isize x, isize y, int32 r, int32 g, int32 b, int32 slack) {
+        DynamicArray<uint8> t = this.texelOf(frame: frame, x: x, y: y);
+        if (t.length() < 3) { return "too few bytes read; "; }
+        int32 gr = cast<int32>(t[0]);
+        int32 gg = cast<int32>(t[1]);
+        int32 gb = cast<int32>(t[2]);
+        bool near = gr >= r - slack && gr <= r + slack && gg >= g - slack && gg <= g + slack && gb >= b - slack && gb <= b + slack;
+        return near ? "" : "the texel at (${x}, ${y}) is ${gr} ${gg} ${gb}, not ${r} ${g} ${b}; ";
+    }
+
+    unsafe fn Shared<MeshStandardMaterial> standard(float32 r, float32 g, float32 b, bool vertexColors) {
+        Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
+        m.colorMut() = Color.fromLinear(r: r, g: g, b: b);
+        m.metalnessMut() = 0.0;
+        m.roughnessMut() = 0.5;
+        m.emissiveMut() = Color.fromLinear(r: 0.0, g: 0.0, b: 0.0);
+        m.vertexColorsMut() = vertexColors;
+        return m;
+    }
+
+    public unsafe fn bool step() {
+        isize mid = cast<isize>(EDGE) / 2;
+        Bin bin = Bin.make();
+        isize pos = bin.floats(values: corners(x0: -0.5, x1: 0.5, y0: -0.5, y1: 0.5, strip: false), shape: "VEC3", size: 3);
+        DynamicArray<float32> up = DynamicArray.empty();
+        for (isize i = 0; i < 4; i = i + 1) { up.add(item: 0.0); up.add(item: 0.0); up.add(item: 1.0); }
+        isize nrm = bin.floats(values: up, shape: "VEC3", size: 3);
+        DynamicArray<uint16> facing = DynamicArray.empty();
+        facing.add(item: 0); facing.add(item: 1); facing.add(item: 2); facing.add(item: 0); facing.add(item: 2); facing.add(item: 3);
+        isize order = bin.u16s(values: facing, shape: "SCALAR", size: 1, normalized: false);
+        DynamicArray<uint8> paint = DynamicArray.empty();
+        for (isize i = 0; i < 4; i = i + 1) { paint.add(item: 51); paint.add(item: 204); paint.add(item: 102); }
+        isize col = bin.u8s(values: paint, shape: "VEC3", size: 3, normalized: true, stride: 0);
+        isize left = bin.floats(values: corners(x0: -0.7, x1: -0.2, y0: -0.25, y1: 0.25, strip: false), shape: "VEC3", size: 3);
+        isize right = bin.floats(values: corners(x0: 0.2, x1: 0.7, y0: -0.25, y1: 0.25, strip: true), shape: "VEC3", size: 3);
+        string scene = "\"nodes\": [{\"mesh\": 0}], \"scenes\": [{\"nodes\": [0]}]";
+        if (this.stage == 0) {
+            string rest = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorFactor\": [0.8, 0.2, 0.1, 1.0], \"metallicFactor\": 0.0, \"roughnessFactor\": 0.5}}], "
+                + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${pos}, \"NORMAL\": ${nrm}}, \"indices\": ${order}, \"material\": 0}]}], " + scene;
+            string why = this.drawFile(bin: ref bin, rest: rest, lit: true);
+            if (!why.isEmpty()) { this.found.add(name: "glTF draws: a node's mesh is drawn as the same quad built by hand, byte for byte", why: give why); return true; }
+            this.stage = 1;
+            return false;
+        }
+        DynamicArray<uint8> frame = DynamicArray.empty();
+        string why = "";
+        if (!this.polled(frame: ref frame, why: ref why)) { return false; }
+        if (this.stage == 1) {
+            this.kept = this.texelOf(frame: frame, x: mid, y: mid);
+            if (why.isEmpty() && (this.kept.length() < 3 || this.kept[0] < 50)) { why = "its centre texel is not lit"; }
+            if (!why.isEmpty()) { this.found.add(name: "glTF draws: a node's mesh is drawn as the same quad built by hand, byte for byte", why: give why); return true; }
+            Shared<Scene> s = new Scene.make();
+            Shared<Mesh> m = new Mesh.make(geometry: quad(normals: true), material: this.standard(r: 0.8, g: 0.2, b: 0.1, vertexColors: false));
+            s.add(object: m);
+            this.draw(s: s, lit: true);
+            this.stage = 2;
+            return false;
+        }
+        if (this.stage == 2) {
+            if (why.isEmpty()) {
+                why = this.texelIs(frame: frame, x: mid, y: mid, r: cast<int32>(this.kept[0]), g: cast<int32>(this.kept[1]), b: cast<int32>(this.kept[2]), slack: 0);
+            }
+            this.found.add(name: "glTF draws: a node's mesh is drawn as the same quad built by hand, byte for byte", why: give why);
+            string rest = "\"materials\": [{\"pbrMetallicRoughness\": {\"metallicFactor\": 0.0, \"roughnessFactor\": 0.5}}], "
+                + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${pos}, \"NORMAL\": ${nrm}, \"COLOR_0\": ${col}}, \"indices\": ${order}, \"material\": 0}]}], " + scene;
+            string refused = this.drawFile(bin: ref bin, rest: rest, lit: true);
+            if (!refused.isEmpty()) { this.found.add(name: "glTF draws: a primitive with COLOR_0 is drawn in its vertex colours, as the same quad built by hand", why: give refused); return true; }
+            this.stage = 3;
+            return false;
+        }
+        if (this.stage == 3) {
+            this.kept = this.texelOf(frame: frame, x: mid, y: mid);
+            if (!why.isEmpty()) { this.found.add(name: "glTF draws: a primitive with COLOR_0 is drawn in its vertex colours, as the same quad built by hand", why: give why); return true; }
+            Shared<Scene> s = new Scene.make();
+            Shared<BufferGeometry> g = quad(normals: true);
+            paintBytes(into: copy g, red: 51, green: 204, blue: 102);
+            Shared<Mesh> m = new Mesh.make(geometry: give g, material: this.standard(r: 1.0, g: 1.0, b: 1.0, vertexColors: true));
+            s.add(object: m);
+            this.draw(s: s, lit: true);
+            this.stage = 4;
+            return false;
+        }
+        if (this.stage == 4) {
+            if (why.isEmpty()) {
+                why = this.texelIs(frame: frame, x: mid, y: mid, r: cast<int32>(this.kept[0]), g: cast<int32>(this.kept[1]), b: cast<int32>(this.kept[2]), slack: 0);
+                // the colour is drawn: green above red and blue
+                if (why.isEmpty() && (this.kept[1] <= this.kept[0] || this.kept[1] <= this.kept[2])) { why = "its centre texel is not the vertices' green"; }
+            }
+            this.found.add(name: "glTF draws: a primitive with COLOR_0 is drawn in its vertex colours, as the same quad built by hand", why: give why);
+            string rest = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorFactor\": [0.0, 0.0, 0.0, 1.0], \"metallicFactor\": 0.0}, \"emissiveFactor\": [1.0, 1.0, 1.0]}], "
+                + "\"meshes\": [{\"name\": \"Q\", \"primitives\": [{\"attributes\": {\"POSITION\": ${pos}}, \"indices\": ${order}, \"material\": 0}]}], "
+                + "\"nodes\": [{\"mesh\": 0, \"translation\": [-0.45, 0.0, 0.0], \"scale\": [0.5, 0.5, 0.5]}, "
+                + "{\"mesh\": 0, \"translation\": [0.45, 0.0, 0.0], \"scale\": [0.5, 0.5, 0.5]}], \"scenes\": [{\"nodes\": [0, 1]}]";
+            string refused = this.drawFile(bin: ref bin, rest: rest, lit: false);
+            if (!refused.isEmpty()) { this.found.add(name: "glTF draws: a mesh two nodes use is drawn at each node, where it places it", why: give refused); return true; }
+            this.stage = 5;
+            return false;
+        }
+        if (this.stage == 5) {
+            if (why.isEmpty()) {
+                why = this.texelIs(frame: frame, x: 8, y: mid, r: 255, g: 255, b: 255, slack: 1)
+                    + this.texelIs(frame: frame, x: 23, y: mid, r: 255, g: 255, b: 255, slack: 1)
+                    + this.texelIs(frame: frame, x: mid, y: mid, r: 0, g: 0, b: 0, slack: 0);
+            }
+            this.found.add(name: "glTF draws: a mesh two nodes use is drawn at each node, where it places it", why: give why);
+            string rest = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorFactor\": [0.0, 0.0, 0.0, 1.0], \"metallicFactor\": 0.0}, \"emissiveFactor\": [1.0, 0.0, 0.0]}, "
+                + "{\"pbrMetallicRoughness\": {\"baseColorFactor\": [0.0, 0.0, 0.0, 1.0], \"metallicFactor\": 0.0}, \"emissiveFactor\": [0.0, 1.0, 0.0]}], "
+                + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${left}}, \"indices\": ${order}, \"material\": 0}, "
+                + "{\"attributes\": {\"POSITION\": ${right}}, \"mode\": 5, \"material\": 1}]}, "
+                + "{\"primitives\": [{\"attributes\": {\"POSITION\": ${pos}}, \"mode\": 0, \"material\": 0}]}], "
+                + "\"nodes\": [{\"mesh\": 0}, {\"mesh\": 1}], \"scenes\": [{\"nodes\": [0, 1]}]";
+            string refused = this.drawFile(bin: ref bin, rest: rest, lit: false);
+            if (!refused.isEmpty()) { this.found.add(name: "glTF draws: a mesh of a triangle list and a strip draws each in its own material, front faces, and a point primitive nothing yet", why: give refused); return true; }
+            this.stage = 6;
+            return false;
+        }
+        if (why.isEmpty()) {
+            why = this.texelIs(frame: frame, x: 8, y: mid, r: 255, g: 0, b: 0, slack: 1)
+                + this.texelIs(frame: frame, x: 23, y: mid, r: 0, g: 255, b: 0, slack: 1)
+                + this.texelIs(frame: frame, x: mid, y: mid, r: 0, g: 0, b: 0, slack: 0);
+        }
+        this.found.add(name: "glTF draws: a mesh of a triangle list and a strip draws each in its own material, front faces, and a point primitive nothing yet", why: give why);
+        return true;
+    }
+}

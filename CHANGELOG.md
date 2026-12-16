@@ -5,6 +5,15 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a glTF node's mesh is drawn in its scene** (kyoten's rendering.md § Decided, 2026-12-16, the owner's entry
+  on reaching what the loader built), built as three.js r187 builds it: a node with a mesh is its mesh's object, a
+  `Mesh` for one primitive and an unnamed `Group` of them for several, each drawing its primitive's geometry and
+  material, its children under it. A point or line primitive is a `Group` standing in for three.js's `Points` or
+  `Line`, drawn when the renderer draws them. A mesh more than one node uses is a copy at each, named `_instance_` and
+  its use; a mesh's objects are named by the mesh, or `mesh_` and its index, once every scene's and node's name is
+  taken, and a node the file names keeps its name. `GLTF.meshIndexOf(object:)` and `primitiveIndexOf(object:)` say
+  which mesh and primitive a scene's object was built from, as three.js's `parser.associations` do, and
+  `nodeIndexOf(object:)` and both take a read-only handle.
 - **Added: the glTF loader reads each mesh's primitives and each material** (kyoten's rendering.md § Decided,
   2026-12-16, the owner's two entries on GFX-2's meshes), reached at the file's index as Bevy's `Gltf` and Godot's
   `GLTFState` give them: `GLTF.materials()`, each a `MeshStandardMaterial` of glTF's factors, linear;
@@ -15,9 +24,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   A mesh is refused only where it cannot be drawn as the file means it: a reference to what the file does not have,
   attributes of different counts, an index that is not one unsigned integer an item, holds primitive restart's value
   or is past the last vertex, and a mode glTF does not have; and a material where a factor has the wrong count of
-  numbers or is past float32's range, or its `alphaMode` is not glTF's. The rest is read as three.js reads it. A node
-  naming a mesh is not yet drawn, nor is a point or line primitive, nor a material's alpha. `Color.fromLinear(r:, g:,
-  b:)` takes numbers already linear.
+  numbers or is past float32's range, or its `alphaMode` is not glTF's. The rest is read as three.js reads it. A point
+  or line primitive is not yet drawn, nor a material's alpha. `Color.fromLinear(r:, g:, b:)` takes numbers already
+  linear.
 - **Added: a module a browser would refuse for its nesting is refused by the compile** (kyoten's rendering.md §
   Decided, 2026-12-16, part 5), where it reached the GPU and failed there, in Chrome or in Safari alone. Each module
   the compiler writes is counted as Chrome's parser (Tint) and Safari's (WebKit) count it, and its first line past 128

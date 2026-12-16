@@ -27,7 +27,7 @@ import {
     graphics::loaders::gltf::threeName, graphics::loaders::gltf::keyed, graphics::loaders::gltf::primitiveKey,
     graphics::loaders::gltf::meshesRefusal, graphics::loaders::gltf::materialOf,
     graphics::loaders::gltf::defaultMaterialOf,
-    graphics::BufferGeometry, graphics::MeshStandardMaterial, graphics::TrianglesDrawMode, graphics::toTrianglesDrawMode,
+    graphics::BufferGeometry, graphics::MeshStandardMaterial, graphics::Mesh, graphics::TrianglesDrawMode, graphics::toTrianglesDrawMode,
     graphics::BufferAttribute, graphics::AttributeArray, graphics::GeometryError, graphics::Group, graphics::Object3D,
     graphics::loaders::gltf::Refusal, graphics::loaders::gltf::parentsOf, graphics::loaders::gltf::scenesRefusal,
     graphics::loaders::gltf::NodeTransform, graphics::loaders::gltf::transformOf, graphics::loaders::gltf::UniqueNames,
@@ -305,6 +305,7 @@ type resource GLTFMesh {
     DynamicArray<GLTFPrimitive> prims;
 
     friend GLTFParser[holding];
+    friend BuiltMeshes[primitivesHeld];
 
     ctor holding(string name, DynamicArray<GLTFPrimitive> primitives) {
         this.n = give name;
@@ -313,6 +314,7 @@ type resource GLTFMesh {
 
     public const fn string name() { return copy this.n; }
     public const fn const ref DynamicArray<GLTFPrimitive> primitives() { return this.prims; }
+    fn ref DynamicArray<GLTFPrimitive> primitivesHeld() { return this.prims; }
 }
 
 // A file's meshes and materials as the loader built them, and glTF's default material where a primitive names none.
@@ -323,6 +325,7 @@ type resource BuiltMeshes {
 
     friend GLTFParser[holding];
     friend GLTF[meshList, materialList, defaultOne];
+    friend scenesOf[meshList, objectOf];
 
     ctor holding(DynamicArray<GLTFMesh> meshes, DynamicArray<Shared<MeshStandardMaterial>> materials,
                  Optional<Shared<MeshStandardMaterial>> fallback) {
@@ -332,6 +335,28 @@ type resource BuiltMeshes {
     }
 
     const fn const ref DynamicArray<GLTFMesh> meshList() { return this.meshes; }
+
+    // Primitive `primitive` of mesh `mesh`'s object, as r187's `loadMesh` makes it: a `Mesh` of its geometry and material
+    // where it is drawn as triangles, and a `Group` standing in for three.js's `Points`, `LineSegments`, `LineLoop` or
+    // `Line`, which the renderer does not draw yet, so its node is still placed and named and its children still held.
+    unsafe fn Shared<Object3D> objectOf(isize mesh, isize primitive) {
+        bool triangles = match (this.meshes[mesh].primitivesHeld()[primitive].mode()) {
+            case Points: false;
+            case Lines: false;
+            case LineLoop: false;
+            case LineStrip: false;
+            case Triangles: true;
+            case TriangleStrip: true;
+            case TriangleFan: true;
+        };
+        if (triangles) {
+            Shared<Mesh> made = new Mesh.make(geometry: this.meshes[mesh].primitivesHeld()[primitive].geometry(),
+                                              material: this.meshes[mesh].primitivesHeld()[primitive].material());
+            return made;
+        }
+        Shared<Group> standing = new Group.make();
+        return standing;
+    }
     const fn const ref DynamicArray<Shared<MeshStandardMaterial>> materialList() { return this.materials; }
     unsafe const fn Optional<Shared<MeshStandardMaterial>> defaultOne() { return copy this.fallback; }
 }
@@ -355,13 +380,16 @@ type resource GLTFParser {
     DynamicArray<DynamicArray<uint8>> buffers;
     DynamicArray<isize> lengths;
 
-    friend built[holding, buildMeshes];
+    friend built[holding, buildMeshes, document];
 
     ctor holding(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths) {
         this.json = give json;
         this.buffers = give buffers;
         this.lengths = give lengths;
     }
+
+    // The document the parser holds, for the scenes built from it.
+    const fn const ref GltfJson document() { return this.json; }
 
     // A copy of buffer `bufferIndex`'s bytes, its `byteLength` of them, as three.js's `loadBuffer` gives its buffer. The
     // loader reads its buffers in place; this is for a program that looks at one.
@@ -728,22 +756,26 @@ type resource GLTFParser {
     }
 }
 
-// The scenes a file's nodes are built into, and which node each object came from.
+// The scenes a file's nodes are built into, and which node, mesh and primitive each object came from: -1 for none.
 type resource BuiltScenes {
     DynamicArray<Shared<Group>> all;
     Optional<isize> chosen;
     DynamicArray<Shared<Object3D>> objects;
     DynamicArray<isize> from;
+    DynamicArray<isize> meshFrom;
+    DynamicArray<isize> primitiveFrom;
 
     friend scenesOf[holding];
-    friend GLTF[chosenScene, every, nodeOf];
+    friend GLTF[chosenScene, every, nodeOf, meshOf, primitiveOf];
 
     ctor holding(DynamicArray<Shared<Group>> all, Optional<isize> chosen, DynamicArray<Shared<Object3D>> objects,
-                 DynamicArray<isize> from) {
+                 DynamicArray<isize> from, DynamicArray<isize> meshFrom, DynamicArray<isize> primitiveFrom) {
         this.all = give all;
         this.chosen = chosen;
         this.objects = give objects;
         this.from = give from;
+        this.meshFrom = give meshFrom;
+        this.primitiveFrom = give primitiveFrom;
     }
 
     const fn Optional<Shared<Group>> chosenScene() {
@@ -753,11 +785,21 @@ type resource BuiltScenes {
         };
     }
     const fn const ref DynamicArray<Shared<Group>> every() { return this.all; }
-    const fn Optional<isize> nodeOf(Shared<Object3D> object) {
+    // Where `object` is among the objects built, or -1.
+    const fn isize slotOf(const Shared<Object3D> object) {
         for (isize i = 0; i < this.objects.length(); i = i + 1) {
-            if (sameObject(a: copy this.objects[i], b: copy object)) { return Optional::Some(value: this.from[i]); }
+            if (sameObject(a: copy this.objects[i], b: copy object)) { return i; }
         }
-        return Optional::None;
+        return -1;
+    }
+    const fn Optional<isize> nodeOf(const Shared<Object3D> object) { return this.kept(at: this.slotOf(object: object), of: this.from); }
+    const fn Optional<isize> meshOf(const Shared<Object3D> object) { return this.kept(at: this.slotOf(object: object), of: this.meshFrom); }
+    const fn Optional<isize> primitiveOf(const Shared<Object3D> object) {
+        return this.kept(at: this.slotOf(object: object), of: this.primitiveFrom);
+    }
+    const fn Optional<isize> kept(isize at, const ref DynamicArray<isize> of) {
+        if (at < 0 || of[at] < 0) { return Optional::None; }
+        return Optional::Some(value: of[at]);
     }
 }
 
@@ -765,24 +807,63 @@ type resource BuiltScenes {
 // and then dropped, leaving the node a freed name (kyoten's KY-85), where a call's result is moved in.
 fn string copied(const ref string s) { return copy s; }
 
-// The file's scenes, each a `Group` holding its root nodes, as three.js's `loadScene` makes it, and each node a `Group`
-// holding its children, as `loadNode` makes one with nothing to draw. Each is named and placed as three.js names and
-// places it: a scene's name first, then its nodes, each before its children, through one `UniqueNames`, so a repeat
-// reads `_1`, `_2` as in three.js. A node in two scenes is built in each under the name it was first given, as three.js
-// clones it into the second. Without recursion, so a deep file is never a stack overflow. For a file `parentsOf` and
-// `scenesRefusal` have held to glTF's rules.
-unsafe fn BuiltScenes scenesOf(const ref GltfJson json) {
+// The name an object of a mesh takes once every scene's and node's name is taken, as r187's `loadMesh` names its meshes
+// after them: primitive `primitive` of mesh `mesh`'s name, or "" for a mesh's own `Group` (-1); then `_instance_` and
+// `use` where `use` is 0 or more, as `_getNodeRef` names a copy; then node `node`'s own name over all of it where `node`
+// is 0 or more, as `_loadNodeShallow` names a node that is its mesh's object.
+@generate(of)
+type value LaterName {
+    public isize mesh;
+    public isize primitive;
+    public isize use;
+    public isize node;
+}
+
+// The file's scenes, each a `Group` holding its root nodes, as three.js's `loadScene` makes it. A node is its mesh's
+// object, as `_loadNodeShallow` makes a node of one object that object: a mesh of one primitive is its `Mesh`, and of
+// several a `Group` of them, as `loadMesh` makes it. A node with nothing to draw is a `Group` holding its children, as
+// `loadNode` makes an `Object3D`. A mesh more than one of the file's nodes uses, reached or not, is a copy at each, as
+// `_getNodeRef` copies it. Each is named and placed as three.js names and places it: a scene's name first, then its
+// nodes, each before its children, through one `UniqueNames`, so a repeat reads `_1`, `_2` as in three.js; then each
+// mesh's, in the order the walk first meets it, as `loadMesh` names its meshes once they load. A node in two scenes is
+// built in each under the names it was first given, as three.js clones it into the second. Without recursion, so a
+// deep file is never a stack overflow. For a file `parentsOf`, `scenesRefusal` and `meshesRefusal` have held to glTF's
+// rules.
+unsafe fn BuiltScenes scenesOf(const ref GltfJson json, ref BuiltMeshes meshes) {
     UniqueNames names = UniqueNames.make();
     isize n = json.nodeCount();
     DynamicArray<string> nodeNames = DynamicArray.empty();
     DynamicArray<bool> named = DynamicArray.empty();
+    DynamicArray<bool> own = DynamicArray.empty();      // the file names the node, as r187's `if ( nodeDef.name )`
+    DynamicArray<isize> uses = DynamicArray.empty();    // the node's use of its mesh, -1 where it is the mesh's one node
     for (isize i = 0; i < n; i = i + 1) {
         nodeNames.add(item: "");
         named.add(item: false);
+        own.add(item: false);
+        uses.add(item: -1);
     }
+    // how many of the file's nodes use each mesh, as r187's `_markDefs` counts them, and how many the walk has met
+    isize meshCount = meshes.meshList().length();
+    DynamicArray<isize> refs = DynamicArray.empty();
+    DynamicArray<isize> met = DynamicArray.empty();
+    for (isize m = 0; m < meshCount; m = m + 1) {
+        refs.add(item: 0);
+        met.add(item: 0);
+    }
+    for (isize i = 0; i < n; i = i + 1) {
+        match (json.nodeAt(at: i).meshIndex()) {
+            case Some(value: m): { refs[cast<isize>(m)] = refs[cast<isize>(m)] + 1; }
+            case None: { }
+        };
+    }
+    DynamicArray<isize> order = DynamicArray.empty();   // each mesh as the walk first meets it
+    DynamicArray<Shared<Object3D>> later = DynamicArray.empty();
+    DynamicArray<LaterName> how = DynamicArray.empty();
     DynamicArray<Shared<Group>> all = DynamicArray.empty();
     DynamicArray<Shared<Object3D>> objects = DynamicArray.empty();
     DynamicArray<isize> from = DynamicArray.empty();
+    DynamicArray<isize> meshFrom = DynamicArray.empty();
+    DynamicArray<isize> primitiveFrom = DynamicArray.empty();
     for (isize si = 0; si < json.sceneCount(); si = si + 1) {
         Shared<Group> scene = new Group.make();
         Optional<string> sceneName = json.sceneAt(at: si).nameText();
@@ -801,26 +882,60 @@ unsafe fn BuiltScenes scenesOf(const ref GltfJson json) {
         while (todo.length() > 0) {
             isize i = match (todo.pop()) { case Some(value: v): v; case None: -1; };
             Optional<Shared<Object3D>> above = under.pop();
-            Shared<Group> node = new Group.make();
+            isize m = match (json.nodeAt(at: i).meshIndex()) { case Some(value: x): cast<isize>(x); case None: -1; };
             if (!named[i]) {
                 named[i] = true;
                 Optional<string> given = json.nodeAt(at: i).nameText();
                 match (given) {
-                    case Some(value: t): { if (!t.isEmpty()) { nodeNames[i] = names.unique(original: t); } }
+                    case Some(value: t): {
+                        if (!t.isEmpty()) {
+                            own[i] = true;
+                            nodeNames[i] = names.unique(original: t);
+                        }
+                    }
                     case None: { }
                 };
+                if (m >= 0) {
+                    if (met[m] == 0) { order.add(item: m); }
+                    if (refs[m] > 1) { uses[i] = met[m]; }
+                    met[m] = met[m] + 1;
+                }
             }
-            node.nameMut() = copied(s: nodeNames[i]);
+            isize nodeNamed = own[i] ? i : -1;
+            Shared<Object3D> node = new Group.make();
+            isize count = m >= 0 ? meshes.meshList()[m].primitives().length() : 0;
+            if (m < 0) {
+                node.nodeMut().nameMut() = copied(s: nodeNames[i]);
+            } else if (count == 1) {
+                node = meshes.objectOf(mesh: m, primitive: 0);
+                later.add(item: copy node);
+                how.add(item: LaterName.of(mesh: m, primitive: 0, use: uses[i], node: nodeNamed));
+            } else {
+                for (isize j = 0; j < count; j = j + 1) {
+                    Shared<Object3D> part = meshes.objectOf(mesh: m, primitive: j);
+                    node.nodeMut().add(object: copy part);
+                    later.add(item: copy part);
+                    how.add(item: LaterName.of(mesh: m, primitive: j, use: -1, node: -1));
+                    objects.add(item: give part);
+                    from.add(item: -1);
+                    meshFrom.add(item: m);
+                    primitiveFrom.add(item: j);
+                }
+                later.add(item: copy node);
+                how.add(item: LaterName.of(mesh: m, primitive: -1, use: uses[i], node: nodeNamed));
+            }
             NodeTransform placed = transformOf(node: json.nodeAt(at: i));
-            node.positionMut() = placed.position;
-            node.quaternionMut() = placed.quaternion;
-            node.scaleMut() = placed.scale;
+            node.nodeMut().positionMut() = placed.position;
+            node.nodeMut().quaternionMut() = placed.quaternion;
+            node.nodeMut().scaleMut() = placed.scale;
             match (give above) {
                 case Some(value: parent): { parent.nodeMut().add(object: copy node); }
                 case None: { }
             };
             objects.add(item: copy node);
             from.add(item: i);
+            meshFrom.add(item: m);
+            primitiveFrom.add(item: m >= 0 && count == 1 ? 0 : -1);
             isize kids = json.nodeAt(at: i).kids().length();
             for (isize k = kids - 1; k >= 0; k = k - 1) {
                 todo.add(item: cast<isize>(json.nodeAt(at: i).kids()[k]));
@@ -829,12 +944,34 @@ unsafe fn BuiltScenes scenesOf(const ref GltfJson json) {
         }
         all.add(item: give scene);
     }
+    // each mesh's names, after every scene's and node's, its primitives' in order, `mesh_` and its index for a mesh the
+    // file does not name, as r187's `meshDef.name || 'mesh_' + meshIndex`
+    DynamicArray<isize> firstName = DynamicArray.empty();
+    for (isize m = 0; m < meshCount; m = m + 1) { firstName.add(item: -1); }
+    DynamicArray<string> meshNames = DynamicArray.empty();
+    for (isize k = 0; k < order.length(); k = k + 1) {
+        isize m = order[k];
+        string given = meshes.meshList()[m].name();
+        string stem = given.isEmpty() ? "mesh_${m}" : copy given;
+        firstName[m] = meshNames.length();
+        for (isize j = 0; j < meshes.meshList()[m].primitives().length(); j = j + 1) {
+            meshNames.add(item: names.unique(original: stem));
+        }
+    }
+    for (isize t = 0; t < later.length(); t = t + 1) {
+        LaterName h = how[t];
+        string name = h.primitive >= 0 ? copy meshNames[firstName[h.mesh] + h.primitive] : "";
+        if (h.use >= 0) { name = name + "_instance_${h.use}"; }
+        if (h.node >= 0) { name = copy nodeNames[h.node]; }
+        later[t].nodeMut().nameMut() = copied(s: name);
+    }
     Optional<isize> chosen = Optional::None;
     match (json.sceneIndex()) {
         case Some(value: s): { chosen = Optional::Some(value: cast<isize>(s)); }
         case None: { if (json.sceneCount() > 0) { chosen = Optional::Some(value: 0); } }
     };
-    return BuiltScenes.holding(all: give all, chosen: chosen, objects: give objects, from: give from);
+    return BuiltScenes.holding(all: give all, chosen: chosen, objects: give objects, from: give from,
+                               meshFrom: give meshFrom, primitiveFrom: give primitiveFrom);
 }
 
 // What `parse` gives, as three.js's: the asset, the parser that read it, and the scenes.
@@ -864,7 +1001,13 @@ type resource GLTF {
     // The glTF node `object` was built from, as three.js's `parser.associations` give it, in every scene: None for a
     // scene's own `Group` or an object the file did not make. three.js keeps the last scene's alone, and none for a
     // node it cloned into a second scene. A search of the objects built, as kama has no key by a handle's identity.
-    public const fn Optional<isize> nodeIndexOf(Shared<Object3D> object) { return this.s.nodeOf(object: object); }
+    public const fn Optional<isize> nodeIndexOf(const Shared<Object3D> object) { return this.s.nodeOf(object: object); }
+    // The glTF mesh `object` was built from, as three.js's `parser.associations` give `meshes`, in every scene: a node
+    // that is its mesh's object, a mesh's `Group`, and each primitive's object; None for any other.
+    public const fn Optional<isize> meshIndexOf(const Shared<Object3D> object) { return this.s.meshOf(object: object); }
+    // The primitive of its mesh `object` was built from, as three.js's `parser.associations` give `primitives`, in every
+    // scene; None for a mesh's `Group` and any object that is no primitive's.
+    public const fn Optional<isize> primitiveIndexOf(const Shared<Object3D> object) { return this.s.primitiveOf(object: object); }
 
     // The file's meshes, mesh i at i, each its primitives with their geometries and materials, as Bevy's `Gltf.meshes`
     // and Godot's `GLTFState.get_meshes()` give them (kyoten's rendering.md § Decided, 2026-12-16).
@@ -894,7 +1037,6 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
         case None: { }
     };
-    BuiltScenes scenes = scenesOf(json: json);
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
     GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
     Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes();
@@ -902,6 +1044,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Ok(value: x): give x;
         case Err(error: e): { return Result::Err(error: give e); }
     };
+    BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept));
 }
 

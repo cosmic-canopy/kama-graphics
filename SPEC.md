@@ -1148,9 +1148,16 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **`GLTF` gives the file's scenes, as three.js's `gltf.scene` and `gltf.scenes`.** `scenes()` gives each scene in the
   file's order as a `Group` holding its root nodes, since three.js's `loadScene` gives a `Group`, not a `Scene`.
   `scene()` gives the scene the file's `scene` names, or with none the first, and `None` for a file with no scenes. A
-  program adds one to its own `Scene`. Only nodes a scene reaches are built, as in three.js. Each node is a `Group`
-  holding its children in the file's order; a node's mesh, camera and light join it in GFX-2's next steps. Each node
-  is:
+  program adds one to its own `Scene`. Only nodes a scene reaches are built, as in three.js. A node is built as
+  three.js's `_loadNodeShallow` builds it, its children under it in the file's order: a node with a mesh is its mesh's
+  object, as three.js makes a node of one object that object, and a node with nothing to draw is a `Group`, where
+  three.js makes an `Object3D`. A node's camera and light join in GFX-2's next step. A mesh's object is three.js's
+  `loadMesh`'s: for one primitive its `Mesh`, and for several an unnamed `Group` of their `Mesh`es in order, each
+  drawing its primitive's `geometry()` and `material()`. A point or line primitive is a `Group` standing in for
+  three.js's `Points`, `LineSegments`, `LineLoop` or `Line`, placed and named as it is, so its node keeps its place and
+  its children, until the renderer draws points and lines. A mesh more than one of the file's nodes uses, reached or
+  not, as three.js's `_markDefs` counts them, is a copy at each, as its `_getNodeRef` makes it, sharing the mesh's
+  geometries and materials. Each node is:
   - **placed as three.js places it:** by its `translation`, `rotation` and `scale`, with glTF's defaults where it gives
     none; or by its `matrix`, taken apart as three.js's `Matrix4.decompose` takes it, a negative determinant negating
     the x scale, and the rotation taken as its `Quaternion.setFromRotationMatrix` takes it, sign and all. A rotation is
@@ -1159,12 +1166,18 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `PropertyBinding.sanitizeNodeName` does: each whitespace character, as JavaScript's `\s` matches it, becomes `_`,
     and each of `[`, `]`, `.`, `:` and `/` is dropped. A repeat gains `_1`, `_2` and on, counted for each sanitized
     name. A scene is named before its nodes, and a node before its children. A node or scene with no name, or the name
-    "", is named "" and takes nothing from the count;
+    "", is named "" and takes nothing from the count. A mesh's objects are named once every scene's and node's name is
+    taken, as three.js names them once the mesh loads, the meshes in the order the walk first meets them: each
+    primitive's object by the mesh's name, or `mesh_` and its index where the file gives none, made unique. A copy's top
+    object gains `_instance_` and its use, counted in the walk's order, as `_getNodeRef` names it, and a `Group`'s
+    `Mesh`es keep their names. A node the file names is named so over its mesh's object's name;
   - **built in each scene that lists it,** under the name it was first given, as three.js clones a node into a second
     scene.
 - **`GLTF.nodeIndexOf(object:)` gives the glTF node an object was built from,** as three.js's `parser.associations`
-  give its `nodes`. It gives `None` for a scene's own `Group` or an object the file did not make. **Departure:** it
-  answers for every scene's objects, clones included. three.js keeps the last scene's alone, since each `loadScene`
+  give its `nodes`, and **`meshIndexOf(object:)` and `primitiveIndexOf(object:)` the mesh and the primitive,** as they
+  give `meshes` and `primitives`: a mesh's `Group` has its mesh and no primitive, and a primitive's object both, so a
+  program reaches a scene object's geometry and material through `meshes()`. Each gives `None` for a scene's own
+  `Group` or an object the file did not make. **Departure:** each answers for every scene's objects, clones included. three.js keeps the last scene's alone, since each `loadScene`
   replaces `parser.associations` with its own scene's, and keeps none for a node it cloned. It searches the objects
   built, since kama has no map key for a handle's identity.
 - **`GLTF` gives the file's meshes and materials, each at the file's index,** as Bevy's `Gltf.meshes` and
@@ -1748,7 +1761,12 @@ Firefox's WebGPU does.
   name in its own type, an index, a strip and a fan made triangles, point and line primitives kept, each factor or its
   default, glTF's default material, `vertexColors` on where `COLOR_0` is drawn, a geometry and a material shared, each
   way a mesh or a material cannot be drawn as the file means it refused at its pointer, and what only breaks the
-  validator's rules read as three.js reads it); and `material-flags:` (a
+  validator's rules read as three.js reads it); `glTF mesh nodes:` and `glTF draws:` (a node's mesh in its scene,
+  `tests/src/gltf_mesh_nodes.kama`: a node that is its mesh's `Mesh` or `Group`, a point primitive's stand-in, each
+  object named as three.js names it, `_instance_` copies, a node in two scenes, `meshIndexOf` and `primitiveIndexOf`;
+  then on the GPU, a loaded quad drawn byte for byte as the same quad built by hand, plain and in vertex colours, a
+  mesh two nodes use drawn at each, and a mesh of a triangle list and a strip drawn each in its material, front faces
+  alone, beside a point primitive that draws nothing yet); and `material-flags:` (a
   material's side, `tests/src/sides.kama`: its default, `MaterialState.defaults()`'s, `sideMut()`, `state()` and
   `graphVersion()` with no GPU, then a quad drawn and read
   back on each leg, turned away under each side, facing the camera and mirrored under `BackSide`, lit from the camera's

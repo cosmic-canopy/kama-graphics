@@ -1149,15 +1149,23 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   file's order as a `Group` holding its root nodes, since three.js's `loadScene` gives a `Group`, not a `Scene`.
   `scene()` gives the scene the file's `scene` names, or with none the first, and `None` for a file with no scenes. A
   program adds one to its own `Scene`. Only nodes a scene reaches are built, as in three.js. A node is built as
-  three.js's `_loadNodeShallow` builds it, its children under it in the file's order: a node with a mesh is its mesh's
-  object, as three.js makes a node of one object that object, and a node with nothing to draw is a `Group`, where
-  three.js makes an `Object3D`. A node's camera and light join in GFX-2's next step. A mesh's object is three.js's
+  three.js's `_loadNodeShallow` builds it, its children under it in the file's order, of its objects in three.js's
+  order: its mesh's object, its camera and its `KHR_lights_punctual` light, each where it has one. A node of one object
+  is that object; of several, a `Group` of them, each at the `Group`'s origin and keeping its own name; and of none, a
+  `Group`, where three.js makes an `Object3D`. A perspective camera is a `PerspectiveCamera` of glTF's `yfov`, `znear`
+  and `zfar`, its far plane at infinity where the file gives no `zfar`, and its `aspect()` the file's `aspectRatio`,
+  `None` where it gives none, so it follows its target (kyoten's rendering.md § Decided, 2026-12-14). A directional
+  light is a `DirectionalLight` along its own -Z (`LightAim::AlongNegZ`), its node's transform aiming it, of the file's
+  linear colour and its intensity as given, white at 1 where the file gives none, at its node's origin, as three.js's
+  `_loadLight` makes it. An orthographic camera and a point or spot light are a `Group` standing in for three.js's
+  `OrthographicCamera`, `PointLight` and `SpotLight`, placed and named as it is, until the renderer draws them. A mesh's
+  object is three.js's
   `loadMesh`'s: for one primitive its `Mesh`, and for several an unnamed `Group` of their `Mesh`es in order, each
   drawing its primitive's `geometry()` and `material()`. A point or line primitive is a `Group` standing in for
   three.js's `Points`, `LineSegments`, `LineLoop` or `Line`, placed and named as it is, so its node keeps its place and
-  its children, until the renderer draws points and lines. A mesh more than one of the file's nodes uses, reached or
-  not, as three.js's `_markDefs` counts them, is a copy at each, as its `_getNodeRef` makes it, sharing the mesh's
-  geometries and materials. Each node is:
+  its children, until the renderer draws points and lines. A mesh, camera or light more than one of the file's nodes
+  uses, reached or not, as three.js's `_markDefs` counts them, is a copy at each, as its `_getNodeRef` makes it, a
+  mesh's copies sharing its geometries and materials. Each node is:
   - **placed as three.js places it:** by its `translation`, `rotation` and `scale`, with glTF's defaults where it gives
     none; or by its `matrix`, taken apart as three.js's `Matrix4.decompose` takes it, a negative determinant negating
     the x scale, and the rotation taken as its `Quaternion.setFromRotationMatrix` takes it, sign and all. A rotation is
@@ -1166,13 +1174,30 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `PropertyBinding.sanitizeNodeName` does: each whitespace character, as JavaScript's `\s` matches it, becomes `_`,
     and each of `[`, `]`, `.`, `:` and `/` is dropped. A repeat gains `_1`, `_2` and on, counted for each sanitized
     name. A scene is named before its nodes, and a node before its children. A node or scene with no name, or the name
-    "", is named "" and takes nothing from the count. A mesh's objects are named once every scene's and node's name is
-    taken, as three.js names them once the mesh loads, the meshes in the order the walk first meets them: each
-    primitive's object by the mesh's name, or `mesh_` and its index where the file gives none, made unique. A copy's top
-    object gains `_instance_` and its use, counted in the walk's order, as `_getNodeRef` names it, and a `Group`'s
-    `Mesh`es keep their names. A node the file names is named so over its mesh's object's name;
+    "", is named "" and takes nothing from the count. A node's camera is named after the node, where the file names
+    the camera, at the first node that uses it, as three.js's `loadCamera` names it; then its light, by its name, or
+    `light_` and its index where the file gives none, as `_loadLight`; and each camera no scene reaches once the walk
+    ends, as three.js's `getDependencies( 'camera' )` loads them. A mesh's objects are named once every scene's, node's
+    and camera's name is taken, as three.js names them once the mesh loads, the meshes in the order the walk first
+    meets them: each primitive's object by the mesh's name, or `mesh_` and its index where the file gives none, made
+    unique. A copy's top object, a camera's and a light's too, gains `_instance_` and its use, counted in the walk's
+    order, as `_getNodeRef` names it, and a `Group`'s `Mesh`es keep their names. A node the file names is named so over
+    its object's name where it is one object;
   - **built in each scene that lists it,** under the name it was first given, as three.js clones a node into a second
     scene.
+- **`GLTFLoader.loadCameras()` and `loadLights()` say whether a file's cameras and lights are built,** true by
+  default, as Bevy's `load_cameras` and `load_lights` and glTFast's `InstantiationSettings.Mask` (kyoten's rendering.md
+  § Decided, 2026-12-16). Off, for a model placed in a program's own scene such as a prop, a node is built as if it had
+  no camera, or no light: `cameras()` or `directionalLights()` is empty and no camera or light takes a name. The file's
+  cameras and lights are checked either way, so a file loads alike with them on or off.
+- **`GLTF.cameras()` and `directionalLights()` list the cameras and the suns the file's scenes hold,** one for each node
+  that uses one, a copy included, in each scene that holds the node, in the walk's order, as glTFast's
+  `SceneInstance.Cameras` and `Lights` and Filament's `getCameraEntities()` and `getLightEntities()` list them. Each
+  entry is the scene's own object, so a program draws through a loaded camera or changes a loaded sun; each call gives a
+  new list of handles to them. `cameraIndexOf(object:)` and `lightIndexOf(object:)` give the file's camera or light an
+  object was built from, a stand-in's too, and `None` for any other, as `nodeIndexOf` gives its node. **Departure:**
+  three.js's `gltf.cameras` holds one camera for each of the file's, so for a camera two nodes use its entry is in no
+  scene, and it lists no light.
 - **`GLTF.nodeIndexOf(object:)` gives the glTF node an object was built from,** as three.js's `parser.associations`
   give its `nodes`, and **`meshIndexOf(object:)` and `primitiveIndexOf(object:)` the mesh and the primitive,** as they
   give `meshes` and `primitives`: a mesh's `Group` has its mesh and no primitive, and a primitive's object both, so a
@@ -1225,6 +1250,23 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   0 to 1, a `POSITION` with no `min` and `max` or none at all, data not aligned to 4 bytes, an attribute name glTF does
   not define, an accessor of a format glTF does not allow for its attribute, an index count that is not a multiple of
   3, and a factor outside 0 to 1.
+- **A camera or a light is refused only where it cannot be drawn as the file means it** (kyoten's rendering.md §
+  Decided, 2026-12-16), each refusal `Invalid` at its pointer, with `loadCameras()` or `loadLights()` off too:
+  - a node's `camera` naming a camera the file does not have, or its `KHR_lights_punctual` `light` a light it does not
+    have;
+  - a camera's `type` other than `perspective` and `orthographic`, or a light's other than `directional`, `point` and
+    `spot`, and a camera without the projection its type names;
+  - a perspective camera's `yfov`, `znear` or `aspectRatio` of 0 or less, an orthographic camera's `xmag` or `ymag` of
+    0 or its `znear` below 0, and a `zfar` not past its `znear`;
+  - a light's `color` of other than three numbers, a point or spot light's `range` of 0 or less, and a spot's cone out
+    of order: its `innerConeAngle` below 0, or its `outerConeAngle` past π/2 or not past its inner angle, each its
+    default, 0 and π/4, where the file gives none;
+  - a number past float32's range, in which it is drawn.
+
+  A member glTF requires left out, a camera's or light's `type`, a perspective camera's `yfov` or `znear` and an
+  orthographic camera's four, is `Json` at that member. What only breaks a rule glTF-Validator holds is read as
+  three.js reads it: a `yfov` of π or more, a negative `xmag` or `ymag`, a camera with both projections, a colour
+  outside 0 to 1, a negative intensity, a directional light's `range`, and a spot light with no `spot`.
 - **The nodes and scenes are held to glTF's rules as glTF-Validator holds them** (its `main` at 40a561d). Every node is
   checked, whether a scene reaches it or not, and each refusal is `Invalid` at its pointer:
   - a child or a scene's node that is not a node of the file, or that is listed twice;
@@ -1767,7 +1809,15 @@ Firefox's WebGPU does.
   and `primitiveIndexOf`; then on the GPU, a loaded quad drawn byte for byte as the same quad built by hand, plain and
   in vertex colours, a mesh two nodes use drawn at each, a mesh of a triangle list and a strip drawn each in its
   material, front faces alone, beside a point primitive that draws nothing yet, and a fan drawn as both its triangles
-  beside a line, a line loop and a line strip that draw nothing yet); and `material-flags:` (a
+  beside a line, a line loop and a line strip that draw nothing yet); `glTF cameras:`, `glTF lights:` and `glTF view:` (a
+  node's camera and light, `tests/src/gltf_cameras_lights.kama`: a node that is its camera or its light, a `Group` of a
+  mesh, a camera and a light in three.js's order, each named as three.js names it, `_instance_` copies, an unplaced
+  camera's name, glTF's numbers and defaults, the stand-ins, each switch off, `cameras()`, `directionalLights()`,
+  `cameraIndexOf` and `lightIndexOf`, each way a camera or a light cannot be drawn as the file means it refused at its
+  pointer, its switch off too, and what only breaks the validator's rules read as three.js reads it; then on the GPU,
+  a quad drawn through a file's camera byte for byte as through the same camera built by hand, with and without its
+  `zfar` and `aspectRatio`, lit by a file's sun on a turned node byte for byte as by the same sun built by hand, and lit
+  by nothing with `loadLights()` off); and `material-flags:` (a
   material's side, `tests/src/sides.kama`: its default, `MaterialState.defaults()`'s, `sideMut()`, `state()` and
   `graphVersion()` with no GPU, then a quad drawn and read
   back on each leg, turned away under each side, facing the camera and mirrored under `BackSide`, lit from the camera's

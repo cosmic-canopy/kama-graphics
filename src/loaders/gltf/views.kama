@@ -1,0 +1,203 @@
+// A glTF file's cameras and its `KHR_lights_punctual` lights, refused only where the file cannot be drawn as it means
+// (kyoten's rendering.md § Decided, 2026-12-16, the owner's entry on what the loader refuses, and the step's entry on
+// cameras and lights): a reference to what the file does not have; a type glTF does not have, or a camera without the
+// projection its type names; a projection no picture comes from, a field of view, a near plane, a width over height or
+// a half width or height of 0 or less, or a far plane not past the near one; a light's colour not three numbers, its
+// range 0 or less, or a spot's cone out of order; and a number past float32's range. What only breaks a rule
+// glTF-Validator holds (its `main` at 40a561d, `lib/src/base/camera.dart` and
+// `lib/src/ext/KHR_lights_punctual/khr_lights_punctual.dart`) is read as three.js r187 reads it: a yfov of π or more, a
+// negative xmag or ymag, both projections, a colour past 0 to 1, a negative intensity, a directional light's range, and
+// a spot light with no `spot`, its cone's defaults.
+
+import {
+    std::collections::DynamicArray,
+    GltfJson, GltfCameraJson, GltfPerspectiveJson, GltfOrthographicJson, GltfLightJson, GltfSpotJson,
+    Refusal, refused, fitsFloat32,
+};
+export { camerasRefusal, lightsRefusal, SPOT_OUTER, HALF_PI };
+
+comptime float64 SPOT_OUTER = 0.7853981633974483;   // π/4, a spot's outerConeAngle where the file gives none
+comptime float64 HALF_PI = 1.5707963267948966;      // the widest a spot's cone may be, from its axis
+
+// `v`, member `member` at `at`, within float32's range: Some(why not) when it is not.
+fn Optional<Refusal> numberRefusal(float64 v, string at, const ref string member) {
+    if (fitsFloat32(v: v)) { return Optional::None; }
+    return refused(pointer: give at, why: "its ${member} is ${v}, past float32's range, in which it is drawn");
+}
+
+// Camera `c`'s perspective held to what draws a picture.
+fn Optional<Refusal> perspectiveRefusal(GltfPerspectiveJson p, string at) {
+    Optional<Refusal> bad = numberRefusal(v: p.yfov, at: at + "/yfov", member: "yfov");
+    if (bad.isSome()) { return give bad; }
+    float64 yfov = p.yfov;
+    if (yfov <= 0.0) { return refused(pointer: at + "/yfov", why: "its yfov is ${yfov}: a perspective camera's vertical field of view is above 0"); }
+    bad = numberRefusal(v: p.znear, at: at + "/znear", member: "znear");
+    if (bad.isSome()) { return give bad; }
+    float64 znear = p.znear;
+    if (znear <= 0.0) { return refused(pointer: at + "/znear", why: "its znear is ${znear}: a perspective camera's near plane is above 0"); }
+    match (p.zfar) {
+        case Some(value: zfar): {
+            bad = numberRefusal(v: zfar, at: at + "/zfar", member: "zfar");
+            if (bad.isSome()) { return give bad; }
+            if (zfar <= znear) {
+                return refused(pointer: at + "/zfar", why: "its zfar is ${zfar}, not past its znear, ${znear}: a camera sees from its near plane to its far one");
+            }
+        }
+        case None: { }
+    };
+    match (p.aspectRatio) {
+        case Some(value: aspect): {
+            bad = numberRefusal(v: aspect, at: at + "/aspectRatio", member: "aspectRatio");
+            if (bad.isSome()) { return give bad; }
+            if (aspect <= 0.0) {
+                return refused(pointer: at + "/aspectRatio", why: "its aspectRatio is ${aspect}: a camera's width over its height is above 0");
+            }
+        }
+        case None: { }
+    };
+    return Optional::None;
+}
+
+// Camera `c`'s orthographic projection held to what draws a picture.
+fn Optional<Refusal> orthographicRefusal(GltfOrthographicJson o, string at) {
+    Optional<Refusal> bad = numberRefusal(v: o.xmag, at: at + "/xmag", member: "xmag");
+    if (bad.isSome()) { return give bad; }
+    bad = numberRefusal(v: o.ymag, at: at + "/ymag", member: "ymag");
+    if (bad.isSome()) { return give bad; }
+    bad = numberRefusal(v: o.zfar, at: at + "/zfar", member: "zfar");
+    if (bad.isSome()) { return give bad; }
+    bad = numberRefusal(v: o.znear, at: at + "/znear", member: "znear");
+    if (bad.isSome()) { return give bad; }
+    float64 xmag = o.xmag;
+    float64 ymag = o.ymag;
+    float64 zfar = o.zfar;
+    float64 znear = o.znear;
+    if (xmag == 0.0) { return refused(pointer: at + "/xmag", why: "its xmag is 0: an orthographic camera's half width is not 0"); }
+    if (ymag == 0.0) { return refused(pointer: at + "/ymag", why: "its ymag is 0: an orthographic camera's half height is not 0"); }
+    if (znear < 0.0) { return refused(pointer: at + "/znear", why: "its znear is ${znear}: an orthographic camera's near plane is 0 or above"); }
+    if (zfar <= znear) {
+        return refused(pointer: at + "/zfar", why: "its zfar is ${zfar}, not past its znear, ${znear}: a camera sees from its near plane to its far one");
+    }
+    return Optional::None;
+}
+
+// The file's cameras, each of a type glTF has with the projection its type names, each projection one a picture comes
+// from; and each node's camera one the file has.
+fn Optional<Refusal> camerasRefusal(const ref GltfJson json) {
+    isize cameras = json.cameraCount();
+    for (isize c = 0; c < cameras; c = c + 1) {
+        string at = "/cameras/${c}";
+        string kind = json.cameraAt(at: c).typeName();
+        if (kind == "perspective") {
+            Optional<Refusal> bad = match (json.cameraAt(at: c).perspectiveOf()) {
+                case Some(value: p): perspectiveRefusal(p: p, at: at + "/perspective");
+                case None: refused(pointer: copy at, why: "its type is perspective, and it has no perspective: a camera gives the projection its type names");
+            };
+            if (bad.isSome()) { return give bad; }
+        } else if (kind == "orthographic") {
+            Optional<Refusal> bad = match (json.cameraAt(at: c).orthographicOf()) {
+                case Some(value: o): orthographicRefusal(o: o, at: at + "/orthographic");
+                case None: refused(pointer: copy at, why: "its type is orthographic, and it has no orthographic: a camera gives the projection its type names");
+            };
+            if (bad.isSome()) { return give bad; }
+        } else {
+            return refused(pointer: at + "/type", why: "its type is '${kind}': glTF's are perspective and orthographic");
+        }
+    }
+    for (isize k = 0; k < json.nodeCount(); k = k + 1) {
+        match (json.nodeAt(at: k).cameraIndex()) {
+            case Some(value: x): {
+                if (x < 0 || x >= cast<int64>(cameras)) {
+                    return refused(pointer: "/nodes/${k}/camera", why: "there is no camera ${x}: the file has ${cameras}");
+                }
+            }
+            case None: { }
+        };
+    }
+    return Optional::None;
+}
+
+// Light `l`'s spot cone held to its order: from 0, the inner angle before the outer, and the outer within π/2.
+fn Optional<Refusal> spotRefusal(GltfSpotJson s, string at) {
+    float64 inner = match (s.innerConeAngle) { case Some(value: v): v; case None: 0.0; };
+    float64 outer = match (s.outerConeAngle) { case Some(value: v): v; case None: SPOT_OUTER; };
+    Optional<Refusal> bad = numberRefusal(v: inner, at: at + "/innerConeAngle", member: "innerConeAngle");
+    if (bad.isSome()) { return give bad; }
+    bad = numberRefusal(v: outer, at: at + "/outerConeAngle", member: "outerConeAngle");
+    if (bad.isSome()) { return give bad; }
+    if (inner < 0.0) {
+        return refused(pointer: at + "/innerConeAngle", why: "its innerConeAngle is ${inner}: a spot's cone angles are 0 or above");
+    }
+    if (outer > HALF_PI) {
+        return refused(pointer: at + "/outerConeAngle", why: "its outerConeAngle is ${outer}, past π/2: a spot's cone is at most a hemisphere");
+    }
+    if (outer <= inner) {
+        return refused(pointer: at + "/outerConeAngle", why: "its outerConeAngle, ${outer}, is not past its innerConeAngle, ${inner}: a spot fades from its inner cone to its outer one");
+    }
+    return Optional::None;
+}
+
+// The file's lights, each of a type `KHR_lights_punctual` has, its colour three numbers, its range above 0 and a spot's
+// cone in order; and each node's light one the file has.
+fn Optional<Refusal> lightsRefusal(const ref GltfJson json) {
+    isize lights = json.lightCount();
+    for (isize l = 0; l < lights; l = l + 1) {
+        string at = "/extensions/KHR_lights_punctual/lights/${l}";
+        borrow json.lightAt(at: l) as light {
+            string kind = light.typeName();
+            bool directional = kind == "directional";
+            bool spot = kind == "spot";
+            if (!directional && !spot && kind != "point") {
+                return refused(pointer: at + "/type", why: "its type is '${kind}': KHR_lights_punctual's are directional, point and spot");
+            }
+            match (light.colorOf()) {
+                case Some(value: c): {
+                    isize n = c.length();
+                    if (n != 3) { return refused(pointer: at + "/color", why: "its color has ${n} numbers: KHR_lights_punctual gives it 3"); }
+                    for (isize i = 0; i < 3; i = i + 1) {
+                        Optional<Refusal> bad = numberRefusal(v: c[i], at: at + "/color/${i}", member: "color's number ${i}");
+                        if (bad.isSome()) { return give bad; }
+                    }
+                }
+                case None: { }
+            };
+            match (light.intensityOf()) {
+                case Some(value: v): {
+                    Optional<Refusal> bad = numberRefusal(v: v, at: at + "/intensity", member: "intensity");
+                    if (bad.isSome()) { return give bad; }
+                }
+                case None: { }
+            };
+            if (!directional) {
+                match (light.rangeOf()) {
+                    case Some(value: r): {
+                        Optional<Refusal> bad = numberRefusal(v: r, at: at + "/range", member: "range");
+                        if (bad.isSome()) { return give bad; }
+                        if (r <= 0.0) {
+                            return refused(pointer: at + "/range", why: "its range is ${r}: a light's range is above 0, and infinite where it gives none");
+                        }
+                    }
+                    case None: { }
+                };
+            }
+            if (spot) {
+                Optional<Refusal> bad = match (light.spotOf()) {
+                    case Some(value: s): spotRefusal(s: s, at: at + "/spot");
+                    case None: Optional::None;
+                };
+                if (bad.isSome()) { return give bad; }
+            }
+        }
+    }
+    for (isize k = 0; k < json.nodeCount(); k = k + 1) {
+        match (json.nodeAt(at: k).lightIndex()) {
+            case Some(value: x): {
+                if (x < 0 || x >= cast<int64>(lights)) {
+                    return refused(pointer: "/nodes/${k}/extensions/KHR_lights_punctual/light", why: "there is no light ${x}: the file has ${lights}");
+                }
+            }
+            case None: { }
+        };
+    }
+    return Optional::None;
+}

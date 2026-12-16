@@ -33,6 +33,10 @@ import {
     graphics::loaders::gltf::NodeTransform, graphics::loaders::gltf::transformOf, graphics::loaders::gltf::UniqueNames,
     graphics::loaders::gltf::GLB_MAGIC, graphics::loaders::gltf::GlbLayout, graphics::loaders::gltf::GlbRefusal,
     graphics::loaders::gltf::readU32, graphics::loaders::gltf::readGlb,
+    graphics::loaders::gltf::GltfCameraJson, graphics::loaders::gltf::GltfPerspectiveJson,
+    graphics::loaders::gltf::GltfLightJson, graphics::loaders::gltf::camerasRefusal, graphics::loaders::gltf::lightsRefusal,
+    graphics::PerspectiveCamera, graphics::DirectionalLight, graphics::LightAim, graphics::Color,
+    std::math::F32Vec3,
     Resolver,
 };
 export { GLTFLoader, GLTF, GLTFAsset, GLTFParser, GLTFError, GLTFErrorKind, GLTFMesh, GLTFPrimitive, GLTFMode };
@@ -756,26 +760,55 @@ type resource GLTFParser {
     }
 }
 
-// The scenes a file's nodes are built into, and which node, mesh and primitive each object came from: -1 for none.
-type resource BuiltScenes {
-    DynamicArray<Shared<Group>> all;
-    Optional<isize> chosen;
+// Which node, mesh, primitive, camera and light of the file each object the scenes hold came from: -1 for none.
+type resource Origins {
     DynamicArray<Shared<Object3D>> objects;
     DynamicArray<isize> from;
     DynamicArray<isize> meshFrom;
     DynamicArray<isize> primitiveFrom;
+    DynamicArray<isize> cameraFrom;
+    DynamicArray<isize> lightFrom;
+
+    friend scenesOf[make, record];
+    friend BuiltScenes[objects, from, meshFrom, primitiveFrom, cameraFrom, lightFrom];
+
+    ctor make() {
+        this.objects = DynamicArray.empty();
+        this.from = DynamicArray.empty();
+        this.meshFrom = DynamicArray.empty();
+        this.primitiveFrom = DynamicArray.empty();
+        this.cameraFrom = DynamicArray.empty();
+        this.lightFrom = DynamicArray.empty();
+    }
+
+    fn void record(Shared<Object3D> object, isize node, isize mesh, isize primitive, isize camera, isize light) {
+        this.objects.add(item: give object);
+        this.from.add(item: node);
+        this.meshFrom.add(item: mesh);
+        this.primitiveFrom.add(item: primitive);
+        this.cameraFrom.add(item: camera);
+        this.lightFrom.add(item: light);
+    }
+}
+
+// The scenes a file's nodes are built into, where each object came from, and the cameras and suns placed in them.
+type resource BuiltScenes {
+    DynamicArray<Shared<Group>> all;
+    Optional<isize> chosen;
+    Origins o;
+    DynamicArray<Shared<PerspectiveCamera>> cams;
+    DynamicArray<Shared<DirectionalLight>> suns;
 
     friend scenesOf[holding];
-    friend GLTF[chosenScene, every, nodeOf, meshOf, primitiveOf];
+    friend GLTF[chosenScene, every, nodeOf, meshOf, primitiveOf, cameraOf, lightOf, cameraList, sunList];
 
-    ctor holding(DynamicArray<Shared<Group>> all, Optional<isize> chosen, DynamicArray<Shared<Object3D>> objects,
-                 DynamicArray<isize> from, DynamicArray<isize> meshFrom, DynamicArray<isize> primitiveFrom) {
+    ctor holding(DynamicArray<Shared<Group>> all, Optional<isize> chosen, Origins origins,
+                 DynamicArray<Shared<PerspectiveCamera>> cameras, DynamicArray<Shared<DirectionalLight>> suns) {
         this.all = give all;
         this.chosen = chosen;
-        this.objects = give objects;
-        this.from = give from;
-        this.meshFrom = give meshFrom;
-        this.primitiveFrom = give primitiveFrom;
+        this.o = give origins;
+        this.cams = give cameras;
+        this.suns = give suns;
     }
 
     const fn Optional<Shared<Group>> chosenScene() {
@@ -785,17 +818,25 @@ type resource BuiltScenes {
         };
     }
     const fn const ref DynamicArray<Shared<Group>> every() { return this.all; }
+    unsafe const fn DynamicArray<Shared<PerspectiveCamera>> cameraList() { return copy this.cams; }
+    unsafe const fn DynamicArray<Shared<DirectionalLight>> sunList() { return copy this.suns; }
     // Where `object` is among the objects built, or -1.
     const fn isize slotOf(const Shared<Object3D> object) {
-        for (isize i = 0; i < this.objects.length(); i = i + 1) {
-            if (sameObject(a: copy this.objects[i], b: copy object)) { return i; }
+        for (isize i = 0; i < this.o.objects.length(); i = i + 1) {
+            if (sameObject(a: copy this.o.objects[i], b: copy object)) { return i; }
         }
         return -1;
     }
-    const fn Optional<isize> nodeOf(const Shared<Object3D> object) { return this.kept(at: this.slotOf(object: object), of: this.from); }
-    const fn Optional<isize> meshOf(const Shared<Object3D> object) { return this.kept(at: this.slotOf(object: object), of: this.meshFrom); }
+    const fn Optional<isize> nodeOf(const Shared<Object3D> object) { return this.kept(at: this.slotOf(object: object), of: this.o.from); }
+    const fn Optional<isize> meshOf(const Shared<Object3D> object) { return this.kept(at: this.slotOf(object: object), of: this.o.meshFrom); }
     const fn Optional<isize> primitiveOf(const Shared<Object3D> object) {
-        return this.kept(at: this.slotOf(object: object), of: this.primitiveFrom);
+        return this.kept(at: this.slotOf(object: object), of: this.o.primitiveFrom);
+    }
+    const fn Optional<isize> cameraOf(const Shared<Object3D> object) {
+        return this.kept(at: this.slotOf(object: object), of: this.o.cameraFrom);
+    }
+    const fn Optional<isize> lightOf(const Shared<Object3D> object) {
+        return this.kept(at: this.slotOf(object: object), of: this.o.lightFrom);
     }
     const fn Optional<isize> kept(isize at, const ref DynamicArray<isize> of) {
         if (at < 0 || of[at] < 0) { return Optional::None; }
@@ -819,30 +860,93 @@ type value LaterName {
     public isize node;
 }
 
-// The file's scenes, each a `Group` holding its root nodes, as three.js's `loadScene` makes it. A node is its mesh's
-// object, as `_loadNodeShallow` makes a node of one object that object: a mesh of one primitive is its `Mesh`, and of
-// several a `Group` of them, as `loadMesh` makes it. A node with nothing to draw is a `Group` holding its children, as
-// `loadNode` makes an `Object3D`. A mesh more than one of the file's nodes uses, reached or not, is a copy at each, as
-// `_getNodeRef` copies it. Each is named and placed as three.js names and places it: a scene's name first, then its
-// nodes, each before its children, through one `UniqueNames`, so a repeat reads `_1`, `_2` as in three.js; then each
-// mesh's, in the order the walk first meets it, as `loadMesh` names its meshes once they load. A node in two scenes is
-// built in each under the names it was first given, as three.js clones it into the second. Without recursion, so a
-// deep file is never a stack overflow. For a file `parentsOf`, `scenesRefusal` and `meshesRefusal` have held to glTF's
-// rules.
-unsafe fn BuiltScenes scenesOf(const ref GltfJson json, ref BuiltMeshes meshes) {
+// Camera `camera` as r187's `loadCamera` makes it where the library draws it: a perspective camera a `PerspectiveCamera`
+// of glTF's numbers, its far plane +infinity where it gives no zfar and its aspect None where it gives no aspectRatio, as
+// glTF's spec has them (kyoten's rendering.md § Decided, 2026-12-14); None for an orthographic camera, not drawn yet.
+// For a camera `camerasRefusal` has held to glTF's rules.
+unsafe fn Optional<Shared<PerspectiveCamera>> perspectiveOf(const ref GltfCameraJson camera) {
+    if (camera.typeName() != "perspective") { return Optional::None; }
+    Optional<GltfPerspectiveJson> held = camera.perspectiveOf();
+    GltfPerspectiveJson p = match (held) { case Some(value: v): v; case None: { return Optional::None; } };
+    float32 fov = cast<float32>(p.yfov);
+    float32 near = cast<float32>(p.znear);
+    Shared<PerspectiveCamera> made = new PerspectiveCamera.withInfiniteFar(fovRad: fov, near: near);
+    if (p.zfar.isSome()) {
+        float32 far = match (p.zfar) { case Some(value: f): cast<float32>(f); case None: 0.0; };
+        Shared<PerspectiveCamera> bounded = new PerspectiveCamera.make(fovRad: fov, near: near, far: far);
+        made = give bounded;
+    }
+    match (p.aspectRatio) {
+        case Some(value: a): { made.aspectMut() = Optional::Some(value: cast<float32>(a)); }
+        case None: { }
+    };
+    return Optional::Some(value: made);
+}
+
+// Light `light` as r187's `_loadLight` makes it where the library draws it: a directional light a `DirectionalLight`
+// along its own -Z (`LightAim::AlongNegZ`, kyoten's rendering.md § Decided, 2026-12-13), its colour the file's, linear,
+// and its intensity the file's, lux, as r187 sets three.js's, white at 1 where the file gives none, at its node's origin
+// as r187's `lightNode.position.set( 0, 0, 0 )`; None for a point or spot light, not drawn yet. For a light
+// `lightsRefusal` has held to its rules.
+unsafe fn Optional<Shared<DirectionalLight>> sunOf(const ref GltfLightJson light) {
+    if (light.typeName() != "directional") { return Optional::None; }
+    Shared<DirectionalLight> made = new DirectionalLight.make();
+    made.aimMut() = LightAim::AlongNegZ;
+    made.positionMut() = F32Vec3.zero();
+    match (light.colorOf()) {
+        case Some(value: c): {
+            made.colorMut() = Color.fromLinear(r: cast<float32>(c[0]), g: cast<float32>(c[1]), b: cast<float32>(c[2]));
+        }
+        case None: { }
+    };
+    match (light.intensityOf()) {
+        case Some(value: v): { made.intensityMut() = cast<float32>(v); }
+        case None: { }
+    };
+    return Optional::Some(value: made);
+}
+
+// `name` and, where `use` is 0 or more, `_instance_` and `use`, as r187's `_getNodeRef` names a copy.
+fn string instanceName(const ref string name, isize use) {
+    if (use < 0) { return copy name; }
+    return name + "_instance_${use}";
+}
+
+// The file's scenes, each a `Group` holding its root nodes, as three.js's `loadScene` makes it. A node's objects are
+// r187's `_loadNodeShallow`'s, in its order: its mesh's object, its camera, its light, each where it has one and, for a
+// camera or a light, where `cameras` or `lights` says the file's are built (kyoten's rendering.md § Decided, 2026-12-16).
+// A node of one object is that object; of several, a `Group` of them, each at the `Group`'s origin; of none, a `Group`
+// holding its children, as `loadNode` makes an `Object3D`. A mesh of one primitive is its `Mesh`, and of several a
+// `Group` of them, as `loadMesh` makes it. A camera the library draws is a `PerspectiveCamera` and a directional light a
+// `DirectionalLight`, each listed for `GLTF.cameras()` and `directionalLights()`; an orthographic camera and a point or
+// spot light are a `Group` standing in, until the library draws them. A mesh, camera or light more than one of the
+// file's nodes uses, reached or not, is a copy at each, as `_getNodeRef` copies it. Each is named and placed as three.js
+// names and places it: a scene's name first, then its nodes, each before its children, through one `UniqueNames`, so a
+// repeat reads `_1`, `_2` as in three.js, a node's own name, then its camera's where the file names it, then its light's,
+// `light_` and its index where the file names none; then each camera no scene reaches, as r187's
+// `getDependencies( 'camera' )` loads it; then each mesh's, in the order the walk first meets it, as `loadMesh` names its
+// meshes once they load. A node in two scenes is built in each under the names it was first given, as three.js clones it
+// into the second. Without recursion, so a deep file is never a stack overflow. For a file `parentsOf`, `scenesRefusal`,
+// `meshesRefusal`, `camerasRefusal` and `lightsRefusal` have held to glTF's rules.
+unsafe fn BuiltScenes scenesOf(const ref GltfJson json, ref BuiltMeshes meshes, bool cameras, bool lights) {
     UniqueNames names = UniqueNames.make();
     isize n = json.nodeCount();
     DynamicArray<string> nodeNames = DynamicArray.empty();
     DynamicArray<bool> named = DynamicArray.empty();
     DynamicArray<bool> own = DynamicArray.empty();      // the file names the node, as r187's `if ( nodeDef.name )`
     DynamicArray<isize> uses = DynamicArray.empty();    // the node's use of its mesh, -1 where it is the mesh's one node
+    DynamicArray<isize> cameraUses = DynamicArray.empty();
+    DynamicArray<isize> lightUses = DynamicArray.empty();
     for (isize i = 0; i < n; i = i + 1) {
         nodeNames.add(item: "");
         named.add(item: false);
         own.add(item: false);
         uses.add(item: -1);
+        cameraUses.add(item: -1);
+        lightUses.add(item: -1);
     }
-    // how many of the file's nodes use each mesh, as r187's `_markDefs` counts them, and how many the walk has met
+    // how many of the file's nodes use each mesh, camera and light, as r187's `_markDefs` counts them, and how many the
+    // walk has met
     isize meshCount = meshes.meshList().length();
     DynamicArray<isize> refs = DynamicArray.empty();
     DynamicArray<isize> met = DynamicArray.empty();
@@ -850,9 +954,39 @@ unsafe fn BuiltScenes scenesOf(const ref GltfJson json, ref BuiltMeshes meshes) 
         refs.add(item: 0);
         met.add(item: 0);
     }
+    isize cameraCount = json.cameraCount();
+    DynamicArray<isize> cameraRefs = DynamicArray.empty();
+    DynamicArray<isize> cameraMet = DynamicArray.empty();
+    DynamicArray<bool> cameraLoaded = DynamicArray.empty();
+    DynamicArray<string> cameraNames = DynamicArray.empty();
+    for (isize c = 0; c < cameraCount; c = c + 1) {
+        cameraRefs.add(item: 0);
+        cameraMet.add(item: 0);
+        cameraLoaded.add(item: false);
+        cameraNames.add(item: "");
+    }
+    isize lightCount = json.lightCount();
+    DynamicArray<isize> lightRefs = DynamicArray.empty();
+    DynamicArray<isize> lightMet = DynamicArray.empty();
+    DynamicArray<bool> lightLoaded = DynamicArray.empty();
+    DynamicArray<string> lightNames = DynamicArray.empty();
+    for (isize l = 0; l < lightCount; l = l + 1) {
+        lightRefs.add(item: 0);
+        lightMet.add(item: 0);
+        lightLoaded.add(item: false);
+        lightNames.add(item: "");
+    }
     for (isize i = 0; i < n; i = i + 1) {
         match (json.nodeAt(at: i).meshIndex()) {
             case Some(value: m): { refs[cast<isize>(m)] = refs[cast<isize>(m)] + 1; }
+            case None: { }
+        };
+        match (json.nodeAt(at: i).cameraIndex()) {
+            case Some(value: c): { cameraRefs[cast<isize>(c)] = cameraRefs[cast<isize>(c)] + 1; }
+            case None: { }
+        };
+        match (json.nodeAt(at: i).lightIndex()) {
+            case Some(value: l): { lightRefs[cast<isize>(l)] = lightRefs[cast<isize>(l)] + 1; }
             case None: { }
         };
     }
@@ -860,10 +994,9 @@ unsafe fn BuiltScenes scenesOf(const ref GltfJson json, ref BuiltMeshes meshes) 
     DynamicArray<Shared<Object3D>> later = DynamicArray.empty();
     DynamicArray<LaterName> how = DynamicArray.empty();
     DynamicArray<Shared<Group>> all = DynamicArray.empty();
-    DynamicArray<Shared<Object3D>> objects = DynamicArray.empty();
-    DynamicArray<isize> from = DynamicArray.empty();
-    DynamicArray<isize> meshFrom = DynamicArray.empty();
-    DynamicArray<isize> primitiveFrom = DynamicArray.empty();
+    Origins origins = Origins.make();
+    DynamicArray<Shared<PerspectiveCamera>> placedCameras = DynamicArray.empty();
+    DynamicArray<Shared<DirectionalLight>> placedSuns = DynamicArray.empty();
     for (isize si = 0; si < json.sceneCount(); si = si + 1) {
         Shared<Group> scene = new Group.make();
         Optional<string> sceneName = json.sceneAt(at: si).nameText();
@@ -883,6 +1016,8 @@ unsafe fn BuiltScenes scenesOf(const ref GltfJson json, ref BuiltMeshes meshes) 
             isize i = match (todo.pop()) { case Some(value: v): v; case None: -1; };
             Optional<Shared<Object3D>> above = under.pop();
             isize m = match (json.nodeAt(at: i).meshIndex()) { case Some(value: x): cast<isize>(x); case None: -1; };
+            isize c = match (json.nodeAt(at: i).cameraIndex()) { case Some(value: x): cameras ? cast<isize>(x) : -1; case None: -1; };
+            isize l = match (json.nodeAt(at: i).lightIndex()) { case Some(value: x): lights ? cast<isize>(x) : -1; case None: -1; };
             if (!named[i]) {
                 named[i] = true;
                 Optional<string> given = json.nodeAt(at: i).nameText();
@@ -900,29 +1035,109 @@ unsafe fn BuiltScenes scenesOf(const ref GltfJson json, ref BuiltMeshes meshes) 
                     if (refs[m] > 1) { uses[i] = met[m]; }
                     met[m] = met[m] + 1;
                 }
+                // a camera is named once, as it first loads, where the file names it, as r187's `loadCamera`
+                if (c >= 0) {
+                    if (!cameraLoaded[c]) {
+                        cameraLoaded[c] = true;
+                        Optional<string> called = json.cameraAt(at: c).nameText();
+                        match (called) {
+                            case Some(value: t): { if (!t.isEmpty()) { cameraNames[c] = names.unique(original: t); } }
+                            case None: { }
+                        };
+                    }
+                    if (cameraRefs[c] > 1) { cameraUses[i] = cameraMet[c]; }
+                    cameraMet[c] = cameraMet[c] + 1;
+                }
+                // a light is named once, as it first loads, `light_` and its index where the file names none, as r187's
+                // `lightDef.name || ( 'light_' + lightIndex )`
+                if (l >= 0) {
+                    if (!lightLoaded[l]) {
+                        lightLoaded[l] = true;
+                        Optional<string> called = json.lightAt(at: l).nameText();
+                        string stem = match (called) { case Some(value: t): t.isEmpty() ? "light_${l}" : copy t; case None: "light_${l}"; };
+                        lightNames[l] = names.unique(original: stem);
+                    }
+                    if (lightRefs[l] > 1) { lightUses[i] = lightMet[l]; }
+                    lightMet[l] = lightMet[l] + 1;
+                }
             }
             isize nodeNamed = own[i] ? i : -1;
-            Shared<Object3D> node = new Group.make();
+            bool meshAlone = m >= 0 && c < 0 && l < 0;   // the node is its mesh's object
+            DynamicArray<Shared<Object3D>> parts = DynamicArray.empty();
             isize count = m >= 0 ? meshes.meshList()[m].primitives().length() : 0;
-            if (m < 0) {
-                node.nodeMut().nameMut() = copied(s: nodeNames[i]);
-            } else if (count == 1) {
-                node = meshes.objectOf(mesh: m, primitive: 0);
-                later.add(item: copy node);
-                how.add(item: LaterName.of(mesh: m, primitive: 0, use: uses[i], node: nodeNamed));
-            } else {
-                for (isize j = 0; j < count; j = j + 1) {
-                    Shared<Object3D> part = meshes.objectOf(mesh: m, primitive: j);
-                    node.nodeMut().add(object: copy part);
-                    later.add(item: copy part);
-                    how.add(item: LaterName.of(mesh: m, primitive: j, use: -1, node: -1));
-                    objects.add(item: give part);
-                    from.add(item: -1);
-                    meshFrom.add(item: m);
-                    primitiveFrom.add(item: j);
+            if (m >= 0) {
+                Shared<Object3D> meshObject = new Group.make();
+                if (count == 1) {
+                    meshObject = meshes.objectOf(mesh: m, primitive: 0);
+                    later.add(item: copy meshObject);
+                    how.add(item: LaterName.of(mesh: m, primitive: 0, use: uses[i], node: meshAlone ? nodeNamed : -1));
+                } else {
+                    for (isize j = 0; j < count; j = j + 1) {
+                        Shared<Object3D> part = meshes.objectOf(mesh: m, primitive: j);
+                        meshObject.nodeMut().add(object: copy part);
+                        later.add(item: copy part);
+                        how.add(item: LaterName.of(mesh: m, primitive: j, use: -1, node: -1));
+                        origins.record(object: give part, node: -1, mesh: m, primitive: j, camera: -1, light: -1);
+                    }
+                    later.add(item: copy meshObject);
+                    how.add(item: LaterName.of(mesh: m, primitive: -1, use: uses[i], node: meshAlone ? nodeNamed : -1));
                 }
-                later.add(item: copy node);
-                how.add(item: LaterName.of(mesh: m, primitive: -1, use: uses[i], node: nodeNamed));
+                parts.add(item: give meshObject);
+            }
+            if (c >= 0) {
+                Shared<Object3D> cameraObject = new Group.make();
+                Optional<Shared<PerspectiveCamera>> drawn = perspectiveOf(camera: json.cameraAt(at: c));
+                match (give drawn) {
+                    case Some(value: made): {
+                        placedCameras.add(item: copy made);
+                        cameraObject = made;
+                    }
+                    case None: { }
+                };
+                cameraObject.nodeMut().nameMut() = instanceName(name: cameraNames[c], use: cameraUses[i]);
+                parts.add(item: give cameraObject);
+            }
+            if (l >= 0) {
+                Shared<Object3D> lightObject = new Group.make();
+                Optional<Shared<DirectionalLight>> drawn = sunOf(light: json.lightAt(at: l));
+                match (give drawn) {
+                    case Some(value: made): {
+                        placedSuns.add(item: copy made);
+                        lightObject = made;
+                    }
+                    case None: { }
+                };
+                lightObject.nodeMut().nameMut() = instanceName(name: lightNames[l], use: lightUses[i]);
+                parts.add(item: give lightObject);
+            }
+            Shared<Object3D> node = new Group.make();
+            isize held = parts.length();
+            if (held == 1) {
+                Optional<Shared<Object3D>> only = parts.pop();
+                match (give only) {
+                    case Some(value: o): { node = give o; }
+                    case None: { }
+                };
+                // a node of a camera or light alone keeps its own name over the object's, as a mesh's does through `how`
+                if (!meshAlone && own[i]) { node.nodeMut().nameMut() = copied(s: nodeNames[i]); }
+            } else {
+                node.nodeMut().nameMut() = copied(s: nodeNames[i]);
+                // each object in the node's Group, at its origin, and where it came from
+                isize k = 0;
+                if (m >= 0) {
+                    node.nodeMut().add(object: copy parts[k]);
+                    origins.record(object: copy parts[k], node: -1, mesh: m, primitive: count == 1 ? 0 : -1, camera: -1, light: -1);
+                    k = k + 1;
+                }
+                if (c >= 0) {
+                    node.nodeMut().add(object: copy parts[k]);
+                    origins.record(object: copy parts[k], node: -1, mesh: -1, primitive: -1, camera: c, light: -1);
+                    k = k + 1;
+                }
+                if (l >= 0) {
+                    node.nodeMut().add(object: copy parts[k]);
+                    origins.record(object: copy parts[k], node: -1, mesh: -1, primitive: -1, camera: -1, light: l);
+                }
             }
             NodeTransform placed = transformOf(node: json.nodeAt(at: i));
             node.nodeMut().positionMut() = placed.position;
@@ -932,10 +1147,8 @@ unsafe fn BuiltScenes scenesOf(const ref GltfJson json, ref BuiltMeshes meshes) 
                 case Some(value: parent): { parent.nodeMut().add(object: copy node); }
                 case None: { }
             };
-            objects.add(item: copy node);
-            from.add(item: i);
-            meshFrom.add(item: m);
-            primitiveFrom.add(item: m >= 0 && count == 1 ? 0 : -1);
+            origins.record(object: copy node, node: i, mesh: meshAlone ? m : -1, primitive: meshAlone && count == 1 ? 0 : -1,
+                           camera: held == 1 && c >= 0 ? c : -1, light: held == 1 && l >= 0 ? l : -1);
             isize kids = json.nodeAt(at: i).kids().length();
             for (isize k = kids - 1; k >= 0; k = k - 1) {
                 todo.add(item: cast<isize>(json.nodeAt(at: i).kids()[k]));
@@ -944,8 +1157,20 @@ unsafe fn BuiltScenes scenesOf(const ref GltfJson json, ref BuiltMeshes meshes) 
         }
         all.add(item: give scene);
     }
-    // each mesh's names, after every scene's and node's, its primitives' in order, `mesh_` and its index for a mesh the
-    // file does not name, as r187's `meshDef.name || 'mesh_' + meshIndex`
+    // each camera no scene reaches, named where the file names it, as r187's `getDependencies( 'camera' )` loads every
+    // camera once the scenes are walked
+    if (cameras) {
+        for (isize c = 0; c < cameraCount; c = c + 1) {
+            if (cameraLoaded[c]) { continue; }
+            Optional<string> called = json.cameraAt(at: c).nameText();
+            match (called) {
+                case Some(value: t): { if (!t.isEmpty()) { cameraNames[c] = names.unique(original: t); } }
+                case None: { }
+            };
+        }
+    }
+    // each mesh's names, after every scene's, node's and camera's, its primitives' in order, `mesh_` and its index for a
+    // mesh the file does not name, as r187's `meshDef.name || 'mesh_' + meshIndex`
     DynamicArray<isize> firstName = DynamicArray.empty();
     for (isize m = 0; m < meshCount; m = m + 1) { firstName.add(item: -1); }
     DynamicArray<string> meshNames = DynamicArray.empty();
@@ -970,8 +1195,8 @@ unsafe fn BuiltScenes scenesOf(const ref GltfJson json, ref BuiltMeshes meshes) 
         case Some(value: s): { chosen = Optional::Some(value: cast<isize>(s)); }
         case None: { if (json.sceneCount() > 0) { chosen = Optional::Some(value: 0); } }
     };
-    return BuiltScenes.holding(all: give all, chosen: chosen, objects: give objects, from: give from,
-                               meshFrom: give meshFrom, primitiveFrom: give primitiveFrom);
+    return BuiltScenes.holding(all: give all, chosen: chosen, origins: give origins, cameras: give placedCameras,
+                               suns: give placedSuns);
 }
 
 // What `parse` gives, as three.js's: the asset, the parser that read it, and the scenes.
@@ -1018,10 +1243,28 @@ type resource GLTF {
     // glTF's default material, which every primitive naming no material draws, as r187's `createDefaultMaterial` and
     // glTFast's `GetDefaultMaterial()`; None when every primitive names one.
     public unsafe const fn Optional<Shared<MeshStandardMaterial>> defaultMaterial() { return this.ms.defaultOne(); }
+
+    // Each camera the file's scenes hold that the library draws, a `PerspectiveCamera`: one for each node that uses a
+    // camera, and in each scene that holds the node, in the order the scenes are walked, each node before its children,
+    // as glTFast's `SceneInstance.Cameras` and Filament's `getCameraEntities()` list them (kyoten's rendering.md
+    // § Decided, 2026-12-16). Each is the scene's own object, so a program draws through one or changes it, and
+    // `cameraIndexOf` says which of the file's cameras it is. three.js's `gltf.cameras` holds one camera for each of the
+    // file's, which for a camera two nodes use is a copy in no scene. Empty where `GLTFLoader.loadCameras()` was off.
+    public unsafe const fn DynamicArray<Shared<PerspectiveCamera>> cameras() { return this.s.cameraList(); }
+    // Each directional light the file's scenes hold, a `DirectionalLight` along its own -Z, listed as `cameras()` lists
+    // cameras; three.js lists none. Empty where `GLTFLoader.loadLights()` was off.
+    public unsafe const fn DynamicArray<Shared<DirectionalLight>> directionalLights() { return this.s.sunList(); }
+    // The file's camera `object` was built from, in every scene: a camera, or the `Group` standing in for one the
+    // library does not draw yet; None for any other object.
+    public const fn Optional<isize> cameraIndexOf(const Shared<Object3D> object) { return this.s.cameraOf(object: object); }
+    // The file's `KHR_lights_punctual` light `object` was built from, in every scene: a light, or the `Group` standing in
+    // for one the library does not draw yet; None for any other object.
+    public const fn Optional<isize> lightIndexOf(const Shared<Object3D> object) { return this.s.lightOf(object: object); }
 }
 
 // The file as a `GLTF`, once its nodes and scenes are held to glTF's rules: a refusal is `Invalid` at its pointer.
-unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths) {
+unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths,
+                                        bool cameras, bool lights) {
     Result<DynamicArray<isize>, Refusal> held = parentsOf(json: json);
     DynamicArray<isize> parents = match (give held) {
         case Ok(value: p): give p;
@@ -1037,6 +1280,17 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
         case None: { }
     };
+    // the cameras and lights are held to their rules whether or not they are built, so a file loads alike either way
+    Optional<Refusal> badCamera = camerasRefusal(json: json);
+    match (give badCamera) {
+        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
+        case None: { }
+    };
+    Optional<Refusal> badLight = lightsRefusal(json: json);
+    match (give badLight) {
+        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
+        case None: { }
+    };
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
     GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
     Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes();
@@ -1044,7 +1298,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Ok(value: x): give x;
         case Err(error: e): { return Result::Err(error: give e); }
     };
-    BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept);
+    BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept));
 }
 
@@ -1093,7 +1347,21 @@ fn Result<string, Reason> pathOf(const ref string uri) {
 
 // What reads glTF, as three.js's `GLTFLoader`.
 type resource GLTFLoader {
+    bool withCameras = true;
+    bool withLights = true;
+
     public ctor make() { }
+
+    // Whether a file's cameras are built and placed in its scenes: true by default, as every peer places them, and off
+    // for a model placed in a scene of the program's own, such as a prop, whose camera it does not want, as Bevy's
+    // `load_cameras` and glTFast's `InstantiationSettings.Mask` (kyoten's rendering.md § Decided, 2026-12-16). Off, a
+    // node of a camera alone is a `Group`, `GLTF.cameras()` is empty and no camera takes a name; the file is checked alike.
+    public const fn bool loadCameras() { return this.withCameras; }
+    public fn ref bool loadCamerasMut() { return this.withCameras; }
+    // Whether a file's `KHR_lights_punctual` lights are built and placed, as `loadCameras()` its cameras, as Bevy's
+    // `load_lights`: off, a file's sun does not light the scene it is placed in.
+    public const fn bool loadLights() { return this.withLights; }
+    public fn ref bool loadLightsMut() { return this.withLights; }
 
     // The `.gltf` JSON or `.glb` in `bytes`, its files read through `resolver`, as three.js's `parse`.
     public fn Result<GLTF, GLTFError> parse(ConstView<uint8> bytes, Resolver resolver) {
@@ -1231,6 +1499,7 @@ type resource GLTFLoader {
             buffers.add(item: give data);
             lengths.add(item: cast<isize>(declared));
         }
-        return built(json: give json, buffers: give buffers, lengths: give lengths);
+        return built(json: give json, buffers: give buffers, lengths: give lengths, cameras: this.withCameras,
+                     lights: this.withLights);
     }
 }

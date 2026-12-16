@@ -1,0 +1,812 @@
+// GFX-2's first part, step 1d's third part: a glTF file's cameras and its `KHR_lights_punctual` lights, placed as three.js
+// r187's `_loadNodeShallow`, `loadCamera` and `GLTFLightsExtension` place them, and reached by their type (kyoten's
+// rendering.md § Decided, 2026-12-16, the owner's entry on a file's cameras and lights). With no GPU: a node of one
+// camera or light is it, and of more than one object a `Group` of them in r187's order, its mesh's, its camera, its
+// light; each named as r187 names it; a camera or light two nodes use a copy at each, `_instance_` and its use;
+// `cameras()` and `directionalLights()` list each one placed, and `cameraIndexOf` and `lightIndexOf` say which of the
+// file's each came from; an orthographic camera and a point or spot light stand as `Group`s; `loadCameras` and
+// `loadLights` off build none; and a camera or light that cannot be drawn as the file means it is refused at its
+// pointer. On the GPU: a file's camera draws as the same camera built by hand, and a file's sun lights as the same sun
+// built by hand, byte for byte.
+
+import {
+    std::collections::DynamicArray,
+    std::memory::sameObject,
+    std::math::F32Vec3, std::math::F32Quat, std::math::sqrt, std::math::radians,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue,
+    graphics::Object3D, graphics::Group, graphics::Scene, graphics::Mesh, graphics::Color, graphics::Renderer,
+    graphics::RenderTarget, graphics::PerspectiveCamera, graphics::DirectionalLight, graphics::LightAim,
+    graphics::ToneMapping, graphics::PixelRead, graphics::PixelStatus, graphics::MeshStandardMaterial,
+    graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::NoFiles,
+    Verdicts, Bin, positions, corners, quad, gpuResolved, kindName,
+};
+export { gltfCameraLightCases, GltfViewRun };
+
+fn string idx(Optional<isize> v) { return match (v) { case Some(value: x): "${x}"; case None: "-"; }; }
+
+// "" when `got` is `want`, else both.
+fn string expect(const ref string got, const ref string want) {
+    return got == want ? "" : "it is " + got + ", not " + want + "; ";
+}
+
+// The file read with its cameras and lights as `cameras` and `lights` say.
+fn Result<GLTF, GLTFError> readWith(const ref DynamicArray<uint8> file, bool cameras, bool lights) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.loadCamerasMut() = cameras;
+    loader.loadLightsMut() = lights;
+    NoFiles none = NoFiles.make();
+    return loader.parse(bytes: file.view(), resolver: none);
+}
+
+// "P" where `o` is one of `g.cameras()`, "D" where it is one of `g.directionalLights()`, else "".
+unsafe fn string listedAs(const ref GLTF g, const Shared<Object3D> o) {
+    const DynamicArray<Shared<PerspectiveCamera>> cams = g.cameras();
+    for (isize i = 0; i < cams.length(); i = i + 1) {
+        const Shared<Object3D> c = copy cams[i];
+        if (sameObject(a: copy c, b: copy o)) { return "P"; }
+    }
+    const DynamicArray<Shared<DirectionalLight>> suns = g.directionalLights();
+    for (isize i = 0; i < suns.length(); i = i + 1) {
+        const Shared<Object3D> d = copy suns[i];
+        if (sameObject(a: copy d, b: copy o)) { return "D"; }
+    }
+    return "";
+}
+
+// What `o` is to the file: listed as a camera or a sun, its name, the node, mesh, camera and light it was built from
+// ("-" for none), and its count of children, as `P'N' n0 m- c0 l- k0`.
+unsafe fn string whatIs(const ref GLTF g, const Shared<Object3D> o) {
+    string kind = listedAs(g: g, o: copy o);
+    string name = copy o.node().name();
+    string n = idx(v: g.nodeIndexOf(object: copy o));
+    string m = idx(v: g.meshIndexOf(object: copy o));
+    string c = idx(v: g.cameraIndexOf(object: copy o));
+    string l = idx(v: g.lightIndexOf(object: copy o));
+    isize k = o.node().childCount();
+    return "${kind}'${name}' n${n} m${m} c${c} l${l} k${k}";
+}
+
+// `o` and what it holds, each as `whatIs` says, its children in brackets after it.
+unsafe fn string tree(const ref GLTF g, const Shared<Object3D> o) {
+    string out = whatIs(g: g, o: copy o);
+    isize k = o.node().childCount();
+    if (k > 0) {
+        out = out + " [";
+        for (isize i = 0; i < k; i = i + 1) {
+            const Shared<Object3D> c = o.node().child(index: i);
+            string below = tree(g: g, o: copy c);
+            out = out + (i == 0 ? " " : ", ") + below;
+        }
+        out = out + " ]";
+    }
+    return out;
+}
+
+// Scene `s` of the file of `rest`, read with its cameras and lights as `cameras` and `lights` say, as `tree` says it,
+// or why not.
+unsafe fn string sceneOf(ref Bin bin, const ref string rest, isize s, bool cameras, bool lights) {
+    Result<GLTF, GLTFError> r = readWith(file: bin.file(rest: rest), cameras: cameras, lights: lights);
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            isize n = g.scenes().length();
+            if (s >= n) { return "it has ${n} scenes"; }
+            const Shared<Object3D> root = copy g.scenes()[s];
+            := tree(g: g, o: copy root);
+        }
+    };
+}
+
+// "" when the file of `rest`, its cameras and lights read as `on` says, is refused as `kind` at `pointer`, its message
+// naming `word`; else what it was.
+unsafe fn string refusal(ref Bin bin, const ref string rest, string kind, string pointer, string word, bool on) {
+    Result<GLTF, GLTFError> r = readWith(file: bin.file(rest: rest), cameras: on, lights: on);
+    match (give r) {
+        case Ok(value: _): { return "it was read, not refused at ${pointer}; "; }
+        case Err(error: e): {
+            string said = e.message();
+            string at = e.pointer();
+            string got = kindName(k: e.kind());
+            if (got != kind || at != pointer || !said.contains(substring: word)) {
+                return "refused as ${got} at '${at}', not ${kind} at '${pointer}' naming '${word}': ${said}; ";
+            }
+            return "";
+        }
+    };
+}
+
+// "" when the file of `rest` is read; else why not.
+unsafe fn string read(ref Bin bin, const ref string rest) {
+    Result<GLTF, GLTFError> r = readWith(file: bin.file(rest: rest), cameras: true, lights: true);
+    return match (r) { case Ok(value: _): ""; case Err(error: e): "it was refused: " + e.message() + "; "; };
+}
+
+fn string vec(F32Vec3 v) {
+    float32 x = v.x;
+    float32 y = v.y;
+    float32 z = v.z;
+    return "(${x}, ${y}, ${z})";
+}
+
+// "" where `got` is (`x`, `y`, `z`); else both.
+fn string isAt(F32Vec3 got, float32 x, float32 y, float32 z, const ref string what) {
+    if (got == F32Vec3.of(x: x, y: y, z: z)) { return ""; }
+    string g = vec(v: got);
+    string w = vec(v: F32Vec3.of(x: x, y: y, z: z));
+    return what + " is at " + g + ", not " + w + "; ";
+}
+
+// The document's `KHR_lights_punctual` with `list`, its lights.
+fn string lightsOf(const ref string list) {
+    return "\"extensions\": {\"KHR_lights_punctual\": {\"lights\": [" + list + "]}}";
+}
+
+// A node's `KHR_lights_punctual`, holding light `l`.
+fn string holds(isize l) { return "\"extensions\": {\"KHR_lights_punctual\": {\"light\": ${l}}}"; }
+
+unsafe fn void gltfCameraLightCases(ref Verdicts found) {
+    Bin bin = Bin.make();
+    isize p = bin.floats(values: positions(n: 4), shape: "VEC3", size: 3);
+    string one = "{\"attributes\": {\"POSITION\": ${p}}}";
+    string persp = "\"type\": \"perspective\", \"perspective\": {\"yfov\": 0.8, \"znear\": 0.1}";
+    string scene = "\"scenes\": [{\"nodes\": [0]}]";
+
+    // ---- cameras ----
+
+    // a node of a camera alone is its camera, named by the node, its children under it
+    string rest = "\"cameras\": [{\"name\": \"Cam\", " + persp + "}], "
+        + "\"nodes\": [{\"name\": \"N\", \"camera\": 0, \"children\": [1]}, {\"name\": \"C\"}], " + scene;
+    found.add(name: "glTF cameras: a node of a camera alone is its PerspectiveCamera, named by the node, its children under it, as r187's `_loadNodeShallow`",
+              why: expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                          want: "'' n- m- c- l- k1 [ P'N' n0 m- c0 l- k1 [ 'C' n1 m- c- l- k0 ] ]"));
+
+    // an unnamed node keeps its camera's name, and an unnamed camera is ""
+    rest = "\"cameras\": [{\"name\": \"Cam\", " + persp + "}, {" + persp + "}], "
+        + "\"nodes\": [{\"camera\": 0}, {\"camera\": 1}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    found.add(name: "glTF cameras: an unnamed node keeps its camera's name, and a camera the file does not name is unnamed, as r187's `loadCamera`",
+              why: expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                          want: "'' n- m- c- l- k2 [ P'Cam' n0 m- c0 l- k0, P'' n1 m- c1 l- k0 ]"));
+
+    // a node of a mesh and a camera is a Group of the mesh's object and the camera, in that order, before its children
+    rest = "\"meshes\": [{\"name\": \"Box\", \"primitives\": [" + one + "]}, {\"name\": \"Car\", \"primitives\": [" + one + ", " + one + "]}], "
+        + "\"cameras\": [{\"name\": \"Cam\", " + persp + "}], "
+        + "\"nodes\": [{\"name\": \"N\", \"mesh\": 0, \"camera\": 0, \"children\": [1]}, {\"name\": \"C\"}, {\"mesh\": 1, \"camera\": 0}], "
+        + "\"scenes\": [{\"nodes\": [0]}, {\"nodes\": [2]}]";
+    string grouped = expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                            want: "'' n- m- c- l- k1 [ 'N' n0 m- c- l- k3 [ 'Box' n- m0 c- l- k0, P'Cam_instance_0' n- m- c0 l- k0, 'C' n1 m- c- l- k0 ] ]")
+        + expect(got: sceneOf(bin: ref bin, rest: rest, s: 1, cameras: true, lights: true),
+                 want: "'' n- m- c- l- k1 [ '' n2 m- c- l- k2 [ '' n- m1 c- l- k2 [ 'Car' n- m1 c- l- k0, 'Car_1' n- m1 c- l- k0 ], P'Cam_instance_1' n- m- c0 l- k0 ] ]");
+    found.add(name: "glTF cameras: a node of a mesh and a camera is a Group of the mesh's object and the camera, named by the node, before its children",
+              why: give grouped);
+
+    // a camera more than one node uses: a copy at each, `_instance_` and its use, each listed
+    rest = "\"cameras\": [{\"name\": \"Cam\", " + persp + "}], "
+        + "\"nodes\": [{\"camera\": 0}, {\"name\": \"Named\", \"camera\": 0}, {\"camera\": 0}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    string twice = expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                          want: "'' n- m- c- l- k2 [ P'Cam_instance_0' n0 m- c0 l- k0, P'Named' n1 m- c0 l- k0 ]");
+    Result<GLTF, GLTFError> r = readWith(file: bin.file(rest: rest), cameras: true, lights: true);
+    match (r) {
+        case Err(error: e): { twice = twice + "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            DynamicArray<Shared<PerspectiveCamera>> cams = g.cameras();
+            isize n = cams.length();
+            if (n != 2) { twice = twice + "it lists ${n} cameras, not the 2 placed; "; }
+            if (n == 2 && sameObject(a: copy cams[0], b: copy cams[1])) { twice = twice + "the two are one object; "; }
+        }
+    };
+    found.add(name: "glTF cameras: a camera two nodes use is a copy at each, named `_instance_` and its use, each listed, as r187's `_getNodeRef`",
+              why: give twice);
+
+    // the names: a node's, then its camera's, before its children's; a camera no scene reaches, after every node's and
+    // before the meshes', as r187's `getDependencies( 'camera' )` names it
+    rest = "\"cameras\": [{\"name\": \"X\", " + persp + "}, {\"name\": \"M\", " + persp + "}], "
+        + "\"meshes\": [{\"name\": \"M\", \"primitives\": [" + one + "]}], "
+        + "\"nodes\": [{\"name\": \"X\", \"camera\": 0, \"children\": [1]}, {\"name\": \"X\"}, {\"mesh\": 0}], \"scenes\": [{\"nodes\": [0, 2]}]";
+    found.add(name: "glTF cameras: a camera's name is taken after its node's, before its children's, and an unplaced camera's before the meshes'",
+              why: expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                          want: "'' n- m- c- l- k2 [ P'X' n0 m- c0 l- k1 [ 'X_2' n1 m- c- l- k0 ], 'M_1' n2 m0 c- l- k0 ]"));
+
+    // a camera keeps glTF's numbers: with no zfar it sees to infinity, and with no aspectRatio it follows its target
+    rest = "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 0.75, \"znear\": 0.25, \"zfar\": 40.0, \"aspectRatio\": 1.5}}, "
+        + "{\"type\": \"perspective\", \"perspective\": {\"yfov\": 1.25, \"znear\": 0.5}}], "
+        + "\"nodes\": [{\"camera\": 0}, {\"camera\": 1}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    string numbers = "";
+    Result<GLTF, GLTFError> r2 = readWith(file: bin.file(rest: rest), cameras: true, lights: true);
+    match (r2) {
+        case Err(error: e): { numbers = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            DynamicArray<Shared<PerspectiveCamera>> cams = g.cameras();
+            if (cams.length() != 2) {
+                isize n = cams.length();
+                numbers = "it lists ${n} cameras, not 2; ";
+            } else {
+                float32 fov0 = cams[0].fovRad();
+                float32 near0 = cams[0].near();
+                float32 far0 = cams[0].far();
+                float32 aspect0 = match (cams[0].aspect()) { case Some(value: a): a; case None: -1.0; };
+                if (fov0 != 0.75 || near0 != 0.25 || far0 != 40.0 || aspect0 != 1.5) {
+                    numbers = numbers + "the first's fov, near, far and aspect are ${fov0}, ${near0}, ${far0} and ${aspect0}, not 0.75, 0.25, 40 and 1.5; ";
+                }
+                float32 fov1 = cams[1].fovRad();
+                float32 near1 = cams[1].near();
+                float32 far1 = cams[1].far();
+                bool follows = match (cams[1].aspect()) { case Some(value: _): false; case None: true; };
+                if (fov1 != 1.25 || near1 != 0.5 || bitcast<uint32>(far1) != 0x7f800000 || !follows) {
+                    numbers = numbers + "the second's fov, near and far are ${fov1}, ${near1} and ${far1}, not 1.25, 0.5 and +infinity, or it has an aspect of its own; ";
+                }
+            }
+        }
+    };
+    found.add(name: "glTF cameras: a camera keeps glTF's yfov, znear, zfar and aspectRatio; with no zfar it sees to infinity, and with no aspectRatio it follows its target",
+              why: give numbers);
+
+    // a camera alone is placed by its node; under a Group, at the Group's origin
+    rest = "\"meshes\": [{\"name\": \"Box\", \"primitives\": [" + one + "]}], \"cameras\": [{" + persp + "}], "
+        + "\"nodes\": [{\"camera\": 0, \"translation\": [1.0, 2.0, 3.0]}, {\"mesh\": 0, \"camera\": 0, \"translation\": [4.0, 5.0, 6.0]}], "
+        + "\"scenes\": [{\"nodes\": [0, 1]}]";
+    string placed = "";
+    Result<GLTF, GLTFError> r3 = readWith(file: bin.file(rest: rest), cameras: true, lights: true);
+    match (r3) {
+        case Err(error: e): { placed = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            DynamicArray<Shared<PerspectiveCamera>> cams = g.cameras();
+            if (cams.length() != 2) {
+                isize n = cams.length();
+                placed = "it lists ${n} cameras, not 2; ";
+            } else {
+                placed = isAt(got: cams[0].position(), x: 1.0, y: 2.0, z: 3.0, what: "the camera alone")
+                    + isAt(got: cams[1].position(), x: 0.0, y: 0.0, z: 0.0, what: "the camera in a Group");
+                const Shared<Group> root = copy g.scenes()[0];
+                const Shared<Object3D> group = root.node().child(index: 1);
+                placed = placed + isAt(got: group.node().position(), x: 4.0, y: 5.0, z: 6.0, what: "the Group");
+            }
+        }
+    };
+    found.add(name: "glTF cameras: a camera alone is placed by its node, and in a Group at the Group's origin",
+              why: give placed);
+
+    // an orthographic camera stands as a Group, named and placed as it is, its camera's index kept, unlisted
+    rest = "\"cameras\": [{\"name\": \"O\", \"type\": \"orthographic\", \"orthographic\": {\"xmag\": 1.0, \"ymag\": 1.0, \"zfar\": 10.0, \"znear\": 0.0}}], "
+        + "\"nodes\": [{\"camera\": 0, \"translation\": [1.0, 0.0, 0.0]}], " + scene;
+    string ortho = expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                          want: "'' n- m- c- l- k1 [ 'O' n0 m- c0 l- k0 ]");
+    Result<GLTF, GLTFError> r4 = readWith(file: bin.file(rest: rest), cameras: true, lights: true);
+    match (r4) {
+        case Err(error: e): { ortho = ortho + "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            isize n = g.cameras().length();
+            if (n != 0) { ortho = ortho + "it lists ${n} cameras; "; }
+            const Shared<Group> root = copy g.scenes()[0];
+            const Shared<Object3D> stand = root.node().child(index: 0);
+            ortho = ortho + isAt(got: stand.node().position(), x: 1.0, y: 0.0, z: 0.0, what: "the stand-in");
+        }
+    };
+    found.add(name: "glTF cameras: an orthographic camera stands as a Group, named and placed as three.js's OrthographicCamera, unlisted until the library draws one",
+              why: give ortho);
+
+    // loadCameras off: a file's cameras are not built and take no name; on, the default, they are
+    rest = "\"cameras\": [{\"name\": \"Cam\", " + persp + "}], \"meshes\": [{\"name\": \"Cam\", \"primitives\": [" + one + "]}], "
+        + "\"nodes\": [{\"camera\": 0}, {\"mesh\": 0}, {\"mesh\": 0, \"camera\": 0}], \"scenes\": [{\"nodes\": [0, 1, 2]}]";
+    string off = expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: false, lights: true),
+                        want: "'' n- m- c- l- k3 [ '' n0 m- c- l- k0, 'Cam_instance_0' n1 m0 c- l- k0, 'Cam_instance_1' n2 m0 c- l- k0 ]")
+        + expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                 want: "'' n- m- c- l- k3 [ P'Cam_instance_0' n0 m- c0 l- k0, 'Cam_1_instance_0' n1 m0 c- l- k0, '' n2 m- c- l- k2 [ 'Cam_1_instance_1' n- m0 c- l- k0, P'Cam_instance_1' n- m- c0 l- k0 ] ]");
+    Result<GLTF, GLTFError> r5 = readWith(file: bin.file(rest: rest), cameras: false, lights: true);
+    match (r5) {
+        case Err(error: e): { off = off + "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            isize n = g.cameras().length();
+            if (n != 0) { off = off + "it lists ${n} cameras with loadCameras off; "; }
+        }
+    };
+    GLTFLoader loader = GLTFLoader.make();
+    if (!loader.loadCameras() || !loader.loadLights()) { off = off + "loadCameras or loadLights is off by default; "; }
+    found.add(name: "glTF cameras: with loadCameras off a file's cameras are not built and take no name, as Bevy's load_cameras; on by default",
+              why: give off);
+
+    // refusals: what cannot be drawn as the file means it, each at its pointer
+    string cam0 = "\"nodes\": [{\"camera\": 0}], " + scene;
+    string refused = refusal(bin: ref bin, rest: "\"cameras\": [{" + persp + "}], \"nodes\": [{\"camera\": 3}], " + scene,
+                             kind: "Invalid", pointer: "/nodes/0/camera", word: "there is no camera 3", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{" + persp + "}], \"nodes\": [{\"camera\": -1}], " + scene,
+                  kind: "Invalid", pointer: "/nodes/0/camera", word: "there is no camera -1", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"fisheye\"}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/type", word: "'fisheye'", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"perspective\"}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0", word: "no perspective", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"orthographic\", \"perspective\": {\"yfov\": 0.8, \"znear\": 0.1}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0", word: "no orthographic", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 0.0, \"znear\": 0.1}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/perspective/yfov", word: "its yfov is", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 1e39, \"znear\": 0.1}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/perspective/yfov", word: "past float32's range", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 0.8, \"znear\": 0.0}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/perspective/znear", word: "its znear is", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 0.8, \"znear\": 0.1, \"zfar\": 0.1}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/perspective/zfar", word: "not past its znear", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 0.8, \"znear\": 0.1, \"zfar\": 1e39}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/perspective/zfar", word: "past float32's range", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 0.8, \"znear\": 0.1, \"aspectRatio\": 0.0}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/perspective/aspectRatio", word: "its aspectRatio is", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 0.0, \"ymag\": 1.0, \"zfar\": 10.0, \"znear\": 0.0}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/orthographic/xmag", word: "its xmag is", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 1.0, \"ymag\": 0.0, \"zfar\": 10.0, \"znear\": 0.0}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/orthographic/ymag", word: "its ymag is", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 1.0, \"ymag\": 1.0, \"zfar\": 10.0, \"znear\": -1.0}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/orthographic/znear", word: "its znear is", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 1.0, \"ymag\": 1.0, \"zfar\": 2.0, \"znear\": 2.0}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/orthographic/zfar", word: "not past its znear", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 1e39, \"ymag\": 1.0, \"zfar\": 10.0, \"znear\": 0.0}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/orthographic/xmag", word: "past float32's range", on: true)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"znear\": 0.1}}], " + cam0,
+                  kind: "Json", pointer: "/cameras/0/perspective/yfov", word: "", on: true)
+        // ...with loadCameras off too: the file is held to the same rules
+        + refusal(bin: ref bin, rest: "\"cameras\": [{" + persp + "}], \"nodes\": [{\"camera\": 3}], " + scene,
+                  kind: "Invalid", pointer: "/nodes/0/camera", word: "there is no camera 3", on: false)
+        + refusal(bin: ref bin, rest: "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 0.8, \"znear\": 0.0}}], " + cam0,
+                  kind: "Invalid", pointer: "/cameras/0/perspective/znear", word: "its znear is", on: false);
+    found.add(name: "glTF cameras: a camera that cannot be drawn as the file means it is refused at its pointer, with loadCameras off too",
+              why: give refused);
+
+    // what only breaks glTF-Validator's rules is read, as r187 reads it: a yfov of π or more, a negative xmag, and a
+    // camera with both projections, its type saying which
+    string lenient = read(bin: ref bin, rest: "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 3.5, \"znear\": 0.1}}], " + cam0)
+        + read(bin: ref bin, rest: "\"cameras\": [{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": -1.0, \"ymag\": 1.0, \"zfar\": 10.0, \"znear\": 0.0}}], " + cam0)
+        + read(bin: ref bin, rest: "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 0.8, \"znear\": 0.1}, "
+                                   + "\"orthographic\": {\"xmag\": 0.0, \"ymag\": 0.0, \"zfar\": 0.0, \"znear\": 0.0}}], " + cam0);
+    found.add(name: "glTF cameras: what only breaks glTF-Validator's rules is read, as r187 reads it: a yfov of π or more, a negative xmag, both projections",
+              why: give lenient);
+
+    // ---- lights ----
+
+    // a node of a directional light alone is its DirectionalLight, named by the node, along its own -Z
+    rest = lightsOf(list: "{\"type\": \"directional\", \"color\": [1.0, 0.5, 0.25], \"intensity\": 3.0}")
+        + ", \"nodes\": [{\"name\": \"Sun\", " + holds(l: 0) + ", \"children\": [1]}, {\"name\": \"C\"}], " + scene;
+    string sun = expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                        want: "'' n- m- c- l- k1 [ D'Sun' n0 m- c- l0 k1 [ 'C' n1 m- c- l- k0 ] ]");
+    Result<GLTF, GLTFError> r6 = readWith(file: bin.file(rest: rest), cameras: true, lights: true);
+    match (r6) {
+        case Err(error: e): { sun = sun + "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            DynamicArray<Shared<DirectionalLight>> suns = g.directionalLights();
+            if (suns.length() != 1) {
+                isize n = suns.length();
+                sun = sun + "it lists ${n} suns, not 1; ";
+            } else {
+                bool along = match (suns[0].aim()) { case AlongNegZ: true; case _: false; };
+                if (!along) { sun = sun + "it is not aimed along its own -Z; "; }
+                Color c = suns[0].color();
+                Color want = Color.fromLinear(r: 1.0, g: 0.5, b: 0.25);
+                if (c.linearR() != want.linearR() || c.linearG() != want.linearG() || c.linearB() != want.linearB()) {
+                    float32 cr = c.linearR();
+                    float32 cg = c.linearG();
+                    float32 cb = c.linearB();
+                    sun = sun + "its linear colour is ${cr} ${cg} ${cb}, not 1 0.5 0.25; ";
+                }
+                float32 i = suns[0].intensity();
+                if (i != 3.0) { sun = sun + "its intensity is ${i}, not 3; "; }
+                sun = sun + isAt(got: suns[0].position(), x: 0.0, y: 0.0, z: 0.0, what: "the sun");
+            }
+        }
+    };
+    found.add(name: "glTF lights: a node of a directional light alone is its DirectionalLight along its own -Z, named by the node, the file's linear colour and intensity, at its node's place",
+              why: give sun);
+
+    // an unnamed node keeps its light's name, `light_` and its index where the file names none
+    rest = lightsOf(list: "{\"type\": \"directional\", \"name\": \"Key\"}, {\"type\": \"directional\"}")
+        + ", \"nodes\": [{" + holds(l: 0) + "}, {" + holds(l: 1) + "}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    found.add(name: "glTF lights: an unnamed node keeps its light's name, `light_` and its index where the file names none, as r187's `_loadLight`",
+              why: expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                          want: "'' n- m- c- l- k2 [ D'Key' n0 m- c- l0 k0, D'light_1' n1 m- c- l1 k0 ]"));
+
+    // a node of a camera and a light: a Group of the camera and the light, named node, camera, light, then children
+    rest = "\"cameras\": [{\"name\": \"L\", " + persp + "}], " + lightsOf(list: "{\"type\": \"directional\", \"name\": \"L\"}")
+        + ", \"nodes\": [{\"name\": \"L\", \"camera\": 0, " + holds(l: 0) + ", \"children\": [1]}, {\"name\": \"L\"}], " + scene;
+    found.add(name: "glTF lights: a node of a camera and a light is a Group of them in r187's order, named the node's, the camera's, the light's, then its children's",
+              why: expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                          want: "'' n- m- c- l- k1 [ 'L' n0 m- c- l- k3 [ P'L_1' n- m- c0 l- k0, D'L_2' n- m- c- l0 k0, 'L_3' n1 m- c- l- k0 ] ]"));
+
+    // a light more than one node uses: a copy at each, `_instance_` and its use, each listed
+    rest = lightsOf(list: "{\"type\": \"directional\", \"name\": \"Sun\"}")
+        + ", \"nodes\": [{" + holds(l: 0) + "}, {\"name\": \"Named\", " + holds(l: 0) + "}, {" + holds(l: 0) + "}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    string copies = expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                           want: "'' n- m- c- l- k2 [ D'Sun_instance_0' n0 m- c- l0 k0, D'Named' n1 m- c- l0 k0 ]");
+    Result<GLTF, GLTFError> r7 = readWith(file: bin.file(rest: rest), cameras: true, lights: true);
+    match (r7) {
+        case Err(error: e): { copies = copies + "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            DynamicArray<Shared<DirectionalLight>> suns = g.directionalLights();
+            isize n = suns.length();
+            if (n != 2) { copies = copies + "it lists ${n} suns, not the 2 placed; "; }
+            if (n == 2 && sameObject(a: copy suns[0], b: copy suns[1])) { copies = copies + "the two are one object; "; }
+        }
+    };
+    found.add(name: "glTF lights: a light two nodes use is a copy at each, named `_instance_` and its use, each listed",
+              why: give copies);
+
+    // a light under a Group sits at its origin, and one the file gives no colour or intensity is white at 1
+    rest = "\"meshes\": [{\"name\": \"Box\", \"primitives\": [" + one + "]}], " + lightsOf(list: "{\"type\": \"directional\"}")
+        + ", \"nodes\": [{\"mesh\": 0, " + holds(l: 0) + ", \"translation\": [4.0, 5.0, 6.0]}], " + scene;
+    string origin = "";
+    Result<GLTF, GLTFError> r8 = readWith(file: bin.file(rest: rest), cameras: true, lights: true);
+    match (r8) {
+        case Err(error: e): { origin = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            DynamicArray<Shared<DirectionalLight>> suns = g.directionalLights();
+            if (suns.length() != 1) {
+                isize n = suns.length();
+                origin = "it lists ${n} suns, not 1; ";
+            } else {
+                origin = isAt(got: suns[0].position(), x: 0.0, y: 0.0, z: 0.0, what: "the sun in a Group");
+                Color c = suns[0].color();
+                float32 i = suns[0].intensity();
+                if (c.linearR() != 1.0 || c.linearG() != 1.0 || c.linearB() != 1.0 || i != 1.0) {
+                    origin = origin + "it is not white at intensity 1; ";
+                }
+            }
+        }
+    };
+    found.add(name: "glTF lights: a light in a Group sits at the Group's origin, and with no colour or intensity it is white at 1, KHR_lights_punctual's defaults",
+              why: give origin);
+
+    // a point and a spot light stand as Groups, named and placed, their light's index kept, unlisted
+    rest = lightsOf(list: "{\"type\": \"point\", \"name\": \"P\"}, {\"type\": \"spot\", \"name\": \"S\", \"spot\": {}}")
+        + ", \"nodes\": [{" + holds(l: 0) + "}, {" + holds(l: 1) + ", \"translation\": [0.0, 2.0, 0.0]}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    string punctual = expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                             want: "'' n- m- c- l- k2 [ 'P' n0 m- c- l0 k0, 'S' n1 m- c- l1 k0 ]");
+    Result<GLTF, GLTFError> r9 = readWith(file: bin.file(rest: rest), cameras: true, lights: true);
+    match (r9) {
+        case Err(error: e): { punctual = punctual + "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            isize n = g.directionalLights().length();
+            if (n != 0) { punctual = punctual + "it lists ${n} suns; "; }
+            const Shared<Group> root = copy g.scenes()[0];
+            const Shared<Object3D> spot = root.node().child(index: 1);
+            punctual = punctual + isAt(got: spot.node().position(), x: 0.0, y: 2.0, z: 0.0, what: "the spot's stand-in");
+        }
+    };
+    found.add(name: "glTF lights: a point and a spot light stand as Groups, named and placed as three.js's PointLight and SpotLight, unlisted until the library draws them",
+              why: give punctual);
+
+    // loadLights off: a file's lights are not built and take no name
+    rest = "\"meshes\": [{\"name\": \"Sun\", \"primitives\": [" + one + "]}], " + lightsOf(list: "{\"type\": \"directional\", \"name\": \"Sun\"}")
+        + ", \"nodes\": [{" + holds(l: 0) + "}, {\"mesh\": 0}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    string dark = expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: false),
+                         want: "'' n- m- c- l- k2 [ '' n0 m- c- l- k0, 'Sun' n1 m0 c- l- k0 ]")
+        + expect(got: sceneOf(bin: ref bin, rest: rest, s: 0, cameras: true, lights: true),
+                 want: "'' n- m- c- l- k2 [ D'Sun' n0 m- c- l0 k0, 'Sun_1' n1 m0 c- l- k0 ]");
+    Result<GLTF, GLTFError> r10 = readWith(file: bin.file(rest: rest), cameras: true, lights: false);
+    match (r10) {
+        case Err(error: e): { dark = dark + "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            isize n = g.directionalLights().length();
+            if (n != 0) { dark = dark + "it lists ${n} suns with loadLights off; "; }
+        }
+    };
+    found.add(name: "glTF lights: with loadLights off a file's lights are not built and take no name, as Bevy's load_lights",
+              why: give dark);
+
+    // refusals
+    string lit0 = ", \"nodes\": [{" + holds(l: 0) + "}], " + scene;
+    string light0 = "/extensions/KHR_lights_punctual/lights/0";
+    string bad = refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"directional\"}") + ", \"nodes\": [{" + holds(l: 2) + "}], " + scene,
+                         kind: "Invalid", pointer: "/nodes/0/extensions/KHR_lights_punctual/light", word: "there is no light 2", on: true)
+        + refusal(bin: ref bin, rest: "\"nodes\": [{" + holds(l: 0) + "}], " + scene,
+                  kind: "Invalid", pointer: "/nodes/0/extensions/KHR_lights_punctual/light", word: "there is no light 0: the file has 0", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"area\"}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/type", word: "'area'", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"directional\", \"color\": [1.0, 1.0, 1.0, 1.0]}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/color", word: "has 4 numbers", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"directional\", \"color\": [1.0, 1e39, 1.0]}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/color/1", word: "past float32's range", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"directional\", \"intensity\": 1e39}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/intensity", word: "past float32's range", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"point\", \"range\": 0.0}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/range", word: "its range is", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"spot\", \"range\": -2.0, \"spot\": {}}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/range", word: "its range is", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"spot\", \"spot\": {\"innerConeAngle\": -0.1}}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/spot/innerConeAngle", word: "its innerConeAngle is", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"spot\", \"spot\": {\"outerConeAngle\": 1.6}}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/spot/outerConeAngle", word: "past π/2", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"spot\", \"spot\": {\"innerConeAngle\": 0.5, \"outerConeAngle\": 0.5}}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/spot/outerConeAngle", word: "not past its innerConeAngle", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"spot\", \"spot\": {\"innerConeAngle\": 1.0}}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/spot/outerConeAngle", word: "not past its innerConeAngle", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"spot\", \"spot\": {\"outerConeAngle\": 1e39}}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/spot/outerConeAngle", word: "past float32's range", on: true)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"color\": [1.0, 1.0, 1.0]}") + lit0,
+                  kind: "Json", pointer: light0 + "/type", word: "", on: true)
+        // ...with loadLights off too
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"directional\"}") + ", \"nodes\": [{" + holds(l: 2) + "}], " + scene,
+                  kind: "Invalid", pointer: "/nodes/0/extensions/KHR_lights_punctual/light", word: "there is no light 2", on: false)
+        + refusal(bin: ref bin, rest: lightsOf(list: "{\"type\": \"area\"}") + lit0,
+                  kind: "Invalid", pointer: light0 + "/type", word: "'area'", on: false);
+    found.add(name: "glTF lights: a light that cannot be drawn as the file means it is refused at its pointer, with loadLights off too",
+              why: give bad);
+
+    // what only breaks glTF-Validator's rules is read, as r187 reads it: a colour past 1, a negative intensity, a
+    // directional light's range, and a spot light with no spot
+    string loose = read(bin: ref bin, rest: lightsOf(list: "{\"type\": \"directional\", \"color\": [2.0, 1.0, 1.0]}") + lit0)
+        + read(bin: ref bin, rest: lightsOf(list: "{\"type\": \"directional\", \"intensity\": -1.0}") + lit0)
+        + read(bin: ref bin, rest: lightsOf(list: "{\"type\": \"directional\", \"range\": -1.0}") + lit0)
+        + read(bin: ref bin, rest: lightsOf(list: "{\"type\": \"spot\"}") + lit0);
+    found.add(name: "glTF lights: what only breaks glTF-Validator's rules is read, as r187 reads it: a colour past 1, a negative intensity, a directional light's range, a spot with no cone",
+              why: give loose);
+}
+
+comptime int64 SETTLE_MS = 10000;
+comptime uint32 EDGE = 32;
+comptime isize JOBS = 7;
+
+// A quaternion made unit in float64, then each part float32, as the loader reads a node's rotation.
+fn F32Quat unitOf(float64 x, float64 y, float64 z, float64 w) {
+    float64 length = sqrt(x: x * x + y * y + z * z + w * w);
+    return F32Quat.of(x: cast<float32>(x / length), y: cast<float32>(y / length), z: cast<float32>(z / length),
+                      w: cast<float32>(w / length));
+}
+
+// A file's camera and a file's sun drawn, read back, and held to the same built by hand: a draw a job, each job
+// started and then read, and the frames compared once all are read.
+type resource GltfViewRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<PixelRead> reading = Optional::None;
+    DynamicArray<DynamicArray<uint8>> frames;
+    DynamicArray<string> whys;          // why each job's frame is missing, "" where it was read
+    Bin bin;
+    isize pos = 0;
+    isize nrm = 0;
+    isize order = 0;
+
+    public unsafe ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        this.frames = DynamicArray.empty();
+        this.whys = DynamicArray.empty();
+        this.bin = Bin.make();
+        this.pos = this.bin.floats(values: corners(x0: -0.5, x1: 0.5, y0: -0.5, y1: 0.5, strip: false), shape: "VEC3", size: 3);
+        DynamicArray<float32> up = DynamicArray.empty();
+        for (isize i = 0; i < 4; i = i + 1) { up.add(item: 0.0); up.add(item: 0.0); up.add(item: 1.0); }
+        this.nrm = this.bin.floats(values: up, shape: "VEC3", size: 3);
+        DynamicArray<uint16> facing = DynamicArray.empty();
+        facing.add(item: 0); facing.add(item: 1); facing.add(item: 2); facing.add(item: 0); facing.add(item: 2); facing.add(item: 3);
+        this.order = this.bin.u16s(values: facing, shape: "SCALAR", size: 1, normalized: false);
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    // The quad's mesh and its material, red, as a file gives them.
+    fn string quadMesh() {
+        isize at = this.pos;
+        isize normals = this.nrm;
+        isize indices = this.order;
+        return "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorFactor\": [0.8, 0.2, 0.1, 1.0], \"metallicFactor\": 0.0, \"roughnessFactor\": 0.5}}], "
+            + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${at}, \"NORMAL\": ${normals}}, \"indices\": ${indices}, \"material\": 0}]}]";
+    }
+
+    // The same quad and material built by hand.
+    unsafe fn Shared<Mesh> quadByHand() {
+        Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
+        m.colorMut() = Color.fromLinear(r: cast<float32>(0.8), g: cast<float32>(0.2), b: cast<float32>(0.1));
+        m.metalnessMut() = 0.0;
+        m.roughnessMut() = 0.5;
+        m.emissiveMut() = Color.fromLinear(r: 0.0, g: 0.0, b: 0.0);
+        Shared<Mesh> made = new Mesh.make(geometry: quad(normals: true), material: m);
+        return made;
+    }
+
+    // A sun at z = 5 shining down -Z at the origin, as the hand's and the file's camera cases light their quad.
+    unsafe fn Shared<DirectionalLight> frontSun() {
+        Shared<DirectionalLight> sun = new DirectionalLight.make();
+        sun.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 5.0);
+        sun.intensityMut() = 2.0;
+        return sun;
+    }
+
+    // A camera at z = 2 looking down -Z, for the sun's cases.
+    unsafe fn Shared<PerspectiveCamera> frontCamera() {
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 2.0);
+        return cam;
+    }
+
+    // `s` drawn through `cam` into a target of its own, and its read started.
+    unsafe fn void draw(Shared<Scene> s, Shared<PerspectiveCamera> cam) {
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.clearColorMut() = Color.fromHex(hex: 0x000000);
+        Shared<RenderTarget> t = new RenderTarget.make(width: EDGE, height: EDGE);
+        cam.targetMut() = Optional::Some(value: copy t);
+        r.render(scene: copy s, camera: copy cam);
+        this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy t));
+        this.renderer = Optional::Some(value: give r);
+        this.began = monotonicNow();
+    }
+
+    // The file of `rest` read with its lights as `lights` says: its scene in a Scene of its own, and its first camera,
+    // or a front camera when `own` is false; with a front sun where `sunlit`. "" or why not.
+    unsafe fn string drawFile(const ref string rest, bool lights, bool own, bool sunlit) {
+        Result<GLTF, GLTFError> r = readWith(file: this.bin.file(rest: rest), cameras: true, lights: lights);
+        match (r) {
+            case Err(error: e): { return "it was refused: " + e.message(); }
+            case Ok(value: g): {
+                Optional<Shared<Group>> root = g.scene();
+                Shared<Scene> s = new Scene.make();
+                match (give root) {
+                    case Some(value: x): { s.add(object: give x); }
+                    case None: { return "it has no scene"; }
+                };
+                if (sunlit) { s.add(object: this.frontSun()); }
+                Shared<PerspectiveCamera> cam = this.frontCamera();
+                if (own) {
+                    DynamicArray<Shared<PerspectiveCamera>> cams = g.cameras();
+                    if (cams.length() == 0) { return "it lists no camera"; }
+                    cam = copy cams[0];
+                }
+                this.draw(s: s, cam: cam);
+                return "";
+            }
+        };
+    }
+
+    // The file camera's place, rotation and lens: at (0.3, 0.2, 2), turned 0.15 rad about Y.
+    fn string cameraNode(const ref string lens) {
+        return "\"cameras\": [{\"type\": \"perspective\", \"perspective\": " + lens + "}], "
+            + "\"nodes\": [{\"mesh\": 0}, {\"camera\": 0, \"translation\": [0.3, 0.2, 2.0], \"rotation\": [0.0, 0.07493, 0.0, 0.99719]}], "
+            + "\"scenes\": [{\"nodes\": [0, 1]}]";
+    }
+    unsafe fn void placeAsFile(Shared<PerspectiveCamera> cam) {
+        cam.positionMut() = F32Vec3.of(x: cast<float32>(0.3), y: cast<float32>(0.2), z: cast<float32>(2.0));
+        cam.quaternionMut() = unitOf(x: 0.0, y: 0.07493, z: 0.0, w: 0.99719);
+    }
+
+    // The file sun's node: turned -0.4 rad about X, its colour and intensity.
+    fn string sunNode() {
+        return lightsOf(list: "{\"type\": \"directional\", \"color\": [1.0, 0.8, 0.6], \"intensity\": 2.5}")
+            + ", \"nodes\": [{\"mesh\": 0}, {" + holds(l: 0) + ", \"rotation\": [-0.19867, 0.0, 0.0, 0.98007]}], "
+            + "\"scenes\": [{\"nodes\": [0, 1]}]";
+    }
+
+    // Job `job` started: "" or why not.
+    unsafe fn string start(isize job) {
+        if (job == 0) {
+            return this.drawFile(rest: this.quadMesh() + ", " + this.cameraNode(lens: "{\"yfov\": 0.9, \"znear\": 0.1}"),
+                                 lights: true, own: true, sunlit: true);
+        }
+        if (job == 1) {
+            Shared<Scene> s = new Scene.make();
+            s.add(object: this.quadByHand());
+            s.add(object: this.frontSun());
+            Shared<PerspectiveCamera> cam = new PerspectiveCamera.withInfiniteFar(fovRad: cast<float32>(0.9), near: cast<float32>(0.1));
+            this.placeAsFile(cam: copy cam);
+            this.draw(s: s, cam: cam);
+            return "";
+        }
+        if (job == 2) {
+            return this.drawFile(rest: this.quadMesh() + ", " + this.cameraNode(lens: "{\"yfov\": 0.9, \"znear\": 0.1, \"zfar\": 50.0, \"aspectRatio\": 2.0}"),
+                                 lights: true, own: true, sunlit: true);
+        }
+        if (job == 3) {
+            Shared<Scene> s = new Scene.make();
+            s.add(object: this.quadByHand());
+            s.add(object: this.frontSun());
+            Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: cast<float32>(0.9), near: cast<float32>(0.1), far: cast<float32>(50.0));
+            cam.aspectMut() = Optional::Some(value: cast<float32>(2.0));
+            this.placeAsFile(cam: copy cam);
+            this.draw(s: s, cam: cam);
+            return "";
+        }
+        if (job == 4) {
+            return this.drawFile(rest: this.quadMesh() + ", " + this.sunNode(), lights: true, own: false, sunlit: false);
+        }
+        if (job == 5) {
+            Shared<Scene> s = new Scene.make();
+            s.add(object: this.quadByHand());
+            Shared<DirectionalLight> sun = new DirectionalLight.make();
+            sun.aimMut() = LightAim::AlongNegZ;
+            sun.positionMut() = F32Vec3.zero();
+            sun.quaternionMut() = unitOf(x: -0.19867, y: 0.0, z: 0.0, w: 0.98007);
+            sun.colorMut() = Color.fromLinear(r: cast<float32>(1.0), g: cast<float32>(0.8), b: cast<float32>(0.6));
+            sun.intensityMut() = cast<float32>(2.5);
+            s.add(object: sun);
+            this.draw(s: s, cam: this.frontCamera());
+            return "";
+        }
+        return this.drawFile(rest: this.quadMesh() + ", " + this.sunNode(), lights: false, own: false, sunlit: false);
+    }
+
+    // The read's texels once it answers; false while pending.
+    unsafe fn bool polled(ref DynamicArray<uint8> frame, ref string why) {
+        PixelStatus s = match (this.reading) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
+        bool pending = match (s) { case Pending: true; case _: false; };
+        if (pending && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+        this.reading = Optional::None;
+        match (give s) {
+            case Ready(image: img): {
+                borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { frame.add(item: px[i]); } }
+            }
+            case Failed(error: e): { why = "the read failed: " + e.message(); }
+            case Pending: { why = "the read was still pending after ${SETTLE_MS} ms"; }
+        };
+        return true;
+    }
+
+    // "" when jobs `a` and `b` drew the same frame, byte for byte; else where they first differ, or why one is missing.
+    fn string same(isize a, isize b) {
+        if (!this.whys[a].isEmpty()) { return "job ${a}: " + this.whys[a] + "; "; }
+        if (!this.whys[b].isEmpty()) { return "job ${b}: " + this.whys[b] + "; "; }
+        isize na = this.frames[a].length();
+        isize nb = this.frames[b].length();
+        if (na != nb || na == 0) { return "job ${a} read ${na} bytes and job ${b} ${nb}; "; }
+        for (isize i = 0; i < na; i = i + 1) {
+            if (this.frames[a][i] != this.frames[b][i]) {
+                uint8 va = this.frames[a][i];
+                uint8 vb = this.frames[b][i];
+                return "they first differ at byte ${i}, ${va} against ${vb}; ";
+            }
+        }
+        return "";
+    }
+
+    // The red channel of job `job`'s texel at the centre, or -1 where it has none.
+    fn int32 centreRed(isize job) {
+        isize texel = (cast<isize>(EDGE) / 2 * cast<isize>(EDGE) + cast<isize>(EDGE) / 2) * 4;
+        if (this.frames[job].length() < texel + 3) { return -1; }
+        return cast<int32>(this.frames[job][texel]);
+    }
+
+    fn void judge() {
+        string drawn = this.same(a: 0, b: 1);
+        int32 lit = this.centreRed(job: 0);
+        if (drawn.isEmpty() && lit < 50) { drawn = "its centre is not lit, red ${lit}; "; }
+        this.found.add(name: "glTF view: a file's camera, at its node's place and turn, with no zfar or aspectRatio, draws as the same camera built by hand, byte for byte",
+                       why: give drawn);
+        string lens = this.same(a: 2, b: 3);
+        if (lens.isEmpty() && this.same(a: 0, b: 2).isEmpty()) { lens = "its zfar and aspectRatio changed nothing; "; }
+        this.found.add(name: "glTF view: a file's camera with its own zfar and aspectRatio draws as the same camera built by hand, byte for byte",
+                       why: give lens);
+        string sunlit = this.same(a: 4, b: 5);
+        int32 shone = this.centreRed(job: 4);
+        if (sunlit.isEmpty() && shone < 50) { sunlit = "its centre is not lit, red ${shone}; "; }
+        this.found.add(name: "glTF view: a file's sun, turned by its node, lights as the same sun built by hand along its own -Z, byte for byte",
+                       why: give sunlit);
+        string unlit = "";
+        if (!this.whys[6].isEmpty()) { unlit = "job 6: " + this.whys[6] + "; "; }
+        int32 red = this.centreRed(job: 6);
+        if (unlit.isEmpty() && red != 0) { unlit = "its centre's red is ${red}, not 0: the file's sun lit it; "; }
+        this.found.add(name: "glTF view: with loadLights off a file's sun lights nothing", why: give unlit);
+    }
+
+    public unsafe fn bool step() {
+        isize job = cast<isize>(this.stage) / 2;
+        if (job >= JOBS) {
+            this.judge();
+            return true;
+        }
+        if (this.stage % 2 == 0) {
+            string why = this.start(job: job);
+            if (!why.isEmpty()) {
+                this.frames.add(item: DynamicArray.empty());
+                this.whys.add(item: give why);
+                this.stage = this.stage + 2;
+                return false;
+            }
+            this.stage = this.stage + 1;
+            return false;
+        }
+        DynamicArray<uint8> frame = DynamicArray.empty();
+        string why = "";
+        if (!this.polled(frame: ref frame, why: ref why)) { return false; }
+        this.frames.add(item: give frame);
+        this.whys.add(item: give why);
+        this.stage = this.stage + 1;
+        return false;
+    }
+}

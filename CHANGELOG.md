@@ -5,6 +5,19 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a glTF file's cameras and `KHR_lights_punctual` lights are placed in its scenes** (kyoten's rendering.md §
+  Decided, 2026-12-16, the owner's entry on cameras and lights), built as three.js r187 builds them: a node of one
+  object is that object, and of a mesh, a camera and a light a `Group` of them in that order. A perspective camera is a
+  `PerspectiveCamera` of glTF's numbers, seeing to infinity where the file gives no `zfar` and following its target
+  where it gives no `aspectRatio`; a directional light is a `DirectionalLight` along its own -Z, of the file's linear
+  colour and intensity. An orthographic camera and a point or spot light are a `Group` standing in until the renderer
+  draws them. Each is named as three.js names it, `light_` and its index for a light the file does not name, and one two
+  nodes use is a copy at each, named `_instance_` and its use. `GLTF.cameras()` and `directionalLights()` list them, one
+  for each node that uses one, as glTFast's `SceneInstance` and Filament's `FilamentAsset` do, and
+  `cameraIndexOf(object:)` and `lightIndexOf(object:)` say which of the file's each object was built from.
+  `GLTFLoader.loadCameras()` and `loadLights()`, on by default, skip them for a model placed as a prop, as Bevy's
+  `load_cameras` and `load_lights`. A camera or a light is refused only where it cannot be drawn as the file means it,
+  with its switch off too; the rest is read as three.js reads it.
 - **Added: a glTF node's mesh is drawn in its scene** (kyoten's rendering.md § Decided, 2026-12-16, the owner's entry
   on reaching what the loader built), built as three.js r187 builds it: a node with a mesh is its mesh's object, a
   `Mesh` for one primitive and an unnamed `Group` of them for several, each drawing its primitive's geometry and

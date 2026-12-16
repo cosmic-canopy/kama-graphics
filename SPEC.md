@@ -965,7 +965,10 @@ stack takes overflows it.
 
 **Each node is looked into once, however many read it, and a shader function is written once,** so a compile's work
 is counted in a graph's nodes and never in the ways through it: a graph whose every node is read twice by the next
-compiles as fast as a chain.
+compiles as fast as a chain. **A compile's time grows with its graph's size, never its square:** what it has met, a
+node or a function by its identity, a shape or a name by its text, it finds in a hash map, and it writes its lets and
+its functions into one text that grows in place. A graph of 32,000 parts compiles in under 6 times as long as 32 of
+1,000 (§ Tests).
 
 **A stage that reads the lights is written with one loop over the scene's directional lights,** for every light sum it
 reads (the owner's (A) of 2026-11-16), in either stage:
@@ -1359,6 +1362,13 @@ Firefox's WebGPU does.
     functions, each reading in its body the call it is also handed, each written once; one derivative, and one sample,
     each read by the bodies of two shader functions the vertex stage calls, each function refused by its name; and a
     light sum read by both stages, what depends on no light written before each stage's own loop;
+  - a compile's time growing with its graph's size (`tests/src/growth.kama`): a graph of 32,000 parts compiled in under
+    6 times as long as 32 of 1,000, each side timed as one interval, the fastest of three runs, the ratio the machine's
+    own, for each shape that met all it had met again: parts each read once, each read twice, a sum handed on by `varying()`, the body of a
+    shader function the vertex stage calls, a shader function a part, and a lighting model's term;
+  - graphs freed with no level of the stack a node: a chain 300,000 deep, 50,000 shader functions each called in the
+    body of the next or holding the call of the one before as a value only it holds, a function whose body is 300,000
+    deep, and a function two calls alone hold, which keeps its values and body when one goes;
   - each refusal of § The compiler, in its words.
 - **Part 3, on each leg's GPU** (`tests/src/shaders.kama`):
   - every module the node cases wrote, compiled by the leg's own WGSL compiler (naga natively and in Firefox, Tint in

@@ -28,7 +28,7 @@
 // a position and a normal, and no colour.
 
 import {
-    std::collections::DynamicArray, std::memory::Shared, std::fmt::ParseError, std::fmt::Parseable,
+    std::collections::DynamicArray, std::collections::Map, std::memory::Shared, std::fmt::ParseError, std::fmt::Parseable,
     Expr, ExprKind, ShaderFunction, FloatNode, Vec3Node, Vec4Node, Mat4Node, Color, Side, MaterialState, VertexLayout,
     vec3, vec4, constant, positionLocal, modelWorldMatrix, cameraViewProjectionMatrix,
 };
@@ -118,21 +118,27 @@ type resource MaterialSettings {
     }
 }
 
+// Where `key` is in `places`, or -1. Everything the compile has met it finds here, by a node's or a function's identity
+// or by a text, so a compile's time grows with its graph's size, never its square, where it looked through all it had met
+// for each (kyoten's rendering.md § Decided, 2026-12-16, part 2).
+fn isize placeIn<K: Hashable + Equatable<K>>(const ref Map<K, isize> places, const ref K key) {
+    Optional<isize> place = places.get(key: key);
+    return match (place) { case Some(value: i): i; case None: -1; };
+}
+
 // One scope's uses of each node, a function's body or a stage: a node used twice gets a `let`.
 type resource Uses {
-    DynamicArray<usize> seen;
+    Map<usize, isize> places;   // each node met, by its identity: its place in the lists below
     DynamicArray<int32> counts;
     DynamicArray<string> names;
-    public ctor make() { this.seen = DynamicArray.empty(); this.counts = DynamicArray.empty(); this.names = DynamicArray.empty(); }
-    public const fn isize find(usize at) {
-        for (isize i = 0; i < this.seen.length(); i = i + 1) { if (this.seen[i] == at) { return i; } }
-        return -1;
-    }
+    public ctor make() { this.places = Map.empty(); this.counts = DynamicArray.empty(); this.names = DynamicArray.empty(); }
+    public const fn isize find(usize at) { return placeIn(places: this.places, key: at); }
     // Counts a use of the node at `at`: true the first time, when its arguments are to be counted.
     public fn bool count(usize at) {
         isize i = this.find(at: at);
         if (i >= 0) { this.counts[i] = this.counts[i] + 1; return false; }
-        this.seen.add(item: at); this.counts.add(item: 1); this.names.add(item: "");
+        this.places.put(key: at, value: this.counts.length());
+        this.counts.add(item: 1); this.names.add(item: "");
         return true;
     }
     public const fn int32 usesOf(isize i) { return this.counts[i]; }
@@ -301,33 +307,34 @@ type resource NodeBuilder {
     MaterialSettings declared;
     Optional<Vec4Node> clip = Optional::None;
     Optional<Vec4Node> colour = Optional::None;
+    // Each kept by a node's identity, a function's or a text: where its answer is, so each is found at once.
     DynamicArray<Shared<Expr>> varyingSources;
-    DynamicArray<usize> varyingKeys;
-    DynamicArray<int32> varyingShapes;    // each varying's source's shape, so two reads of one value share it
-    DynamicArray<usize> shapeKeys;        // the nodes whose shape was taken...
-    DynamicArray<int32> shapeIds;         // ...and each one's
-    DynamicArray<string> shapeTexts;      // each shape as written over its arguments' shapes, its number its place here
-    DynamicArray<usize> deriveKeys;       // the nodes asked whether they take a derivative...
-    DynamicArray<bool> deriveValues;      // ...and the answers
-    DynamicArray<usize> sampleKeys;       // the nodes asked whether they sample a texture...
-    DynamicArray<bool> sampleValues;      // ...and the answers
-    DynamicArray<usize> reached;          // the shader functions written, or refused
-    DynamicArray<string> functionNames;
-    DynamicArray<string> functionTexts;
-    DynamicArray<string> builtins;
-    string functions = "";
-    DynamicArray<string> found;
+    Map<usize, isize> varyingPlaces = Map.empty();    // each node read as a varying: the varying's index
+    Map<usize, isize> varyingShapes = Map.empty();    // each varying's source's shape: its index, so two reads of one value share it
+    Map<usize, isize> shapes = Map.empty();           // the nodes whose shape was taken: each one's
+    Map<string, isize> shapeNumbers = Map.empty();    // each shape as written over its arguments' shapes: its number, in the order met
+    Map<usize, isize> derivePlaces = Map.empty();     // the nodes asked whether they take a derivative...
+    DynamicArray<bool> deriveValues;                  // ...and the answers
+    Map<usize, isize> samplePlaces = Map.empty();     // the nodes asked whether they sample a texture...
+    DynamicArray<bool> sampleValues;                  // ...and the answers
+    Map<usize, isize> reached = Map.empty();          // the shader functions written, or refused, in the order reached
+    DynamicArray<string> functionNames;               // the functions written, in order...
+    DynamicArray<string> functionTexts;               // ...each one's WGSL...
+    Map<string, isize> functionPlaces = Map.empty();  // ...and, by its name, its place
+    Map<string, isize> builtins = Map.empty();        // the built-ins the module calls, in the order first called
+    DynamicArray<string> found;                       // the problems, in order...
+    Map<string, isize> foundPlaces = Map.empty();     // ...and, by their words, their places
     int32 letsMade = 0;
     int32 lets = 0;
     bool dfgRead = false;      // a stage or a function samples the DFG table
     bool lightsRead = false;   // a stage loops over the scene's directional lights
     DynamicArray<Shared<Expr>> sums;   // the light sums the stage being written reads, each once
-    DynamicArray<usize> lit;           // the parts of their terms that depend on a light, each looked into once
+    Map<usize, isize> lit = Map.empty();   // the parts of their terms that depend on a light, each looked into once
     DynamicArray<Shared<Expr>> steady; // the parts that depend on none and are no leaf, as met: a let each before the loop
     string lightIndex = "";            // the loop's index, while its body is written
     string pad = "  ";                 // a let's indent: a stage's, or deeper, inside its loop
-    DynamicArray<usize> dependKeys;    // the nodes asked whether they depend on a light...
-    DynamicArray<bool> dependValues;   // ...and the answers
+    Map<usize, isize> dependPlaces = Map.empty();   // the nodes asked whether they depend on a light...
+    DynamicArray<bool> dependValues;                // ...and the answers
     string generalText = "";           // the general form, written beside the module
     bool assembled = false;            // ...once `wgsl()` has run
     Side drawn = Side::Front;          // the material's side: which faces it draws
@@ -340,32 +347,24 @@ type resource NodeBuilder {
 
     public ctor make(MaterialSettings settings) {
         this.declared = give settings;
-        this.varyingSources = DynamicArray.empty(); this.varyingKeys = DynamicArray.empty(); this.varyingShapes = DynamicArray.empty();
-        this.functionNames = DynamicArray.empty(); this.functionTexts = DynamicArray.empty();
-        this.builtins = DynamicArray.empty(); this.found = DynamicArray.empty();
-        this.sums = DynamicArray.empty(); this.dependKeys = DynamicArray.empty(); this.dependValues = DynamicArray.empty();
+        this.varyingSources = DynamicArray.empty();
+        this.functionNames = DynamicArray.empty(); this.functionTexts = DynamicArray.empty(); this.found = DynamicArray.empty();
+        this.sums = DynamicArray.empty(); this.dependValues = DynamicArray.empty();
         this.warned = DynamicArray.empty();
-        this.shapeKeys = DynamicArray.empty(); this.shapeIds = DynamicArray.empty(); this.shapeTexts = DynamicArray.empty();
-        this.deriveKeys = DynamicArray.empty(); this.deriveValues = DynamicArray.empty();
-        this.sampleKeys = DynamicArray.empty(); this.sampleValues = DynamicArray.empty();
-        this.reached = DynamicArray.empty();
-        this.lit = DynamicArray.empty(); this.steady = DynamicArray.empty();
+        this.deriveValues = DynamicArray.empty(); this.sampleValues = DynamicArray.empty();
+        this.steady = DynamicArray.empty();
     }
     // A builder for a material drawn in `state` over a geometry laid out as `layout`, as the renderer makes one for
     // each layout a material draws: its side, whether it is shaded flat, and which attributes the geometry has. `make`
     // is one for three.js's default state over a geometry with normals and no colours.
     public ctor drawing(MaterialSettings settings, MaterialState state, VertexLayout layout) {
         this.declared = give settings;
-        this.varyingSources = DynamicArray.empty(); this.varyingKeys = DynamicArray.empty(); this.varyingShapes = DynamicArray.empty();
-        this.functionNames = DynamicArray.empty(); this.functionTexts = DynamicArray.empty();
-        this.builtins = DynamicArray.empty(); this.found = DynamicArray.empty();
-        this.sums = DynamicArray.empty(); this.dependKeys = DynamicArray.empty(); this.dependValues = DynamicArray.empty();
+        this.varyingSources = DynamicArray.empty();
+        this.functionNames = DynamicArray.empty(); this.functionTexts = DynamicArray.empty(); this.found = DynamicArray.empty();
+        this.sums = DynamicArray.empty(); this.dependValues = DynamicArray.empty();
         this.warned = DynamicArray.empty();
-        this.shapeKeys = DynamicArray.empty(); this.shapeIds = DynamicArray.empty(); this.shapeTexts = DynamicArray.empty();
-        this.deriveKeys = DynamicArray.empty(); this.deriveValues = DynamicArray.empty();
-        this.sampleKeys = DynamicArray.empty(); this.sampleValues = DynamicArray.empty();
-        this.reached = DynamicArray.empty();
-        this.lit = DynamicArray.empty(); this.steady = DynamicArray.empty();
+        this.deriveValues = DynamicArray.empty(); this.sampleValues = DynamicArray.empty();
+        this.steady = DynamicArray.empty();
         this.drawn = state.side;
         this.flatShaded = state.flatShading;
         this.laidOut = layout;
@@ -435,7 +434,8 @@ type resource NodeBuilder {
     // ---- the compile ----
 
     fn void problem(string words) {
-        for (isize i = 0; i < this.found.length(); i = i + 1) { if (this.found[i] == words) { return; } }
+        if (this.foundPlaces.contains(key: words)) { return; }
+        this.foundPlaces.put(key: copy words, value: this.found.length());
         this.found.add(item: give words);
     }
     fn void warning(string words) {
@@ -469,11 +469,12 @@ type resource NodeBuilder {
     // written: it stays in the loop's body, which refuses it.
     fn bool dependsOnLight(Shared<Expr> e) {
         usize at = identity(e: e.deref());
-        for (isize i = 0; i < this.dependKeys.length(); i = i + 1) { if (this.dependKeys[i] == at) { return this.dependValues[i]; } }
+        isize known = placeIn(places: this.dependPlaces, key: at);
+        if (known >= 0) { return this.dependValues[known]; }
         ExprKind kind = e.exprKind();
         bool depends = kind == ExprKind::Light || kind == ExprKind::LightSum;
         for (isize i = 0; i < e.argCount(); i = i + 1) { if (this.dependsOnLight(e: e.argAt(i: i))) { depends = true; } }
-        this.dependKeys.add(item: at);
+        this.dependPlaces.put(key: at, value: this.dependValues.length());
         this.dependValues.add(item: depends);
         return depends;
     }
@@ -488,13 +489,13 @@ type resource NodeBuilder {
             return;
         }
         usize at = identity(e: e.deref());
-        if (this.lit.contains(item: at)) { return; }
-        this.lit.add(item: at);
+        if (this.lit.contains(key: at)) { return; }
+        this.lit.put(key: at, value: this.lit.length());
         for (isize i = 0; i < e.argCount(); i = i + 1) { this.countSteady(uses: ref uses, e: e.argAt(i: i), where: where); }
     }
     // A stage's light sums and what was kept of their terms, forgotten: the next stage's are its own.
     fn void sumsForgotten() {
-        this.sums = DynamicArray.empty(); this.lit = DynamicArray.empty(); this.steady = DynamicArray.empty();
+        this.sums = DynamicArray.empty(); this.lit = Map.empty(); this.steady = DynamicArray.empty();
     }
 
     // Whether `e` is written where it is read, never as a let, in `where`.
@@ -508,7 +509,7 @@ type resource NodeBuilder {
     // Writes `e`, a part of a loop's term that depends on no light, before the loop: a let, so it is computed once
     // whatever the number of lights, and written once, however many parts that depend on a light read it. The let's
     // name, for the loop's body to read.
-    fn string hoisted(ref Uses uses, ref string letsOut, Shared<Expr> e, Scope where) {
+    fn string hoisted(ref Uses uses, ref Formatter letsOut, Shared<Expr> e, Scope where) {
         isize u = uses.find(at: identity(e: e.deref()));
         if (uses.named(i: u)) { return uses.nameOf(i: u); }
         string plain = "";
@@ -519,7 +520,7 @@ type resource NodeBuilder {
     // The stage's loop over the scene's directional lights, for the light sums its counting kept: the lets of what their
     // terms read that depends on no light, written into `letsOut`, then, returned, a `var` for each sum and the loop
     // adding each term to it. "" when the stage reads no light. Each sum is then read by its `var`'s name.
-    fn string loops(ref Uses uses, ref string letsOut, Scope stage) {
+    fn string loops(ref Uses uses, ref Formatter letsOut, Scope stage) {
         if (this.sums.length() == 0) { return ""; }
         this.lightsRead = true;
         Scope inner = stage == Scope::Vertex ? Scope::VertexLoop : Scope::FragmentLoop;
@@ -534,14 +535,14 @@ type resource NodeBuilder {
         for (isize s = 0; s < this.sums.length(); s = s + 1) {
             this.countIn(uses: ref inside, e: this.sums[s].argAt(i: 0), where: inner);
         }
-        string totalsDeclared = "";
+        Formatter loop = Formatter.make();   // the sums' vars, then the loop
         DynamicArray<string> totals = DynamicArray.empty();
         for (isize s = 0; s < this.sums.length(); s = s + 1) {
             int32 n = this.lets;
             string total = "n${n}";
             this.lets = this.lets + 1;
             string typed = this.sums[s].wgslType();
-            totalsDeclared = totalsDeclared + "  var " + total + " = " + typed + "();\n";
+            loop.writeStr(s: "  var "); loop.writeStr(s: total); loop.writeStr(s: " = "); loop.writeStr(s: typed); loop.writeStr(s: "();\n");
             totals.add(item: give total);
         }
         int32 k = this.lets;
@@ -549,12 +550,13 @@ type resource NodeBuilder {
         this.lets = this.lets + 1;
         this.lightIndex = copy index;
         this.pad = "    ";
-        string bodyLets = "";
-        string adds = "";
+        Formatter bodyLets = Formatter.make();
+        Formatter adds = Formatter.make();
         for (isize s = 0; s < this.sums.length(); s = s + 1) {
             string term = this.emit(uses: ref inside, letsOut: ref bodyLets, e: this.sums[s].argAt(i: 0), where: inner);
             string total = copy totals[s];
-            adds = adds + "    " + total + " = " + total + " + " + term + ";\n";
+            adds.writeStr(s: "    "); adds.writeStr(s: total); adds.writeStr(s: " = "); adds.writeStr(s: total);
+            adds.writeStr(s: " + "); adds.writeStr(s: term); adds.writeStr(s: ";\n");
         }
         this.pad = "  ";
         this.lightIndex = "";
@@ -563,24 +565,32 @@ type resource NodeBuilder {
             if (u >= 0) { uses.nameAt(i: u, name: copy totals[s]); }
         }
         this.sumsForgotten();
-        return totalsDeclared + "  for (var " + index + " = 0u; " + index + " < frame.directionalCount; " + index + " = " + index
-            + " + 1u) {\n" + bodyLets + adds + "  }\n";
+        string header = "  for (var " + index + " = 0u; " + index + " < frame.directionalCount; " + index + " = " + index + " + 1u) {\n";
+        loop.writeStr(s: header);
+        string loopLets = bodyLets.finish();
+        loop.writeStr(s: loopLets);
+        string added = adds.finish();
+        loop.writeStr(s: added);
+        loop.writeStr(s: "  }\n");
+        return loop.finish();
     }
 
     // The varying the fragment stage reads for `e`: its index, added the first time. Two reads of the same value, such as
     // two calls of normalWorld(), share one varying: the varyings a stage can pass are few.
     fn isize varyingOf(Shared<Expr> e) {
         usize at = identity(e: e.deref());
-        for (isize i = 0; i < this.varyingKeys.length(); i = i + 1) { if (this.varyingKeys[i] == at) { return i; } }
+        isize known = placeIn(places: this.varyingPlaces, key: at);
+        if (known >= 0) { return known; }
         // a varying() carries its source; an attribute read in the fragment stage is its own
         Shared<Expr> source = e.exprKind() == ExprKind::Varying ? e.argAt(i: 0) : copy e;
         int32 shape = this.shape(e: copy source);
-        isize alike = this.varyingShapes.indexOf(item: shape);
+        isize alike = placeIn(places: this.varyingShapes, key: cast<usize>(shape));
         if (alike >= 0) { return alike; }
-        this.varyingKeys.add(item: at);
-        this.varyingShapes.add(item: shape);
+        isize index = this.varyingSources.length();
+        this.varyingPlaces.put(key: at, value: index);
+        this.varyingShapes.put(key: cast<usize>(shape), value: index);
         this.varyingSources.add(item: give source);
-        return this.varyingKeys.length() - 1;
+        return index;
     }
 
     // The shape of `e`, a number: two expressions have one shape when they are written alike, with no let, and so
@@ -588,24 +598,24 @@ type resource NodeBuilder {
     // value read many times over is not written out once for each read.
     fn int32 shape(Shared<Expr> e) {
         usize at = identity(e: e.deref());
-        isize known = this.shapeKeys.indexOf(item: at);
-        if (known >= 0) { return this.shapeIds[known]; }
+        isize known = placeIn(places: this.shapes, key: at);
+        if (known >= 0) { return cast<int32>(known); }
         string args = "";
         for (isize i = 0; i < e.argCount(); i = i + 1) {
             int32 argument = this.shape(e: e.argAt(i: i));
             shapeArg(args: ref args, shape: argument);
         }
         int32 id = this.shapeNumbered(text: shapeText(e: give e, args: give args));
-        this.shapeKeys.add(item: at);
-        this.shapeIds.add(item: id);
+        this.shapes.put(key: at, value: cast<isize>(id));
         return id;
     }
     // The number of the shape written `text`: its place among the shapes met, added the first time.
     fn int32 shapeNumbered(string text) {
-        isize known = this.shapeTexts.indexOf(item: text);
+        isize known = placeIn(places: this.shapeNumbers, key: text);
         if (known >= 0) { return cast<int32>(known); }
-        this.shapeTexts.add(item: give text);
-        return cast<int32>(this.shapeTexts.length() - 1);
+        isize number = this.shapeNumbers.length();
+        this.shapeNumbers.put(key: give text, value: number);
+        return cast<int32>(number);
     }
 
     // Whether `e` takes a derivative, itself or in a function it calls, asked of a node once. A surface's normal is its
@@ -613,13 +623,13 @@ type resource NodeBuilder {
     // not looked into.
     fn bool derives(Shared<Expr> e) {
         usize at = identity(e: e.deref());
-        isize known = this.deriveKeys.indexOf(item: at);
+        isize known = placeIn(places: this.derivePlaces, key: at);
         if (known >= 0) { return this.deriveValues[known]; }
         bool taken = this.derivesItself(e: copy e);
         // a node misshapen is looked into no further: the compile refuses it where it writes it
         isize count = !shapedWell(e: e.deref()) ? 0 : e.exprKind() == ExprKind::SurfaceNormal ? 1 : e.argCount();
         for (isize i = 0; i < count && !taken; i = i + 1) { taken = this.derives(e: e.argAt(i: i)); }
-        this.deriveKeys.add(item: at);
+        this.derivePlaces.put(key: at, value: this.deriveValues.length());
         this.deriveValues.add(item: taken);
         return taken;
     }
@@ -635,11 +645,11 @@ type resource NodeBuilder {
     // Whether `e` samples a texture, itself or in a function it calls, asked of a node once.
     fn bool samples(Shared<Expr> e) {
         usize at = identity(e: e.deref());
-        isize known = this.sampleKeys.indexOf(item: at);
+        isize known = placeIn(places: this.samplePlaces, key: at);
         if (known >= 0) { return this.sampleValues[known]; }
         bool sampled = this.samplesItself(e: copy e);
         for (isize i = 0; i < e.argCount() && !sampled; i = i + 1) { sampled = this.samples(e: e.argAt(i: i)); }
-        this.sampleKeys.add(item: at);
+        this.samplePlaces.put(key: at, value: this.sampleValues.length());
         this.sampleValues.add(item: sampled);
         return sampled;
     }
@@ -657,7 +667,7 @@ type resource NodeBuilder {
     // walk a level deeper is small, and the let is written by `named`: the builder goes a level deeper for each node
     // nested in another, a debug build gives every temporary of a function a place in its frame, and the web's stack
     // is 256 KiB.
-    fn string emit(ref Uses uses, ref string letsOut, Shared<Expr> e, Scope where) {
+    fn string emit(ref Uses uses, ref Formatter letsOut, Shared<Expr> e, Scope where) {
         isize u = uses.find(at: identity(e: e.deref()));
         if (u >= 0 && uses.named(i: u)) { return uses.nameOf(i: u); }
         bool kept = u >= 0 && uses.usesOf(i: u) > 1 && !this.leafIn(e: copy e, where: where);
@@ -667,12 +677,13 @@ type resource NodeBuilder {
         return plain;
     }
     // `plain` written as a let in `letsOut`, the node `u` of `uses` read by its name from here on: the name.
-    fn string named(ref Uses uses, ref string letsOut, isize u, string plain) {
+    fn string named(ref Uses uses, ref Formatter letsOut, isize u, string plain) {
         int32 n = this.lets;
         string name = "n${n}";
         this.lets = this.lets + 1;
         this.letsMade = this.letsMade + 1;
-        letsOut = letsOut + this.pad + "let " + name + " = " + plain + ";\n";
+        letsOut.writeStr(s: this.pad); letsOut.writeStr(s: "let "); letsOut.writeStr(s: name);
+        letsOut.writeStr(s: " = "); letsOut.writeStr(s: plain); letsOut.writeStr(s: ";\n");
         uses.nameAt(i: u, name: copy name);
         return name;
     }
@@ -680,7 +691,7 @@ type resource NodeBuilder {
     // `e` as WGSL in `where`, written into `out`. The walk a level deeper is here alone, one call for each argument:
     // what a kind writes with no argument, refuses or stands in for is `alone`'s, before the walk, and what it writes
     // over its arguments is `over`'s, after it, so neither is on the stack while the builder goes deeper.
-    fn void spell(ref string out, ref Uses uses, ref string letsOut, Shared<Expr> e, Scope where) {
+    fn void spell(ref string out, ref Uses uses, ref Formatter letsOut, Shared<Expr> e, Scope where) {
         if (this.alone(out: ref out, e: copy e, where: where)) { return; }
         DynamicArray<string> parts = DynamicArray.empty();
         isize count = e.exprKind() == ExprKind::SurfaceNormal ? 1 : e.argCount();
@@ -839,8 +850,9 @@ type resource NodeBuilder {
     }
     // The built-in `name` is one the module calls, which no shader function may hide.
     fn void builtinCalled(string name) {
-        for (isize i = 0; i < this.builtins.length(); i = i + 1) { if (this.builtins[i] == name) { return; } }
-        this.builtins.add(item: give name);
+        if (this.builtins.contains(key: name)) { return; }
+        isize order = this.builtins.length();
+        this.builtins.put(key: give name, value: order);
     }
 
     // `e` written into `out` over `parts`, its arguments as WGSL, each walked.
@@ -879,8 +891,8 @@ type resource NodeBuilder {
     fn void reach(Shared<ShaderFunction> f) {
         // once: a call read in several places, a function's body among them, reaches its function from each
         usize at = functionIdentity(f: f.deref());
-        if (this.reached.contains(item: at)) { return; }
-        this.reached.add(item: at);
+        if (this.reached.contains(key: at)) { return; }
+        this.reached.put(key: at, value: this.reached.length());
         string name = f.name();
         Optional<Shared<Expr>> held = f.bodyExpr();
         Shared<Expr> body = match (give held) {
@@ -898,8 +910,9 @@ type resource NodeBuilder {
         string outerPad = copy this.pad;
         this.lets = 0;
         this.pad = "  ";
-        string letsOut = "";
+        Formatter letsOut = Formatter.make();
         string result = this.emit(uses: ref uses, letsOut: ref letsOut, e: copy body, where: Scope::Function);
+        string letsWritten = letsOut.finish();
         this.lets = outer;
         this.pad = give outerPad;
         string text = "fn " + name + "(";
@@ -910,18 +923,17 @@ type resource NodeBuilder {
             if (i > 0) { text = text + ", "; }
             text = text + p + ": " + f.paramType(i: i);
         }
-        text = text + ") -> " + body.wgslType() + " {\n" + letsOut + "  return " + result + ";\n}\n";
-        for (isize i = 0; i < this.functionNames.length(); i = i + 1) {
-            if (this.functionNames[i] == name) {
-                // written already: its lets are counted once
-                this.letsMade = madeBefore;
-                if (this.functionTexts[i] != text) { this.problem(words: "two different shader functions are named `" + name + "`"); }
-                return;
-            }
+        text = text + ") -> " + body.wgslType() + " {\n" + letsWritten + "  return " + result + ";\n}\n";
+        isize written = placeIn(places: this.functionPlaces, key: name);
+        if (written >= 0) {
+            // written already: its lets are counted once
+            this.letsMade = madeBefore;
+            if (this.functionTexts[written] != text) { this.problem(words: "two different shader functions are named `" + name + "`"); }
+            return;
         }
-        this.functionNames.add(item: copy name);
-        this.functionTexts.add(item: copy text);
-        this.functions = this.functions + text;
+        this.functionPlaces.put(key: copy name, value: this.functionTexts.length());
+        this.functionNames.add(item: give name);
+        this.functionTexts.add(item: give text);
     }
 
     // The material's general form (kyoten's rendering.md § Decided, GFX-1's part 5, question 1): its module with every
@@ -949,10 +961,12 @@ type resource NodeBuilder {
         this.sumsForgotten();
         this.countIn(uses: ref fragUses, e: colourNode.expr(), where: Scope::Fragment);
         this.lets = 0;
-        string fragLets = "";
-        string fragLoop = this.loops(uses: ref fragUses, letsOut: ref fragLets, stage: Scope::Fragment);
-        string fragRest = "";
-        string fragOut = this.emit(uses: ref fragUses, letsOut: ref fragRest, e: colourNode.expr(), where: Scope::Fragment);
+        Formatter fragLetsOut = Formatter.make();
+        string fragLoop = this.loops(uses: ref fragUses, letsOut: ref fragLetsOut, stage: Scope::Fragment);
+        string fragLets = fragLetsOut.finish();
+        Formatter fragRestOut = Formatter.make();
+        string fragOut = this.emit(uses: ref fragUses, letsOut: ref fragRestOut, e: colourNode.expr(), where: Scope::Fragment);
+        string fragRest = fragRestOut.finish();
 
         Vec4Node clipNode = match (this.clip) {
             case Some(value: c): copy c;
@@ -965,24 +979,28 @@ type resource NodeBuilder {
             this.countIn(uses: ref vertUses, e: copy this.varyingSources[i], where: Scope::Vertex);
         }
         this.lets = 0;
-        string vertLets = "";
-        string vertLoop = this.loops(uses: ref vertUses, letsOut: ref vertLets, stage: Scope::Vertex);
-        string vertRest = "";
-        string vertOut = this.emit(uses: ref vertUses, letsOut: ref vertRest, e: clipNode.expr(), where: Scope::Vertex);
-        string varyingWrites = "";
-        string varyingFields = "";
+        Formatter vertLetsOut = Formatter.make();
+        string vertLoop = this.loops(uses: ref vertUses, letsOut: ref vertLetsOut, stage: Scope::Vertex);
+        string vertLets = vertLetsOut.finish();
+        Formatter vertRestOut = Formatter.make();
+        string vertOut = this.emit(uses: ref vertUses, letsOut: ref vertRestOut, e: clipNode.expr(), where: Scope::Vertex);
+        Formatter writes = Formatter.make();
+        Formatter fields = Formatter.make();
         for (isize i = 0; i < this.varyingSources.length(); i = i + 1) {
-            string value = this.emit(uses: ref vertUses, letsOut: ref vertRest, e: copy this.varyingSources[i], where: Scope::Vertex);
+            string value = this.emit(uses: ref vertUses, letsOut: ref vertRestOut, e: copy this.varyingSources[i], where: Scope::Vertex);
             string typed = this.varyingSources[i].wgslType();
-            varyingWrites = varyingWrites + "  v.v${i} = " + value + ";\n";
-            varyingFields = varyingFields + "  @location(${i}) v${i}: " + typed + ",\n";
+            string write = "  v.v${i} = " + value + ";\n";
+            writes.writeStr(s: write);
+            string field = "  @location(${i}) v${i}: " + typed + ",\n";
+            fields.writeStr(s: field);
         }
+        string vertRest = vertRestOut.finish();
+        string varyingWrites = writes.finish();
+        string varyingFields = fields.finish();
         for (isize i = 0; i < this.functionNames.length(); i = i + 1) {
-            for (isize k = 0; k < this.builtins.length(); k = k + 1) {
-                if (this.functionNames[i] == this.builtins[k]) {
-                    string clash = copy this.builtins[k];
-                    this.problem(words: "the shader function `" + clash + "` would hide WGSL's built-in `" + clash + "`, which this shader calls");
-                }
+            if (this.builtins.contains(key: this.functionNames[i])) {
+                string clash = copy this.functionNames[i];
+                this.problem(words: "the shader function `" + clash + "` would hide WGSL's built-in `" + clash + "`, which this shader calls");
             }
         }
 
@@ -995,15 +1013,20 @@ type resource NodeBuilder {
             }
         }
 
-        string written = prelude(dfgRead: this.dfgRead, lightsRead: this.lightsRead);
+        // the module's head: what the renderer gives every material, the settings and the functions, in order
+        Formatter head = Formatter.make();
+        string given = prelude(dfgRead: this.dfgRead, lightsRead: this.lightsRead);
+        head.writeStr(s: given);
         if (this.declared.count() > 0) {
-            written = written + "struct Material {\n";
+            head.writeStr(s: "struct Material {\n");
             for (isize i = 0; i < this.declared.count(); i = i + 1) {
-                written = written + "  " + this.declared.nameAt(i: i) + ": " + this.declared.typeAt(i: i) + ",\n";
+                string member = "  " + this.declared.nameAt(i: i) + ": " + this.declared.typeAt(i: i) + ",\n";
+                head.writeStr(s: member);
             }
-            written = written + "};\n@group(1) @binding(0) var<uniform> material: Material;\n";
+            head.writeStr(s: "};\n@group(1) @binding(0) var<uniform> material: Material;\n");
         }
-        written = written + this.functions;
+        for (isize i = 0; i < this.functionTexts.length(); i = i + 1) { head.writeStr(s: this.functionTexts[i]); }
+        string written = head.finish();
         // the clip position @invariant: the depth prepass runs this vertex stage with no fragment stage, and the main pass
         // tests Equal against what it wrote, so both must compute it bit for bit (kyoten's rendering.md § Decided, part 4)
         // the vertex stage's inputs: the position, and the normal and the colour where the stage reads one, each at its

@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Fixed: a compile's time grows with its graph's size, not its square** (kyoten's rendering.md § Decided, 2026-12-16,
+  part 2), where the compiler looked through all it had met for each node it met, and copied all it had written for
+  each let and each function it wrote: a graph of 8,000 parts took 1.7 to 4.3 seconds natively in debug, and now 25 to
+  50 milliseconds. What it has met, a node or a function by its identity, a shape or a name by its text, it finds in a
+  hash map, and its lets and functions are written into one text that grows in place. The WGSL is byte for byte what
+  it was.
 - **Fixed: a graph of any depth is freed** (kyoten's rendering.md § Decided, 2026-12-16, part 1), where letting a node
   go freed its arguments by recursion, so a chain past about 3,250 nodes ended a debug web build's run when it was let
   go, and past 7,800 a release one's ("Maximum call stack size exceeded"). A node lets go of what it holds from a

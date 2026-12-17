@@ -40,6 +40,7 @@ import {
     std::math::F32Vec3, std::math::sqrt, std::math::abs,
     graphics::loaders::gltf::validAttributeName, graphics::loaders::gltf::formatFamily, graphics::loaders::gltf::hasFormats,
     graphics::loaders::gltf::formatAllowed, graphics::loaders::gltf::formatWords, graphics::loaders::gltf::allowedWords,
+    graphics::loaders::gltf::semanticIndex,
     Resolver,
 };
 export {
@@ -344,7 +345,15 @@ type enum GLTFRule {
     ValueNotInRange,                               // a light's colour number outside 0 to 1, a negative intensity, a
                                                    // directional light's range of 0 or less
     ExtraProperty,                                 // a directional light's range, a spot on a light that is not one
-    UndefinedProperty                              // a spot light without its spot
+    UndefinedProperty,                             // a spot light without its spot
+    AccessorInvalidSign,                           // a TANGENT's w other than 1 or -1
+    MeshPrimitiveNoPosition,                       // a primitive with no POSITION
+    MeshPrimitiveTangentWithoutNormal,             // a TANGENT with no NORMAL beside it
+    MeshPrimitiveIndexedSemanticContinuity,        // a primitive's sets not numbered from 0 with no gap
+    MeshPrimitiveJointsWeightsMismatch,            // a primitive's JOINTS sets other in number than its WEIGHTS sets
+    MeshPrimitiveAccessorWithoutByteStride,        // an accessor sharing a view that has no byteStride
+    MeshPrimitiveIncompatibleMode,                 // a count a primitive's mode cannot draw whole
+    MaterialAlphaCutoffInvalidMode                 // an alphaCutoff where alphaMode is not MASK
 }
 
 // The rule's code as glTF-Validator writes it.
@@ -363,6 +372,14 @@ fn string codeOf(GLTFRule rule) {
         case ValueNotInRange: "VALUE_NOT_IN_RANGE";
         case ExtraProperty: "EXTRA_PROPERTY";
         case UndefinedProperty: "UNDEFINED_PROPERTY";
+        case AccessorInvalidSign: "ACCESSOR_INVALID_SIGN";
+        case MeshPrimitiveNoPosition: "MESH_PRIMITIVE_NO_POSITION";
+        case MeshPrimitiveTangentWithoutNormal: "MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL";
+        case MeshPrimitiveIndexedSemanticContinuity: "MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY";
+        case MeshPrimitiveJointsWeightsMismatch: "MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH";
+        case MeshPrimitiveAccessorWithoutByteStride: "MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE";
+        case MeshPrimitiveIncompatibleMode: "MESH_PRIMITIVE_INCOMPATIBLE_MODE";
+        case MaterialAlphaCutoffInvalidMode: "MATERIAL_ALPHA_CUTOFF_INVALID_MODE";
     };
 }
 
@@ -377,6 +394,8 @@ type resource GLTFIssue {
     friend GLTFParser[holding];
     friend cameraIssues[holding];
     friend lightIssues[holding];
+    friend materialIssues[holding];
+    friend factorIssue[holding];
 
     ctor holding(GLTFRule rule, string pointer, string what) {
         this.r = rule;
@@ -446,6 +465,23 @@ fn void dataBreaches(const ref string name, const ref BufferAttribute a, bool al
         if (off > 0) {
             into.add(item: Breach.made(attribute: copy name, rule: GLTFRule::AccessorVector3NonUnit,
                                        what: "${off} of its ${n} vectors are off unit length, the first element ${first}, ${firstLength} long"));
+        }
+        if (name == "TANGENT") {
+            // its w, as the validator's UnitVec3SignFloatChecker, exactly 1 or -1
+            isize wrong = 0;
+            isize at = -1;
+            float32 w = 0.0;
+            for (isize i = 0; i < n; i = i + 1) {
+                float32 v = a.getW(index: i);
+                if (v != 1.0 && v != -1.0) {
+                    if (wrong == 0) { at = i; w = v; }
+                    wrong = wrong + 1;
+                }
+            }
+            if (wrong > 0) {
+                into.add(item: Breach.made(attribute: copy name, rule: GLTFRule::AccessorInvalidSign,
+                                           what: "${wrong} of its ${n} tangents have a w other than 1 or -1, the first element ${at}'s, ${w}"));
+            }
         }
     } else if (name == "COLOR_0" && floating) {
         isize size = a.itemSize();
@@ -794,6 +830,9 @@ type resource GLTFParser {
         Map<string, isize> keys = Map.empty();
         DynamicArray<Shared<BufferGeometry>> geometries = DynamicArray.empty();
         DynamicArray<DynamicArray<Breach>> breached = DynamicArray.empty();
+        DynamicArray<int64> views = DynamicArray.empty();     // each view with no byteStride an attribute's accessor uses,
+        DynamicArray<int64> users = DynamicArray.empty();     // and that accessor, a pair a use
+
         DynamicArray<GLTFMesh> meshes = DynamicArray.empty();
         for (isize m = 0; m < this.json.meshCount(); m = m + 1) {
             DynamicArray<GLTFPrimitive> prims = DynamicArray.empty();
@@ -815,7 +854,7 @@ type resource GLTFParser {
                     geometries.add(item: give held);
                 }
                 Shared<BufferGeometry> geometry = copy geometries[slot];
-                this.attributeIssues(m: m, j: j, breaches: breached[slot], issues: ref issues);
+                this.attributeIssues(m: m, j: j, breaches: breached[slot], views: ref views, users: ref users, issues: ref issues);
                 bool coloured = this.json.meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "COLOR_0");
                 Optional<int64> named = this.json.meshAt(at: m).primitiveList()[j].materialIndex();
                 if (named.isNone() && fallback.isNone()) { fallback = Optional::Some(value: defaultMaterialOf()); }
@@ -833,10 +872,60 @@ type resource GLTFParser {
         return Result::Ok(value: BuiltMeshes.holding(meshes: give meshes, materials: give materials, fallback: give fallback));
     }
 
-    // What primitive `j` of mesh `m`'s attributes break, each at its attribute's pointer, in the file's order, as
-    // glTF-Validator finds it (40a561d, `lib/src/base/mesh.dart`): its name, then a POSITION's bounds, then its accessor's
-    // format, then its data's alignment, then what `breaches`, its geometry's, found in its data.
-    const fn void attributeIssues(isize m, isize j, const ref DynamicArray<Breach> breaches, ref DynamicArray<GLTFIssue> issues) {
+    // What primitive `j` of mesh `m` breaks, as glTF-Validator finds it (40a561d, `lib/src/base/mesh.dart`'s `fromMap`
+    // and `link`): first the primitive's own, at its attributes, a POSITION missing, each set's numbers from 0 with no
+    // gap, COLOR, JOINTS, WEIGHTS and TEXCOORD in turn, then as many JOINTS sets as WEIGHTS sets, a broken set counting
+    // none; then each attribute's, at its pointer, in the file's order: its name, a TANGENT's NORMAL, a POSITION's
+    // bounds, its accessor's format, its data's alignment, a view with no byteStride that another accessor shares, which
+    // `views` and `users` hold across the file's primitives as pairs, then what `breaches`, its geometry's, found in its
+    // data; then a count its mode cannot draw whole, at the primitive.
+    const fn void attributeIssues(isize m, isize j, const ref DynamicArray<Breach> breaches, ref DynamicArray<int64> views,
+                                  ref DynamicArray<int64> users, ref DynamicArray<GLTFIssue> issues) {
+        string where = "/meshes/${m}/primitives/${j}/attributes";
+        bool hasPosition = false;
+        bool hasNormal = false;
+        DynamicArray<string> families = DynamicArray.empty();
+        families.add(item: "COLOR");
+        families.add(item: "JOINTS");
+        families.add(item: "WEIGHTS");
+        families.add(item: "TEXCOORD");
+        DynamicArray<int64> counts = DynamicArray.empty();
+        DynamicArray<int64> highest = DynamicArray.empty();
+        for (isize f = 0; f < 4; f = f + 1) { counts.add(item: 0); highest.add(item: -1); }
+        foreach (string name in this.json.meshAt(at: m).primitiveList()[j].attributeMap()) {
+            if (name == "POSITION") { hasPosition = true; }
+            if (name == "NORMAL") { hasNormal = true; }
+            if (validAttributeName(name: name)) {
+                string family = formatFamily(name: name);
+                for (isize f = 0; f < 4; f = f + 1) {
+                    if (families[f] == family && name.length() > family.length()) {
+                        string digits = name.substring(start: family.length() + 1, end: name.length());
+                        int64 index = semanticIndex(digits: digits);
+                        counts[f] = counts[f] + 1;
+                        if (index > highest[f]) { highest[f] = index; }
+                    }
+                }
+            }
+        }
+        if (!hasPosition) {
+            issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveNoPosition, pointer: copy where, what: "it has no POSITION"));
+        }
+        for (isize f = 0; f < 4; f = f + 1) {
+            if (highest[f] + 1 != counts[f]) {
+                string family = copy families[f];
+                int64 count = counts[f];
+                int64 top = highest[f];
+                issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveIndexedSemanticContinuity, pointer: copy where,
+                                                   what: "its ${family} sets number ${count} and run to ${family}_${top}, where glTF numbers them from 0 with no gap"));
+                counts[f] = 0;
+            }
+        }
+        if (counts[1] != counts[2]) {
+            int64 joints = counts[1];
+            int64 weights = counts[2];
+            issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveJointsWeightsMismatch, pointer: copy where,
+                                               what: "its JOINTS sets number ${joints} and its WEIGHTS sets ${weights}, where glTF gives each JOINTS set its WEIGHTS"));
+        }
         foreach (string name in this.json.meshAt(at: m).primitiveList()[j].attributeMap()) {
             string at = "/meshes/${m}/primitives/${j}/attributes/" + keyed(key: name);
             isize a = match (this.json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
@@ -853,6 +942,10 @@ type resource GLTFParser {
                 string three = threeName(name: name);
                 issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveInvalidAttribute, pointer: copy at,
                                                    what: "glTF does not define the attribute ${name}, which is read as ${three}"));
+            }
+            if (name == "TANGENT" && !hasNormal) {
+                issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveTangentWithoutNormal, pointer: copy at,
+                                                   what: "it has no NORMAL beside it, which glTF defines a TANGENT against"));
             }
             if (name == "POSITION" && !bounded) {
                 issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitivePositionAccessorWithoutBounds, pointer: copy at,
@@ -884,11 +977,66 @@ type resource GLTFParser {
                 issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveAccessorUnaligned, pointer: copy at,
                                                    what: "its elements, ${element} bytes each, are packed with no byteStride, off 4-byte alignment"));
             }
+            // as the validator's _checkAccessorRefs: each accessor after the first on a view with no byteStride, once
+            if (packed) {
+                int64 v = match (view) { case Some(value: x): x; case None: -1; };
+                bool seen = false;
+                int64 first = -1;
+                for (isize k = 0; k < views.length(); k = k + 1) {
+                    if (views[k] == v) {
+                        if (first < 0) { first = users[k]; }
+                        if (users[k] == cast<int64>(a)) { seen = true; }
+                    }
+                }
+                if (!seen) {
+                    views.add(item: v);
+                    users.add(item: cast<int64>(a));
+                    if (first >= 0) {
+                        issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveAccessorWithoutByteStride, pointer: copy at,
+                                                           what: "its bufferView, ${v}, has no byteStride, and accessor ${first} uses it too, where glTF requires one"));
+                    }
+                }
+            }
             for (isize k = 0; k < breaches.length(); k = k + 1) {
                 if (breaches[k].attribute() == name) {
                     issues.add(item: GLTFIssue.holding(rule: breaches[k].rule(), pointer: copy at, what: breaches[k].what()));
                 }
             }
+        }
+        // the count its mode draws, the indices' where it has them and else its first attribute's, as the validator's link
+        int64 count = -1;
+        string what = "vertices";
+        match (this.json.meshAt(at: m).primitiveList()[j].indexAccessor()) {
+            case Some(value: i): { count = this.json.accessorAt(at: cast<isize>(i)).elements(); what = "indices"; }
+            case None: {
+                foreach (string name in this.json.meshAt(at: m).primitiveList()[j].attributeMap()) {
+                    if (count < 0) {
+                        int64 a = match (this.json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
+                            case Some(value: v): v;
+                            case None: 0;
+                        };
+                        count = this.json.accessorAt(at: cast<isize>(a)).elements();
+                    }
+                }
+            }
+        };
+        int64 mode = this.json.meshAt(at: m).primitiveList()[j].modeNumber();
+        string named = mode == 2 ? "LINE_LOOP" : mode == 3 ? "LINE_STRIP" : mode == 5 ? "TRIANGLE_STRIP" : "TRIANGLE_FAN";
+        string words = "";
+        if (count >= 0) {
+            if (mode == 1 && count % 2 != 0) {
+                words = "LINES takes ${what} in twos, and it has ${count}";
+            } else if ((mode == 2 || mode == 3) && count < 2) {
+                words = "a ${named} takes 2 ${what} or more, and it has ${count}";
+            } else if (mode == 4 && count % 3 != 0) {
+                words = "TRIANGLES takes ${what} in threes, and it has ${count}";
+            } else if ((mode == 5 || mode == 6) && count < 3) {
+                words = "a ${named} takes 3 ${what} or more, and it has ${count}";
+            }
+        }
+        if (!words.isEmpty()) {
+            issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveIncompatibleMode, pointer: "/meshes/${m}/primitives/${j}",
+                                               what: copy words));
         }
     }
 
@@ -1115,6 +1263,69 @@ fn DynamicArray<GLTFIssue> cameraIssues(const ref GltfJson json, bool cameras) {
         }
     }
     return out;
+}
+
+// A number outside 0 to 1 at `at`, a material's factor, added to `out` as glTF-Validator's `getFloat` and `getFloatList`
+// with `min: 0, max: 1` find it.
+fn void factorIssue(float64 v, const ref string at, ref DynamicArray<GLTFIssue> out) {
+    if (v < 0.0 || v > 1.0) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: copy at, what: "it is ${v}, outside 0 to 1"));
+    }
+}
+
+// What the file's materials break of glTF's rules, each material's in glTF-Validator's order (40a561d,
+// `lib/src/base/material.dart`), each added to `out`: its baseColorFactor's numbers, its metallicFactor and its
+// roughnessFactor outside 0 to 1, its emissiveFactor's numbers outside 0 to 1, its alphaCutoff below 0, and an
+// alphaCutoff where its alphaMode is not MASK, as the validator's `containsKey`. For a file the refusals have held to
+// glTF's rules, so a factor has its count of numbers and an alphaMode is glTF's.
+fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+    for (isize i = 0; i < json.materialCount(); i = i + 1) {
+        string at = "/materials/${i}";
+        borrow json.materialAt(at: i) as material {
+            match (material.pbr()) {
+                case Some(value: p): {
+                    match (p.baseColor()) {
+                        case Some(value: c): {
+                            for (isize k = 0; k < c.length(); k = k + 1) {
+                                factorIssue(v: c[k], at: at + "/pbrMetallicRoughness/baseColorFactor/${k}", out: ref out);
+                            }
+                        }
+                        case None: { }
+                    };
+                    match (p.metallic()) {
+                        case Some(value: v): { factorIssue(v: v, at: at + "/pbrMetallicRoughness/metallicFactor", out: ref out); }
+                        case None: { }
+                    };
+                    match (p.roughness()) {
+                        case Some(value: v): { factorIssue(v: v, at: at + "/pbrMetallicRoughness/roughnessFactor", out: ref out); }
+                        case None: { }
+                    };
+                }
+                case None: { }
+            };
+            match (material.emissive()) {
+                case Some(value: e): {
+                    for (isize k = 0; k < e.length(); k = k + 1) {
+                        factorIssue(v: e[k], at: at + "/emissiveFactor/${k}", out: ref out);
+                    }
+                }
+                case None: { }
+            };
+            match (material.alphaCutoffValue()) {
+                case Some(value: v): {
+                    if (v < 0.0) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: at + "/alphaCutoff", what: "it is ${v}, below 0"));
+                    }
+                    string mode = match (material.alphaModeText()) { case Some(value: t): give t; case None: "OPAQUE"; };
+                    if (mode != "MASK") {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::MaterialAlphaCutoffInvalidMode, pointer: at + "/alphaCutoff",
+                                                        what: "its alphaMode is ${mode}, where glTF reads alphaCutoff for MASK alone"));
+                    }
+                }
+                case None: { }
+            };
+        }
+    }
 }
 
 // What the file's lights break of glTF's rules where `lights` says they are built, each light's in glTF-Validator's
@@ -1811,6 +2022,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Ok(value: x): give x;
         case Err(error: e): { return Result::Err(error: give e); }
     };
+    materialIssues(json: parser.document(), out: ref issues);
     lightIssues(json: parser.document(), lights: lights, out: ref issues);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,

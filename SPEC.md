@@ -1250,7 +1250,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   What only breaks a rule glTF-Validator holds is read as three.js reads it: a normal off unit length, a colour outside
   0 to 1, a `POSITION` with no `min` and `max` or none at all, data not aligned to 4 bytes, an attribute name glTF does
   not define, an accessor of a format glTF does not allow for its attribute, an index count that is not a multiple of
-  3, and a factor outside 0 to 1. Each of the first six is kept in `issues()`, below.
+  3, and a factor outside 0 to 1. Each is kept in `issues()`, below, with the rest of the mesh and material rules
+  glTF-Validator holds that the loader reads as three.js does.
 - **A camera or a light is refused only where it cannot be drawn as the file means it** (kyoten's rendering.md §
   Decided, 2026-12-16), each refusal `Invalid` at its pointer, with `loadCameras()` or `loadLights()` off too:
   - a node's `camera` naming a camera the file does not have, or its `KHR_lights_punctual` `light` a light it does not
@@ -1288,9 +1289,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`.
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
   once, at its JSON pointer, as glTF-Validator would report it (its `main` at 40a561d; kyoten's rendering.md § Decided,
-  2026-12-16), so an author finds the same issue in the validator's report. So far the camera, mesh and light rules,
-  the cameras' first, then the meshes' and the lights', as `notDrawn()` lists them, a kind `loadCameras()` or
-  `loadLights()` turned off not listed:
+  2026-12-16), so an author finds the same issue in the validator's report. So far the camera, mesh, material and
+  light rules, the cameras' first, then the meshes', the materials' and the lights', as `notDrawn()` lists them, a kind
+  `loadCameras()` or `loadLights()` turned off not listed:
   - **a camera's,** in the validator's order: both projections, `ONE_OF_MISMATCH` at the camera, read as its `type`;
     then of the projection its `type` names alone, as the validator parses that one, a `yfov` of π or more,
     `CAMERA_YFOV_GEQUAL_PI` at its `perspective`, and a negative `xmag`, then `ymag`, `CAMERA_XMAG_YMAG_NEGATIVE` at it;
@@ -1298,18 +1299,31 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `VALUE_NOT_IN_RANGE` at it; a spot light without its `spot`, `UNDEFINED_PROPERTY` at the light, read with its
     cone's defaults, or a `spot` on a light that is not one, `EXTRA_PROPERTY` at it; and a directional light's `range`,
     `VALUE_NOT_IN_RANGE` at 0 or less, as the validator's `exclMin`, else `EXTRA_PROPERTY`;
-  - **a primitive's attributes,** in the file's order, each attribute's in this order:
+  - **a primitive's own,** at its `attributes`, in the validator's order: no `POSITION`, `MESH_PRIMITIVE_NO_POSITION`;
+    a set not numbered from 0 with no gap, COLOR, JOINTS, WEIGHTS and TEXCOORD in turn,
+    `MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY`; and its JOINTS sets other in number than its WEIGHTS sets, a broken
+    set counting none, `MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH`;
+  - **then its attributes',** in the file's order, each attribute's in this order:
     - an attribute name glTF does not define, `MESH_PRIMITIVE_INVALID_ATTRIBUTE`: a semantic not glTF's, upper case, an
       index with a leading zero or none, or a second `_`, where a name starting `_` is the application's own;
+    - a `TANGENT` with no `NORMAL` beside it, `MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL`;
     - a `POSITION` whose accessor has no `min` and `max`, `MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS`;
     - an accessor of a format glTF does not allow for its attribute, `MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT`,
       looked up by the name's part before its first `_`, as the validator does, and a `UNSIGNED_INT` accessor for an
       attribute glTF gives no formats, `MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT`;
     - data off 4-byte alignment, `MESH_PRIMITIVE_ACCESSOR_UNALIGNED`: a `byteOffset` that is not a multiple of 4, else
-      elements of a length that is not one, packed in a view with no `byteStride`;
+      elements of a length that is not one, packed in a view with no `byteStride`, once for both;
+    - an accessor on a view with no `byteStride` that another accessor of the file's attributes uses before it,
+      `MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE`, once for each accessor after the view's first;
     - of an accessor of a format glTF allows, a `NORMAL`, or a `TANGENT`'s x, y and z, off unit length by more than the
-      validator's 0.00674, `ACCESSOR_VECTOR3_NON_UNIT`, and a float `COLOR_0`'s component outside 0 to 1,
-      `ACCESSOR_NON_CLAMPED`, each counted, with the first.
+      validator's 0.00674, `ACCESSOR_VECTOR3_NON_UNIT`, a `TANGENT`'s w other than 1 or -1, `ACCESSOR_INVALID_SIGN`,
+      and a float `COLOR_0`'s component outside 0 to 1, `ACCESSOR_NON_CLAMPED`, each counted, with the first;
+  - **then its mode's,** at the primitive: a count its mode cannot draw whole, the indices' where it has them and else
+    its first attribute's, `MESH_PRIMITIVE_INCOMPATIBLE_MODE`: `LINES` odd, `LINE_LOOP` and `LINE_STRIP` below 2,
+    `TRIANGLES` not a multiple of 3, and `TRIANGLE_STRIP` and `TRIANGLE_FAN` below 3;
+  - **a material's,** in the validator's order: a `baseColorFactor` number, `metallicFactor`, `roughnessFactor` or
+    `emissiveFactor` number outside 0 to 1, and an `alphaCutoff` below 0, `VALUE_NOT_IN_RANGE` at it; and an
+    `alphaCutoff` where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it.
 
   A primitive sharing another's accessors has its own. Each item is a `GLTFIssue`: `rule()`, typed, a `GLTFRule`;
   `code()`, the validator's code for it; `pointer()`, as the validator's, such as an attribute's,

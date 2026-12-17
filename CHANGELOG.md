@@ -10,10 +10,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   glTF-Validator's own code, so an author finds it in the validator's report: so far the mesh rules, an attribute name
   glTF does not define, a `POSITION` with no `min` and `max`, an accessor of a format glTF does not allow for its
   attribute or a `UNSIGNED_INT` one for an attribute of the application's, data off 4-byte alignment, a normal or a
-  tangent off unit length, and a float `COLOR_0` outside 0 to 1; the camera rules, both projections, a `yfov` of π or
-  more and a negative `xmag` or `ymag`; and the light rules, a colour outside 0 to 1, a negative intensity, a
-  directional light's `range`, a `spot` on a light that is not one and a spot light without one. A kind
-  `loadCameras()` or `loadLights()` turned off is not listed. `parse` prints each after what it does not draw,
+  tangent off unit length, a tangent's w other than 1 or -1, a float `COLOR_0` outside 0 to 1, a primitive with no
+  `POSITION`, a `TANGENT` with no `NORMAL`, sets not numbered from 0 with no gap, JOINTS and WEIGHTS sets that differ,
+  accessors sharing a view with no `byteStride`, and a count a primitive's mode cannot draw whole; the material rules, a
+  factor outside 0 to 1, an `alphaCutoff` below 0 or where `alphaMode` is not `MASK`; the camera rules, both
+  projections, a `yfov` of π or more and a negative `xmag` or `ymag`; and the light rules, a colour outside 0 to 1, a
+  negative intensity, a directional light's `range`, a `spot` on a light that is not one and a spot light without one. A
+  kind `loadCameras()` or `loadLights()` turned off is not listed. `parse` prints each after what it does not draw,
   `@kama/graphics: glTF: <pointer>, <what> (glTF-Validator: <code>)`, under the same `printNotices()`.
 - **Added: the glTF loader names what a file holds that the library does not draw yet** (kyoten's rendering.md §
   Decided, 2026-12-14, the owner's entry on what the loader cannot draw yet). `GLTF.notDrawn()` lists each orthographic

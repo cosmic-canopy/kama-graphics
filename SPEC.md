@@ -1289,9 +1289,19 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`.
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
   once, at its JSON pointer, as glTF-Validator would report it (its `main` at 40a561d; kyoten's rendering.md § Decided,
-  2026-12-16), so an author finds the same issue in the validator's report. So far the camera, mesh, material and
-  light rules, the cameras' first, then the meshes', the materials' and the lights', as `notDrawn()` lists them, a kind
-  `loadCameras()` or `loadLights()` turned off not listed:
+  2026-12-16), so an author finds the same issue in the validator's report. So far the buffer view, accessor, camera,
+  mesh, material and light rules, the views' first, then the accessors', then the cameras', the meshes', the materials'
+  and the lights', as `notDrawn()` lists them, a kind `loadCameras()` or `loadLights()` turned off not listed:
+  - **a buffer view's,** used or not, in the validator's order: a `target` glTF does not define, `VALUE_NOT_IN_LIST` at
+    it, read as none; a `byteStride` past its `byteLength`, `BUFFER_VIEW_TOO_BIG_BYTE_STRIDE` at it; and a
+    `byteStride` on a view of indices, its `target` `ELEMENT_ARRAY_BUFFER`, `BUFFER_VIEW_INVALID_BYTE_STRIDE` at it;
+  - **an accessor's,** used or not, in the validator's order: a `byteOffset` without a `bufferView`,
+    `UNSATISFIED_DEPENDENCY` at it; its `min`, then its `max`, a FLOAT accessor's empty, `EMPTY_ENTITY`, else of another
+    count than its type's, `ARRAY_LENGTH_NOT_IN_LIST`, and an integer accessor's of another count,
+    `ARRAY_LENGTH_NOT_IN_LIST`, else each number not an integer, `ARRAY_TYPE_MISMATCH`, or outside its component type's
+    range, `INVALID_GL_VALUE`, each at it, a bound so broken read as none, as the validator drops it, so a POSITION's is
+    missing; a matrix's `byteOffset` off 4 bytes, `ACCESSOR_MATRIX_ALIGNMENT` at it; then a sparse accessor's indices,
+    then values, on a view with a `byteStride`, `BUFFER_VIEW_INVALID_BYTE_STRIDE` at its `bufferView`;
   - **a camera's,** in the validator's order: both projections, `ONE_OF_MISMATCH` at the camera, read as its `type`;
     then of the projection its `type` names alone, as the validator parses that one, a `yfov` of π or more,
     `CAMERA_YFOV_GEQUAL_PI` at its `perspective`, and a negative `xmag`, then `ymag`, `CAMERA_XMAG_YMAG_NEGATIVE` at it;

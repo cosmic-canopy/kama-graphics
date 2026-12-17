@@ -40,7 +40,7 @@ import {
     std::math::F32Vec3, std::math::sqrt, std::math::abs,
     graphics::loaders::gltf::validAttributeName, graphics::loaders::gltf::formatFamily, graphics::loaders::gltf::hasFormats,
     graphics::loaders::gltf::formatAllowed, graphics::loaders::gltf::formatWords, graphics::loaders::gltf::allowedWords,
-    graphics::loaders::gltf::semanticIndex,
+    graphics::loaders::gltf::semanticIndex, graphics::loaders::gltf::componentName, std::math::floor,
     Resolver,
 };
 export {
@@ -353,7 +353,16 @@ type enum GLTFRule {
     MeshPrimitiveJointsWeightsMismatch,            // a primitive's JOINTS sets other in number than its WEIGHTS sets
     MeshPrimitiveAccessorWithoutByteStride,        // an accessor sharing a view that has no byteStride
     MeshPrimitiveIncompatibleMode,                 // a count a primitive's mode cannot draw whole
-    MaterialAlphaCutoffInvalidMode                 // an alphaCutoff where alphaMode is not MASK
+    MaterialAlphaCutoffInvalidMode,                // an alphaCutoff where alphaMode is not MASK
+    BufferViewTooBigByteStride,                    // a view's byteStride past its byteLength
+    ValueNotInList,                                // a view's target glTF does not define
+    BufferViewInvalidByteStride,                   // a byteStride on a view of indices or of a sparse accessor's
+    UnsatisfiedDependency,                         // an accessor's byteOffset without a bufferView
+    EmptyEntity,                                   // a FLOAT accessor's min or max empty
+    ArrayLengthNotInList,                          // an accessor's min or max of another count than its type's
+    InvalidGlValue,                                // an integer accessor's bound outside its component's range
+    ArrayTypeMismatch,                             // an integer accessor's bound not an integer
+    AccessorMatrixAlignment                        // a matrix accessor's byteOffset off 4 bytes
 }
 
 // How much an issue weighs, glTF-Validator's four levels (40a561d, `lib/src/errors.dart`'s `Severity`; kyoten's
@@ -391,6 +400,15 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case MeshPrimitiveAccessorWithoutByteStride: GLTFSeverity::Error;
         case MeshPrimitiveIncompatibleMode: GLTFSeverity::Warning;
         case MaterialAlphaCutoffInvalidMode: GLTFSeverity::Warning;
+        case BufferViewTooBigByteStride: GLTFSeverity::Error;
+        case ValueNotInList: GLTFSeverity::Warning;
+        case BufferViewInvalidByteStride: GLTFSeverity::Error;
+        case UnsatisfiedDependency: GLTFSeverity::Error;
+        case EmptyEntity: GLTFSeverity::Error;
+        case ArrayLengthNotInList: GLTFSeverity::Error;
+        case InvalidGlValue: GLTFSeverity::Error;
+        case ArrayTypeMismatch: GLTFSeverity::Error;
+        case AccessorMatrixAlignment: GLTFSeverity::Error;
     };
 }
 
@@ -427,6 +445,15 @@ fn string codeOf(GLTFRule rule) {
         case MeshPrimitiveAccessorWithoutByteStride: "MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE";
         case MeshPrimitiveIncompatibleMode: "MESH_PRIMITIVE_INCOMPATIBLE_MODE";
         case MaterialAlphaCutoffInvalidMode: "MATERIAL_ALPHA_CUTOFF_INVALID_MODE";
+        case BufferViewTooBigByteStride: "BUFFER_VIEW_TOO_BIG_BYTE_STRIDE";
+        case ValueNotInList: "VALUE_NOT_IN_LIST";
+        case BufferViewInvalidByteStride: "BUFFER_VIEW_INVALID_BYTE_STRIDE";
+        case UnsatisfiedDependency: "UNSATISFIED_DEPENDENCY";
+        case EmptyEntity: "EMPTY_ENTITY";
+        case ArrayLengthNotInList: "ARRAY_LENGTH_NOT_IN_LIST";
+        case InvalidGlValue: "INVALID_GL_VALUE";
+        case ArrayTypeMismatch: "ARRAY_TYPE_MISMATCH";
+        case AccessorMatrixAlignment: "ACCESSOR_MATRIX_ALIGNMENT";
     };
 }
 
@@ -443,6 +470,9 @@ type resource GLTFIssue {
     friend lightIssues[holding];
     friend materialIssues[holding];
     friend factorIssue[holding];
+    friend viewIssues[holding];
+    friend accessorIssues[holding];
+    friend boundIssues[holding];
 
     ctor holding(GLTFRule rule, string pointer, string what) {
         this.r = rule;
@@ -982,7 +1012,7 @@ type resource GLTFParser {
                 case Some(value: v): cast<isize>(v);
                 case None: 0;
             };
-            bool bounded = this.json.accessorAt(at: a).hasBounds();
+            bool bounded = boundsKept(accessor: this.json.accessorAt(at: a));
             string shape = this.json.accessorAt(at: a).typeName();
             int64 component = this.json.accessorAt(at: a).component();
             bool normalized = this.json.accessorAt(at: a).isNormalized();
@@ -1272,10 +1302,9 @@ fn GLTFPunctual punctualOf(const ref GltfLightJson light) {
 // What the file's cameras break of glTF's rules where `cameras` says they are built, each camera's in glTF-Validator's
 // order (40a561d, `lib/src/base/camera.dart`): both projections, then the one its type names, as the validator parses
 // that one alone, a perspective's yfov of π or more and an orthographic's negative xmag, then ymag. For a file the
-// refusals have held to glTF's rules, so a camera has the projection its type names.
-fn DynamicArray<GLTFIssue> cameraIssues(const ref GltfJson json, bool cameras) {
-    DynamicArray<GLTFIssue> out = DynamicArray.empty();
-    if (!cameras) { return out; }
+// refusals have held to glTF's rules, so a camera has the projection its type names. Each is added to `out`.
+fn void cameraIssues(const ref GltfJson json, bool cameras, ref DynamicArray<GLTFIssue> out) {
+    if (!cameras) { return; }
     for (isize i = 0; i < json.cameraCount(); i = i + 1) {
         string at = "/cameras/${i}";
         string kind = json.cameraAt(at: i).typeName();
@@ -1312,7 +1341,146 @@ fn DynamicArray<GLTFIssue> cameraIssues(const ref GltfJson json, bool cameras) {
             };
         }
     }
-    return out;
+}
+
+// What the file's buffer views break of glTF's rules, used or not, each added to `out` in the file's order, each view's
+// as glTF-Validator finds it (40a561d, `lib/src/base/buffer_view.dart`'s `fromMap`): a target glTF does not define, read
+// as none; a byteStride past its byteLength; and a byteStride on a view whose target is ELEMENT_ARRAY_BUFFER. For a file
+// the refusals have held to glTF's rules, so a byteStride is a multiple of 4 from 4 to 252.
+fn void viewIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+    for (isize i = 0; i < json.viewCount(); i = i + 1) {
+        string at = "/bufferViews/${i}";
+        GltfBufferViewJson view = json.viewAt(at: i);
+        int64 target = match (view.target) { case Some(value: t): t; case None: -1; };
+        if (target != -1 && target != 34962 && target != 34963) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInList, pointer: at + "/target",
+                                            what: "it is ${target}, where glTF allows 34962, ARRAY_BUFFER, and 34963, ELEMENT_ARRAY_BUFFER"));
+        }
+        match (view.byteStride) {
+            case Some(value: stride): {
+                int64 length = view.byteLength;
+                if (stride > length) {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferViewTooBigByteStride, pointer: at + "/byteStride",
+                                                    what: "it is ${stride}, past the view's byteLength, ${length}"));
+                }
+                if (target == 34963) {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferViewInvalidByteStride, pointer: at + "/byteStride",
+                                                    what: "a view of indices, its target ELEMENT_ARRAY_BUFFER, has a byteStride, which glTF gives vertex data alone"));
+                }
+            }
+            case None: { }
+        };
+    }
+}
+
+// What an accessor's `min` or `max`, `bound` at `at`, breaks, added to `out`, as glTF-Validator reads it (40a561d,
+// `lib/src/utils.dart`): a FLOAT accessor's empty, else of another count than its `shape`'s; an integer accessor's of
+// another count, else each number not an integer, else each outside its `component`'s range. Whether it is kept, as
+// the validator drops a bound that breaks one.
+fn bool boundIssues(const ref DynamicArray<float64> bound, const ref string at, const ref string shape, int64 component,
+                    ref DynamicArray<GLTFIssue> out) {
+    int64 n = valuesOf(shape: shape);
+    isize k = bound.length();
+    if (component == 5126 && k == 0) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::EmptyEntity, pointer: copy at, what: "it is empty, where a ${shape} has ${n} numbers"));
+        return false;
+    }
+    if (cast<int64>(k) != n) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::ArrayLengthNotInList, pointer: copy at, what: "it has ${k} numbers, where a ${shape} has ${n}"));
+        return false;
+    }
+    if (component == 5126) { return true; }
+    string kind = componentName(component: component);
+    string article = kind[0] == 0x55 ? "an" : "a";
+    float64 lo = component == 5120 ? -128.0 : component == 5122 ? -32768.0 : 0.0;
+    float64 hi = component == 5120 ? 127.0 : component == 5121 ? 255.0 : component == 5122 ? 32767.0 : component == 5123 ? 65535.0 : 4294967295.0;
+    bool kept = true;
+    for (isize i = 0; i < k; i = i + 1) {
+        float64 v = bound[i];
+        if (floor(x: v) != v) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::ArrayTypeMismatch, pointer: copy at,
+                                            what: "its number ${i}, ${v}, is not an integer, which ${article} ${kind} accessor's bounds are"));
+            kept = false;
+        } else if (v < lo || v > hi) {
+            int64 low = cast<int64>(lo);
+            int64 high = cast<int64>(hi);
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidGlValue, pointer: copy at,
+                                            what: "its number ${i}, ${v}, is outside ${kind}'s ${low} to ${high}"));
+            kept = false;
+        }
+    }
+    return kept;
+}
+
+// What the file's accessors break of glTF's rules in their JSON, used or not, each added to `out` in the file's order,
+// each accessor's as glTF-Validator finds it (40a561d, `lib/src/base/accessor.dart`'s `fromMap`, then its `link`): a
+// byteOffset without a bufferView; its `min`, then its `max`, as `boundIssues` holds them; a matrix's byteOffset off 4
+// bytes; then a sparse accessor's indices', then values', view with a byteStride. For a file the refusals have held to
+// glTF's rules, so a type and a component type are glTF's and a sparse accessor's views are the file's.
+fn void accessorIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+    for (isize i = 0; i < json.accessorCount(); i = i + 1) {
+        string at = "/accessors/${i}";
+        borrow json.accessorAt(at: i) as accessor {
+            bool viewed = accessor.view().isSome();
+            int64 offset = accessor.offset();
+            if (!viewed && accessor.hasOffset()) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::UnsatisfiedDependency, pointer: at + "/byteOffset",
+                                                what: "it is ${offset}, and the accessor has no bufferView, which a byteOffset needs"));
+            }
+            string shape = accessor.typeName();
+            int64 component = accessor.component();
+            // as the validator reads a bound only of a type and a component type of glTF's, an unused accessor not
+            // refused for either
+            if (valuesOf(shape: shape) > 0 && componentBytes(componentType: component) > 0) {
+                match (accessor.minOf()) {
+                    case Some(value: b): { boundIssues(bound: b, at: at + "/min", shape: shape, component: component, out: ref out); }
+                    case None: { }
+                };
+                match (accessor.maxOf()) {
+                    case Some(value: b): { boundIssues(bound: b, at: at + "/max", shape: shape, component: component, out: ref out); }
+                    case None: { }
+                };
+            }
+            if (viewed && matrixRows(shape: shape) > 0 && offset % 4 != 0) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::AccessorMatrixAlignment, pointer: at + "/byteOffset",
+                                                what: "it is ${offset}, off the 4 bytes glTF aligns a matrix to"));
+            }
+            match (accessor.sparseOf()) {
+                case Some(value: s): {
+                    // a view the file does not have is refused when the accessor is read, and an unused one's is not
+                    isize views = json.viewCount();
+                    bool indicesHeld = s.indices.bufferView >= 0 && s.indices.bufferView < cast<int64>(views);
+                    bool valuesHeld = s.values.bufferView >= 0 && s.values.bufferView < cast<int64>(views);
+                    if (indicesHeld && json.viewAt(at: cast<isize>(s.indices.bufferView)).byteStride.isSome()) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferViewInvalidByteStride, pointer: at + "/sparse/indices/bufferView",
+                                                        what: "the view of its sparse indices has a byteStride, which glTF gives vertex data alone"));
+                    }
+                    if (valuesHeld && json.viewAt(at: cast<isize>(s.values.bufferView)).byteStride.isSome()) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferViewInvalidByteStride, pointer: at + "/sparse/values/bufferView",
+                                                        what: "the view of its sparse values has a byteStride, which glTF gives vertex data alone"));
+                    }
+                }
+                case None: { }
+            };
+        }
+    }
+}
+
+// Whether an accessor's `min` and `max` are both kept as glTF-Validator keeps them, each its type's count of numbers,
+// an integer accessor's each an integer of its component's range: a POSITION without them has no bounds.
+fn bool boundsKept(const ref GltfAccessorJson accessor) {
+    DynamicArray<GLTFIssue> none = DynamicArray.empty();
+    string shape = accessor.typeName();
+    int64 component = accessor.component();
+    bool least = match (accessor.minOf()) {
+        case Some(value: b): boundIssues(bound: b, at: "", shape: shape, component: component, out: ref none);
+        case None: false;
+    };
+    bool most = match (accessor.maxOf()) {
+        case Some(value: b): boundIssues(bound: b, at: "", shape: shape, component: component, out: ref none);
+        case None: false;
+    };
+    return least && most;
 }
 
 // A number outside 0 to 1 at `at`, a material's factor, added to `out` as glTF-Validator's `getFloat` and `getFloatList`
@@ -2064,8 +2232,12 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     };
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: json, cameras: cameras, lights: lights);
-    // the rules the file breaks: its cameras', then its meshes', found as they are built, then its lights'
-    DynamicArray<GLTFIssue> issues = cameraIssues(json: json, cameras: cameras);
+    // the rules the file breaks: its views', its accessors', its cameras', then its meshes', found as they are built, its
+    // materials' and its lights'
+    DynamicArray<GLTFIssue> issues = DynamicArray.empty();
+    viewIssues(json: json, out: ref issues);
+    accessorIssues(json: json, out: ref issues);
+    cameraIssues(json: json, cameras: cameras, out: ref issues);
     GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
     Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes(issues: ref issues);
     BuiltMeshes kept = match (give meshes) {

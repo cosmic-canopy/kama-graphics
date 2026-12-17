@@ -5,6 +5,16 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: the glTF loader names what a file holds that the library does not draw yet** (kyoten's rendering.md §
+  Decided, 2026-12-14, the owner's entry on what the loader cannot draw yet). `GLTF.notDrawn()` lists each orthographic
+  camera, point and spot light, `POINTS`, `LINES`, `LINE_LOOP` and `LINE_STRIP` primitive, and `MASK` and `BLEND`
+  material, once each, typed (`GLTFUndrawn`, its numbers read as the file gives them), with its JSON pointer and the
+  FEATURES row that will draw it, and `parse` prints each as a line to stderr,
+  `@kama/graphics: glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`, as three.js's `GLTFLoader`
+  warns of what it skips. `GLTFLoader.printNotices()`, on by default, turns the printing off for a program that reads
+  the list itself. A material's `alphaCutoff` past float32's range is refused, as its factors are.
+- **Changed: the library's stderr lines are written in one place,** an internal module, where the renderer and the
+  scene each had a copy. The lines are as they were.
 - **Added: a glTF file's cameras and `KHR_lights_punctual` lights are placed in its scenes** (kyoten's rendering.md §
   Decided, 2026-12-16, the owner's entry on cameras and lights), built as three.js r187 builds them: a node of one
   object is that object, and of a mesh, a camera and a light a `Group` of them in that order. A perspective camera is a

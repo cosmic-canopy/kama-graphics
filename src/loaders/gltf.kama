@@ -35,11 +35,15 @@ import {
     graphics::loaders::gltf::readU32, graphics::loaders::gltf::readGlb,
     graphics::loaders::gltf::GltfCameraJson, graphics::loaders::gltf::GltfPerspectiveJson,
     graphics::loaders::gltf::GltfLightJson, graphics::loaders::gltf::camerasRefusal, graphics::loaders::gltf::lightsRefusal,
+    graphics::loaders::gltf::SPOT_OUTER, graphics::report::printLine,
     graphics::PerspectiveCamera, graphics::DirectionalLight, graphics::LightAim, graphics::Color,
     std::math::F32Vec3,
     Resolver,
 };
-export { GLTFLoader, GLTF, GLTFAsset, GLTFParser, GLTFError, GLTFErrorKind, GLTFMesh, GLTFPrimitive, GLTFMode };
+export {
+    GLTFLoader, GLTF, GLTFAsset, GLTFParser, GLTFError, GLTFErrorKind, GLTFMesh, GLTFPrimitive, GLTFMode, GLTFNotDrawn,
+    GLTFUndrawn, GLTFOrthographic, GLTFPunctual,
+};
 
 // What was wrong with a file.
 type enum GLTFErrorKind {
@@ -760,6 +764,172 @@ type resource GLTFParser {
     }
 }
 
+// An orthographic camera's projection, as glTF's `cameras[i].orthographic` gives it: half its width and half its
+// height, and its near and far planes.
+@generate(of)
+type value GLTFOrthographic {
+    public float32 xmag;
+    public float32 ymag;
+    public float32 znear;
+    public float32 zfar;
+}
+
+// A point or spot light as `KHR_lights_punctual` gives it: its colour, linear, its intensity in candela, and its range,
+// None where it reaches to infinity; white at 1 where the file gives neither.
+@generate(of)
+type value GLTFPunctual {
+    public Color color;
+    public float32 intensity;
+    public Optional<float32> range;
+}
+
+// What the loader read that the library does not draw yet, typed, each with the file's index of what it is: an
+// orthographic camera, its projection; a point or spot light, its colour, intensity and range, and a spot's cone,
+// 0 to π/4 where the file gives none, in radians from its axis; a POINTS primitive, and a LINES, LINE_LOOP or LINE_STRIP
+// one with its mode, whose geometry `GLTF.meshes()` gives; a MASK material, its `alphaCutoff`, 0.5 where the file gives
+// none, and a BLEND one, each material drawn opaque until the renderer draws alpha.
+type enum GLTFUndrawn {
+    OrthographicCamera(isize camera, GLTFOrthographic projection),
+    PointLight(isize light, GLTFPunctual punctual),
+    SpotLight(isize light, GLTFPunctual punctual, float32 innerConeAngle, float32 outerConeAngle),
+    Points(isize mesh, isize primitive),
+    Lines(isize mesh, isize primitive, GLTFMode mode),
+    AlphaMask(isize material, float32 alphaCutoff),
+    AlphaBlend(isize material)
+}
+
+// One thing a glTF file holds that the library does not draw yet (kyoten's rendering.md § Decided, 2026-12-14): what it
+// is, typed, the JSON pointer of where the file holds it, the FEATURES row that will draw it, and the line the loader
+// prints for it.
+type resource GLTFNotDrawn {
+    GLTFUndrawn it;
+    string at;
+    string row;
+    string words;
+
+    friend notDrawnOf[holding];
+
+    ctor holding(GLTFUndrawn item, string pointer, string feature, string what) {
+        this.it = item;
+        this.at = give pointer;
+        this.row = give feature;
+        this.words = give what;
+    }
+
+    public const fn GLTFUndrawn item() { return this.it; }
+    // Where the file holds it: `/cameras/1`, `/meshes/0/primitives/2`, `/materials/3` or
+    // `/extensions/KHR_lights_punctual/lights/0`.
+    public const fn string pointer() { return copy this.at; }
+    // The test name of the FEATURES row that will draw it: `camera-ortho`, `light-point`, `light-spot`, `points`,
+    // `lines` or `alpha`.
+    public const fn string feature() { return copy this.row; }
+    // What it is, in words: "an orthographic camera", "a LINE_STRIP primitive", "a material of alphaMode BLEND".
+    public const fn string what() { return copy this.words; }
+    // "glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)", the line the loader prints for it.
+    public const fn string message() {
+        string where = copy this.at;
+        string what = copy this.words;
+        string feature = copy this.row;
+        return "glTF: ${where}, ${what}, is read but not drawn yet (FEATURES: ${feature})";
+    }
+}
+
+fn string modeWord(int64 mode) {
+    if (mode == 0) { return "POINTS"; }
+    if (mode == 1) { return "LINES"; }
+    if (mode == 2) { return "LINE_LOOP"; }
+    return "LINE_STRIP";
+}
+
+// Light `light`'s colour, intensity and range, with the extension's defaults where the file gives none.
+fn GLTFPunctual punctualOf(const ref GltfLightJson light) {
+    Color color = Color.fromLinear(r: 1.0, g: 1.0, b: 1.0);
+    match (light.colorOf()) {
+        case Some(value: c): { color = Color.fromLinear(r: cast<float32>(c[0]), g: cast<float32>(c[1]), b: cast<float32>(c[2])); }
+        case None: { }
+    };
+    float32 intensity = match (light.intensityOf()) { case Some(value: v): cast<float32>(v); case None: 1.0; };
+    Optional<float32> range = match (light.rangeOf()) {
+        case Some(value: v): Optional::Some(value: cast<float32>(v));
+        case None: Optional::None;
+    };
+    return GLTFPunctual.of(color: color, intensity: intensity, range: range);
+}
+
+// What the file holds that the library does not draw yet, each once, whether or not a scene reaches it, so nothing is
+// dropped silently (kyoten's rendering.md § Decided, 2026-12-14): its orthographic cameras where `cameras` says the
+// file's cameras are built, then its meshes' POINTS, LINES, LINE_LOOP and LINE_STRIP primitives, then its MASK and BLEND
+// materials, then its point and spot lights where `lights` says its lights are. For a file the refusals have held to
+// glTF's rules, so an orthographic camera has its projection and every number fits a float32.
+fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, bool lights) {
+    DynamicArray<GLTFNotDrawn> out = DynamicArray.empty();
+    if (cameras) {
+        for (isize i = 0; i < json.cameraCount(); i = i + 1) {
+            if (json.cameraAt(at: i).typeName() == "orthographic") {
+                match (json.cameraAt(at: i).orthographicOf()) {
+                    case Some(value: o): {
+                        GLTFOrthographic projection = GLTFOrthographic.of(xmag: cast<float32>(o.xmag), ymag: cast<float32>(o.ymag),
+                                                                          znear: cast<float32>(o.znear), zfar: cast<float32>(o.zfar));
+                        out.add(item: GLTFNotDrawn.holding(item: GLTFUndrawn::OrthographicCamera(camera: i, projection: projection),
+                                                           pointer: "/cameras/${i}", feature: "camera-ortho",
+                                                           what: "an orthographic camera"));
+                    }
+                    case None: { }
+                };
+            }
+        }
+    }
+    for (isize m = 0; m < json.meshCount(); m = m + 1) {
+        for (isize j = 0; j < json.meshAt(at: m).primitiveList().length(); j = j + 1) {
+            int64 mode = json.meshAt(at: m).primitiveList()[j].modeNumber();
+            if (mode >= 0 && mode <= 3) {
+                string word = modeWord(mode: mode);
+                GLTFUndrawn item = mode == 0 ? GLTFUndrawn::Points(mesh: m, primitive: j)
+                                             : GLTFUndrawn::Lines(mesh: m, primitive: j, mode: modeOf(mode: mode));
+                out.add(item: GLTFNotDrawn.holding(item: item, pointer: "/meshes/${m}/primitives/${j}",
+                                                   feature: mode == 0 ? "points" : "lines", what: "a ${word} primitive"));
+            }
+        }
+    }
+    for (isize i = 0; i < json.materialCount(); i = i + 1) {
+        string mode = match (json.materialAt(at: i).alphaModeText()) { case Some(value: t): give t; case None: "OPAQUE"; };
+        if (mode == "MASK") {
+            float32 cutoff = match (json.materialAt(at: i).alphaCutoffValue()) { case Some(value: v): cast<float32>(v); case None: 0.5; };
+            out.add(item: GLTFNotDrawn.holding(item: GLTFUndrawn::AlphaMask(material: i, alphaCutoff: cutoff),
+                                               pointer: "/materials/${i}", feature: "alpha",
+                                               what: "a material of alphaMode MASK"));
+        } else if (mode == "BLEND") {
+            out.add(item: GLTFNotDrawn.holding(item: GLTFUndrawn::AlphaBlend(material: i), pointer: "/materials/${i}",
+                                               feature: "alpha", what: "a material of alphaMode BLEND"));
+        }
+    }
+    if (lights) {
+        for (isize i = 0; i < json.lightCount(); i = i + 1) {
+            string kind = json.lightAt(at: i).typeName();
+            if (kind == "point") {
+                out.add(item: GLTFNotDrawn.holding(item: GLTFUndrawn::PointLight(light: i, punctual: punctualOf(light: json.lightAt(at: i))),
+                                                   pointer: "/extensions/KHR_lights_punctual/lights/${i}",
+                                                   feature: "light-point", what: "a point light"));
+            } else if (kind == "spot") {
+                float32 inner = 0.0;
+                float32 outer = cast<float32>(SPOT_OUTER);
+                match (json.lightAt(at: i).spotOf()) {
+                    case Some(value: s): {
+                        match (s.innerConeAngle) { case Some(value: v): { inner = cast<float32>(v); } case None: { } };
+                        match (s.outerConeAngle) { case Some(value: v): { outer = cast<float32>(v); } case None: { } };
+                    }
+                    case None: { }
+                };
+                out.add(item: GLTFNotDrawn.holding(item: GLTFUndrawn::SpotLight(light: i, punctual: punctualOf(light: json.lightAt(at: i)),
+                                                                                 innerConeAngle: inner, outerConeAngle: outer),
+                                                   pointer: "/extensions/KHR_lights_punctual/lights/${i}",
+                                                   feature: "light-spot", what: "a spot light"));
+            }
+        }
+    }
+    return out;
+}
+
 // Which node, mesh, primitive, camera and light of the file each object the scenes hold came from: -1 for none.
 type resource Origins {
     DynamicArray<Shared<Object3D>> objects;
@@ -1205,14 +1375,16 @@ type resource GLTF {
     GLTFParser p;
     BuiltScenes s;
     BuiltMeshes ms;
+    DynamicArray<GLTFNotDrawn> undrawn;
 
     friend built[made];
 
-    ctor made(GLTFAsset asset, GLTFParser parser, BuiltScenes scenes, BuiltMeshes meshes) {
+    ctor made(GLTFAsset asset, GLTFParser parser, BuiltScenes scenes, BuiltMeshes meshes, DynamicArray<GLTFNotDrawn> notDrawn) {
         this.a = give asset;
         this.p = give parser;
         this.s = give scenes;
         this.ms = give meshes;
+        this.undrawn = give notDrawn;
     }
 
     public const fn const ref GLTFAsset asset() { return this.a; }
@@ -1260,6 +1432,14 @@ type resource GLTF {
     // The file's `KHR_lights_punctual` light `object` was built from, in every scene: a light, or the `Group` standing in
     // for one the library does not draw yet; None for any other object.
     public const fn Optional<isize> lightIndexOf(const Shared<Object3D> object) { return this.s.lightOf(object: object); }
+
+    // What the file holds that the library does not draw yet, each read whole and kept, with its JSON pointer and the
+    // FEATURES row that will draw it (kyoten's rendering.md § Decided, 2026-12-14): its orthographic cameras, its
+    // POINTS, LINES, LINE_LOOP and LINE_STRIP primitives, its MASK and BLEND materials, and its point and spot lights, in
+    // that order, each once whether or not a scene reaches it. A camera or light `GLTFLoader.loadCameras()` or
+    // `loadLights()` turned off is not listed. The loader prints each as it reads the file, unless told not to
+    // (`GLTFLoader.printNotices()`).
+    public const fn const ref DynamicArray<GLTFNotDrawn> notDrawn() { return this.undrawn; }
 }
 
 // The file as a `GLTF`, once its nodes and scenes are held to glTF's rules: a refusal is `Invalid` at its pointer.
@@ -1292,6 +1472,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case None: { }
     };
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
+    DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: json, cameras: cameras, lights: lights);
     GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
     Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes();
     BuiltMeshes kept = match (give meshes) {
@@ -1299,7 +1480,8 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Err(error: e): { return Result::Err(error: give e); }
     };
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
-    return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept));
+    return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,
+                                       notDrawn: give undrawn));
 }
 
 // Why a URI was refused, in words, which the loader gives with the URI's pointer.
@@ -1349,6 +1531,7 @@ fn Result<string, Reason> pathOf(const ref string uri) {
 type resource GLTFLoader {
     bool withCameras = true;
     bool withLights = true;
+    bool printing = true;
 
     public ctor make() { }
 
@@ -1362,6 +1545,13 @@ type resource GLTFLoader {
     // `load_lights`: off, a file's sun does not light the scene it is placed in.
     public const fn bool loadLights() { return this.withLights; }
     public fn ref bool loadLightsMut() { return this.withLights; }
+    // Whether `parse` prints each thing a file holds that the library does not draw yet, `GLTF.notDrawn()`'s each item
+    // as a line to stderr, `@kama/graphics: glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`: true by
+    // default, as three.js's `GLTFLoader` warns of what it skips and the renderer prints a misuse, so a one-shot program
+    // hears of a point light it does not light with; off for a program that reads the list itself (kyoten's
+    // rendering.md § Decided, 2026-12-14). A file refused prints nothing.
+    public const fn bool printNotices() { return this.printing; }
+    public fn ref bool printNoticesMut() { return this.printing; }
 
     // The `.gltf` JSON or `.glb` in `bytes`, its files read through `resolver`, as three.js's `parse`.
     public fn Result<GLTF, GLTFError> parse(ConstView<uint8> bytes, Resolver resolver) {
@@ -1499,7 +1689,19 @@ type resource GLTFLoader {
             buffers.add(item: give data);
             lengths.add(item: cast<isize>(declared));
         }
-        return built(json: give json, buffers: give buffers, lengths: give lengths, cameras: this.withCameras,
-                     lights: this.withLights);
+        Result<GLTF, GLTFError> made = built(json: give json, buffers: give buffers, lengths: give lengths,
+                                             cameras: this.withCameras, lights: this.withLights);
+        if (this.printing) {
+            match (made) {
+                case Ok(value: g): {
+                    for (isize i = 0; i < g.notDrawn().length(); i = i + 1) {
+                        string line = g.notDrawn()[i].message();
+                        printLine(words: line);
+                    }
+                }
+                case Err(error: _): { }
+            };
+        }
+        return made;
     }
 }

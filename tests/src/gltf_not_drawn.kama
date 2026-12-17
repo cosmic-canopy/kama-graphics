@@ -1,0 +1,293 @@
+// GFX-2's first part, step 1d's fourth part: what a glTF file holds that the library does not draw yet, kept and printed
+// (kyoten's rendering.md § Decided, 2026-12-14, the owner's entry on what the glTF loader cannot draw yet). With no GPU:
+// `GLTF.notDrawn()` lists each of the file's orthographic cameras, point and spot lights, POINTS, LINES, LINE_LOOP and
+// LINE_STRIP primitives, and MASK and BLEND materials, once each, whether or not a scene reaches it, typed, with its
+// JSON pointer and its FEATURES row, the cameras first, then the primitives, the materials and the lights; a kind
+// `loadCameras` or `loadLights` turns off is not listed; each item's `message()` is the line the loader prints; and
+// `printNotices()` is on by default. The printing itself only the run's output shows: `gltfNoticesPrinted` prints four
+// lines through a loader that prints, and none through one told not to or for a file refused, which the gate counts
+// (tools/test.sh's `refusalsPrinted`).
+
+import {
+    std::collections::DynamicArray,
+    graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::NoFiles,
+    graphics::loaders::GLTFNotDrawn, graphics::loaders::GLTFUndrawn, graphics::loaders::GLTFMode,
+    Verdicts, Bin, positions, kindName,
+};
+export { gltfNotDrawnCases, gltfNoticesPrinted };
+
+// "" when `got` is `want`, else both.
+fn string expect(const ref string got, const ref string want) {
+    return got == want ? "" : "it is " + got + ", not " + want + "; ";
+}
+
+// The file read with its cameras and lights as `cameras` and `lights` say, by a loader that prints nothing.
+fn Result<GLTF, GLTFError> quietly(const ref DynamicArray<uint8> file, bool cameras, bool lights) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.loadCamerasMut() = cameras;
+    loader.loadLightsMut() = lights;
+    loader.printNoticesMut() = false;
+    NoFiles none = NoFiles.make();
+    return loader.parse(bytes: file.view(), resolver: none);
+}
+
+fn string modeName(GLTFMode m) {
+    return match (m) {
+        case Points: "Points";
+        case Lines: "Lines";
+        case LineLoop: "LineLoop";
+        case LineStrip: "LineStrip";
+        case Triangles: "Triangles";
+        case TriangleStrip: "TriangleStrip";
+        case TriangleFan: "TriangleFan";
+    };
+}
+
+fn string maybe(Optional<float32> v) { return match (v) { case Some(value: x): "${x}"; case None: "-"; }; }
+
+// What item `n` holds, typed, as one line: `ortho c1 2 1.5 0.25 40`, `point l0 1 0.5 0.25 i3 r10`,
+// `spot l0 … 0.1 0.5`, `points m0 p1`, `lines m0 p2 Lines`, `mask t2 0.25`, `blend t4`.
+fn string typed(const ref GLTFNotDrawn n) {
+    GLTFUndrawn it = n.item();
+    return match (it) {
+        case OrthographicCamera(camera: c, projection: p): {
+            float32 x = p.xmag;
+            float32 y = p.ymag;
+            float32 near = p.znear;
+            float32 far = p.zfar;
+            := "ortho c${c} ${x} ${y} ${near} ${far}";
+        }
+        case PointLight(light: l, punctual: p): {
+            float32 r = p.color.linearR();
+            float32 g = p.color.linearG();
+            float32 b = p.color.linearB();
+            float32 i = p.intensity;
+            string range = maybe(v: p.range);
+            := "point l${l} ${r} ${g} ${b} i${i} r${range}";
+        }
+        case SpotLight(light: l, punctual: p, innerConeAngle: inner, outerConeAngle: outer): {
+            float32 r = p.color.linearR();
+            float32 g = p.color.linearG();
+            float32 b = p.color.linearB();
+            float32 i = p.intensity;
+            string range = maybe(v: p.range);
+            := "spot l${l} ${r} ${g} ${b} i${i} r${range} ${inner} ${outer}";
+        }
+        case Points(mesh: m, primitive: q): "points m${m} p${q}";
+        case Lines(mesh: m, primitive: q, mode: mode): {
+            string name = modeName(m: mode);
+            := "lines m${m} p${q} ${name}";
+        }
+        case AlphaMask(material: t, alphaCutoff: cut): "mask t${t} ${cut}";
+        case AlphaBlend(material: t): "blend t${t}";
+    };
+}
+
+// Each item of `g.notDrawn()`, as `<pointer> <feature> <typed>`, joined by " | ".
+fn string listed(const ref GLTF g) {
+    string out = "";
+    for (isize i = 0; i < g.notDrawn().length(); i = i + 1) {
+        string at = g.notDrawn()[i].pointer();
+        string row = g.notDrawn()[i].feature();
+        string what = typed(n: g.notDrawn()[i]);
+        string one = at + " " + row + " " + what;
+        out = out + (i == 0 ? "" : " | ") + one;
+    }
+    return out;
+}
+
+// The file of `rest`'s list, read with its cameras and lights as `cameras` and `lights` say, or why it was refused.
+fn string listOf(ref Bin bin, const ref string rest, bool cameras, bool lights) {
+    Result<GLTF, GLTFError> r = quietly(file: bin.file(rest: rest), cameras: cameras, lights: lights);
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): listed(g: g);
+    };
+}
+
+// The file of `rest`'s items' `what()` and `message()`, each on a line of its own.
+fn string wordsOf(ref Bin bin, const ref string rest) {
+    Result<GLTF, GLTFError> r = quietly(file: bin.file(rest: rest), cameras: true, lights: true);
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.notDrawn().length(); i = i + 1) {
+                string what = g.notDrawn()[i].what();
+                string said = g.notDrawn()[i].message();
+                out = out + what + " => " + said + "\n";
+            }
+            := give out;
+        }
+    };
+}
+
+// The document's `KHR_lights_punctual` with `list`, its lights.
+fn string lightsOf(const ref string list) {
+    return "\"extensions\": {\"KHR_lights_punctual\": {\"lights\": [" + list + "]}}";
+}
+
+// A node's `KHR_lights_punctual`, holding light `l`.
+fn string holds(isize l) { return "\"extensions\": {\"KHR_lights_punctual\": {\"light\": ${l}}}"; }
+
+// A file of one of each kind the library does not draw, in an order of members unlike the list's: a point light, a
+// BLEND material, a mesh of a LINES primitive drawing it, and an orthographic camera, each used by a node.
+fn string eachKind(isize p) {
+    return lightsOf(list: "{\"type\": \"point\"}") + ", \"materials\": [{\"alphaMode\": \"BLEND\"}], "
+        + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 1, \"material\": 0}]}], "
+        + "\"cameras\": [{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 1, \"ymag\": 1, \"znear\": 0, \"zfar\": 10}}], "
+        + "\"nodes\": [{\"mesh\": 0}, {\"camera\": 0}, {" + holds(l: 0) + "}], \"scenes\": [{\"nodes\": [0, 1, 2]}]";
+}
+
+unsafe fn void gltfNotDrawnCases(ref Verdicts found) {
+    Bin bin = Bin.make();
+    isize p = bin.floats(values: positions(n: 4), shape: "VEC3", size: 3);
+    string one = "{\"attributes\": {\"POSITION\": ${p}}}";
+    string persp = "{\"type\": \"perspective\", \"perspective\": {\"yfov\": 0.8, \"znear\": 0.1}}";
+
+    // what the library draws lists nothing: a perspective camera, a directional light, triangles, strips and fans, and
+    // materials OPAQUE and with no alphaMode
+    string rest = "\"cameras\": [" + persp + "], " + lightsOf(list: "{\"type\": \"directional\"}")
+        + ", \"materials\": [{\"alphaMode\": \"OPAQUE\", \"alphaCutoff\": 0.3}, {}], "
+        + "\"meshes\": [{\"primitives\": [" + one + ", {\"attributes\": {\"POSITION\": ${p}}, \"mode\": 4, \"material\": 0}, "
+        + "{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 5, \"material\": 1}, {\"attributes\": {\"POSITION\": ${p}}, \"mode\": 6}]}], "
+        + "\"nodes\": [{\"camera\": 0}, {\"mesh\": 0}, {" + holds(l: 0) + "}], \"scenes\": [{\"nodes\": [0, 1, 2]}]";
+    found.add(name: "glTF notDrawn: a file of what the library draws lists nothing: a perspective camera, a sun, triangles, strips, fans, OPAQUE and no alphaMode",
+              why: expect(got: listOf(bin: ref bin, rest: rest, cameras: true, lights: true), want: ""));
+
+    // an orthographic camera, with its numbers, at its pointer, beside a perspective camera that is not listed
+    rest = "\"cameras\": [" + persp + ", {\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 2, \"ymag\": 1.5, \"znear\": 0.25, \"zfar\": 40}}], "
+        + "\"nodes\": [{\"camera\": 1}], \"scenes\": [{\"nodes\": [0]}]";
+    found.add(name: "glTF notDrawn: an orthographic camera is listed at /cameras/i with its xmag, ymag, znear and zfar (FEATURES: camera-ortho)",
+              why: expect(got: listOf(bin: ref bin, rest: rest, cameras: true, lights: true),
+                           want: "/cameras/1 camera-ortho ortho c1 2 1.5 0.25 40"));
+
+    // point lights, with the file's numbers and with KHR_lights_punctual's defaults, beside a sun that is not listed
+    rest = lightsOf(list: "{\"type\": \"directional\"}, {\"type\": \"point\", \"color\": [1, 0.5, 0.25], \"intensity\": 3, \"range\": 10}, {\"type\": \"point\"}")
+        + ", \"nodes\": [{" + holds(l: 1) + "}, {" + holds(l: 2) + "}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    found.add(name: "glTF notDrawn: a point light is listed with its linear colour, intensity and range, white at 1 and no range where the file gives none (FEATURES: light-point)",
+              why: expect(got: listOf(bin: ref bin, rest: rest, cameras: true, lights: true),
+                           want: "/extensions/KHR_lights_punctual/lights/1 light-point point l1 1 0.5 0.25 i3 r10 | "
+                               + "/extensions/KHR_lights_punctual/lights/2 light-point point l2 1 1 1 i1 r-"));
+
+    // spot lights, with the file's cone and with the extension's defaults, 0 and π/4, a spot with no `spot` too
+    rest = lightsOf(list: "{\"type\": \"spot\", \"color\": [0, 1, 0.5], \"intensity\": 2, \"range\": 5, \"spot\": {\"innerConeAngle\": 0.1, \"outerConeAngle\": 0.5}}, "
+                        + "{\"type\": \"spot\", \"spot\": {}}, {\"type\": \"spot\"}")
+        + ", \"nodes\": [{" + holds(l: 0) + "}, {" + holds(l: 1) + "}, {" + holds(l: 2) + "}], \"scenes\": [{\"nodes\": [0, 1, 2]}]";
+    found.add(name: "glTF notDrawn: a spot light is listed with its colour, intensity, range and cone, the cone 0 to π/4 where the file gives none (FEATURES: light-spot)",
+              why: expect(got: listOf(bin: ref bin, rest: rest, cameras: true, lights: true),
+                           want: "/extensions/KHR_lights_punctual/lights/0 light-spot spot l0 0 1 0.5 i2 r5 0.1 0.5 | "
+                               + "/extensions/KHR_lights_punctual/lights/1 light-spot spot l1 1 1 1 i1 r- 0 0.7853982 | "
+                               + "/extensions/KHR_lights_punctual/lights/2 light-spot spot l2 1 1 1 i1 r- 0 0.7853982"));
+
+    // point and line primitives, each at its pointer with its mode, beside triangles that are not listed
+    rest = "\"meshes\": [{\"primitives\": [" + one + ", {\"attributes\": {\"POSITION\": ${p}}, \"mode\": 0}, "
+        + "{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 1}, {\"attributes\": {\"POSITION\": ${p}}, \"mode\": 2}]}, "
+        + "{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 3}]}], "
+        + "\"nodes\": [{\"mesh\": 0}, {\"mesh\": 1}], \"scenes\": [{\"nodes\": [0, 1]}]";
+    found.add(name: "glTF notDrawn: a POINTS primitive is listed at /meshes/m/primitives/p (FEATURES: points), and LINES, LINE_LOOP and LINE_STRIP with their mode (FEATURES: lines)",
+              why: expect(got: listOf(bin: ref bin, rest: rest, cameras: true, lights: true),
+                           want: "/meshes/0/primitives/1 points points m0 p1 | /meshes/0/primitives/2 lines lines m0 p2 Lines | "
+                               + "/meshes/0/primitives/3 lines lines m0 p3 LineLoop | /meshes/1/primitives/0 lines lines m1 p0 LineStrip"));
+
+    // MASK with and without its cutoff, and BLEND; OPAQUE and no alphaMode are not listed
+    rest = "\"materials\": [{\"alphaMode\": \"OPAQUE\"}, {}, {\"alphaMode\": \"MASK\", \"alphaCutoff\": 0.25}, "
+        + "{\"alphaMode\": \"MASK\"}, {\"alphaMode\": \"BLEND\", \"alphaCutoff\": 0.75}]";
+    found.add(name: "glTF notDrawn: a MASK material is listed at /materials/i with its alphaCutoff, 0.5 where the file gives none, and a BLEND one with none (FEATURES: alpha)",
+              why: expect(got: listOf(bin: ref bin, rest: rest, cameras: true, lights: true),
+                           want: "/materials/2 alpha mask t2 0.25 | /materials/3 alpha mask t3 0.5 | /materials/4 alpha blend t4"));
+
+    // a MASK material's alphaCutoff past float32's range is refused, as every factor of a material is
+    rest = "\"materials\": [{\"alphaMode\": \"MASK\", \"alphaCutoff\": 1e39}]";
+    Result<GLTF, GLTFError> huge = quietly(file: bin.file(rest: rest), cameras: true, lights: true);
+    string past = match (huge) {
+        case Ok(value: _): "it was read, not refused at /materials/0/alphaCutoff; ";
+        case Err(error: e): {
+            string at = e.pointer();
+            string said = e.message();
+            string kind = kindName(k: e.kind());
+            := kind == "Invalid" && at == "/materials/0/alphaCutoff" && said.contains(substring: "past float32's range")
+                ? "" : "refused as ${kind} at '${at}': ${said}; ";
+        }
+    };
+    found.add(name: "glTF notDrawn: an alphaCutoff past float32's range is refused at its pointer, as a material's factors are",
+              why: give past);
+
+    // the order: cameras, then the meshes' primitives, then the materials, then the lights, whatever the file's order
+    found.add(name: "glTF notDrawn: the list is the cameras', then the primitives', the materials' and the lights', whatever order the file's members are in",
+              why: expect(got: listOf(bin: ref bin, rest: eachKind(p: p), cameras: true, lights: true),
+                           want: "/cameras/0 camera-ortho ortho c0 1 1 0 10 | /meshes/0/primitives/0 lines lines m0 p0 Lines | "
+                               + "/materials/0 alpha blend t0 | /extensions/KHR_lights_punctual/lights/0 light-point point l0 1 1 1 i1 r-"));
+
+    // each listed once, used by two nodes or by none
+    rest = "\"cameras\": [{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 1, \"ymag\": 1, \"znear\": 0, \"zfar\": 10}}, "
+        + "{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 3, \"ymag\": 3, \"znear\": 1, \"zfar\": 9}}], "
+        + lightsOf(list: "{\"type\": \"point\"}, {\"type\": \"spot\"}")
+        + ", \"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 0}]}, {\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 1}]}], "
+        + "\"nodes\": [{\"camera\": 0, \"mesh\": 0, " + holds(l: 0) + "}, {\"camera\": 0, \"mesh\": 0, " + holds(l: 0) + "}], "
+        + "\"scenes\": [{\"nodes\": [0, 1]}, {\"nodes\": [0]}]";
+    found.add(name: "glTF notDrawn: each is listed once, whether two nodes and two scenes use it or no node does",
+              why: expect(got: listOf(bin: ref bin, rest: rest, cameras: true, lights: true),
+                           want: "/cameras/0 camera-ortho ortho c0 1 1 0 10 | /cameras/1 camera-ortho ortho c1 3 3 1 9 | "
+                               + "/meshes/0/primitives/0 points points m0 p0 | /meshes/1/primitives/0 lines lines m1 p0 Lines | "
+                               + "/extensions/KHR_lights_punctual/lights/0 light-point point l0 1 1 1 i1 r- | "
+                               + "/extensions/KHR_lights_punctual/lights/1 light-spot spot l1 1 1 1 i1 r- 0 0.7853982"));
+
+    // loadCameras or loadLights off: that kind is not listed, and the rest is
+    string off = expect(got: listOf(bin: ref bin, rest: eachKind(p: p), cameras: false, lights: true),
+                        want: "/meshes/0/primitives/0 lines lines m0 p0 Lines | /materials/0 alpha blend t0 | "
+                            + "/extensions/KHR_lights_punctual/lights/0 light-point point l0 1 1 1 i1 r-")
+        + expect(got: listOf(bin: ref bin, rest: eachKind(p: p), cameras: true, lights: false),
+                 want: "/cameras/0 camera-ortho ortho c0 1 1 0 10 | /meshes/0/primitives/0 lines lines m0 p0 Lines | /materials/0 alpha blend t0")
+        + expect(got: listOf(bin: ref bin, rest: eachKind(p: p), cameras: false, lights: false),
+                 want: "/meshes/0/primitives/0 lines lines m0 p0 Lines | /materials/0 alpha blend t0");
+    found.add(name: "glTF notDrawn: with loadCameras or loadLights off that kind is not listed, as the program asked for none, and the rest is",
+              why: give off);
+
+    // each item's words and the line the loader prints for it, byte for byte
+    rest = "\"cameras\": [{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 1, \"ymag\": 1, \"znear\": 0, \"zfar\": 10}}], "
+        + lightsOf(list: "{\"type\": \"point\"}, {\"type\": \"spot\"}")
+        + ", \"materials\": [{\"alphaMode\": \"MASK\"}, {\"alphaMode\": \"BLEND\"}], "
+        + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 0}, {\"attributes\": {\"POSITION\": ${p}}, \"mode\": 1}, "
+        + "{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 2}, {\"attributes\": {\"POSITION\": ${p}}, \"mode\": 3}]}]";
+    found.add(name: "glTF notDrawn: each item says what it is and the line printed for it, `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`",
+              why: expect(got: wordsOf(bin: ref bin, rest: rest),
+                           want: "an orthographic camera => glTF: /cameras/0, an orthographic camera, is read but not drawn yet (FEATURES: camera-ortho)\n"
+                               + "a POINTS primitive => glTF: /meshes/0/primitives/0, a POINTS primitive, is read but not drawn yet (FEATURES: points)\n"
+                               + "a LINES primitive => glTF: /meshes/0/primitives/1, a LINES primitive, is read but not drawn yet (FEATURES: lines)\n"
+                               + "a LINE_LOOP primitive => glTF: /meshes/0/primitives/2, a LINE_LOOP primitive, is read but not drawn yet (FEATURES: lines)\n"
+                               + "a LINE_STRIP primitive => glTF: /meshes/0/primitives/3, a LINE_STRIP primitive, is read but not drawn yet (FEATURES: lines)\n"
+                               + "a material of alphaMode MASK => glTF: /materials/0, a material of alphaMode MASK, is read but not drawn yet (FEATURES: alpha)\n"
+                               + "a material of alphaMode BLEND => glTF: /materials/1, a material of alphaMode BLEND, is read but not drawn yet (FEATURES: alpha)\n"
+                               + "a point light => glTF: /extensions/KHR_lights_punctual/lights/0, a point light, is read but not drawn yet (FEATURES: light-point)\n"
+                               + "a spot light => glTF: /extensions/KHR_lights_punctual/lights/1, a spot light, is read but not drawn yet (FEATURES: light-spot)\n"));
+
+    // printing: on by default, and off once a program turns it off
+    GLTFLoader told = GLTFLoader.make();
+    string flag = told.printNotices() ? "" : "printNotices() is false by default; ";
+    told.printNoticesMut() = false;
+    if (told.printNotices()) { flag = flag + "printNotices() is still true once turned off; "; }
+    found.add(name: "glTF notDrawn: GLTFLoader.printNotices() is true by default, as the renderer's printErrors(), and reads back false once turned off",
+              why: give flag);
+}
+
+// The loader's printing, which only the run's output shows (tools/test.sh's `refusalsPrinted` counts it): a loader that
+// prints reads `eachKind`'s file and prints its four lines, once each; one told not to reads it and prints none; and
+// the loader that prints reads a file it refuses, which holds an orthographic camera, and prints nothing for it.
+fn void gltfNoticesPrinted(ref Verdicts found) {
+    Bin bin = Bin.make();
+    isize p = bin.floats(values: positions(n: 4), shape: "VEC3", size: 3);
+    DynamicArray<uint8> file = bin.file(rest: eachKind(p: p));
+    NoFiles none = NoFiles.make();
+    GLTFLoader loud = GLTFLoader.make();
+    Result<GLTF, GLTFError> r = loud.parse(bytes: file.view(), resolver: none);
+    string why = match (r) { case Ok(value: _): ""; case Err(error: e): "the file that prints was refused: " + e.message() + "; "; };
+    Result<GLTF, GLTFError> q = quietly(file: file, cameras: true, lights: true);
+    why = why + match (q) { case Ok(value: _): ""; case Err(error: e): "the quiet loader refused the file: " + e.message() + "; "; };
+    DynamicArray<uint8> broken = bin.file(rest: "\"cameras\": [{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 1, \"ymag\": 1, \"znear\": 0, \"zfar\": 10}}], "
+                                               + "\"nodes\": [{\"camera\": 0, \"children\": [0]}], \"scenes\": [{\"nodes\": [0]}]");
+    Result<GLTF, GLTFError> b = loud.parse(bytes: broken.view(), resolver: none);
+    why = why + match (b) { case Ok(value: _): "the file of a node its own child was read; "; case Err(error: _): ""; };
+    found.add(name: "glTF notDrawn: a loader that prints read a file of each kind, a quiet one read it too, and a file refused was refused (the gate counts the lines)",
+              why: give why);
+}

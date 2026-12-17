@@ -1243,8 +1243,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - an index that is not one unsigned integer an item (uint8, uint16 or uint32, not normalized), an index holding its
     type's largest value, which glTF reserves for primitive restart, or an index past the last vertex;
   - a `mode` outside glTF's 0 to 6;
-  - a material's `baseColorFactor` of other than four numbers or `emissiveFactor` of other than three, a factor past
-    float32's range, as a node's transform is refused, and an `alphaMode` other than `OPAQUE`, `MASK` and `BLEND`.
+  - a material's `baseColorFactor` of other than four numbers or `emissiveFactor` of other than three, a factor or its
+    `alphaCutoff` past float32's range, as a node's transform is refused, and an `alphaMode` other than `OPAQUE`, `MASK`
+    and `BLEND`.
 
   What only breaks a rule glTF-Validator holds is read as three.js reads it: a normal off unit length, a colour outside
   0 to 1, a `POSITION` with no `min` and `max` or none at all, data not aligned to 4 bytes, an attribute name glTF does
@@ -1267,6 +1268,27 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   orthographic camera's four, is `Json` at that member. What only breaks a rule glTF-Validator holds is read as
   three.js reads it: a `yfov` of π or more, a negative `xmag` or `ymag`, a camera with both projections, a colour
   outside 0 to 1, a negative intensity, a directional light's `range`, and a spot light with no `spot`.
+- **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, so
+  nothing is dropped silently (kyoten's rendering.md § Decided, 2026-12-14): its orthographic cameras, its `POINTS`,
+  `LINES`, `LINE_LOOP` and `LINE_STRIP` primitives, its `MASK` and `BLEND` materials, and its point and spot lights, in
+  that order, each once, whether or not a scene reaches it. A camera or light `loadCameras()` or `loadLights()` turned
+  off is not listed. Each item is a `GLTFNotDrawn`:
+  - **`item()`, what it is, typed, a `GLTFUndrawn`,** with the file's index of it: `OrthographicCamera`, its
+    `GLTFOrthographic` projection (`xmag`, `ymag`, `znear`, `zfar`); `PointLight` and `SpotLight`, its `GLTFPunctual`
+    (`color`, linear, `intensity` and `range`, `None` where it reaches to infinity, white at 1 where the file gives
+    neither) and a spot's `innerConeAngle` and `outerConeAngle`, 0 and π/4 where the file gives none; `Points`, and
+    `Lines` with its `GLTFMode`, whose geometry `meshes()` gives; `AlphaMask`, its `alphaCutoff`, 0.5 where the file gives
+    none, and `AlphaBlend`;
+  - **`pointer()`,** where the file holds it: `/cameras/i`, `/meshes/m/primitives/p`, `/materials/i` or
+    `/extensions/KHR_lights_punctual/lights/i`;
+  - **`feature()`,** the test name of the FEATURES row that will draw it: `camera-ortho`, `light-point`, `light-spot`,
+    `points`, `lines` or `alpha`;
+  - **`what()` and `message()`:** "an orthographic camera", and the line the loader prints for it,
+    `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`.
+- **`GLTFLoader.printNotices()` says whether `parse` prints each item of `notDrawn()`,** as one line to stderr,
+  `@kama/graphics: ` before its `message()`, the line the renderer prints a misuse with: true by default, as three.js's
+  `GLTFLoader` warns of what it skips, and off (`printNoticesMut() = false`) for a program that reads the list itself.
+  A file refused prints nothing.
 - **The nodes and scenes are held to glTF's rules as glTF-Validator holds them** (its `main` at 40a561d). Every node is
   checked, whether a scene reaches it or not, and each refusal is `Invalid` at its pointer:
   - a child or a scene's node that is not a node of the file, or that is listed twice;

@@ -132,6 +132,11 @@ fn string ruleName(GLTFRule r) {
         case BufferViewTargetOverride: "BufferViewTargetOverride";
         case BufferViewTargetMissing: "BufferViewTargetMissing";
         case MeshPrimitiveIndicesAccessorWithByteStride: "MeshPrimitiveIndicesAccessorWithByteStride";
+        case AccessorInvalidFloat: "AccessorInvalidFloat";
+        case AccessorMinMismatch: "AccessorMinMismatch";
+        case AccessorMaxMismatch: "AccessorMaxMismatch";
+        case AccessorElementOutOfMinBound: "AccessorElementOutOfMinBound";
+        case AccessorElementOutOfMaxBound: "AccessorElementOutOfMaxBound";
     };
 }
 
@@ -448,6 +453,7 @@ unsafe fn void gltfIssueCases(ref Verdicts found) {
     gltfPrimitiveIssueCases(found: ref found);
     gltfDataIssueCases(found: ref found);
     gltfUseIssueCases(found: ref found);
+    gltfAccessorDataIssueCases(found: ref found);
 }
 
 // A bounded POSITION of `n` vertices along x, an accessor of `bin`'s.
@@ -849,7 +855,7 @@ fn void gltfUseIssueCases(ref Verdicts found) {
     Bin targets = Bin.make();
     DynamicArray<float32> at = DynamicArray.empty();
     for (isize i = 0; i < 4; i = i + 1) { three(into: ref at, x: cast<float32>(i), y: 0.0, z: 0.0); }
-    string bounds = "\"min\": [0, 0, 0], \"max\": [3, 0, 0]";
+    string bounds = "\"min\": [0, 0, 0], \"max\": [0, 0, 0]";
     isize forIndices = targets.rawView(data: bytesOf(n: 48, value: 0), members: "\"target\": 34963");
     isize onIndices = targets.accessorOf(json: "{\"bufferView\": ${forIndices}, \"componentType\": 5126, \"count\": 4, \"type\": \"VEC3\", " + bounds + "}");
     isize forVertices = targets.rawView(data: bytesOf(n: 12, value: 0), members: "\"target\": 34962");
@@ -920,4 +926,140 @@ fn void gltfUseIssueCases(ref Verdicts found) {
                  + expect(got: ruledOf(bin: ref strided, rest: stridedMesh, rule: GLTFRule::MeshPrimitiveIndicesAccessorWithByteStride),
                           want: P + "0/indices: its bufferView, ${stridedView}, has a byteStride, which glTF gives vertex data alone\n"
                               + P + "1/indices: its bufferView, ${targetedView}, has a byteStride, which glTF gives vertex data alone\n"));
+}
+
+// Each of `values`, a float32's bits, as the float32.
+fn DynamicArray<float32> fromBits(const ref DynamicArray<uint32> values) {
+    DynamicArray<float32> out = DynamicArray.empty();
+    for (isize i = 0; i < values.length(); i = i + 1) { out.add(item: bitcast<float32>(values[i])); }
+    return out;
+}
+
+// What the data of an accessor the loader reads breaks, as glTF-Validator's element checkers find it (40a561d,
+// `lib/src/base/accessor.dart`'s `InvalidFloatChecker`, `MinFloatChecker`, `MaxFloatChecker`, `MinIntegerChecker` and
+// `MaxIntegerChecker`, run by `lib/src/data_access/validate_accessors.dart` after the file is linked): a FLOAT that is
+// NaN or infinite, and a `min` or `max` other than the data's, a FLOAT accessor's rounded to float32 as the validator's
+// `getFloatList` rounds it and an integer accessor's held to its integers as they are, with the elements past it counted.
+fn void gltfAccessorDataIssueCases(ref Verdicts found) {
+    string A = "/accessors/";
+    string P = "/meshes/0/primitives/";
+
+    // a FLOAT NaN or infinite, named once at its accessor, counted
+    Bin invalid = Bin.make();
+    isize iq = indicesOf(bin: ref invalid, values: quadIndices());
+    isize ip = positions(bin: ref invalid, n: 4);
+    DynamicArray<uint32> uvBits = DynamicArray.empty();
+    uvBits.add(item: 0); uvBits.add(item: 0);
+    uvBits.add(item: 0x7fc00000); uvBits.add(item: 0x3f800000);
+    uvBits.add(item: 0x7f800000); uvBits.add(item: 0xff800000);
+    uvBits.add(item: 0x3f800000); uvBits.add(item: 0x3f800000);
+    isize iuv = invalid.floats(values: fromBits(values: uvBits), shape: "VEC2", size: 2);
+    string invalidMesh = meshOf(attributes: "\"POSITION\": ${ip}, \"TEXCOORD_0\": ${iuv}", indices: iq);
+    found.add(name: "glTF issues: a FLOAT of an accessor the loader reads that is NaN or infinite is named once at the accessor, ACCESSOR_INVALID_FLOAT, as the validator's InvalidFloatChecker",
+              why: expect(got: issuesOf(bin: ref invalid, rest: invalidMesh), want: A + "${iuv} ACCESSOR_INVALID_FLOAT"));
+
+    // a FLOAT accessor's min and max held to its data, each component's mismatch, then the elements past it
+    Bin bounds = Bin.make();
+    isize bq = indicesOf(bin: ref bounds, values: quadIndices());
+    DynamicArray<float32> row = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) { three(into: ref row, x: cast<float32>(i), y: 0.0, z: 0.0); }
+    isize bp = bounds.floats(values: row, shape: "VEC3", size: 3);
+    bounds.extend(accessor: bp, members: "\"min\": [0.5, -1, 0], \"max\": [2, 0, 0.5]");
+    string boundsMesh = meshOf(attributes: "\"POSITION\": ${bp}", indices: bq);
+    found.add(name: "glTF issues: a FLOAT accessor's min and max other than its data's are named at each component, ACCESSOR_MIN_MISMATCH and ACCESSOR_MAX_MISMATCH, each followed by the elements past it, ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND and ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND",
+              why: expect(got: issuesOf(bin: ref bounds, rest: boundsMesh),
+                           want: A + "${bp}/min/0 ACCESSOR_MIN_MISMATCH | " + A + "${bp}/min/0 ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND | " + A + "${bp}/min/1 ACCESSOR_MIN_MISMATCH | "
+                               + A + "${bp}/max/0 ACCESSOR_MAX_MISMATCH | " + A + "${bp}/max/0 ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND | " + A + "${bp}/max/2 ACCESSOR_MAX_MISMATCH"));
+
+    // a FLOAT accessor's bounds rounded to float32, so 0.1 is the float32 nearest it
+    Bin rounded = Bin.make();
+    isize rq = indicesOf(bin: ref rounded, values: quadIndices());
+    DynamicArray<float32> tenths = DynamicArray.empty();
+    three(into: ref tenths, x: 0.1, y: 0.2, z: 0.3);
+    three(into: ref tenths, x: 0.7, y: 0.1, z: 0.9);
+    three(into: ref tenths, x: 0.3, y: 0.6, z: 0.1);
+    three(into: ref tenths, x: 0.2, y: 0.3, z: 0.7);
+    isize rp = rounded.floatsBounded(values: tenths, shape: "VEC3", size: 3);
+    found.add(name: "glTF issues: a FLOAT accessor's min and max are rounded to float32 before they are held to its data, as the validator's getFloatList, so bounds written as the data's are kept",
+              why: expect(got: issuesOf(bin: ref rounded, rest: meshOf(attributes: "\"POSITION\": ${rp}", indices: rq)), want: ""));
+
+    // an integer accessor's bounds held to its integers as they are: indices, a uint32 past float32's 2^24, and a
+    // normalized colour's 255, not its 1
+    Bin ints = Bin.make();
+    isize nq = indicesOf(bin: ref ints, values: quadIndices());
+    ints.extend(accessor: nq, members: "\"min\": [1], \"max\": [4]");
+    isize np = positions(bin: ref ints, n: 4);
+    DynamicArray<uint32> ids = DynamicArray.empty();
+    ids.add(item: 16777217); ids.add(item: 0); ids.add(item: 1); ids.add(item: 2);
+    isize nid = ints.u32s(values: ids);
+    ints.extend(accessor: nid, members: "\"min\": [0], \"max\": [16777216]");
+    isize nc = ints.u8s(values: bytesOf(n: 16, value: 255), shape: "VEC4", size: 4, normalized: true, stride: 0);
+    ints.extend(accessor: nc, members: "\"min\": [255, 255, 255, 255], \"max\": [255, 255, 255, 255]");
+    string intsMesh = meshOf(attributes: "\"POSITION\": ${np}, \"_ID\": ${nid}, \"COLOR_0\": ${nc}", indices: nq);
+    found.add(name: "glTF issues: an integer accessor's min and max are held to its integers as they are, a uint32 past 2^24 and a normalized one's too, as the validator's MinIntegerChecker and MaxIntegerChecker",
+              why: expect(got: issuesOf(bin: ref ints, rest: intsMesh),
+                           want: P + "0/attributes/_ID MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT | "
+                               + A + "${nq}/min/0 ACCESSOR_MIN_MISMATCH | " + A + "${nq}/min/0 ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND | " + A + "${nq}/max/0 ACCESSOR_MAX_MISMATCH | "
+                               + A + "${nid}/max/0 ACCESSOR_MAX_MISMATCH | " + A + "${nid}/max/0 ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND"));
+
+    // each accessor's once, after every other kind's, in the file's order, and an accessor no primitive reads not
+    Bin order = Bin.make();
+    DynamicArray<uint32> oneBad = DynamicArray.empty();
+    oneBad.add(item: 0); oneBad.add(item: 0); oneBad.add(item: 0x7fc00000); oneBad.add(item: 0);
+    oneBad.add(item: 0); oneBad.add(item: 0); oneBad.add(item: 0x3f800000); oneBad.add(item: 0x3f800000);
+    isize ouv = order.floats(values: fromBits(values: oneBad), shape: "VEC2", size: 2);
+    isize op = order.floats(values: row, shape: "VEC3", size: 3);
+    order.extend(accessor: op, members: "\"min\": [-1, 0, 0], \"max\": [3, 0, 0]");
+    isize oq = indicesOf(bin: ref order, values: quadIndices());
+    isize oq2 = indicesOf(bin: ref order, values: quadIndices());
+    isize unread = order.floats(values: filled(n: 2, value: 1.0), shape: "SCALAR", size: 1);
+    order.extend(accessor: unread, members: "\"min\": [9], \"max\": [9]");
+    string ordered = "\"extensionsUsed\": [\"KHR_lights_punctual\"], \"extensions\": {\"KHR_lights_punctual\": {\"lights\": [{\"type\": \"point\", \"intensity\": -1}]}}, "
+        + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${op}, \"TEXCOORD_0\": ${ouv}}, \"indices\": ${oq}}, "
+        + "{\"attributes\": {\"POSITION\": ${op}}, \"indices\": ${oq2}}]}]";
+    found.add(name: "glTF issues: an accessor's data is named once, however many primitives read it, after every other kind's issues, in the file's order of accessors, and an accessor no primitive reads is not read",
+              why: expect(got: issuesOf(bin: ref order, rest: ordered),
+                           want: "/extensions/KHR_lights_punctual/lights/0/intensity VALUE_NOT_IN_RANGE | " + A + "${ouv} ACCESSOR_INVALID_FLOAT | "
+                               + A + "${op}/min/0 ACCESSOR_MIN_MISMATCH"));
+
+    // a sparse accessor's data as read, its values put in
+    Bin sparse = Bin.make();
+    isize sq = indicesOf(bin: ref sparse, values: quadIndices());
+    isize sp = sparse.floats(values: row, shape: "VEC3", size: 3);
+    DynamicArray<uint8> one = DynamicArray.empty();
+    one.add(item: 1); one.add(item: 0); one.add(item: 0); one.add(item: 0);
+    isize si = sparse.rawView(data: one, members: "");
+    DynamicArray<float32> five = DynamicArray.empty();
+    three(into: ref five, x: 5.0, y: 0.0, z: 0.0);
+    DynamicArray<uint8> fiveBytes = DynamicArray.empty();
+    for (isize i = 0; i < 3; i = i + 1) {
+        uint32 bits = bitcast<uint32>(five[i]);
+        fiveBytes.add(item: truncate<uint8>(bits)); fiveBytes.add(item: truncate<uint8>(bits >> 8));
+        fiveBytes.add(item: truncate<uint8>(bits >> 16)); fiveBytes.add(item: truncate<uint8>(bits >> 24));
+    }
+    isize sv = sparse.rawView(data: fiveBytes, members: "");
+    sparse.extend(accessor: sp, members: "\"min\": [0, 0, 0], \"max\": [3, 0, 0], \"sparse\": {\"count\": 1, "
+        + "\"indices\": {\"bufferView\": ${si}, \"componentType\": 5123}, \"values\": {\"bufferView\": ${sv}}}");
+    found.add(name: "glTF issues: a sparse accessor's data is held to its bounds as read, its sparse values put in",
+              why: expect(got: issuesOf(bin: ref sparse, rest: meshOf(attributes: "\"POSITION\": ${sp}", indices: sq)),
+                           want: A + "${sp}/max/0 ACCESSOR_MAX_MISMATCH | " + A + "${sp}/max/0 ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND"));
+
+    // each rule's words and the line printed for it
+    found.add(name: "glTF issues: each accessor data issue says what it is and the line printed for it",
+              why: expect(got: wordsOf(bin: ref bounds, rest: boundsMesh),
+                           want: "AccessorMinMismatch: it is 0.5, where the least the accessor holds is 0 => glTF: " + A + "${bp}/min/0, it is 0.5, where the least the accessor holds is 0 (glTF-Validator: ACCESSOR_MIN_MISMATCH, Error)\n"
+                               + "AccessorElementOutOfMinBound: 1 of the accessor's 4 elements are below it => glTF: " + A + "${bp}/min/0, 1 of the accessor's 4 elements are below it (glTF-Validator: ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND, Error)\n"
+                               + "AccessorMinMismatch: it is -1, where the least the accessor holds is 0 => glTF: " + A + "${bp}/min/1, it is -1, where the least the accessor holds is 0 (glTF-Validator: ACCESSOR_MIN_MISMATCH, Error)\n"
+                               + "AccessorMaxMismatch: it is 2, where the greatest the accessor holds is 3 => glTF: " + A + "${bp}/max/0, it is 2, where the greatest the accessor holds is 3 (glTF-Validator: ACCESSOR_MAX_MISMATCH, Error)\n"
+                               + "AccessorElementOutOfMaxBound: 1 of the accessor's 4 elements are above it => glTF: " + A + "${bp}/max/0, 1 of the accessor's 4 elements are above it (glTF-Validator: ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND, Error)\n"
+                               + "AccessorMaxMismatch: it is 0.5, where the greatest the accessor holds is 0 => glTF: " + A + "${bp}/max/2, it is 0.5, where the greatest the accessor holds is 0 (glTF-Validator: ACCESSOR_MAX_MISMATCH, Error)\n")
+                 + expect(got: ruledOf(bin: ref invalid, rest: invalidMesh, rule: GLTFRule::AccessorInvalidFloat),
+                          want: A + "${iuv}: 3 of its 8 components are NaN or infinite, the first element 1's component 0, nan\n")
+                 + expect(got: ruledOf(bin: ref ints, rest: intsMesh, rule: GLTFRule::AccessorMinMismatch),
+                          want: A + "${nq}/min/0: it is 1, where the least the accessor holds is 0\n")
+                 + expect(got: ruledOf(bin: ref ints, rest: intsMesh, rule: GLTFRule::AccessorElementOutOfMinBound),
+                          want: A + "${nq}/min/0: 2 of the accessor's 6 elements are below it\n")
+                 + expect(got: ruledOf(bin: ref ints, rest: intsMesh, rule: GLTFRule::AccessorMaxMismatch),
+                          want: A + "${nq}/max/0: it is 4, where the greatest the accessor holds is 3\n"
+                              + A + "${nid}/max/0: it is 16777216, where the greatest the accessor holds is 16777217\n"));
 }

@@ -1291,7 +1291,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   once, at its JSON pointer, as glTF-Validator would report it (its `main` at 40a561d; kyoten's rendering.md § Decided,
   2026-12-16), so an author finds the same issue in the validator's report. So far the buffer view, accessor, camera,
   mesh, material and light rules, the views' first, then the accessors', then the cameras', the meshes', the materials'
-  and the lights', as `notDrawn()` lists them, a kind `loadCameras()` or `loadLights()` turned off not listed:
+  and the lights', as `notDrawn()` lists them, a kind `loadCameras()` or `loadLights()` turned off not listed, and last
+  the data of the accessors the meshes read:
   - **a buffer view's,** used or not, in the validator's order: a `target` glTF does not define, `VALUE_NOT_IN_LIST` at
     it, read as none; a `byteStride` past its `byteLength`, `BUFFER_VIEW_TOO_BIG_BYTE_STRIDE` at it; and a
     `byteStride` on a view of indices, its `target` `ELEMENT_ARRAY_BUFFER`, `BUFFER_VIEW_INVALID_BYTE_STRIDE` at it;
@@ -1342,6 +1343,15 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **a material's,** in the validator's order: a `baseColorFactor` number, `metallicFactor`, `roughnessFactor` or
     `emissiveFactor` number outside 0 to 1, and an `alphaCutoff` below 0, `VALUE_NOT_IN_RANGE` at it; and an
     `alphaCutoff` where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it.
+  - **the data of each accessor a primitive reads,** after every other kind's, in the file's order of accessors, each
+    once however many primitives read it, as the validator checks the data after it links the file: a FLOAT NaN or
+    infinite, `ACCESSOR_INVALID_FLOAT` at the accessor, counted, with the first; then each component's `min`, then each
+    component's `max`, a kept bound other than the data's least or greatest, `ACCESSOR_MIN_MISMATCH` or
+    `ACCESSOR_MAX_MISMATCH`, then the elements past it, counted, `ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND` or
+    `ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND`, each at the component. A FLOAT accessor's bound is rounded to float32, as the
+    validator reads it, and an integer accessor's is held to its integers as they are, a normalized one's too. The data
+    is as read, a sparse accessor's values put in. An accessor no primitive reads is not read, so its data is not
+    checked.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the

@@ -12,7 +12,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `byteOffset` without a `bufferView`, a `min` or `max` empty, of another count than its type's, not integers or outside
   an integer accessor's range, a matrix off 4 bytes, and a sparse accessor's views with a `byteStride`; the uses, an
   accessor used as indices and as a vertex attribute, a view used for two kinds of data, its `target` one of them, and
-  a primitive's indices on a view with a `byteStride`; the mesh rules,
+  a primitive's indices on a view with a `byteStride`; the data of each accessor a primitive reads, a FLOAT NaN or
+  infinite, and a `min` or `max` other than the data's, with the elements past it counted; the mesh rules,
   an attribute name glTF does not define, a `POSITION` with no `min` and `max`, an accessor of a format glTF does not
   allow for its attribute or a `UNSIGNED_INT` one for an attribute of the application's, data off 4-byte alignment, a
   normal or a tangent off unit length, a tangent's w other than 1 or -1, a float `COLOR_0` outside 0 to 1, a primitive

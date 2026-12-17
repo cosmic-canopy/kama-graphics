@@ -371,7 +371,12 @@ type enum GLTFRule {
     AccessorMinMismatch,                           // an accessor's min other than its data's least
     AccessorMaxMismatch,                           // an accessor's max other than its data's greatest
     AccessorElementOutOfMinBound,                  // an accessor's elements below its min
-    AccessorElementOutOfMaxBound                   // an accessor's elements above its max
+    AccessorElementOutOfMaxBound,                  // an accessor's elements above its max
+    DuplicateElements,                             // an extension listed twice
+    InvalidExtensionNameFormat,                    // an extension's name not a prefix, an underscore and a name
+    NonRequiredExtension,                          // an extension glTF has always required, used and not required
+    UnusedExtensionRequired,                       // an extension required and not used
+    UnknownAssetMinorVersion                       // a minor version past glTF 2.0's
 }
 
 // How much an issue weighs, glTF-Validator's four levels (40a561d, `lib/src/errors.dart`'s `Severity`; kyoten's
@@ -427,6 +432,11 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case AccessorMaxMismatch: GLTFSeverity::Error;
         case AccessorElementOutOfMinBound: GLTFSeverity::Error;
         case AccessorElementOutOfMaxBound: GLTFSeverity::Error;
+        case DuplicateElements: GLTFSeverity::Error;
+        case InvalidExtensionNameFormat: GLTFSeverity::Warning;
+        case NonRequiredExtension: GLTFSeverity::Error;
+        case UnusedExtensionRequired: GLTFSeverity::Error;
+        case UnknownAssetMinorVersion: GLTFSeverity::Warning;
     };
 }
 
@@ -481,6 +491,11 @@ fn string codeOf(GLTFRule rule) {
         case AccessorMaxMismatch: "ACCESSOR_MAX_MISMATCH";
         case AccessorElementOutOfMinBound: "ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND";
         case AccessorElementOutOfMaxBound: "ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND";
+        case DuplicateElements: "DUPLICATE_ELEMENTS";
+        case InvalidExtensionNameFormat: "INVALID_EXTENSION_NAME_FORMAT";
+        case NonRequiredExtension: "NON_REQUIRED_EXTENSION";
+        case UnusedExtensionRequired: "UNUSED_EXTENSION_REQUIRED";
+        case UnknownAssetMinorVersion: "UNKNOWN_ASSET_MINOR_VERSION";
     };
 }
 
@@ -503,6 +518,8 @@ type resource GLTFIssue {
     friend Uses[holding];
     friend dataIssues[holding];
     friend boundHeld[holding];
+    friend fileIssues[holding];
+    friend extensionListIssues[holding];
 
     ctor holding(GLTFRule rule, string pointer, string what) {
         this.r = rule;
@@ -621,6 +638,91 @@ type resource AccessorData {
         for (isize a = 0; a < this.found.length(); a = a + 1) {
             while (this.found[a].length() > 0) { out.add(item: this.found[a].remove(index: 0)); }
         }
+    }
+}
+
+// Whether `name` is an extension's name as glTF-Validator holds it (40a561d, `lib/src/context.dart`'s
+// `_extNameFormat`, `^([A-Z0-9]+)_[A-Za-z0-9_]+$`): a prefix of capitals and digits, an underscore, and a name of
+// letters, digits and underscores.
+fn bool extensionNamed(const ref string name) {
+    isize n = name.length();
+    isize cut = 0;
+    while (cut < n && name[cut] != 0x5F) { cut = cut + 1; }
+    if (cut == 0 || cut >= n - 1) { return false; }
+    for (isize i = 0; i < cut; i = i + 1) {
+        uint8 c = name[i];
+        if (!((c >= 0x41 && c <= 0x5A) || (c >= 0x30 && c <= 0x39))) { return false; }
+    }
+    for (isize i = cut + 1; i < n; i = i + 1) {
+        uint8 c = name[i];
+        if (!((c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A) || (c >= 0x30 && c <= 0x39) || c == 0x5F)) { return false; }
+    }
+    return true;
+}
+
+// A list of extensions, `list`, at `at`, as glTF-Validator's `getStringList` holds it: empty, named at the list, else
+// each name the list gave before, named where it comes again. Its names, each as often as the list gives it, for the
+// checks after, none where it is empty or not given.
+fn DynamicArray<string> extensionListIssues(const ref Optional<DynamicArray<string>> list, const ref string at,
+                                            ref DynamicArray<GLTFIssue> out) {
+    DynamicArray<string> names = DynamicArray.empty();
+    match (list) {
+        case Some(value: l): {
+            if (l.length() == 0) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::EmptyEntity, pointer: copy at,
+                                                what: "it is empty, where glTF asks for one extension or more"));
+            }
+            for (isize i = 0; i < l.length(); i = i + 1) {
+                string name = copy l[i];
+                if (names.contains(item: name)) {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::DuplicateElements, pointer: at + "/${i}",
+                                                    what: "it is ${name} again, where glTF lists each extension once"));
+                }
+                names.add(item: give name);
+            }
+        }
+        case None: { }
+    };
+    return names;
+}
+
+// What the file's own members break, each added to `out` as glTF-Validator finds it (40a561d, `lib/src/base/gltf.dart`'s
+// `fromMap`, with `getStringList` in `lib/src/utils.dart` and `initExtensions` in `lib/src/context.dart`), in its order:
+// extensionsRequired without extensionsUsed; each list's own, as `extensionListIssues` holds it; each used extension's
+// name, and KHR_mesh_quantization used and not required, the one extension the validator holds always required; each
+// required extension the file does not use; then a minor version past 2.0's, which the loader reads as glTF 2.0. What
+// the validator cannot check of an extension it does not know, its UNSUPPORTED_EXTENSION, is not a rule the file breaks.
+fn void fileIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+    if (json.requiredList().isSome() && json.usedList().isNone()) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::UnsatisfiedDependency, pointer: "/extensionsRequired",
+                                        what: "the file has no extensionsUsed, which an extensionsRequired needs"));
+    }
+    DynamicArray<string> used = extensionListIssues(list: json.usedList(), at: "/extensionsUsed", out: ref out);
+    DynamicArray<string> required = extensionListIssues(list: json.requiredList(), at: "/extensionsRequired", out: ref out);
+    for (isize i = 0; i < used.length(); i = i + 1) {
+        string name = copy used[i];
+        if (!extensionNamed(name: name)) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidExtensionNameFormat, pointer: "/extensionsUsed/${i}",
+                what: "it is ${name}, where glTF names an extension by a prefix of capitals and digits, an underscore and its name"));
+        }
+        if (name == "KHR_mesh_quantization" && !required.contains(item: name)) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::NonRequiredExtension, pointer: "/extensionsUsed/${i}",
+                what: "it is ${name}, which the file does not require, where glTF has it required wherever it is used"));
+        }
+    }
+    for (isize i = 0; i < required.length(); i = i + 1) {
+        string name = copy required[i];
+        if (!used.contains(item: name)) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::UnusedExtensionRequired, pointer: "/extensionsRequired/${i}",
+                what: "it is ${name}, which the file does not list as used, where glTF requires only an extension it uses"));
+        }
+    }
+    string version = json.asset().versionText();
+    Optional<int64> minor = versionPart(text: version, minor: true);
+    bool past = match (minor) { case Some(value: m): m > 0; case None: false; };
+    if (past) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::UnknownAssetMinorVersion, pointer: "/asset/version",
+                                        what: "it is ${version}, of a minor version past glTF 2.0's, read as glTF 2.0"));
     }
 }
 
@@ -2508,9 +2610,10 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     };
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: json, cameras: cameras, lights: lights);
-    // the rules the file breaks: its views', its accessors', its cameras', then its meshes', found as they are built,
-    // its materials', its lights', and last the data of the accessors the meshes read
+    // the rules the file breaks: its own, its views', its accessors', its cameras', then its meshes', found as they are
+    // built, its materials', its lights', and last the data of the accessors the meshes read
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
+    fileIssues(json: json, out: ref issues);
     viewIssues(json: json, out: ref issues);
     Uses uses = Uses.of(json: json, notes: notes);
     accessorIssues(json: json, uses: ref uses, out: ref issues);

@@ -1289,10 +1289,18 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`.
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
   once, at its JSON pointer, as glTF-Validator would report it (its `main` at 40a561d; kyoten's rendering.md § Decided,
-  2026-12-16), so an author finds the same issue in the validator's report. So far the buffer view, accessor, camera,
-  mesh, material and light rules, the views' first, then the accessors', then the cameras', the meshes', the materials'
-  and the lights', as `notDrawn()` lists them, a kind `loadCameras()` or `loadLights()` turned off not listed, and last
-  the data of the accessors the meshes read:
+  2026-12-16), so an author finds the same issue in the validator's report. So far the file's own, the buffer view,
+  accessor, camera, mesh, material and light rules, the file's own first, then the views', the accessors', the
+  cameras', the meshes', the materials' and the lights', as `notDrawn()` lists them, a kind `loadCameras()` or
+  `loadLights()` turned off not listed, and last the data of the accessors the meshes read:
+  - **the file's own,** in the validator's order: `extensionsRequired` without `extensionsUsed`,
+    `UNSATISFIED_DEPENDENCY` at it; each extension list empty, `EMPTY_ENTITY` at it, or naming an extension it named
+    before, `DUPLICATE_ELEMENTS` where it comes again; each used extension's name not a prefix of capitals and digits,
+    an underscore and a name, `INVALID_EXTENSION_NAME_FORMAT`, and `KHR_mesh_quantization` used and not required,
+    `NON_REQUIRED_EXTENSION`, each at it; each required extension the file does not use, `UNUSED_EXTENSION_REQUIRED` at
+    it; and a minor version past glTF 2.0's, `UNKNOWN_ASSET_MINOR_VERSION` at the asset's `version`, read as glTF 2.0.
+    What the validator cannot check of an extension it does not know, its `UNSUPPORTED_EXTENSION`, is not a rule the
+    file breaks, and is not listed;
   - **a buffer view's,** used or not, in the validator's order: a `target` glTF does not define, `VALUE_NOT_IN_LIST` at
     it, read as none; a `byteStride` past its `byteLength`, `BUFFER_VIEW_TOO_BIG_BYTE_STRIDE` at it; and a
     `byteStride` on a view of indices, its `target` `ELEMENT_ARRAY_BUFFER`, `BUFFER_VIEW_INVALID_BYTE_STRIDE` at it;

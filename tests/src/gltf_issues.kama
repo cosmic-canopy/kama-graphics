@@ -13,7 +13,7 @@ import {
     std::collections::DynamicArray,
     graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::NoFiles,
     graphics::loaders::GLTFIssue, graphics::loaders::GLTFRule, graphics::loaders::GLTFSeverity,
-    Verdicts, Bin,
+    Verdicts, Bin, textBytes,
 };
 export { gltfIssueCases };
 
@@ -137,6 +137,11 @@ fn string ruleName(GLTFRule r) {
         case AccessorMaxMismatch: "AccessorMaxMismatch";
         case AccessorElementOutOfMinBound: "AccessorElementOutOfMinBound";
         case AccessorElementOutOfMaxBound: "AccessorElementOutOfMaxBound";
+        case DuplicateElements: "DuplicateElements";
+        case InvalidExtensionNameFormat: "InvalidExtensionNameFormat";
+        case NonRequiredExtension: "NonRequiredExtension";
+        case UnusedExtensionRequired: "UnusedExtensionRequired";
+        case UnknownAssetMinorVersion: "UnknownAssetMinorVersion";
     };
 }
 
@@ -454,6 +459,7 @@ unsafe fn void gltfIssueCases(ref Verdicts found) {
     gltfDataIssueCases(found: ref found);
     gltfUseIssueCases(found: ref found);
     gltfAccessorDataIssueCases(found: ref found);
+    gltfFileIssueCases(found: ref found);
 }
 
 // A bounded POSITION of `n` vertices along x, an accessor of `bin`'s.
@@ -1103,4 +1109,92 @@ fn void gltfAccessorDataIssueCases(ref Verdicts found) {
                  + expect(got: ruledOf(bin: ref ints, rest: intsMesh, rule: GLTFRule::AccessorMaxMismatch),
                           want: A + "${nq}/max/0: it is 4, where the greatest the accessor holds is 3\n"
                               + A + "${nid}/max/0: it is 16777216, where the greatest the accessor holds is 16777217\n"));
+}
+
+// The issues of the glTF document `json`, read as a .gltf's text, each as `<pointer> <code>`, joined by " | ".
+fn string textIssuesOf(const ref string json) {
+    Result<GLTF, GLTFError> r = quietly(file: textBytes(s: json));
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): listed(g: g);
+    };
+}
+
+// The issues of the document `json` of one rule, each as `<pointer>: <what>`, a line each.
+fn string textRuledOf(const ref string json, GLTFRule rule) {
+    Result<GLTF, GLTFError> r = quietly(file: textBytes(s: json));
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.issues().length(); i = i + 1) {
+                if (g.issues()[i].rule() == rule) {
+                    string at = g.issues()[i].pointer();
+                    string what = g.issues()[i].what();
+                    out = out + at + ": " + what + "\n";
+                }
+            }
+            := give out;
+        }
+    };
+}
+
+// What the file's own members break, its extension lists and its version, first in the list, each as glTF-Validator
+// (40a561d) finds it: `lib/src/base/gltf.dart`'s `fromMap`, `getStringList` in `lib/src/utils.dart`, and
+// `initExtensions` in `lib/src/context.dart`.
+fn void gltfFileIssueCases(ref Verdicts found) {
+    string asset = "\"asset\": {\"version\": \"2.0\"}";
+
+    // a minor version past 0, read as glTF 2.0
+    found.add(name: "glTF issues: a minor version past glTF 2.0's is named at the asset's version, UNKNOWN_ASSET_MINOR_VERSION, a Warning, the file read as glTF 2.0",
+              why: expect(got: textIssuesOf(json: "{\"asset\": {\"version\": \"2.1\"}}"), want: "/asset/version UNKNOWN_ASSET_MINOR_VERSION")
+                 + expect(got: textIssuesOf(json: "{\"asset\": {\"version\": \"2.0\"}}"), want: ""));
+
+    // extensionsRequired without extensionsUsed, and a required extension the file does not use
+    found.add(name: "glTF issues: extensionsRequired without extensionsUsed is named, UNSATISFIED_DEPENDENCY, and each required extension the file does not list as used, UNUSED_EXTENSION_REQUIRED",
+              why: expect(got: textIssuesOf(json: "{" + asset + ", \"extensionsRequired\": [\"KHR_lights_punctual\"]}"),
+                          want: "/extensionsRequired UNSATISFIED_DEPENDENCY | /extensionsRequired/0 UNUSED_EXTENSION_REQUIRED")
+                 + expect(got: textIssuesOf(json: "{" + asset + ", \"extensionsUsed\": [\"EXT_other\"], \"extensionsRequired\": [\"KHR_lights_punctual\"]}"),
+                          want: "/extensionsRequired/0 UNUSED_EXTENSION_REQUIRED")
+                 + expect(got: textIssuesOf(json: "{" + asset + ", \"extensionsUsed\": [\"KHR_lights_punctual\"], \"extensionsRequired\": [\"KHR_lights_punctual\"]}"),
+                          want: ""));
+
+    // each list empty, or naming an extension twice; each used extension's name, and one glTF has always required
+    string lists = "{" + asset + ", \"extensionsUsed\": [\"KHR_lights_punctual\", \"EXT_other\", \"KHR_lights_punctual\", \"bad\", "
+        + "\"lower_case\", \"KHR_mesh_quantization\", \"_KHR\", \"KHR_\", \"K2_x_y\"], \"extensionsRequired\": [\"KHR_lights_punctual\", \"KHR_lights_punctual\"]}";
+    found.add(name: "glTF issues: an extension list empty, EMPTY_ENTITY, or naming one twice, DUPLICATE_ELEMENTS, then each used extension's name not a prefix of capitals and digits, an underscore and a name, INVALID_EXTENSION_NAME_FORMAT, a Warning, and KHR_mesh_quantization used and not required, NON_REQUIRED_EXTENSION",
+              why: expect(got: textIssuesOf(json: "{" + asset + ", \"extensionsUsed\": [], \"extensionsRequired\": []}"),
+                          want: "/extensionsUsed EMPTY_ENTITY | /extensionsRequired EMPTY_ENTITY")
+                 + expect(got: textIssuesOf(json: lists),
+                          want: "/extensionsUsed/2 DUPLICATE_ELEMENTS | /extensionsRequired/1 DUPLICATE_ELEMENTS | /extensionsUsed/3 INVALID_EXTENSION_NAME_FORMAT | "
+                              + "/extensionsUsed/4 INVALID_EXTENSION_NAME_FORMAT | /extensionsUsed/5 NON_REQUIRED_EXTENSION | /extensionsUsed/6 INVALID_EXTENSION_NAME_FORMAT | "
+                              + "/extensionsUsed/7 INVALID_EXTENSION_NAME_FORMAT"));
+
+    // the file's own issues first, before every other kind's
+    string first = "{\"asset\": {\"version\": \"2.3\"}, \"extensionsUsed\": [\"bad\"], "
+        + "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 4, \"znear\": 0.1}}]}";
+    found.add(name: "glTF issues: the file's own issues come first, its extension lists' and then its version's, before its cameras' and every other kind's",
+              why: expect(got: textIssuesOf(json: first),
+                           want: "/extensionsUsed/0 INVALID_EXTENSION_NAME_FORMAT | /asset/version UNKNOWN_ASSET_MINOR_VERSION | /cameras/0/perspective CAMERA_YFOV_GEQUAL_PI"));
+
+    // each rule's words
+    found.add(name: "glTF issues: each of the file's own issues says what it is",
+              why: expect(got: textRuledOf(json: "{\"asset\": {\"version\": \"2.1\"}}", rule: GLTFRule::UnknownAssetMinorVersion),
+                           want: "/asset/version: it is 2.1, of a minor version past glTF 2.0's, read as glTF 2.0\n")
+                 + expect(got: textRuledOf(json: "{" + asset + ", \"extensionsRequired\": [\"KHR_lights_punctual\"]}", rule: GLTFRule::UnsatisfiedDependency),
+                          want: "/extensionsRequired: the file has no extensionsUsed, which an extensionsRequired needs\n")
+                 + expect(got: textRuledOf(json: "{" + asset + ", \"extensionsRequired\": [\"KHR_lights_punctual\"]}", rule: GLTFRule::UnusedExtensionRequired),
+                          want: "/extensionsRequired/0: it is KHR_lights_punctual, which the file does not list as used, where glTF requires only an extension it uses\n")
+                 + expect(got: textRuledOf(json: "{" + asset + ", \"extensionsUsed\": []}", rule: GLTFRule::EmptyEntity),
+                          want: "/extensionsUsed: it is empty, where glTF asks for one extension or more\n")
+                 + expect(got: textRuledOf(json: lists, rule: GLTFRule::DuplicateElements),
+                          want: "/extensionsUsed/2: it is KHR_lights_punctual again, where glTF lists each extension once\n"
+                              + "/extensionsRequired/1: it is KHR_lights_punctual again, where glTF lists each extension once\n")
+                 + expect(got: textRuledOf(json: lists, rule: GLTFRule::InvalidExtensionNameFormat),
+                          want: "/extensionsUsed/3: it is bad, where glTF names an extension by a prefix of capitals and digits, an underscore and its name\n"
+                              + "/extensionsUsed/4: it is lower_case, where glTF names an extension by a prefix of capitals and digits, an underscore and its name\n"
+                              + "/extensionsUsed/6: it is _KHR, where glTF names an extension by a prefix of capitals and digits, an underscore and its name\n"
+                              + "/extensionsUsed/7: it is KHR_, where glTF names an extension by a prefix of capitals and digits, an underscore and its name\n")
+                 + expect(got: textRuledOf(json: lists, rule: GLTFRule::NonRequiredExtension),
+                          want: "/extensionsUsed/5: it is KHR_mesh_quantization, which the file does not require, where glTF has it required wherever it is used\n"));
 }

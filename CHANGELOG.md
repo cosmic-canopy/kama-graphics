@@ -7,7 +7,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Added: the glTF loader names the rules a file it draws breaks** (kyoten's rendering.md § Decided, 2026-12-16, the
   owner's entry on the issues). `GLTF.issues()` lists each, once, at its JSON pointer, typed (`GLTFRule`) and carrying
-  glTF-Validator's own code, so an author finds it in the validator's report: so far the buffer view rules, a `target`
+  glTF-Validator's own code, so an author finds it in the validator's report: so far the file's own, its extension
+  lists empty, naming an extension twice or requiring one they do not use, an extension's name of another form,
+  `KHR_mesh_quantization` not required, and a minor version past 2.0; the buffer view rules, a `target`
   glTF does not define, a `byteStride` past the view's length or on a view of indices; the accessor rules, a
   `byteOffset` without a `bufferView`, a `min` or `max` empty, of another count than its type's, not integers or outside
   an integer accessor's range, a matrix off 4 bytes, and a sparse accessor's views with a `byteStride`; the uses, an

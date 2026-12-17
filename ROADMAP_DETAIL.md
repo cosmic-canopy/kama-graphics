@@ -37,8 +37,10 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
   metal-roughness factors, cameras and punctual lights, held to Khronos' sample models under CC0-1.0 or CC-BY-4.0 alone,
   vendored in `tests/`. It builds `BufferGeometry` from a program's attributes, double-sided materials and vertex
   colours. What the library does not draw yet (point and spot lights, orthographic cameras, point and line primitives,
-  alpha modes) is read whole, kept on the result and reported once, naming its row, until that row builds it. Textures,
-  images and the material maps are the second part; alpha modes and bounds are parts of their own.
+  alpha modes) is read whole, kept on the result and reported once, naming its row, until that row builds it, and the
+  rules of glTF's a drawn file breaks are named beside it, each with glTF-Validator's code and severity (kyoten's
+  rendering.md § Decided, 2026-12-16 and 2026-12-17). Textures, images and the material maps are the second part; alpha
+  modes and bounds are parts of their own.
 - **Questions for when it comes up:**
   - the native image decoder, given that it reads untrusted files, and its license;
   - Basis Universal's transcoder and meshoptimizer's decoder as vendored C;

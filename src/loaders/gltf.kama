@@ -388,7 +388,9 @@ type enum GLTFRule {
     BufferDataUriMimeTypeInvalid,                  // a buffer's data uri of a media type not a buffer's
     NonRelativeUri,                                // a uri not relative to the file
     InvalidUri,                                    // a uri that does not parse: its scheme, or a data uri's parameters
-    BufferGlbChunkTooBig                           // a .glb's BIN chunk past its buffer's byteLength padded to 4
+    BufferGlbChunkTooBig,                          // a .glb's BIN chunk past its buffer's byteLength padded to 4
+    NodeMatrixDefault,                             // a node's matrix the identity
+    AccessorIndexTriangleDegenerate                // a TRIANGLES primitive's triangles with two indices the same
 }
 
 // How much an issue weighs, glTF-Validator's four levels (40a561d, `lib/src/errors.dart`'s `Severity`; kyoten's
@@ -460,6 +462,8 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case NonRelativeUri: GLTFSeverity::Warning;
         case InvalidUri: GLTFSeverity::Error;
         case BufferGlbChunkTooBig: GLTFSeverity::Warning;
+        case NodeMatrixDefault: GLTFSeverity::Information;
+        case AccessorIndexTriangleDegenerate: GLTFSeverity::Information;
     };
 }
 
@@ -530,6 +534,8 @@ fn string codeOf(GLTFRule rule) {
         case NonRelativeUri: "NON_RELATIVE_URI";
         case InvalidUri: "INVALID_URI";
         case BufferGlbChunkTooBig: "BUFFER_GLB_CHUNK_TOO_BIG";
+        case NodeMatrixDefault: "NODE_MATRIX_DEFAULT";
+        case AccessorIndexTriangleDegenerate: "ACCESSOR_INDEX_TRIANGLE_DEGENERATE";
     };
 }
 
@@ -558,6 +564,8 @@ type resource GLTFIssue {
     friend framingIssues[atByte];
     friend bufferIssues[holding];
     friend chunkPadding[holding];
+    friend nodeIssues[holding];
+    friend AccessorData[holding];
 
     ctor holding(GLTFRule rule, string pointer, string what) {
         this.r = rule;
@@ -662,17 +670,32 @@ type resource Uses {
 type resource AccessorData {
     DynamicArray<bool> checked;
     DynamicArray<DynamicArray<GLTFIssue>> found;
-    friend GLTFParser[check];
+    DynamicArray<DynamicArray<GLTFIssue>> after;
+    bool noting;
+    friend GLTFParser[check, degenerate, noting];
     friend built[of, listed];
 
-    // None of `count` accessors checked.
-    ctor of(isize count) {
+    // None of `count` accessors checked, their notes checked where `notes` asks for them.
+    ctor of(isize count, bool notes) {
         this.checked = DynamicArray.empty();
         this.found = DynamicArray.empty();
+        this.after = DynamicArray.empty();
+        this.noting = notes;
         for (isize i = 0; i < count; i = i + 1) {
             this.checked.add(item: false);
             this.found.add(item: DynamicArray.empty());
+            this.after.add(item: DynamicArray.empty());
         }
+    }
+
+    // Accessor `a` read, where the notes are checked, as the indices of a TRIANGLES primitive at `at`, `count` of whose
+    // `total` triangles have two indices the same: a note, ACCESSOR_INDEX_TRIANGLE_DEGENERATE, at the primitive's
+    // indices, kept after the accessor's own data issues, once for each primitive that reads it, as glTF-Validator's
+    // `IndexBufferIntegerChecker` (40a561d, `lib/src/base/mesh.dart`) is added for each.
+    fn void degenerate(isize a, const ref string at, isize count, isize total) {
+        if (count == 0) { return; }
+        this.after[a].add(item: GLTFIssue.holding(rule: GLTFRule::AccessorIndexTriangleDegenerate, pointer: copy at,
+                                                  what: "${count} of its ${total} triangles are degenerate, two of their indices the same"));
     }
 
     // Accessor `a`, `accessor`, as read, `values`: its data's issues, the first time it is read. It is the file's, since
@@ -683,10 +706,11 @@ type resource AccessorData {
         this.found[a] = dataIssues(a: a, accessor: accessor, values: values);
     }
 
-    // Each accessor's issues added to `out`, in the file's order of accessors.
+    // Each accessor's issues added to `out`, in the file's order of accessors, its own and then its primitives'.
     fn void listed(ref DynamicArray<GLTFIssue> out) {
         for (isize a = 0; a < this.found.length(); a = a + 1) {
             while (this.found[a].length() > 0) { out.add(item: this.found[a].remove(index: 0)); }
+            while (this.after[a].length() > 0) { out.add(item: this.after[a].remove(index: 0)); }
         }
     }
 }
@@ -985,6 +1009,29 @@ fn void chunkPadding(const ref GltfJson json, isize binLength, ref DynamicArray<
         int64 extra = have - padded;
         out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferGlbChunkTooBig, pointer: "/buffers/0",
             what: "the BIN chunk is ${have} bytes, ${extra} more than its byteLength, ${declared}, padded to a multiple of 4"));
+    }
+}
+
+// What each node breaks, added to `out` as glTF-Validator's `Node.fromMap` finds it (40a561d,
+// `lib/src/base/node.dart`): a `matrix` that is the identity, as float32 holds it, which vector_math's `Matrix4` stores
+// it in, NODE_MATRIX_DEFAULT, a note, only where `notes` asks for them. A node's other rules are refused as it is read.
+fn void nodeIssues(const ref GltfJson json, bool notes, ref DynamicArray<GLTFIssue> out) {
+    if (!notes) { return; }
+    for (isize i = 0; i < json.nodeCount(); i = i + 1) {
+        match (json.nodeAt(at: i).matrixOf()) {
+            case Some(value: m): {
+                bool identity = true;
+                for (isize k = 0; k < m.length() && identity; k = k + 1) {
+                    float32 v = cast<float32>(m[k]);
+                    identity = v == (k % 5 == 0 ? 1.0 : 0.0);
+                }
+                if (identity) {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::NodeMatrixDefault, pointer: "/nodes/${i}/matrix",
+                                                    what: "it is the identity, which a node has where it gives no matrix"));
+                }
+            }
+            case None: { }
+        };
     }
 }
 
@@ -1544,6 +1591,24 @@ type resource GLTFParser {
                     geometries.add(item: give held);
                 }
                 Shared<BufferGeometry> geometry = copy geometries[slot];
+                // a TRIANGLES primitive's degenerate triangles, each primitive's, its geometry's indices as written, read
+                // only where the notes are checked
+                if (data.noting && this.json.meshAt(at: m).primitiveList()[j].modeNumber() == 4) {
+                    match (this.json.meshAt(at: m).primitiveList()[j].indexAccessor()) {
+                        case Some(value: x): {
+                            isize total = geometry.deref().indexCount() / 3;
+                            isize flat = 0;
+                            for (isize t = 0; t < total; t = t + 1) {
+                                uint32 i0 = geometry.deref().indexAt(at: 3 * t);
+                                uint32 i1 = geometry.deref().indexAt(at: 3 * t + 1);
+                                uint32 i2 = geometry.deref().indexAt(at: 3 * t + 2);
+                                if (i0 == i1 || i1 == i2 || i2 == i0) { flat = flat + 1; }
+                            }
+                            data.degenerate(a: cast<isize>(x), at: "/meshes/${m}/primitives/${j}/indices", count: flat, total: total);
+                        }
+                        case None: { }
+                    };
+                }
                 this.attributeIssues(m: m, j: j, breaches: breached[slot], views: ref views, users: ref users, uses: ref uses, issues: ref issues);
                 bool coloured = this.json.meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "COLOR_0");
                 Optional<int64> named = this.json.meshAt(at: m).primitiveList()[j].materialIndex();
@@ -2873,8 +2938,8 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: json, cameras: cameras, lights: lights);
     // the rules the file breaks: a .glb's framing, the file's own, its buffers', its views', its accessors', its
-    // cameras', then its meshes', found as they are built, its materials', its lights', a .glb's BIN chunk's, and last
-    // the data of the accessors the meshes read
+    // cameras', then its meshes', found as they are built, its materials', its nodes', its lights', a .glb's BIN
+    // chunk's, and last the data of the accessors the meshes read
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
     framingIssues(found: framing, notes: notes, out: ref issues);
     fileIssues(json: json, out: ref issues);
@@ -2884,13 +2949,14 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     accessorIssues(json: json, uses: ref uses, out: ref issues);
     cameraIssues(json: json, cameras: cameras, out: ref issues);
     GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
-    AccessorData data = AccessorData.of(count: parser.document().accessorCount());
+    AccessorData data = AccessorData.of(count: parser.document().accessorCount(), notes: notes);
     Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes(uses: ref uses, data: ref data, issues: ref issues);
     BuiltMeshes kept = match (give meshes) {
         case Ok(value: x): give x;
         case Err(error: e): { return Result::Err(error: give e); }
     };
     materialIssues(json: parser.document(), out: ref issues);
+    nodeIssues(json: parser.document(), notes: notes, out: ref issues);
     lightIssues(json: parser.document(), lights: lights, notes: notes, out: ref issues);
     chunkPadding(json: parser.document(), binLength: binLength, out: ref issues);
     data.listed(out: ref issues);

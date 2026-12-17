@@ -162,6 +162,8 @@ fn string ruleName(GLTFRule r) {
         case NonRelativeUri: "NonRelativeUri";
         case InvalidUri: "InvalidUri";
         case BufferGlbChunkTooBig: "BufferGlbChunkTooBig";
+        case NodeMatrixDefault: "NodeMatrixDefault";
+        case AccessorIndexTriangleDegenerate: "AccessorIndexTriangleDegenerate";
     };
 }
 
@@ -205,6 +207,16 @@ fn string said(const ref Result<GLTF, GLTFError> r) {
 // The file of `rest`'s issues of one rule, each as `<pointer>: <what>`, a line each.
 fn string ruledOf(ref Bin bin, const ref string rest, GLTFRule rule) {
     Result<GLTF, GLTFError> r = quietly(file: bin.file(rest: rest));
+    return ruledIn(r: r, rule: rule);
+}
+
+// As `ruledOf`, the file's notes checked too.
+fn string notedRuledOf(ref Bin bin, const ref string rest, GLTFRule rule) {
+    Result<GLTF, GLTFError> r = noting(file: bin.file(rest: rest));
+    return ruledIn(r: r, rule: rule);
+}
+
+fn string ruledIn(const ref Result<GLTF, GLTFError> r, GLTFRule rule) {
     return match (r) {
         case Err(error: e): "it was refused: " + e.message();
         case Ok(value: g): {
@@ -481,6 +493,7 @@ unsafe fn void gltfIssueCases(ref Verdicts found) {
     gltfAccessorDataIssueCases(found: ref found);
     gltfFileIssueCases(found: ref found);
     gltfContainerIssueCases(found: ref found);
+    gltfNoteIssueCases(found: ref found);
 }
 
 // A bounded POSITION of `n` vertices along x, an accessor of `bin`'s.
@@ -1008,7 +1021,8 @@ fn void gltfUseIssueCases(ref Verdicts found) {
                                + P + "1/indices MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE")
                  + expect(got: levelsOf(bin: ref strided, rest: stridedMesh),
                           want: "BUFFER_VIEW_INVALID_BYTE_STRIDE Error | BUFFER_VIEW_TARGET_MISSING Hint | BUFFER_VIEW_TARGET_MISSING Hint | "
-                              + "MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE Error | MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE Error"));
+                              + "MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE Error | MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE Error | "
+                              + "ACCESSOR_INDEX_TRIANGLE_DEGENERATE Information | ACCESSOR_INDEX_TRIANGLE_DEGENERATE Information"));
 
     // a view's first use for vertex data or indices without a target, a Hint, listed only with the notes checked
     Bin missing = Bin.make();
@@ -1721,4 +1735,77 @@ fn void gltfContainerIssueCases(ref Verdicts found) {
     };
     found.add(name: "glTF issues: an issue of a .glb's framing has its byte, offset(), and no pointer, and every other issue its pointer and no byte",
               why: expect(got: byteFirst, want: "pointer '', byte ${total}") + expect(got: pointerFirst, want: "pointer '/asset/version', byte none"));
+}
+
+// The issues of the document `json`, its notes checked, as `textIssuesOf`.
+fn string textNotedOf(const ref string json) {
+    Result<GLTF, GLTFError> r = noting(file: textBytes(s: json));
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): listed(g: g);
+    };
+}
+
+// The notes the loader checks behind `checkNotes()` beside the ones of each kind's own group, each as glTF-Validator
+// (40a561d) finds it: a node's identity `matrix` (`lib/src/base/node.dart`), and a triangle primitive's degenerate
+// triangles (`lib/src/base/mesh.dart`'s `IndexBufferIntegerChecker`).
+fn void gltfNoteIssueCases(ref Verdicts found) {
+    string A = "/accessors/";
+    string P = "/meshes/0/primitives/";
+
+    // a node's matrix the identity, float32's
+    string identity = "[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]";
+    string near = "[1.00000001, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1]";
+    string scaled = "[2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 2, 0, 0, 0, 0, 1]";
+    string moved = "[1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, 0.001, 0, 0, 1]";
+    string nodes = "{\"asset\": {\"version\": \"2.0\"}, \"nodes\": [{\"matrix\": " + identity + "}, {\"matrix\": " + near + "}, "
+        + "{\"matrix\": " + scaled + "}, {\"matrix\": " + moved + "}, {\"translation\": [0, 0, 0]}, {}]}";
+    found.add(name: "glTF issues: a node's matrix that is the identity, as float32 holds it, is a note, NODE_MATRIX_DEFAULT, listed only when the notes are checked",
+              why: expect(got: textNotedOf(json: nodes), want: "/nodes/0/matrix NODE_MATRIX_DEFAULT | /nodes/1/matrix NODE_MATRIX_DEFAULT")
+                 + expect(got: textIssuesOf(json: nodes), want: ""));
+
+    // the nodes' after the materials' and before the lights'
+    string around = "{\"asset\": {\"version\": \"2.0\"}, \"materials\": [{\"emissiveFactor\": [0, 3, 0]}], \"nodes\": [{\"matrix\": " + identity + "}], "
+        + "\"extensionsUsed\": [\"KHR_lights_punctual\"], \"extensions\": {\"KHR_lights_punctual\": {\"lights\": [{\"type\": \"point\", \"intensity\": -1}]}}}";
+    found.add(name: "glTF issues: a node's issues come after the materials' and before the lights'",
+              why: expect(got: textNotedOf(json: around),
+                           want: "/materials/0/emissiveFactor/1 VALUE_NOT_IN_RANGE | /nodes/0/matrix NODE_MATRIX_DEFAULT | /extensions/KHR_lights_punctual/lights/0/intensity VALUE_NOT_IN_RANGE"));
+
+    // a triangle primitive's degenerate triangles, each primitive's that reads them
+    Bin bin = Bin.make();
+    DynamicArray<uint16> folded = DynamicArray.empty();
+    folded.add(item: 0); folded.add(item: 1); folded.add(item: 2);
+    folded.add(item: 0); folded.add(item: 0); folded.add(item: 1);
+    folded.add(item: 2); folded.add(item: 3); folded.add(item: 3);
+    folded.add(item: 3); folded.add(item: 1); folded.add(item: 3);
+    folded.add(item: 0); folded.add(item: 2); folded.add(item: 3);
+    isize q = indicesOf(bin: ref bin, values: folded);
+    bin.extend(accessor: q, members: "\"min\": [1], \"max\": [3]");
+    isize p = positions(bin: ref bin, n: 4);
+    bin.extend(accessor: p, members: "\"min\": [-1, 0, 0]");
+    isize whole = indicesOf(bin: ref bin, values: quadIndices());
+    string primitives = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${q}, \"mode\": 4}, "
+        + "{\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${q}, \"mode\": 3}, "
+        + "{\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${q}, \"mode\": 5}, "
+        + "{\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${q}}, "
+        + "{\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${whole}}]}]";
+    found.add(name: "glTF issues: a TRIANGLES primitive's triangles with two indices the same are a note, ACCESSOR_INDEX_TRIANGLE_DEGENERATE, counted, at each such primitive's indices after its accessor's own data issues, listed only when the notes are checked",
+              why: expect(got: notedOf(bin: ref bin, rest: primitives),
+                           want: P + "0/attributes/POSITION BUFFER_VIEW_TARGET_MISSING | " + P + "0/indices BUFFER_VIEW_TARGET_MISSING | " + P + "4/indices BUFFER_VIEW_TARGET_MISSING | "
+                               + A + "${q}/min/0 ACCESSOR_MIN_MISMATCH | " + A + "${q}/min/0 ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND | "
+                               + P + "0/indices ACCESSOR_INDEX_TRIANGLE_DEGENERATE | " + P + "3/indices ACCESSOR_INDEX_TRIANGLE_DEGENERATE | "
+                               + A + "${p}/min/0 ACCESSOR_MIN_MISMATCH")
+                 + expect(got: issuesOf(bin: ref bin, rest: primitives),
+                          want: A + "${q}/min/0 ACCESSOR_MIN_MISMATCH | " + A + "${q}/min/0 ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND | " + A + "${p}/min/0 ACCESSOR_MIN_MISMATCH"));
+
+    // each note's severity and words
+    found.add(name: "glTF issues: a node's identity matrix and a primitive's degenerate triangles are Information, and each says what it is",
+              why: expect(got: servedLinesOf(file: textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"nodes\": [{\"matrix\": " + identity + "}]}")),
+                           want: "glTF: /nodes/0/matrix, it is the identity, which a node has where it gives no matrix (glTF-Validator: NODE_MATRIX_DEFAULT, Information)\n")
+                 + expect(got: notedRuledOf(bin: ref bin, rest: primitives, rule: GLTFRule::AccessorIndexTriangleDegenerate),
+                          want: P + "0/indices: 3 of its 5 triangles are degenerate, two of their indices the same\n"
+                              + P + "3/indices: 3 of its 5 triangles are degenerate, two of their indices the same\n")
+                 + expect(got: servedLevelsOf(file: bin.file(rest: primitives)),
+                          want: "BUFFER_VIEW_TARGET_MISSING Hint | BUFFER_VIEW_TARGET_MISSING Hint | BUFFER_VIEW_TARGET_MISSING Hint | ACCESSOR_MIN_MISMATCH Error | ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND Error | "
+                              + "ACCESSOR_INDEX_TRIANGLE_DEGENERATE Information | ACCESSOR_INDEX_TRIANGLE_DEGENERATE Information | ACCESSOR_MIN_MISMATCH Error"));
 }

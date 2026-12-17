@@ -1290,10 +1290,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
   once, at its JSON pointer, or a .glb's framing at its byte, as glTF-Validator would report it (its `main` at 40a561d;
   kyoten's rendering.md § Decided, 2026-12-16), so an author finds the same issue in the validator's report. So far a
-  .glb's framing, the file's own, the buffer, buffer view, accessor, camera, mesh, material and light rules, a .glb's
-  framing first, then the file's own, the buffers', the views', the accessors', the cameras', the meshes', the
-  materials' and the lights', as `notDrawn()` lists them, a kind `loadCameras()` or `loadLights()` turned off not
-  listed, then a .glb's BIN chunk's, and last the data of the accessors the meshes read:
+  .glb's framing, the file's own, the buffer, buffer view, accessor, camera, mesh, material, node and light rules, a
+  .glb's framing first, then the file's own, the buffers', the views', the accessors', the cameras', the meshes', the
+  materials', the nodes' and the lights', as `notDrawn()` lists them, a kind `loadCameras()` or `loadLights()` turned
+  off not listed, then a .glb's BIN chunk's, and last the data of the accessors the meshes read:
   - **a .glb's framing,** each at the byte of the chunk header it is found in, in the order the validator's GLB reader
     comes to it: a chunk's length not a multiple of 4, `GLB_CHUNK_LENGTH_UNALIGNED`; a BIN chunk after a chunk of
     another type, not second, `GLB_UNEXPECTED_BIN_CHUNK`; an empty BIN chunk, `GLB_EMPTY_BIN_CHUNK`, a note; a chunk of
@@ -1366,6 +1366,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **a material's,** in the validator's order: a `baseColorFactor` number, `metallicFactor`, `roughnessFactor` or
     `emissiveFactor` number outside 0 to 1, and an `alphaCutoff` below 0, `VALUE_NOT_IN_RANGE` at it; and an
     `alphaCutoff` where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it.
+  - **a node's,** a note: a `matrix` that is the identity, `NODE_MATRIX_DEFAULT` at it, compared in float32, as the
+    validator holds a matrix. A node's other rules are refused as it is read (below).
   - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's
     `byteLength` padded to 4, `BUFFER_GLB_CHUNK_TOO_BIG` at the buffer, as the validator finds it as it loads the
     file's resources.
@@ -1377,7 +1379,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND`, each at the component. A FLOAT accessor's bound is rounded to float32, as the
     validator reads it, and an integer accessor's is held to its integers as they are, a normalized one's too. The data
     is as read, a sparse accessor's values put in. An accessor no primitive reads is not read, so its data is not
-    checked.
+    checked. After an accessor's own, a note for each `TRIANGLES` primitive that reads it as indices, in the file's
+    order of meshes: its triangles that name one vertex twice, degenerate, `ACCESSOR_INDEX_TRIANGLE_DEGENERATE` at the
+    primitive's `indices`, counted with its triangles, as the validator checks each primitive's indices.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the

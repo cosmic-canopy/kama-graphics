@@ -45,7 +45,7 @@ import {
 };
 export {
     GLTFLoader, GLTF, GLTFAsset, GLTFParser, GLTFError, GLTFErrorKind, GLTFMesh, GLTFPrimitive, GLTFMode, GLTFNotDrawn,
-    GLTFUndrawn, GLTFOrthographic, GLTFPunctual, GLTFRule, GLTFIssue,
+    GLTFUndrawn, GLTFOrthographic, GLTFPunctual, GLTFRule, GLTFIssue, GLTFSeverity,
 };
 
 // What was wrong with a file.
@@ -356,6 +356,53 @@ type enum GLTFRule {
     MaterialAlphaCutoffInvalidMode                 // an alphaCutoff where alphaMode is not MASK
 }
 
+// How much an issue weighs, glTF-Validator's four levels (40a561d, `lib/src/errors.dart`'s `Severity`; kyoten's
+// rendering.md § Decided, 2026-12-17, the owner's entry on the severity): an Error breaks a rule a file must follow, a
+// Warning one it should, and Information and Hint are notes on a file that breaks none, checked only when
+// `GLTFLoader.checkNotes()` asks for them. None of them fails a load.
+type enum GLTFSeverity {
+    Error,
+    Warning,
+    Information,
+    Hint
+}
+
+// The rule's severity as glTF-Validator files it, each rule's its issue type's: an Error where it names none.
+fn GLTFSeverity severityOf(GLTFRule rule) {
+    return match (rule) {
+        case AccessorVector3NonUnit: GLTFSeverity::Error;
+        case AccessorNonClamped: GLTFSeverity::Error;
+        case MeshPrimitivePositionAccessorWithoutBounds: GLTFSeverity::Error;
+        case MeshPrimitiveAccessorUnaligned: GLTFSeverity::Error;
+        case MeshPrimitiveInvalidAttribute: GLTFSeverity::Error;
+        case MeshPrimitiveAttributesAccessorInvalidFormat: GLTFSeverity::Error;
+        case MeshPrimitiveAttributesAccessorUnsignedInt: GLTFSeverity::Error;
+        case OneOfMismatch: GLTFSeverity::Error;
+        case CameraYfovGequalPi: GLTFSeverity::Warning;
+        case CameraXmagYmagNegative: GLTFSeverity::Warning;
+        case ValueNotInRange: GLTFSeverity::Error;
+        case ExtraProperty: GLTFSeverity::Information;
+        case UndefinedProperty: GLTFSeverity::Error;
+        case AccessorInvalidSign: GLTFSeverity::Error;
+        case MeshPrimitiveNoPosition: GLTFSeverity::Warning;
+        case MeshPrimitiveTangentWithoutNormal: GLTFSeverity::Warning;
+        case MeshPrimitiveIndexedSemanticContinuity: GLTFSeverity::Error;
+        case MeshPrimitiveJointsWeightsMismatch: GLTFSeverity::Error;
+        case MeshPrimitiveAccessorWithoutByteStride: GLTFSeverity::Error;
+        case MeshPrimitiveIncompatibleMode: GLTFSeverity::Warning;
+        case MaterialAlphaCutoffInvalidMode: GLTFSeverity::Warning;
+    };
+}
+
+fn string severityWord(GLTFSeverity severity) {
+    return match (severity) {
+        case Error: "Error";
+        case Warning: "Warning";
+        case Information: "Information";
+        case Hint: "Hint";
+    };
+}
+
 // The rule's code as glTF-Validator writes it.
 fn string codeOf(GLTFRule rule) {
     return match (rule) {
@@ -406,15 +453,18 @@ type resource GLTFIssue {
     public const fn GLTFRule rule() { return this.r; }
     // The validator's code for the rule: `ACCESSOR_VECTOR3_NON_UNIT`.
     public const fn string code() { return codeOf(rule: this.r); }
+    // The rule's severity as the validator files it.
+    public const fn GLTFSeverity severity() { return severityOf(rule: this.r); }
     public const fn string pointer() { return copy this.at; }
     // What breaks the rule, in words: "2 of its 4 vectors are off unit length, the first element 1, 2 long".
     public const fn string what() { return copy this.words; }
-    // "glTF: <pointer>, <what> (glTF-Validator: <code>)", the line the loader prints for it.
+    // "glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)", the line the loader prints for it.
     public const fn string message() {
         string where = copy this.at;
         string what = copy this.words;
         string code = codeOf(rule: this.r);
-        return "glTF: ${where}, ${what} (glTF-Validator: ${code})";
+        string level = severityWord(severity: severityOf(rule: this.r));
+        return "glTF: ${where}, ${what} (glTF-Validator: ${code}, ${level})";
     }
 }
 
@@ -1332,9 +1382,9 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
 // order (40a561d, `lib/src/ext/KHR_lights_punctual/khr_lights_punctual.dart`, with `getFloat` and `getFloatList` in
 // `lib/src/utils.dart`): each colour number outside 0 to 1, a negative intensity, a spot light without its spot or a
 // spot on a light that is not one, then a directional light's range, out of range at 0 or less, as the validator's
-// `exclMin`, and else unused, each added to `out`. For a file the refusals have held to glTF's rules, so a colour is
-// three numbers.
-fn void lightIssues(const ref GltfJson json, bool lights, ref DynamicArray<GLTFIssue> out) {
+// `exclMin`, and else unused, each added to `out`, the two unused ones, notes, only where `notes` asks for them. For a
+// file the refusals have held to glTF's rules, so a colour is three numbers.
+fn void lightIssues(const ref GltfJson json, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
     if (!lights) { return; }
     for (isize i = 0; i < json.lightCount(); i = i + 1) {
         string at = "/extensions/KHR_lights_punctual/lights/${i}";
@@ -1366,7 +1416,7 @@ fn void lightIssues(const ref GltfJson json, bool lights, ref DynamicArray<GLTFI
                     out.add(item: GLTFIssue.holding(rule: GLTFRule::UndefinedProperty, pointer: copy at,
                                                     what: "a spot light without its spot, which glTF requires, is read with its cone's defaults, 0 and π/4"));
                 }
-            } else if (light.spotOf().isSome()) {
+            } else if (notes && light.spotOf().isSome()) {
                 out.add(item: GLTFIssue.holding(rule: GLTFRule::ExtraProperty, pointer: at + "/spot",
                                                 what: "a ${kind} light's spot, which glTF does not use"));
             }
@@ -1376,7 +1426,7 @@ fn void lightIssues(const ref GltfJson json, bool lights, ref DynamicArray<GLTFI
                         if (r <= 0.0) {
                             out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: at + "/range",
                                                             what: "it is ${r}, not above 0"));
-                        } else {
+                        } else if (notes) {
                             out.add(item: GLTFIssue.holding(rule: GLTFRule::ExtraProperty, pointer: at + "/range",
                                                             what: "a directional light's range, ${r}, which glTF does not use"));
                         }
@@ -1985,7 +2035,7 @@ type resource GLTF {
 
 // The file as a `GLTF`, once its nodes and scenes are held to glTF's rules: a refusal is `Invalid` at its pointer.
 unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths,
-                                        bool cameras, bool lights) {
+                                        bool cameras, bool lights, bool notes) {
     Result<DynamicArray<isize>, Refusal> held = parentsOf(json: json);
     DynamicArray<isize> parents = match (give held) {
         case Ok(value: p): give p;
@@ -2023,7 +2073,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Err(error: e): { return Result::Err(error: give e); }
     };
     materialIssues(json: parser.document(), out: ref issues);
-    lightIssues(json: parser.document(), lights: lights, out: ref issues);
+    lightIssues(json: parser.document(), lights: lights, notes: notes, out: ref issues);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,
                                        notDrawn: give undrawn, issues: give issues));
@@ -2077,6 +2127,7 @@ type resource GLTFLoader {
     bool withCameras = true;
     bool withLights = true;
     bool printing = true;
+    bool noting = false;
 
     public ctor make() { }
 
@@ -2097,6 +2148,12 @@ type resource GLTFLoader {
     // rendering.md § Decided, 2026-12-14). A file refused prints nothing.
     public const fn bool printNotices() { return this.printing; }
     public fn ref bool printNoticesMut() { return this.printing; }
+    // Whether a file is checked for glTF-Validator's notes, its Information and Hint, and `GLTF.issues()` lists them:
+    // false by default, since a note costs a pass a game would pay on every load for what only an author acts on, and on
+    // for an author's tool that would know an asset needs cleanup (kyoten's rendering.md § Decided, 2026-12-17). Its
+    // errors and warnings are checked either way, and a note never counts against a file.
+    public const fn bool checkNotes() { return this.noting; }
+    public fn ref bool checkNotesMut() { return this.noting; }
 
     // The `.gltf` JSON or `.glb` in `bytes`, its files read through `resolver`, as three.js's `parse`.
     public fn Result<GLTF, GLTFError> parse(ConstView<uint8> bytes, Resolver resolver) {
@@ -2235,7 +2292,7 @@ type resource GLTFLoader {
             lengths.add(item: cast<isize>(declared));
         }
         Result<GLTF, GLTFError> made = built(json: give json, buffers: give buffers, lengths: give lengths,
-                                             cameras: this.withCameras, lights: this.withLights);
+                                             cameras: this.withCameras, lights: this.withLights, notes: this.noting);
         if (this.printing) {
             match (made) {
                 case Ok(value: g): {

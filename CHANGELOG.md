@@ -17,7 +17,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   projections, a `yfov` of π or more and a negative `xmag` or `ymag`; and the light rules, a colour outside 0 to 1, a
   negative intensity, a directional light's `range`, a `spot` on a light that is not one and a spot light without one. A
   kind `loadCameras()` or `loadLights()` turned off is not listed. `parse` prints each after what it does not draw,
-  `@kama/graphics: glTF: <pointer>, <what> (glTF-Validator: <code>)`, under the same `printNotices()`.
+  `@kama/graphics: glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`, under the same `printNotices()`. Each
+  issue has its severity, `GLTFSeverity`, the validator's: an Error, a Warning, or a note, Information or a Hint
+  (kyoten's rendering.md § Decided, 2026-12-17); the notes are checked and listed only when `GLTFLoader.checkNotes()`
+  asks for them, false by default, among them a directional light's `range` and a `spot` on a light that is not one; and
+  no issue fails a load.
 - **Added: the glTF loader names what a file holds that the library does not draw yet** (kyoten's rendering.md §
   Decided, 2026-12-14, the owner's entry on what the loader cannot draw yet). `GLTF.notDrawn()` lists each orthographic
   camera, point and spot light, `POINTS`, `LINES`, `LINE_LOOP` and `LINE_STRIP` primitive, and `MASK` and `BLEND`

@@ -12,7 +12,7 @@
 import {
     std::collections::DynamicArray,
     graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::NoFiles,
-    graphics::loaders::GLTFIssue, graphics::loaders::GLTFRule,
+    graphics::loaders::GLTFIssue, graphics::loaders::GLTFRule, graphics::loaders::GLTFSeverity,
     Verdicts, Bin,
 };
 export { gltfIssueCases };
@@ -23,14 +23,20 @@ fn string expect(const ref string got, const ref string want) {
 }
 
 fn Result<GLTF, GLTFError> quietly(const ref DynamicArray<uint8> file) {
-    return switched(file: file, cameras: true, lights: true);
+    return switched(file: file, cameras: true, lights: true, notes: false);
 }
 
-fn Result<GLTF, GLTFError> switched(const ref DynamicArray<uint8> file, bool cameras, bool lights) {
+// As `quietly`, the notes checked too, glTF-Validator's Information and Hint.
+fn Result<GLTF, GLTFError> noting(const ref DynamicArray<uint8> file) {
+    return switched(file: file, cameras: true, lights: true, notes: true);
+}
+
+fn Result<GLTF, GLTFError> switched(const ref DynamicArray<uint8> file, bool cameras, bool lights, bool notes) {
     GLTFLoader loader = GLTFLoader.make();
     loader.printNoticesMut() = false;
     loader.loadCamerasMut() = cameras;
     loader.loadLightsMut() = lights;
+    loader.checkNotesMut() = notes;
     NoFiles none = NoFiles.make();
     return loader.parse(bytes: file.view(), resolver: none);
 }
@@ -48,10 +54,45 @@ fn string listed(const ref GLTF g) {
 
 // The file of `rest`'s issues as `listed` gives them, read with its cameras and lights as said, or why it was refused.
 fn string switchedOf(ref Bin bin, const ref string rest, bool cameras, bool lights) {
-    Result<GLTF, GLTFError> r = switched(file: bin.file(rest: rest), cameras: cameras, lights: lights);
+    Result<GLTF, GLTFError> r = switched(file: bin.file(rest: rest), cameras: cameras, lights: lights, notes: false);
     return match (r) {
         case Err(error: e): "it was refused: " + e.message();
         case Ok(value: g): listed(g: g);
+    };
+}
+
+// The file of `rest`'s issues as `listed` gives them, its notes checked too, or why it was refused.
+fn string notedOf(ref Bin bin, const ref string rest) {
+    Result<GLTF, GLTFError> r = noting(file: bin.file(rest: rest));
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): listed(g: g);
+    };
+}
+
+fn string severityName(GLTFSeverity s) {
+    return match (s) {
+        case Error: "Error";
+        case Warning: "Warning";
+        case Information: "Information";
+        case Hint: "Hint";
+    };
+}
+
+// Each of the file of `rest`'s issues, its notes checked too, as `<code> <severity>`, joined by " | ".
+fn string levelsOf(ref Bin bin, const ref string rest) {
+    Result<GLTF, GLTFError> r = noting(file: bin.file(rest: rest));
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.issues().length(); i = i + 1) {
+                string code = g.issues()[i].code();
+                string level = severityName(s: g.issues()[i].severity());
+                out = out + (i == 0 ? "" : " | ") + code + " " + level;
+            }
+            := give out;
+        }
     };
 }
 
@@ -90,9 +131,9 @@ fn string issuesOf(ref Bin bin, const ref string rest) {
     };
 }
 
-// Each of the file of `rest`'s issues as its rule, its `what()` and its `message()`, a line each.
+// Each of the file of `rest`'s issues, its notes checked too, as its rule, its `what()` and its `message()`, a line each.
 fn string wordsOf(ref Bin bin, const ref string rest) {
-    Result<GLTF, GLTFError> r = quietly(file: bin.file(rest: rest));
+    Result<GLTF, GLTFError> r = noting(file: bin.file(rest: rest));
     return match (r) {
         case Err(error: e): "it was refused: " + e.message();
         case Ok(value: g): {
@@ -368,17 +409,17 @@ unsafe fn void gltfIssueCases(ref Verdicts found) {
     string each = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${loose}, \"NORMAL\": ${bad}, \"TANGENT\": ${tb}, "
         + "\"COLOR_0\": ${packed}, \"COLOR_1\": ${cb}, \"FOO\": ${s}, \"TEXCOORD_0\": ${u8uv}, \"_ID\": ${u32}}, \"indices\": ${quad}}, "
         + "{\"attributes\": {\"POSITION\": ${p}, \"COLOR_0\": ${cb}, \"COLOR_1\": ${offset}}, \"indices\": ${quad}}]}]";
-    found.add(name: "glTF issues: each issue says what it is and the line printed for it, `glTF: <pointer>, <what> (glTF-Validator: <code>)`",
+    found.add(name: "glTF issues: each issue says what it is and the line printed for it, `glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`",
               why: expect(got: wordsOf(bin: ref bin, rest: each),
-                           want: "MeshPrimitivePositionAccessorWithoutBounds: its accessor has no min and max, which glTF requires of a POSITION => glTF: /meshes/0/primitives/0/attributes/POSITION, its accessor has no min and max, which glTF requires of a POSITION (glTF-Validator: MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS)\n"
-                               + "AccessorVector3NonUnit: 2 of its 4 vectors are off unit length, the first element 1, 2 long => glTF: /meshes/0/primitives/0/attributes/NORMAL, 2 of its 4 vectors are off unit length, the first element 1, 2 long (glTF-Validator: ACCESSOR_VECTOR3_NON_UNIT)\n"
-                               + "AccessorVector3NonUnit: 2 of its 4 vectors are off unit length, the first element 1, 0 long => glTF: /meshes/0/primitives/0/attributes/TANGENT, 2 of its 4 vectors are off unit length, the first element 1, 0 long (glTF-Validator: ACCESSOR_VECTOR3_NON_UNIT)\n"
-                               + "MeshPrimitiveAccessorUnaligned: its elements, 3 bytes each, are packed with no byteStride, off 4-byte alignment => glTF: /meshes/0/primitives/0/attributes/COLOR_0, its elements, 3 bytes each, are packed with no byteStride, off 4-byte alignment (glTF-Validator: MESH_PRIMITIVE_ACCESSOR_UNALIGNED)\n"
-                               + "MeshPrimitiveInvalidAttribute: glTF does not define the attribute FOO, which is read as foo => glTF: /meshes/0/primitives/0/attributes/FOO, glTF does not define the attribute FOO, which is read as foo (glTF-Validator: MESH_PRIMITIVE_INVALID_ATTRIBUTE)\n"
-                               + "MeshPrimitiveAttributesAccessorInvalidFormat: its accessor is VEC4 of UNSIGNED_BYTE, where glTF allows VEC2 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT => glTF: /meshes/0/primitives/0/attributes/TEXCOORD_0, its accessor is VEC4 of UNSIGNED_BYTE, where glTF allows VEC2 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT (glTF-Validator: MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT)\n"
-                               + "MeshPrimitiveAttributesAccessorUnsignedInt: its accessor is UNSIGNED_INT, which glTF allows for no attribute => glTF: /meshes/0/primitives/0/attributes/_ID, its accessor is UNSIGNED_INT, which glTF allows for no attribute (glTF-Validator: MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT)\n"
-                               + "AccessorNonClamped: 2 of its 12 components are outside 0 to 1, the first element 1's component 0, -0.25 => glTF: /meshes/0/primitives/1/attributes/COLOR_0, 2 of its 12 components are outside 0 to 1, the first element 1's component 0, -0.25 (glTF-Validator: ACCESSOR_NON_CLAMPED)\n"
-                               + "MeshPrimitiveAccessorUnaligned: its byteOffset, 1, is not a multiple of 4 bytes => glTF: /meshes/0/primitives/1/attributes/COLOR_1, its byteOffset, 1, is not a multiple of 4 bytes (glTF-Validator: MESH_PRIMITIVE_ACCESSOR_UNALIGNED)\n"));
+                           want: "MeshPrimitivePositionAccessorWithoutBounds: its accessor has no min and max, which glTF requires of a POSITION => glTF: /meshes/0/primitives/0/attributes/POSITION, its accessor has no min and max, which glTF requires of a POSITION (glTF-Validator: MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS, Error)\n"
+                               + "AccessorVector3NonUnit: 2 of its 4 vectors are off unit length, the first element 1, 2 long => glTF: /meshes/0/primitives/0/attributes/NORMAL, 2 of its 4 vectors are off unit length, the first element 1, 2 long (glTF-Validator: ACCESSOR_VECTOR3_NON_UNIT, Error)\n"
+                               + "AccessorVector3NonUnit: 2 of its 4 vectors are off unit length, the first element 1, 0 long => glTF: /meshes/0/primitives/0/attributes/TANGENT, 2 of its 4 vectors are off unit length, the first element 1, 0 long (glTF-Validator: ACCESSOR_VECTOR3_NON_UNIT, Error)\n"
+                               + "MeshPrimitiveAccessorUnaligned: its elements, 3 bytes each, are packed with no byteStride, off 4-byte alignment => glTF: /meshes/0/primitives/0/attributes/COLOR_0, its elements, 3 bytes each, are packed with no byteStride, off 4-byte alignment (glTF-Validator: MESH_PRIMITIVE_ACCESSOR_UNALIGNED, Error)\n"
+                               + "MeshPrimitiveInvalidAttribute: glTF does not define the attribute FOO, which is read as foo => glTF: /meshes/0/primitives/0/attributes/FOO, glTF does not define the attribute FOO, which is read as foo (glTF-Validator: MESH_PRIMITIVE_INVALID_ATTRIBUTE, Error)\n"
+                               + "MeshPrimitiveAttributesAccessorInvalidFormat: its accessor is VEC4 of UNSIGNED_BYTE, where glTF allows VEC2 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT => glTF: /meshes/0/primitives/0/attributes/TEXCOORD_0, its accessor is VEC4 of UNSIGNED_BYTE, where glTF allows VEC2 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT (glTF-Validator: MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT, Error)\n"
+                               + "MeshPrimitiveAttributesAccessorUnsignedInt: its accessor is UNSIGNED_INT, which glTF allows for no attribute => glTF: /meshes/0/primitives/0/attributes/_ID, its accessor is UNSIGNED_INT, which glTF allows for no attribute (glTF-Validator: MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT, Error)\n"
+                               + "AccessorNonClamped: 2 of its 12 components are outside 0 to 1, the first element 1's component 0, -0.25 => glTF: /meshes/0/primitives/1/attributes/COLOR_0, 2 of its 12 components are outside 0 to 1, the first element 1's component 0, -0.25 (glTF-Validator: ACCESSOR_NON_CLAMPED, Error)\n"
+                               + "MeshPrimitiveAccessorUnaligned: its byteOffset, 1, is not a multiple of 4 bytes => glTF: /meshes/0/primitives/1/attributes/COLOR_1, its byteOffset, 1, is not a multiple of 4 bytes (glTF-Validator: MESH_PRIMITIVE_ACCESSOR_UNALIGNED, Error)\n"));
 
     gltfViewIssueCases(found: ref found, bin: ref bin, p: p, bad: bad, quad: quad);
     gltfPrimitiveIssueCases(found: ref found);
@@ -543,21 +584,21 @@ fn void gltfPrimitiveIssueCases(ref Verdicts found) {
         + "{\"attributes\": {\"POSITION\": ${first}, \"NORMAL\": ${second}}, \"indices\": ${i5}}, {\"attributes\": {\"POSITION\": ${p1}}, \"mode\": 3}]}], "
         + "\"materials\": [{\"pbrMetallicRoughness\": {\"metallicFactor\": 1.5}, \"alphaCutoff\": -0.5}]";
     string a0 = "glTF: /meshes/0/primitives/0/attributes";
-    found.add(name: "glTF issues: each primitive's and material's issue says what it is and the line printed for it, `glTF: <pointer>, <what> (glTF-Validator: <code>)`",
+    found.add(name: "glTF issues: each primitive's and material's issue says what it is and the line printed for it, `glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`",
               why: expect(got: wordsOf(bin: ref bin, rest: each),
-                           want: "MeshPrimitiveNoPosition: it has no POSITION => " + a0 + ", it has no POSITION (glTF-Validator: MESH_PRIMITIVE_NO_POSITION)\n"
-                               + "MeshPrimitiveIndexedSemanticContinuity: its TEXCOORD sets number 1 and run to TEXCOORD_1, where glTF numbers them from 0 with no gap => " + a0 + ", its TEXCOORD sets number 1 and run to TEXCOORD_1, where glTF numbers them from 0 with no gap (glTF-Validator: MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY)\n"
-                               + "MeshPrimitiveJointsWeightsMismatch: its JOINTS sets number 1 and its WEIGHTS sets 0, where glTF gives each JOINTS set its WEIGHTS => " + a0 + ", its JOINTS sets number 1 and its WEIGHTS sets 0, where glTF gives each JOINTS set its WEIGHTS (glTF-Validator: MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH)\n"
-                               + "MeshPrimitiveTangentWithoutNormal: it has no NORMAL beside it, which glTF defines a TANGENT against => " + a0 + "/TANGENT, it has no NORMAL beside it, which glTF defines a TANGENT against (glTF-Validator: MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL)\n"
-                               + "AccessorVector3NonUnit: 1 of its 4 vectors are off unit length, the first element 2, 2 long => " + a0 + "/TANGENT, 1 of its 4 vectors are off unit length, the first element 2, 2 long (glTF-Validator: ACCESSOR_VECTOR3_NON_UNIT)\n"
-                               + "AccessorInvalidSign: 2 of its 4 tangents have a w other than 1 or -1, the first element 2's, 0.5 => " + a0 + "/TANGENT, 2 of its 4 tangents have a w other than 1 or -1, the first element 2's, 0.5 (glTF-Validator: ACCESSOR_INVALID_SIGN)\n"
-                               + "MeshPrimitiveIncompatibleMode: LINES takes indices in twos, and it has 5 => glTF: /meshes/0/primitives/0, LINES takes indices in twos, and it has 5 (glTF-Validator: MESH_PRIMITIVE_INCOMPATIBLE_MODE)\n"
-                               + "MeshPrimitiveAccessorWithoutByteStride: its bufferView, " + "${shared}" + ", has no byteStride, and accessor ${first} uses it too, where glTF requires one => glTF: /meshes/0/primitives/1/attributes/NORMAL, its bufferView, ${shared}, has no byteStride, and accessor ${first} uses it too, where glTF requires one (glTF-Validator: MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE)\n"
-                               + "MeshPrimitiveIncompatibleMode: TRIANGLES takes indices in threes, and it has 5 => glTF: /meshes/0/primitives/1, TRIANGLES takes indices in threes, and it has 5 (glTF-Validator: MESH_PRIMITIVE_INCOMPATIBLE_MODE)\n"
-                               + "MeshPrimitiveIncompatibleMode: a LINE_STRIP takes 2 vertices or more, and it has 1 => glTF: /meshes/0/primitives/2, a LINE_STRIP takes 2 vertices or more, and it has 1 (glTF-Validator: MESH_PRIMITIVE_INCOMPATIBLE_MODE)\n"
-                               + "ValueNotInRange: it is 1.5, outside 0 to 1 => glTF: /materials/0/pbrMetallicRoughness/metallicFactor, it is 1.5, outside 0 to 1 (glTF-Validator: VALUE_NOT_IN_RANGE)\n"
-                               + "ValueNotInRange: it is -0.5, below 0 => glTF: /materials/0/alphaCutoff, it is -0.5, below 0 (glTF-Validator: VALUE_NOT_IN_RANGE)\n"
-                               + "MaterialAlphaCutoffInvalidMode: its alphaMode is OPAQUE, where glTF reads alphaCutoff for MASK alone => glTF: /materials/0/alphaCutoff, its alphaMode is OPAQUE, where glTF reads alphaCutoff for MASK alone (glTF-Validator: MATERIAL_ALPHA_CUTOFF_INVALID_MODE)\n"));
+                           want: "MeshPrimitiveNoPosition: it has no POSITION => " + a0 + ", it has no POSITION (glTF-Validator: MESH_PRIMITIVE_NO_POSITION, Warning)\n"
+                               + "MeshPrimitiveIndexedSemanticContinuity: its TEXCOORD sets number 1 and run to TEXCOORD_1, where glTF numbers them from 0 with no gap => " + a0 + ", its TEXCOORD sets number 1 and run to TEXCOORD_1, where glTF numbers them from 0 with no gap (glTF-Validator: MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY, Error)\n"
+                               + "MeshPrimitiveJointsWeightsMismatch: its JOINTS sets number 1 and its WEIGHTS sets 0, where glTF gives each JOINTS set its WEIGHTS => " + a0 + ", its JOINTS sets number 1 and its WEIGHTS sets 0, where glTF gives each JOINTS set its WEIGHTS (glTF-Validator: MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH, Error)\n"
+                               + "MeshPrimitiveTangentWithoutNormal: it has no NORMAL beside it, which glTF defines a TANGENT against => " + a0 + "/TANGENT, it has no NORMAL beside it, which glTF defines a TANGENT against (glTF-Validator: MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL, Warning)\n"
+                               + "AccessorVector3NonUnit: 1 of its 4 vectors are off unit length, the first element 2, 2 long => " + a0 + "/TANGENT, 1 of its 4 vectors are off unit length, the first element 2, 2 long (glTF-Validator: ACCESSOR_VECTOR3_NON_UNIT, Error)\n"
+                               + "AccessorInvalidSign: 2 of its 4 tangents have a w other than 1 or -1, the first element 2's, 0.5 => " + a0 + "/TANGENT, 2 of its 4 tangents have a w other than 1 or -1, the first element 2's, 0.5 (glTF-Validator: ACCESSOR_INVALID_SIGN, Error)\n"
+                               + "MeshPrimitiveIncompatibleMode: LINES takes indices in twos, and it has 5 => glTF: /meshes/0/primitives/0, LINES takes indices in twos, and it has 5 (glTF-Validator: MESH_PRIMITIVE_INCOMPATIBLE_MODE, Warning)\n"
+                               + "MeshPrimitiveAccessorWithoutByteStride: its bufferView, " + "${shared}" + ", has no byteStride, and accessor ${first} uses it too, where glTF requires one => glTF: /meshes/0/primitives/1/attributes/NORMAL, its bufferView, ${shared}, has no byteStride, and accessor ${first} uses it too, where glTF requires one (glTF-Validator: MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE, Error)\n"
+                               + "MeshPrimitiveIncompatibleMode: TRIANGLES takes indices in threes, and it has 5 => glTF: /meshes/0/primitives/1, TRIANGLES takes indices in threes, and it has 5 (glTF-Validator: MESH_PRIMITIVE_INCOMPATIBLE_MODE, Warning)\n"
+                               + "MeshPrimitiveIncompatibleMode: a LINE_STRIP takes 2 vertices or more, and it has 1 => glTF: /meshes/0/primitives/2, a LINE_STRIP takes 2 vertices or more, and it has 1 (glTF-Validator: MESH_PRIMITIVE_INCOMPATIBLE_MODE, Warning)\n"
+                               + "ValueNotInRange: it is 1.5, outside 0 to 1 => glTF: /materials/0/pbrMetallicRoughness/metallicFactor, it is 1.5, outside 0 to 1 (glTF-Validator: VALUE_NOT_IN_RANGE, Error)\n"
+                               + "ValueNotInRange: it is -0.5, below 0 => glTF: /materials/0/alphaCutoff, it is -0.5, below 0 (glTF-Validator: VALUE_NOT_IN_RANGE, Error)\n"
+                               + "MaterialAlphaCutoffInvalidMode: its alphaMode is OPAQUE, where glTF reads alphaCutoff for MASK alone => glTF: /materials/0/alphaCutoff, its alphaMode is OPAQUE, where glTF reads alphaCutoff for MASK alone (glTF-Validator: MATERIAL_ALPHA_CUTOFF_INVALID_MODE, Warning)\n"));
 }
 
 // The camera and light rules a file breaks and the loader reads as three.js r187 reads them, each as glTF-Validator
@@ -600,13 +641,29 @@ fn void gltfViewIssueCases(ref Verdicts found, ref Bin bin, isize p, isize bad, 
         + "{\"type\": \"point\", \"spot\": {}}, {\"type\": \"directional\", \"spot\": {\"outerConeAngle\": 9}}, "
         + "{\"type\": \"spot\"}, "
         + "{\"type\": \"directional\", \"color\": [2, 0, 0], \"intensity\": -2, \"spot\": {}, \"range\": 3}]}}";
-    found.add(name: "glTF issues: a light's colour outside 0 to 1, a negative intensity, a directional range, a spot on another type and a spot without one are named, as the validator's khr_lights_punctual.dart",
+    found.add(name: "glTF issues: a light's colour outside 0 to 1, a negative intensity, a directional range, a spot on another type and a spot without one are named, as the validator's khr_lights_punctual.dart, the notes among them, EXTRA_PROPERTY, only when checkNotes() asks for them",
               why: expect(got: issuesOf(bin: ref bin, rest: lights),
+                           want: L + "0/color/0 VALUE_NOT_IN_RANGE | " + L + "0/color/2 VALUE_NOT_IN_RANGE | " + L + "1/intensity VALUE_NOT_IN_RANGE | "
+                               + L + "3/range VALUE_NOT_IN_RANGE | " + L + "4/range VALUE_NOT_IN_RANGE | " + L + "7 UNDEFINED_PROPERTY | "
+                               + L + "8/color/0 VALUE_NOT_IN_RANGE | " + L + "8/intensity VALUE_NOT_IN_RANGE")
+                 + expect(got: notedOf(bin: ref bin, rest: lights),
                            want: L + "0/color/0 VALUE_NOT_IN_RANGE | " + L + "0/color/2 VALUE_NOT_IN_RANGE | " + L + "1/intensity VALUE_NOT_IN_RANGE | "
                                + L + "2/range EXTRA_PROPERTY | " + L + "3/range VALUE_NOT_IN_RANGE | " + L + "4/range VALUE_NOT_IN_RANGE | "
                                + L + "5/spot EXTRA_PROPERTY | " + L + "6/spot EXTRA_PROPERTY | " + L + "7 UNDEFINED_PROPERTY | "
                                + L + "8/color/0 VALUE_NOT_IN_RANGE | " + L + "8/intensity VALUE_NOT_IN_RANGE | " + L + "8/spot EXTRA_PROPERTY | "
                                + L + "8/range EXTRA_PROPERTY"));
+
+    // each issue's severity, glTF-Validator's for its rule (40a561d, `lib/src/errors.dart`)
+    string levels = lit + "{\"type\": \"directional\", \"range\": 10}, {\"type\": \"point\", \"intensity\": -1}]}}, "
+        + "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 4, \"znear\": 0.1}}]";
+    found.add(name: "glTF issues: each issue's severity() is glTF-Validator's for its rule, an Error, a Warning, Information or a Hint",
+              why: expect(got: levelsOf(bin: ref bin, rest: levels), want: "CAMERA_YFOV_GEQUAL_PI Warning | EXTRA_PROPERTY Information | VALUE_NOT_IN_RANGE Error"));
+    GLTFLoader fresh = GLTFLoader.make();
+    bool before = fresh.checkNotes();
+    fresh.checkNotesMut() = true;
+    bool after = fresh.checkNotes();
+    found.add(name: "glTF issues: the notes, glTF-Validator's Information and Hint, are checked only when checkNotes() asks for them, off by default",
+              why: (before ? "checkNotes() is true by default; " : "") + (after ? "" : "checkNotes() is false once turned on; "));
 
     // the order across kinds, the cameras', the meshes' and the lights', as notDrawn() lists them; and with either
     // switch off that kind is not listed, as the program asked for none
@@ -627,16 +684,16 @@ fn void gltfViewIssueCases(ref Verdicts found, ref Bin bin, isize p, isize bad, 
         + "{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": -2, \"ymag\": -0.5, \"znear\": 0, \"zfar\": 10}}], "
         + lit + "{\"type\": \"spot\", \"color\": [1, 1.25, 0], \"intensity\": -3}, "
         + "{\"type\": \"directional\", \"spot\": {}, \"range\": 10}, {\"type\": \"directional\", \"range\": -1}]}}";
-    found.add(name: "glTF issues: each camera's and light's issue says what it is and the line printed for it, `glTF: <pointer>, <what> (glTF-Validator: <code>)`",
+    found.add(name: "glTF issues: each camera's and light's issue says what it is and the line printed for it, `glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`",
               why: expect(got: wordsOf(bin: ref bin, rest: each),
-                           want: "OneOfMismatch: it holds both perspective and orthographic, where glTF allows one, and is read as its type, perspective => glTF: /cameras/0, it holds both perspective and orthographic, where glTF allows one, and is read as its type, perspective (glTF-Validator: ONE_OF_MISMATCH)\n"
-                               + "CameraYfovGequalPi: its yfov, 4, is π or more => glTF: /cameras/0/perspective, its yfov, 4, is π or more (glTF-Validator: CAMERA_YFOV_GEQUAL_PI)\n"
-                               + "CameraXmagYmagNegative: it is -2, below 0 => glTF: /cameras/1/orthographic/xmag, it is -2, below 0 (glTF-Validator: CAMERA_XMAG_YMAG_NEGATIVE)\n"
-                               + "CameraXmagYmagNegative: it is -0.5, below 0 => glTF: /cameras/1/orthographic/ymag, it is -0.5, below 0 (glTF-Validator: CAMERA_XMAG_YMAG_NEGATIVE)\n"
-                               + "ValueNotInRange: it is 1.25, outside 0 to 1 => glTF: " + L + "0/color/1, it is 1.25, outside 0 to 1 (glTF-Validator: VALUE_NOT_IN_RANGE)\n"
-                               + "ValueNotInRange: it is -3, below 0 => glTF: " + L + "0/intensity, it is -3, below 0 (glTF-Validator: VALUE_NOT_IN_RANGE)\n"
-                               + "UndefinedProperty: a spot light without its spot, which glTF requires, is read with its cone's defaults, 0 and π/4 => glTF: " + L + "0, a spot light without its spot, which glTF requires, is read with its cone's defaults, 0 and π/4 (glTF-Validator: UNDEFINED_PROPERTY)\n"
-                               + "ExtraProperty: a directional light's spot, which glTF does not use => glTF: " + L + "1/spot, a directional light's spot, which glTF does not use (glTF-Validator: EXTRA_PROPERTY)\n"
-                               + "ExtraProperty: a directional light's range, 10, which glTF does not use => glTF: " + L + "1/range, a directional light's range, 10, which glTF does not use (glTF-Validator: EXTRA_PROPERTY)\n"
-                               + "ValueNotInRange: it is -1, not above 0 => glTF: " + L + "2/range, it is -1, not above 0 (glTF-Validator: VALUE_NOT_IN_RANGE)\n"));
+                           want: "OneOfMismatch: it holds both perspective and orthographic, where glTF allows one, and is read as its type, perspective => glTF: /cameras/0, it holds both perspective and orthographic, where glTF allows one, and is read as its type, perspective (glTF-Validator: ONE_OF_MISMATCH, Error)\n"
+                               + "CameraYfovGequalPi: its yfov, 4, is π or more => glTF: /cameras/0/perspective, its yfov, 4, is π or more (glTF-Validator: CAMERA_YFOV_GEQUAL_PI, Warning)\n"
+                               + "CameraXmagYmagNegative: it is -2, below 0 => glTF: /cameras/1/orthographic/xmag, it is -2, below 0 (glTF-Validator: CAMERA_XMAG_YMAG_NEGATIVE, Warning)\n"
+                               + "CameraXmagYmagNegative: it is -0.5, below 0 => glTF: /cameras/1/orthographic/ymag, it is -0.5, below 0 (glTF-Validator: CAMERA_XMAG_YMAG_NEGATIVE, Warning)\n"
+                               + "ValueNotInRange: it is 1.25, outside 0 to 1 => glTF: " + L + "0/color/1, it is 1.25, outside 0 to 1 (glTF-Validator: VALUE_NOT_IN_RANGE, Error)\n"
+                               + "ValueNotInRange: it is -3, below 0 => glTF: " + L + "0/intensity, it is -3, below 0 (glTF-Validator: VALUE_NOT_IN_RANGE, Error)\n"
+                               + "UndefinedProperty: a spot light without its spot, which glTF requires, is read with its cone's defaults, 0 and π/4 => glTF: " + L + "0, a spot light without its spot, which glTF requires, is read with its cone's defaults, 0 and π/4 (glTF-Validator: UNDEFINED_PROPERTY, Error)\n"
+                               + "ExtraProperty: a directional light's spot, which glTF does not use => glTF: " + L + "1/spot, a directional light's spot, which glTF does not use (glTF-Validator: EXTRA_PROPERTY, Information)\n"
+                               + "ExtraProperty: a directional light's range, 10, which glTF does not use => glTF: " + L + "1/range, a directional light's range, 10, which glTF does not use (glTF-Validator: EXTRA_PROPERTY, Information)\n"
+                               + "ValueNotInRange: it is -1, not above 0 => glTF: " + L + "2/range, it is -1, not above 0 (glTF-Validator: VALUE_NOT_IN_RANGE, Error)\n"));
 }

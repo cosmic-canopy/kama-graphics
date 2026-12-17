@@ -191,7 +191,7 @@ refusalsPrinted() {
         -e '@kama/graphics: glTF: /meshes/0/primitives/0, a LINES primitive, is read but not drawn yet (FEATURES: lines)' \
         -e '@kama/graphics: glTF: /materials/0, a material of alphaMode BLEND, is read but not drawn yet (FEATURES: alpha)' \
         -e '@kama/graphics: glTF: /extensions/KHR_lights_punctual/lights/0, a point light, is read but not drawn yet (FEATURES: light-point)' \
-        -e '@kama/graphics: glTF: /meshes/0/primitives/0/attributes/POSITION, its accessor has no min and max, which glTF requires of a POSITION (glTF-Validator: MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS)' \
+        -e '@kama/graphics: glTF: /meshes/0/primitives/0/attributes/POSITION, its accessor has no min and max, which glTF requires of a POSITION (glTF-Validator: MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS, Error)' \
         "$log" || true)"
     if [ "$renders" = 1 ] && [ "$adds" = 5 ] && [ "$materials" = 1 ] && [ "$lights" = 1 ] && [ "$scaled" = 1 ] && [ "$placed" = 2 ] && [ "$pipelines" = 1 ] \
             && [ "$notices" = 5 ] && [ "$lines" = 5 ]; then

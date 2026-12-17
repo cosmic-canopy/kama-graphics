@@ -1297,8 +1297,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `CAMERA_YFOV_GEQUAL_PI` at its `perspective`, and a negative `xmag`, then `ymag`, `CAMERA_XMAG_YMAG_NEGATIVE` at it;
   - **a light's,** in the validator's order: each `color` number outside 0 to 1 and a negative `intensity`,
     `VALUE_NOT_IN_RANGE` at it; a spot light without its `spot`, `UNDEFINED_PROPERTY` at the light, read with its
-    cone's defaults, or a `spot` on a light that is not one, `EXTRA_PROPERTY` at it; and a directional light's `range`,
-    `VALUE_NOT_IN_RANGE` at 0 or less, as the validator's `exclMin`, else `EXTRA_PROPERTY`;
+    cone's defaults, or a `spot` on a light that is not one, `EXTRA_PROPERTY` at it, a note; and a directional light's
+    `range`, `VALUE_NOT_IN_RANGE` at 0 or less, as the validator's `exclMin`, else `EXTRA_PROPERTY`, a note;
   - **a primitive's own,** at its `attributes`, in the validator's order: no `POSITION`, `MESH_PRIMITIVE_NO_POSITION`;
     a set not numbered from 0 with no gap, COLOR, JOINTS, WEIGHTS and TEXCOORD in turn,
     `MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY`; and its JOINTS sets other in number than its WEIGHTS sets, a broken
@@ -1326,9 +1326,16 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `alphaCutoff` where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it.
 
   A primitive sharing another's accessors has its own. Each item is a `GLTFIssue`: `rule()`, typed, a `GLTFRule`;
-  `code()`, the validator's code for it; `pointer()`, as the validator's, such as an attribute's,
-  `/meshes/m/primitives/p/attributes/NAME`; and `what()` and `message()`: "its accessor has no min and max, which glTF
-  requires of a POSITION", and the line the loader prints for it, `glTF: <pointer>, <what> (glTF-Validator: <code>)`.
+  `code()`, the validator's code for it; `severity()`, a `GLTFSeverity`, the validator's for its rule (kyoten's
+  rendering.md § Decided, 2026-12-17): an `Error` breaks a rule a file must follow, a `Warning` one it should, and
+  `Information` and `Hint` are notes on a file that breaks none; `pointer()`, as the validator's, such as an
+  attribute's, `/meshes/m/primitives/p/attributes/NAME`; and `what()` and `message()`: "its accessor has no min and max,
+  which glTF requires of a POSITION", and the line the loader prints for it,
+  `glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`. No issue of any severity fails a load.
+- **`GLTFLoader.checkNotes()` says whether a file is checked for the validator's notes,** its `Information` and
+  `Hint`, and `issues()` lists them: false by default, since a note costs a pass a game would pay on every load for what
+  only an author acts on, and on (`checkNotesMut() = true`) for an author's tool. A file's errors and warnings are
+  checked either way.
 - **`GLTFLoader.printNotices()` says whether `parse` prints each item of `notDrawn()`, then of `issues()`,** as one
   line to stderr, `@kama/graphics: ` before its `message()`, the line the renderer prints a misuse with: true by
   default, as three.js's `GLTFLoader` warns of what it skips, and off (`printNoticesMut() = false`) for a program that

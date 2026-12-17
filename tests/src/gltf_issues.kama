@@ -814,11 +814,28 @@ fn void gltfDataIssueCases(ref Verdicts found) {
     ranges.accessorOf(json: "{\"componentType\": 5120, \"count\": 1, \"type\": \"SCALAR\", \"min\": [-128], \"max\": [127]}");
     isize outside = ranges.accessorOf(json: "{\"componentType\": 5120, \"count\": 1, \"type\": \"SCALAR\", \"min\": [-129], \"max\": [128]}");
     isize signed16 = ranges.accessorOf(json: "{\"componentType\": 5122, \"count\": 1, \"type\": \"SCALAR\", \"min\": [0.5]}");
-    found.add(name: "glTF issues: an accessor's bounds are read only where its type and component type are glTF's, as the validator's, a BYTE's from -128 to 127, and a SHORT's words say a SHORT",
+    isize loose = ranges.accessorOf(json: "{\"byteOffset\": 6, \"componentType\": 5126, \"count\": 1, \"type\": \"MAT2\"}");
+    found.add(name: "glTF issues: an accessor's bounds are read only where its type and component type are glTF's, as the validator's, a BYTE's from -128 to 127, a SHORT's words say a SHORT, and a matrix with no view is not held to its alignment",
               why: expect(got: issuesOf(bin: ref ranges, rest: ""),
-                           want: A + "${outside}/min INVALID_GL_VALUE | " + A + "${outside}/max INVALID_GL_VALUE | " + A + "${signed16}/min ARRAY_TYPE_MISMATCH")
+                           want: A + "${outside}/min INVALID_GL_VALUE | " + A + "${outside}/max INVALID_GL_VALUE | " + A + "${signed16}/min ARRAY_TYPE_MISMATCH | "
+                               + A + "${loose}/byteOffset UNSATISFIED_DEPENDENCY")
                  + expect(got: ruledOf(bin: ref ranges, rest: "", rule: GLTFRule::ArrayTypeMismatch),
                           want: A + "${signed16}/min: its number 0, 0.5, is not an integer, which a SHORT accessor's bounds are\n"));
+
+    // a POSITION with a min and no max, or a max and no min, has no bounds
+    Bin half = Bin.make();
+    isize hq = indicesOf(bin: ref half, values: quadIndices());
+    DynamicArray<float32> zeros = filled(n: 12, value: 0.0);
+    isize least = half.floats(values: zeros, shape: "VEC3", size: 3);
+    half.extend(accessor: least, members: "\"min\": [0, 0, 0]");
+    isize most = half.floats(values: zeros, shape: "VEC3", size: 3);
+    half.extend(accessor: most, members: "\"max\": [0, 0, 0]");
+    string halves = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${least}}, \"indices\": ${hq}}, "
+        + "{\"attributes\": {\"POSITION\": ${most}}, \"indices\": ${hq}}]}]";
+    found.add(name: "glTF issues: a POSITION with one of min and max and not the other has no bounds, MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS",
+              why: expect(got: issuesOf(bin: ref half, rest: halves),
+                           want: "/meshes/0/primitives/0/attributes/POSITION MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS | "
+                               + "/meshes/0/primitives/1/attributes/POSITION MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS"));
 
     // each rule's words and the line printed for it
     Bin words = Bin.make();
@@ -918,6 +935,43 @@ fn void gltfUseIssueCases(ref Verdicts found) {
     found.add(name: "glTF issues: a sparse accessor's view the file does not have, below 0, is used for nothing, the accessor read by no primitive",
               why: expect(got: issuesOf(bin: ref below, rest: ""), want: "") + expect(got: notedOf(bin: ref below, rest: ""), want: ""));
 
+    // a sparse accessor's values on a view whose target says vertex data
+    Bin aimed = Bin.make();
+    isize aimedIndices = aimed.rawView(data: bytesOf(n: 4, value: 0), members: "");
+    isize aimedValues = aimed.rawView(data: bytesOf(n: 12, value: 0), members: "\"target\": 34962");
+    isize aimedAt = aimed.accessorOf(json: "{\"componentType\": 5126, \"count\": 2, \"type\": \"VEC3\", \"sparse\": {\"count\": 1, "
+        + "\"indices\": {\"bufferView\": ${aimedIndices}, \"componentType\": 5123}, \"values\": {\"bufferView\": ${aimedValues}}}}");
+    found.add(name: "glTF issues: a sparse accessor's values on a view whose target says vertex data are named at the values' bufferView, BUFFER_VIEW_TARGET_OVERRIDE",
+              why: expect(got: issuesOf(bin: ref aimed, rest: ""), want: "/accessors/${aimedAt}/sparse/values/bufferView BUFFER_VIEW_TARGET_OVERRIDE"));
+
+    // an attribute's uses come after its TANGENT's NORMAL and before its POSITION's bounds, as the validator's link
+    Bin again = Bin.make();
+    isize aq = indicesOf(bin: ref again, values: quadIndices());
+    isize ap4 = positions(bin: ref again, n: 4);
+    isize ap6 = positions(bin: ref again, n: 6);
+    string reused = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${ap4}}, \"indices\": ${aq}}, "
+        + "{\"attributes\": {\"POSITION\": ${ap6}, \"TANGENT\": ${aq}}}, {\"attributes\": {\"POSITION\": ${aq}}}]}]";
+    found.add(name: "glTF issues: an attribute's uses are named after its TANGENT's NORMAL and before its POSITION's bounds and its format, as the validator's link",
+              why: expect(got: issuesOf(bin: ref again, rest: reused),
+                           want: P + "1/attributes/TANGENT MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL | " + P + "1/attributes/TANGENT ACCESSOR_USAGE_OVERRIDE | "
+                               + P + "1/attributes/TANGENT BUFFER_VIEW_TARGET_OVERRIDE | " + P + "1/attributes/TANGENT MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT | "
+                               + P + "1/attributes/TANGENT MESH_PRIMITIVE_ACCESSOR_UNALIGNED | " + P + "2/attributes/POSITION ACCESSOR_USAGE_OVERRIDE | "
+                               + P + "2/attributes/POSITION BUFFER_VIEW_TARGET_OVERRIDE | " + P + "2/attributes/POSITION MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS | "
+                               + P + "2/attributes/POSITION MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT | " + P + "2/attributes/POSITION MESH_PRIMITIVE_ACCESSOR_UNALIGNED"));
+
+    // indices on a strided view used for vertex data first: the use, then the byteStride
+    Bin late = Bin.make();
+    isize lp = positions(bin: ref late, n: 4);
+    isize lq = indicesOf(bin: ref late, values: quadIndices());
+    isize lateView = late.rawView(data: bytesOf(n: 24, value: 0), members: "\"byteStride\": 4");
+    isize lid = late.accessorOf(json: "{\"bufferView\": ${lateView}, \"componentType\": 5123, \"count\": 4, \"type\": \"VEC2\"}");
+    isize lidx = late.accessorOf(json: "{\"bufferView\": ${lateView}, \"componentType\": 5123, \"count\": 6, \"type\": \"SCALAR\"}");
+    string lateMesh = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${lp}, \"_ID\": ${lid}}, \"indices\": ${lq}}, "
+        + "{\"attributes\": {\"POSITION\": ${lp}}, \"indices\": ${lidx}}]}]";
+    found.add(name: "glTF issues: indices on a strided view used for vertex data first are named for the view's use, then for its byteStride",
+              why: expect(got: issuesOf(bin: ref late, rest: lateMesh),
+                           want: P + "1/indices BUFFER_VIEW_TARGET_OVERRIDE | " + P + "1/indices MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE"));
+
     // indices on a view with a byteStride, targeted or not
     Bin strided = Bin.make();
     isize sp = positions(bin: ref strided, n: 4);
@@ -993,6 +1047,18 @@ fn void gltfAccessorDataIssueCases(ref Verdicts found) {
     found.add(name: "glTF issues: a FLOAT of an accessor the loader reads that is NaN or infinite is named once at the accessor, ACCESSOR_INVALID_FLOAT, as the validator's InvalidFloatChecker",
               why: expect(got: issuesOf(bin: ref invalid, rest: invalidMesh), want: A + "${iuv} ACCESSOR_INVALID_FLOAT"));
 
+    // NaN or infinite data whose min is broken too: the NaN first, as the validator's InvalidFloatChecker names it as it
+    // reads each element and its MinFloatChecker only once all are read
+    Bin nanMin = Bin.make();
+    isize nmq = indicesOf(bin: ref nanMin, values: quadIndices());
+    isize nmp = positions(bin: ref nanMin, n: 4);
+    isize nuv = nanMin.floats(values: fromBits(values: uvBits), shape: "VEC2", size: 2);
+    nanMin.extend(accessor: nuv, members: "\"min\": [0.5, 0]");
+    found.add(name: "glTF issues: a FLOAT accessor's NaN or infinite data is named before its bounds, ACCESSOR_INVALID_FLOAT first, as the validator's checkers report",
+              why: expect(got: issuesOf(bin: ref nanMin, rest: meshOf(attributes: "\"POSITION\": ${nmp}, \"TEXCOORD_0\": ${nuv}", indices: nmq)),
+                          want: A + "${nuv} ACCESSOR_INVALID_FLOAT | " + A + "${nuv}/min/0 ACCESSOR_MIN_MISMATCH | " + A + "${nuv}/min/0 ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND | "
+                              + A + "${nuv}/min/1 ACCESSOR_MIN_MISMATCH | " + A + "${nuv}/min/1 ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND"));
+
     // a FLOAT accessor's min and max held to its data, each component's mismatch, then the elements past it
     Bin bounds = Bin.make();
     isize bq = indicesOf(bin: ref bounds, values: quadIndices());
@@ -1028,12 +1094,14 @@ fn void gltfAccessorDataIssueCases(ref Verdicts found) {
     ids.add(item: 16777217); ids.add(item: 0); ids.add(item: 1); ids.add(item: 2);
     isize nid = ints.u32s(values: ids);
     ints.extend(accessor: nid, members: "\"min\": [0], \"max\": [16777216]");
+    isize exact = ints.u32s(values: ids);
+    ints.extend(accessor: exact, members: "\"min\": [0], \"max\": [16777217]");
     isize nc = ints.u8s(values: bytesOf(n: 16, value: 255), shape: "VEC4", size: 4, normalized: true, stride: 0);
     ints.extend(accessor: nc, members: "\"min\": [255, 255, 255, 255], \"max\": [255, 255, 255, 255]");
-    string intsMesh = meshOf(attributes: "\"POSITION\": ${np}, \"_ID\": ${nid}, \"COLOR_0\": ${nc}", indices: nq);
+    string intsMesh = meshOf(attributes: "\"POSITION\": ${np}, \"_ID\": ${nid}, \"_EXACT\": ${exact}, \"COLOR_0\": ${nc}", indices: nq);
     found.add(name: "glTF issues: an integer accessor's min and max are held to its integers as they are, a uint32 past 2^24 and a normalized one's too, as the validator's MinIntegerChecker and MaxIntegerChecker",
               why: expect(got: issuesOf(bin: ref ints, rest: intsMesh),
-                           want: P + "0/attributes/_ID MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT | "
+                           want: P + "0/attributes/_ID MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT | " + P + "0/attributes/_EXACT MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT | "
                                + A + "${nq}/min/0 ACCESSOR_MIN_MISMATCH | " + A + "${nq}/min/0 ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND | " + A + "${nq}/max/0 ACCESSOR_MAX_MISMATCH | "
                                + A + "${nid}/max/0 ACCESSOR_MAX_MISMATCH | " + A + "${nid}/max/0 ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND"));
 
@@ -1091,6 +1159,33 @@ fn void gltfAccessorDataIssueCases(ref Verdicts found) {
               why: expect(got: issuesOf(bin: ref sparse, rest: meshOf(attributes: "\"POSITION\": ${sp}", indices: sq)),
                            want: A + "${sp}/max/0 ACCESSOR_MAX_MISMATCH | " + A + "${sp}/max/0 ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND"));
 
+    // a BYTE's and a SHORT's data held as it is, negative numbers among them
+    Bin negatives = Bin.make();
+    isize sgq = indicesOf(bin: ref negatives, values: quadIndices());
+    isize sgp = positions(bin: ref negatives, n: 4);
+    DynamicArray<uint8> eights = DynamicArray.empty();
+    DynamicArray<uint8> sixteens = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) {
+        eights.add(item: 0x80); eights.add(item: 0xFF); eights.add(item: 0); eights.add(item: 0x7F);
+        sixteens.add(item: 0x00); sixteens.add(item: 0x80); sixteens.add(item: 0xFF); sixteens.add(item: 0x7F);
+    }
+    isize s8 = negatives.add(data: eights, componentType: 5120, shape: "VEC4", count: 4, normalized: false, stride: 0);
+    negatives.extend(accessor: s8, members: "\"min\": [-128, -1, 0, 127], \"max\": [-128, -1, 0, 127]");
+    isize s16 = negatives.add(data: sixteens, componentType: 5122, shape: "VEC2", count: 4, normalized: false, stride: 0);
+    negatives.extend(accessor: s16, members: "\"min\": [-32768, 32767], \"max\": [-32768, 32767]");
+    found.add(name: "glTF issues: a BYTE's and a SHORT's data are held to their bounds as they are, -128 and -32768 among them",
+              why: expect(got: issuesOf(bin: ref negatives, rest: meshOf(attributes: "\"POSITION\": ${sgp}, \"_S8\": ${s8}, \"_S16\": ${s16}", indices: sgq)), want: ""));
+
+    // a FLOAT bound in words as the float32 it is
+    Bin tenth = Bin.make();
+    isize tq = indicesOf(bin: ref tenth, values: quadIndices());
+    DynamicArray<float32> fifths = DynamicArray.empty();
+    three(into: ref fifths, x: 0.2, y: 0.0, z: 0.0); three(into: ref fifths, x: 0.3, y: 0.0, z: 0.0);
+    three(into: ref fifths, x: 0.4, y: 0.0, z: 0.0); three(into: ref fifths, x: 0.5, y: 0.0, z: 0.0);
+    isize tp = tenth.floats(values: fifths, shape: "VEC3", size: 3);
+    tenth.extend(accessor: tp, members: "\"min\": [0.1, 0, 0], \"max\": [0.5, 0, 0]");
+    string tenthMesh = meshOf(attributes: "\"POSITION\": ${tp}", indices: tq);
+
     // each rule's words and the line printed for it
     found.add(name: "glTF issues: each accessor data issue says what it is and the line printed for it",
               why: expect(got: wordsOf(bin: ref bounds, rest: boundsMesh),
@@ -1100,8 +1195,10 @@ fn void gltfAccessorDataIssueCases(ref Verdicts found) {
                                + "AccessorMaxMismatch: it is 2, where the greatest the accessor holds is 3 => glTF: " + A + "${bp}/max/0, it is 2, where the greatest the accessor holds is 3 (glTF-Validator: ACCESSOR_MAX_MISMATCH, Error)\n"
                                + "AccessorElementOutOfMaxBound: 1 of the accessor's 4 elements are above it => glTF: " + A + "${bp}/max/0, 1 of the accessor's 4 elements are above it (glTF-Validator: ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND, Error)\n"
                                + "AccessorMaxMismatch: it is 0.5, where the greatest the accessor holds is 0 => glTF: " + A + "${bp}/max/2, it is 0.5, where the greatest the accessor holds is 0 (glTF-Validator: ACCESSOR_MAX_MISMATCH, Error)\n")
-                 + expect(got: ruledOf(bin: ref invalid, rest: invalidMesh, rule: GLTFRule::AccessorInvalidFloat),
-                          want: A + "${iuv}: 3 of its 8 components are NaN or infinite, the first element 1's component 0, nan\n")
+                 + expect(got: wordsOf(bin: ref invalid, rest: invalidMesh),
+                          want: "AccessorInvalidFloat: 3 of its 8 components are NaN or infinite, the first element 1's component 0, nan => glTF: " + A + "${iuv}, 3 of its 8 components are NaN or infinite, the first element 1's component 0, nan (glTF-Validator: ACCESSOR_INVALID_FLOAT, Error)\n")
+                 + expect(got: ruledOf(bin: ref tenth, rest: tenthMesh, rule: GLTFRule::AccessorMinMismatch),
+                          want: A + "${tp}/min/0: it is 0.1, where the least the accessor holds is 0.2\n")
                  + expect(got: ruledOf(bin: ref ints, rest: intsMesh, rule: GLTFRule::AccessorMinMismatch),
                           want: A + "${nq}/min/0: it is 1, where the least the accessor holds is 0\n")
                  + expect(got: ruledOf(bin: ref ints, rest: intsMesh, rule: GLTFRule::AccessorElementOutOfMinBound),
@@ -1117,6 +1214,23 @@ fn string textIssuesOf(const ref string json) {
     return match (r) {
         case Err(error: e): "it was refused: " + e.message();
         case Ok(value: g): listed(g: g);
+    };
+}
+
+// The issues of the document `json`, each as `<code> <severity>`, as `levelsOf`.
+fn string textLevelsOf(const ref string json) {
+    Result<GLTF, GLTFError> r = quietly(file: textBytes(s: json));
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.issues().length(); i = i + 1) {
+                string code = g.issues()[i].code();
+                string level = severityName(s: g.issues()[i].severity());
+                out = out + (i == 0 ? "" : " | ") + code + " " + level;
+            }
+            := give out;
+        }
     };
 }
 
@@ -1173,9 +1287,22 @@ fn void gltfFileIssueCases(ref Verdicts found) {
     // the file's own issues first, before every other kind's
     string first = "{\"asset\": {\"version\": \"2.3\"}, \"extensionsUsed\": [\"bad\"], "
         + "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 4, \"znear\": 0.1}}]}";
-    found.add(name: "glTF issues: the file's own issues come first, its extension lists' and then its version's, before its cameras' and every other kind's",
+    found.add(name: "glTF issues: the file's own issues come first, in the validator's order: a missing extensionsUsed, each list's own, each used extension's, each required one's, then its version's, before its cameras' and every other kind's",
               why: expect(got: textIssuesOf(json: first),
-                           want: "/extensionsUsed/0 INVALID_EXTENSION_NAME_FORMAT | /asset/version UNKNOWN_ASSET_MINOR_VERSION | /cameras/0/perspective CAMERA_YFOV_GEQUAL_PI"));
+                           want: "/extensionsUsed/0 INVALID_EXTENSION_NAME_FORMAT | /asset/version UNKNOWN_ASSET_MINOR_VERSION | /cameras/0/perspective CAMERA_YFOV_GEQUAL_PI")
+                 + expect(got: textIssuesOf(json: "{" + asset + ", \"extensionsRequired\": []}"),
+                          want: "/extensionsRequired UNSATISFIED_DEPENDENCY | /extensionsRequired EMPTY_ENTITY")
+                 + expect(got: textIssuesOf(json: "{" + asset + ", \"extensionsUsed\": [\"bad\", \"bad\"], \"extensionsRequired\": [\"KHR_lights_punctual\"]}"),
+                          want: "/extensionsUsed/1 DUPLICATE_ELEMENTS | /extensionsUsed/0 INVALID_EXTENSION_NAME_FORMAT | /extensionsUsed/1 INVALID_EXTENSION_NAME_FORMAT | "
+                              + "/extensionsRequired/0 UNUSED_EXTENSION_REQUIRED"));
+
+    // each rule's severity, the validator's
+    found.add(name: "glTF issues: each of the file's own issues carries glTF-Validator's severity, a name's format and a minor version Warnings and the rest Errors",
+              why: expect(got: textLevelsOf(json: lists),
+                          want: "DUPLICATE_ELEMENTS Error | DUPLICATE_ELEMENTS Error | INVALID_EXTENSION_NAME_FORMAT Warning | INVALID_EXTENSION_NAME_FORMAT Warning | "
+                              + "NON_REQUIRED_EXTENSION Error | INVALID_EXTENSION_NAME_FORMAT Warning | INVALID_EXTENSION_NAME_FORMAT Warning")
+                 + expect(got: textLevelsOf(json: "{\"asset\": {\"version\": \"2.1\"}, \"extensionsRequired\": [\"KHR_lights_punctual\"]}"),
+                          want: "UNSATISFIED_DEPENDENCY Error | UNUSED_EXTENSION_REQUIRED Error | UNKNOWN_ASSET_MINOR_VERSION Warning"));
 
     // each rule's words
     found.add(name: "glTF issues: each of the file's own issues says what it is",

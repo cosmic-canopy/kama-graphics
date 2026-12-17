@@ -19,7 +19,7 @@ import {
     std::io::IoError,
     std::encoding::utf8::decode as utf8Decode, std::encoding::utf8::Utf8Error,
     std::encoding::base64::decode as base64Decode, std::encoding::base64::DecodeError as Base64Error,
-    std::encoding::percent::decode as percentDecode, std::encoding::percent::DecodeError as PercentError,
+    std::encoding::percent::DecodeError as PercentError,
     std::serialization::text::json::deserializeJsonBuffer,
     graphics::loaders::gltf::GltfJson, graphics::loaders::gltf::GltfAssetJson, graphics::loaders::gltf::GltfBufferJson,
     graphics::loaders::gltf::GltfBufferViewJson, graphics::loaders::gltf::GltfAccessorJson,
@@ -905,7 +905,7 @@ fn string mediaTypeOf(const ref string uri) {
     isize end = 5;
     while (end < n && uri[end] != 0x3B && uri[end] != 0x2C) { end = end + 1; }
     string given = uri.substring(start: 5, end: end);
-    Result<DynamicArray<uint8>, PercentError> p = percentDecode(text: given);
+    Result<DynamicArray<uint8>, PercentError> p = iriDecode(text: given);
     DynamicArray<uint8> bytes = match (give p) {
         case Ok(value: b): give b;
         case Err(error: _): { return given; }
@@ -935,7 +935,7 @@ fn void bufferIssues(const ref GltfJson json, bool glb, bool notes, ref DynamicA
                     out.add(item: GLTFIssue.holding(rule: GLTFRule::UriGlb, pointer: copy at,
                         what: "a .glb's buffer names its data by a uri, where a .glb usually holds it in its BIN chunk"));
                 }
-                if (uri.startsWith(prefix: "data:")) {
+                if (isDataUri(uri: uri)) {
                     string fault = dataUriFault(uri: uri);
                     if (!fault.isEmpty()) {
                         out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidUri, pointer: copy at, what: copy fault));
@@ -2973,7 +2973,7 @@ type resource Reason implements Error {
     public const fn string message() { return copy this.why; }
 }
 
-// A data URI's bytes: base64 after `;base64,`, else percent-encoded.
+// A data URI's bytes: base64 after `;base64,`, else its text as `iriDecode` reads it.
 fn Result<DynamicArray<uint8>, Reason> dataOf(const ref string uri) {
     Optional<isize> comma = uri.find(substring: ",");
     isize at = match (comma) { case Some(value: c): c; case None: -1; };
@@ -2987,16 +2987,56 @@ fn Result<DynamicArray<uint8>, Reason> dataOf(const ref string uri) {
             case Err(error: e): Result::Err(error: Reason.because(why: "its data URI is not base64: " + e.message()));
         };
     }
-    Result<DynamicArray<uint8>, PercentError> p = percentDecode(text: payload);
+    Result<DynamicArray<uint8>, PercentError> p = iriDecode(text: payload);
     return match (give p) {
         case Ok(value: bytes): Result::Ok(value: give bytes);
         case Err(error: e): Result::Err(error: Reason.because(why: "its data URI's percent-escapes do not decode: " + e.message()));
     };
 }
 
-// A relative URI as the path a resolver is asked for: its percent-escapes decoded, which must give UTF-8.
+// One hex digit's value, 255 where `c` is not one.
+fn uint8 hexDigit(uint8 c) {
+    if (c >= 0x30 && c <= 0x39) { return c - 0x30; }
+    if (c >= 0x41 && c <= 0x46) { return c - 0x41 + 10; }
+    if (c >= 0x61 && c <= 0x66) { return c - 0x61 + 10; }
+    return 255;
+}
+
+// A uri's bytes as glTF's IRI holds them (its schema's `"format": "iri-reference"`), as three.js r187 reads one: each
+// `%XX` decoded, a `%` without two hex digits after it refused, and every other byte standing for itself, a byte past
+// ASCII or a space among them, as the URL Standard's parser escapes such a byte rather than refusing it.
+fn Result<DynamicArray<uint8>, PercentError> iriDecode(const ref string text) {
+    isize n = text.length();
+    DynamicArray<uint8> bytes = DynamicArray.empty();
+    isize i = 0;
+    while (i < n) {
+        uint8 c = text[i];
+        if (c == 0x25) {
+            if (i + 2 >= n) { return Result::Err(error: PercentError::InvalidEscape(at: i)); }
+            uint8 hi = hexDigit(c: text[i + 1]);
+            uint8 lo = hexDigit(c: text[i + 2]);
+            if (hi == 255 || lo == 255) { return Result::Err(error: PercentError::InvalidEscape(at: i)); }
+            bytes.add(item: (hi << 4) | lo);
+            i = i + 3;
+        } else {
+            bytes.add(item: c);
+            i = i + 1;
+        }
+    }
+    return Result::Ok(value: give bytes);
+}
+
+// Whether `uri` is a data uri: its scheme `data`, in any case, as RFC 3986 § 3.1 holds a scheme and r187's
+// `LoaderUtils.resolveURL` tests it, `/^data:.*,.*$/i`.
+fn bool isDataUri(const ref string uri) {
+    if (uri.length() < 5) { return false; }
+    string scheme = uri.substring(start: 0, end: 5);
+    return scheme.toLower() == "data:";
+}
+
+// A relative URI as the path a resolver is asked for: its bytes as `iriDecode` reads them, which must give UTF-8.
 fn Result<string, Reason> pathOf(const ref string uri) {
-    Result<DynamicArray<uint8>, PercentError> p = percentDecode(text: uri);
+    Result<DynamicArray<uint8>, PercentError> p = iriDecode(text: uri);
     DynamicArray<uint8> bytes = match (give p) {
         case Ok(value: b): give b;
         case Err(error: e): { return Result::Err(error: Reason.because(why: "its uri's percent-escapes do not decode: " + e.message())); }
@@ -3141,7 +3181,7 @@ type resource GLTFLoader {
                     origin = "the BIN chunk";
                 }
                 case Some(value: uri): {
-                    if (uri.startsWith(prefix: "data:")) {
+                    if (isDataUri(uri: uri)) {
                         Result<DynamicArray<uint8>, Reason> decoded = dataOf(uri: uri);
                         match (give decoded) {
                             case Ok(value: d): { data = give d; }

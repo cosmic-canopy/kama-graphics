@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Fixed: the glTF loader reads a buffer's uri as glTF's IRI, as three.js r187 does** (kyoten's rendering.md §
+  Decided, 2026-12-17, the owner's entry on the uris). A name in UTF-8, as Khronos' own `Unicode❤♻Test` sample names
+  its buffer, and one with a space were refused, each byte outside RFC 3986's ASCII set refused by the percent decoder
+  it read a uri through; each is now asked of the resolver as it is written, its `%XX` escapes decoded. A data URI's
+  scheme is read in any case, `DATA:` as `data:`, as RFC 3986 holds a scheme, and a data URI's text keeps such a byte
+  too. A `%` without two hex digits after it is still refused.
 - **Added: the glTF loader names the rules a file it draws breaks** (kyoten's rendering.md § Decided, 2026-12-16, the
   owner's entry on the issues). `GLTF.issues()` lists each, once, at its JSON pointer, typed (`GLTFRule`) and carrying
   glTF-Validator's own code, so an author finds it in the validator's report, or a .glb's framing at its byte,

@@ -1108,8 +1108,12 @@ first, a BGRA frame's channels put in RGBA's order.
 whatever it does, a program can do too. Its JSON schema is a child module no program imports.
 
 - **A loader never fetches.** A file a model names is read through the `Resolver` the program hands in: its
-  `read(uri:)` gives the file's bytes or an `IoError`. The URI is relative to the model and percent-decoded, so
-  `sub%20dir/a.bin` is asked for as `sub dir/a.bin`. A `data:` URI is never asked for, since the loader decodes it.
+  `read(uri:)` gives the file's bytes or an `IoError`. The URI is relative to the model, and read as glTF's IRI, as
+  three.js r187 reads it (kyoten's rendering.md § Decided, 2026-12-17): each `%XX` decoded, so `sub%20dir/a.bin` is
+  asked for as `sub dir/a.bin`, and every other byte standing for itself, so a name in UTF-8, `Unicode❤♻Binary.bin`,
+  or one with a space, `a b.bin`, is asked for as it is written, as the URL Standard's parser escapes such a byte
+  rather than refusing it. A `%` without two hex digits after it is refused, and so is a name that does not decode to
+  UTF-8. A data URI, its scheme in any case (`data:`, `DATA:`), is never asked for, since the loader decodes it.
   `NoFiles` refuses every read, for a model that names no file.
 - **`GLTFLoader.parse(bytes:, resolver:)` reads glTF 2.0, as three.js's `parse`,** from a `.gltf`'s JSON or a `.glb`.
   It gives a `GLTF` or the `GLTFError` that says why not:
@@ -1119,7 +1123,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     is skipped;
   - **the asset's version:** glTF 2, of any minor version, with no `minVersion` past 2.0;
   - **`extensionsRequired`:** each must be one the loader reads, `KHR_lights_punctual` so far;
-  - **its buffers,** each from the BIN chunk, a data URI (base64, or percent-encoded) or a file through the resolver,
+  - **its buffers,** each from the BIN chunk, a data URI (base64, or its text with each `%XX` decoded) or a file
+    through the resolver,
     and each at least its `byteLength`.
 - **`GLTF` is what `parse` gives:** `asset()`, the asset's `version()`, `generator()`, `copyright()` and `minVersion()`
   as three.js's `gltf.asset`, "" where the file gives none; and `parser()`, the `GLTFParser` that read it.

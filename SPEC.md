@@ -1250,7 +1250,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   What only breaks a rule glTF-Validator holds is read as three.js reads it: a normal off unit length, a colour outside
   0 to 1, a `POSITION` with no `min` and `max` or none at all, data not aligned to 4 bytes, an attribute name glTF does
   not define, an accessor of a format glTF does not allow for its attribute, an index count that is not a multiple of
-  3, and a factor outside 0 to 1.
+  3, and a factor outside 0 to 1. Each of the first six is kept in `issues()`, below.
 - **A camera or a light is refused only where it cannot be drawn as the file means it** (kyoten's rendering.md §
   Decided, 2026-12-16), each refusal `Invalid` at its pointer, with `loadCameras()` or `loadLights()` off too:
   - a node's `camera` naming a camera the file does not have, or its `KHR_lights_punctual` `light` a light it does not
@@ -1285,10 +1285,30 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `points`, `lines` or `alpha`;
   - **`what()` and `message()`:** "an orthographic camera", and the line the loader prints for it,
     `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`.
-- **`GLTFLoader.printNotices()` says whether `parse` prints each item of `notDrawn()`,** as one line to stderr,
-  `@kama/graphics: ` before its `message()`, the line the renderer prints a misuse with: true by default, as three.js's
-  `GLTFLoader` warns of what it skips, and off (`printNoticesMut() = false`) for a program that reads the list itself.
-  A file refused prints nothing.
+- **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
+  once, at its JSON pointer, as glTF-Validator would report it (its `main` at 40a561d; kyoten's rendering.md § Decided,
+  2026-12-16), so an author finds the same issue in the validator's report. So far the mesh rules, for each primitive's
+  attributes in the file's order, each attribute's in this order:
+  - an attribute name glTF does not define, `MESH_PRIMITIVE_INVALID_ATTRIBUTE`: a semantic not glTF's, upper case, an
+    index with a leading zero or none, or a second `_`, where a name starting `_` is the application's own;
+  - a `POSITION` whose accessor has no `min` and `max`, `MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS`;
+  - an accessor of a format glTF does not allow for its attribute, `MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT`,
+    looked up by the name's part before its first `_`, as the validator does, and a `UNSIGNED_INT` accessor for an
+    attribute glTF gives no formats, `MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT`;
+  - data off 4-byte alignment, `MESH_PRIMITIVE_ACCESSOR_UNALIGNED`: a `byteOffset` that is not a multiple of 4, else
+    elements of a length that is not one, packed in a view with no `byteStride`;
+  - of an accessor of a format glTF allows, a `NORMAL`, or a `TANGENT`'s x, y and z, off unit length by more than the
+    validator's 0.00674, `ACCESSOR_VECTOR3_NON_UNIT`, and a float `COLOR_0`'s component outside 0 to 1,
+    `ACCESSOR_NON_CLAMPED`, each counted, with the first.
+
+  A primitive sharing another's accessors has its own. Each item is a `GLTFIssue`: `rule()`, typed, a `GLTFRule`;
+  `code()`, the validator's code for it; `pointer()`, the attribute's, `/meshes/m/primitives/p/attributes/NAME`; and
+  `what()` and `message()`: "its accessor has no min and max, which glTF requires of a POSITION", and the line the loader
+  prints for it, `glTF: <pointer>, <what> (glTF-Validator: <code>)`.
+- **`GLTFLoader.printNotices()` says whether `parse` prints each item of `notDrawn()`, then of `issues()`,** as one
+  line to stderr, `@kama/graphics: ` before its `message()`, the line the renderer prints a misuse with: true by
+  default, as three.js's `GLTFLoader` warns of what it skips, and off (`printNoticesMut() = false`) for a program that
+  reads the lists itself. A file refused prints nothing.
 - **The nodes and scenes are held to glTF's rules as glTF-Validator holds them** (its `main` at 40a561d). Every node is
   checked, whether a scene reaches it or not, and each refusal is `Invalid` at its pointer:
   - a child or a scene's node that is not a node of the file, or that is listed twice;

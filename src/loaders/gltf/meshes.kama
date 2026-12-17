@@ -9,7 +9,10 @@ import {
     graphics::MeshStandardMaterial, graphics::Color, graphics::Side,
     GltfJson, GltfMaterialJson, GltfPbrJson, GltfPrimitiveJson, Refusal, refused, fitsFloat32,
 };
-export { threeName, keyed, primitiveKey, meshesRefusal, materialOf, defaultMaterialOf };
+export {
+    threeName, keyed, primitiveKey, meshesRefusal, materialOf, defaultMaterialOf, validAttributeName, formatFamily,
+    hasFormats, formatAllowed, formatWords, allowedWords,
+};
 
 // The name three.js gives a glTF attribute, r187's `ATTRIBUTES`, and any other lowercased, as its
 // `ATTRIBUTES[ gltfAttributeName ] || gltfAttributeName.toLowerCase()`. kama lowers ASCII alone, where JavaScript lowers
@@ -26,6 +29,88 @@ fn string threeName(const ref string name) {
     if (name == "WEIGHTS_0") { return "skinWeight"; }
     if (name == "JOINTS_0") { return "skinIndex"; }
     return name.toLower();
+}
+
+// A run of ASCII digits as an attribute's index, -1 where it is not one or starts with a 0 and is longer than it, as
+// glTF-Validator's `parseAttributeSemanticIndex` (40a561d, `lib/src/base/mesh.dart`).
+fn int64 semanticIndex(const ref string digits) {
+    if (digits.isEmpty() || (digits.length() > 1 && digits[0] == 0x30)) { return -1; }
+    int64 index = 0;
+    for (isize i = 0; i < digits.length(); i = i + 1) {
+        uint8 c = digits[i];
+        if (c < 0x30 || c > 0x39) { return -1; }
+        if (index > 100000000) { return -1; }
+        index = 10 * index + cast<int64>(c - 0x30);
+    }
+    return index;
+}
+
+// Whether glTF defines an attribute of this name, as glTF-Validator's `checkAttributeSemanticName` holds it: a name from
+// `_` is the program's own; POSITION, NORMAL and TANGENT; and COLOR_n, JOINTS_n, TEXCOORD_n and WEIGHTS_n, n a run of
+// digits with no leading 0.
+fn bool validAttributeName(const ref string name) {
+    if (!name.isEmpty() && name[0] == 0x5F) { return true; }
+    if (name == "POSITION" || name == "NORMAL" || name == "TANGENT") { return true; }
+    Optional<isize> cut = name.find(substring: "_");
+    isize at = match (cut) { case Some(value: u): u; case None: -1; };
+    if (at < 0) { return false; }
+    string family = name.substring(start: 0, end: at);
+    string rest = name.substring(start: at + 1, end: name.length());
+    if (family != "COLOR" && family != "JOINTS" && family != "TEXCOORD" && family != "WEIGHTS") { return false; }
+    if (rest.contains(substring: "_")) { return false; }
+    return semanticIndex(digits: rest) >= 0;
+}
+
+// The part of an attribute's name before its first `_`, by which glTF-Validator looks up the formats it allows
+// (`context.attributeAccessorFormats[semantic.split('_')[0]]`), so a name glTF does not define is held to them too.
+fn string formatFamily(const ref string name) {
+    Optional<isize> cut = name.find(substring: "_");
+    return match (cut) { case Some(value: u): name.substring(start: 0, end: u); case None: copy name; };
+}
+
+// Whether glTF gives formats for attributes of this family, as glTF-Validator's `attributeAccessorFormats`.
+fn bool hasFormats(const ref string family) {
+    return family == "POSITION" || family == "NORMAL" || family == "TANGENT" || family == "TEXCOORD" || family == "COLOR"
+        || family == "JOINTS" || family == "WEIGHTS";
+}
+
+// Whether an accessor of `shape` and `component`, normalized as said, is a format glTF allows for `family`, as
+// glTF-Validator's `attributeAccessorFormats` lists them for core glTF (`lib/src/context.dart`).
+fn bool formatAllowed(const ref string family, const ref string shape, int64 component, bool normalized) {
+    bool floating = component == 5126 && !normalized;
+    bool unorm = (component == 5121 || component == 5123) && normalized;
+    if (family == "POSITION" || family == "NORMAL") { return shape == "VEC3" && floating; }
+    if (family == "TANGENT") { return shape == "VEC4" && floating; }
+    if (family == "TEXCOORD") { return shape == "VEC2" && (floating || unorm); }
+    if (family == "COLOR") { return (shape == "VEC3" || shape == "VEC4") && (floating || unorm); }
+    if (family == "JOINTS") { return shape == "VEC4" && (component == 5121 || component == 5123) && !normalized; }
+    if (family == "WEIGHTS") { return shape == "VEC4" && (floating || unorm); }
+    return false;
+}
+
+fn string componentName(int64 component) {
+    if (component == 5120) { return "BYTE"; }
+    if (component == 5121) { return "UNSIGNED_BYTE"; }
+    if (component == 5122) { return "SHORT"; }
+    if (component == 5123) { return "UNSIGNED_SHORT"; }
+    if (component == 5125) { return "UNSIGNED_INT"; }
+    return "FLOAT";
+}
+
+// An accessor's format in glTF's names: "VEC2 of UNSIGNED_BYTE", "VEC4 of normalized UNSIGNED_SHORT".
+fn string formatWords(const ref string shape, int64 component, bool normalized) {
+    string kind = componentName(component: component);
+    return shape + " of " + (normalized ? "normalized " : "") + kind;
+}
+
+// The formats glTF allows for `family`, in words.
+fn string allowedWords(const ref string family) {
+    if (family == "POSITION" || family == "NORMAL") { return "VEC3 of FLOAT"; }
+    if (family == "TANGENT") { return "VEC4 of FLOAT"; }
+    if (family == "TEXCOORD") { return "VEC2 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT"; }
+    if (family == "COLOR") { return "VEC3 or VEC4 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT"; }
+    if (family == "JOINTS") { return "VEC4 of UNSIGNED_BYTE or UNSIGNED_SHORT"; }
+    return "VEC4 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT";
 }
 
 // A key as a JSON pointer writes it (RFC 6901): `~` as `~0` and `/` as `~1`.

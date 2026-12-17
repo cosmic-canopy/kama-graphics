@@ -173,9 +173,10 @@ goldensHeld() {
 # and never reads takeErrors() (tests/src/compiling.kama). Each refusal printed once, on every leg. A mesh's two
 # pipelines, shaded and depth-only, are refused as one, in the words of whichever is found first, since natively each
 # answers on its own: either counts, once. The glTF loader prints what a file holds and the library does not draw yet
-# (kyoten's rendering.md § Decided, 2026-12-14): the loader that prints reads a file of an orthographic camera, a LINES
-# primitive, a BLEND material and a point light, four lines, each once, and every other loader the tests make, one told
-# not to print and one reading a file it refuses among them, prints none (tests/src/gltf_not_drawn.kama).
+# (kyoten's rendering.md § Decided, 2026-12-14), then the rules of glTF's the file breaks (2026-12-16): the loader that
+# prints reads a file of an orthographic camera, a LINES primitive, a BLEND material and a point light, whose POSITION
+# has no min and max, five lines, each once, and every other loader the tests make, one told not to print and one
+# reading a file it refuses among them, prints none (tests/src/gltf_not_drawn.kama).
 refusalsPrinted() {
     local log="$1" leg="$2" renders adds materials lights scaled placed pipelines notices lines
     renders="$(grep -c '@kama/graphics: render drew nothing' "$log" || true)"
@@ -190,12 +191,13 @@ refusalsPrinted() {
         -e '@kama/graphics: glTF: /meshes/0/primitives/0, a LINES primitive, is read but not drawn yet (FEATURES: lines)' \
         -e '@kama/graphics: glTF: /materials/0, a material of alphaMode BLEND, is read but not drawn yet (FEATURES: alpha)' \
         -e '@kama/graphics: glTF: /extensions/KHR_lights_punctual/lights/0, a point light, is read but not drawn yet (FEATURES: light-point)' \
+        -e '@kama/graphics: glTF: /meshes/0/primitives/0/attributes/POSITION, its accessor has no min and max, which glTF requires of a POSITION (glTF-Validator: MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS)' \
         "$log" || true)"
     if [ "$renders" = 1 ] && [ "$adds" = 5 ] && [ "$materials" = 1 ] && [ "$lights" = 1 ] && [ "$scaled" = 1 ] && [ "$placed" = 2 ] && [ "$pipelines" = 1 ] \
-            && [ "$notices" = 4 ] && [ "$lines" = 4 ]; then
-        echo "ok   each refused misuse was printed once, and none by the renderer told not to print, and the glTF loader's four notices once each, and none by a loader told not to ($leg)"
+            && [ "$notices" = 5 ] && [ "$lines" = 5 ]; then
+        echo "ok   each refused misuse was printed once, and none by the renderer told not to print, and the glTF loader's four notices and one issue once each, and none by a loader told not to ($leg)"
     else
-        echo "FAIL ($leg) the refused misuses printed: ${renders} render line(s), not 1, ${adds} add line(s), not 5, ${materials} material line(s), not 1, ${lights} light line(s) at its target, not 1, ${scaled} light line(s) scaled to 0, not 1, ${placed} placed light line(s), not 2, and ${pipelines} pipeline line(s), not 1; and the glTF loader ${notices} line(s), not 4, ${lines} of them the four it prints, not 4"
+        echo "FAIL ($leg) the refused misuses printed: ${renders} render line(s), not 1, ${adds} add line(s), not 5, ${materials} material line(s), not 1, ${lights} light line(s) at its target, not 1, ${scaled} light line(s) scaled to 0, not 1, ${placed} placed light line(s), not 2, and ${pipelines} pipeline line(s), not 1; and the glTF loader ${notices} line(s), not 5, ${lines} of them the five it prints, not 5"
         failed=1
     fi
 }

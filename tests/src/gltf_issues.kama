@@ -1,0 +1,328 @@
+// GFX-2's first part, step 1d's fourth part, its second piece: the rules of glTF's a file the loader draws breaks, each
+// named once and kept as `GLTF.issues()`, typed and carrying glTF-Validator's own code (kyoten's rendering.md § Decided,
+// 2026-12-16, the owner's entries on what the loader refuses and on the issues). With no GPU, the mesh rules, each as
+// glTF-Validator (40a561d) finds it: a NORMAL or TANGENT off unit length past its 0.00674 (`ACCESSOR_VECTOR3_NON_UNIT`),
+// a float COLOR_0 outside 0 to 1 (`ACCESSOR_NON_CLAMPED`), a POSITION without `min` and `max`
+// (`MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS`), an attribute's data off 4 bytes
+// (`MESH_PRIMITIVE_ACCESSOR_UNALIGNED`), an attribute name glTF does not define (`MESH_PRIMITIVE_INVALID_ATTRIBUTE`), an
+// accessor of a format glTF does not allow for its attribute (`MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT`), and a
+// uint32 accessor for an attribute glTF gives no formats (`MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT`); each at
+// its attribute's pointer, in the file's order, and the file read as three.js reads it.
+
+import {
+    std::collections::DynamicArray,
+    graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::NoFiles,
+    graphics::loaders::GLTFIssue, graphics::loaders::GLTFRule,
+    Verdicts, Bin,
+};
+export { gltfIssueCases };
+
+// "" when `got` is `want`, else both.
+fn string expect(const ref string got, const ref string want) {
+    return got == want ? "" : "it is " + got + ", not " + want + "; ";
+}
+
+fn Result<GLTF, GLTFError> quietly(const ref DynamicArray<uint8> file) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    NoFiles none = NoFiles.make();
+    return loader.parse(bytes: file.view(), resolver: none);
+}
+
+fn string ruleName(GLTFRule r) {
+    return match (r) {
+        case AccessorVector3NonUnit: "AccessorVector3NonUnit";
+        case AccessorNonClamped: "AccessorNonClamped";
+        case MeshPrimitivePositionAccessorWithoutBounds: "MeshPrimitivePositionAccessorWithoutBounds";
+        case MeshPrimitiveAccessorUnaligned: "MeshPrimitiveAccessorUnaligned";
+        case MeshPrimitiveInvalidAttribute: "MeshPrimitiveInvalidAttribute";
+        case MeshPrimitiveAttributesAccessorInvalidFormat: "MeshPrimitiveAttributesAccessorInvalidFormat";
+        case MeshPrimitiveAttributesAccessorUnsignedInt: "MeshPrimitiveAttributesAccessorUnsignedInt";
+    };
+}
+
+// Each of the file of `rest`'s issues as `<pointer> <code>`, joined by " | ", or why it was refused.
+fn string issuesOf(ref Bin bin, const ref string rest) {
+    Result<GLTF, GLTFError> r = quietly(file: bin.file(rest: rest));
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.issues().length(); i = i + 1) {
+                string at = g.issues()[i].pointer();
+                string code = g.issues()[i].code();
+                out = out + (i == 0 ? "" : " | ") + at + " " + code;
+            }
+            := give out;
+        }
+    };
+}
+
+// Each of the file of `rest`'s issues as its rule, its `what()` and its `message()`, a line each.
+fn string wordsOf(ref Bin bin, const ref string rest) {
+    Result<GLTF, GLTFError> r = quietly(file: bin.file(rest: rest));
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.issues().length(); i = i + 1) {
+                string rule = ruleName(r: g.issues()[i].rule());
+                string what = g.issues()[i].what();
+                string said = g.issues()[i].message();
+                out = out + rule + ": " + what + " => " + said + "\n";
+            }
+            := give out;
+        }
+    };
+}
+
+// The file of `rest`'s issues of one rule, each as `<pointer>: <what>`, a line each.
+fn string ruledOf(ref Bin bin, const ref string rest, GLTFRule rule) {
+    Result<GLTF, GLTFError> r = quietly(file: bin.file(rest: rest));
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.issues().length(); i = i + 1) {
+                if (ruleName(r: g.issues()[i].rule()) == ruleName(r: rule)) {
+                    string at = g.issues()[i].pointer();
+                    string what = g.issues()[i].what();
+                    out = out + at + ": " + what + "\n";
+                }
+            }
+            := give out;
+        }
+    };
+}
+
+fn void three(ref DynamicArray<float32> into, float32 x, float32 y, float32 z) {
+    into.add(item: x);
+    into.add(item: y);
+    into.add(item: z);
+}
+
+fn void four(ref DynamicArray<float32> into, float32 x, float32 y, float32 z, float32 w) {
+    into.add(item: x);
+    into.add(item: y);
+    into.add(item: z);
+    into.add(item: w);
+}
+
+// `n` copies of `value`.
+fn DynamicArray<float32> filled(isize n, float32 value) {
+    DynamicArray<float32> out = DynamicArray.empty();
+    for (isize i = 0; i < n; i = i + 1) { out.add(item: value); }
+    return out;
+}
+
+fn DynamicArray<uint8> bytesOf(isize n, uint8 value) {
+    DynamicArray<uint8> out = DynamicArray.empty();
+    for (isize i = 0; i < n; i = i + 1) { out.add(item: value); }
+    return out;
+}
+
+// A mesh of one primitive of `attributes`, used by no node.
+fn string meshOf(const ref string attributes) {
+    return "\"meshes\": [{\"primitives\": [{\"attributes\": {" + attributes + "}}]}]";
+}
+
+unsafe fn void gltfIssueCases(ref Verdicts found) {
+    Bin bin = Bin.make();
+    // four vertices, bounded, as every POSITION below but one
+    DynamicArray<float32> corners = DynamicArray.empty();
+    three(into: ref corners, x: 0.0, y: 0.0, z: 0.0);
+    three(into: ref corners, x: 1.0, y: 0.0, z: 0.0);
+    three(into: ref corners, x: 0.0, y: 1.0, z: 0.0);
+    three(into: ref corners, x: 1.0, y: 1.0, z: 0.0);
+    isize p = bin.floatsBounded(values: corners, shape: "VEC3", size: 3);
+    string at = "/meshes/0/primitives/0/attributes/";
+
+    // a file that keeps every mesh rule: unit normals and tangents, a float COLOR_0 within 0 to 1, a bounded POSITION,
+    // aligned data, glTF's names and a custom one, each of a format glTF allows
+    DynamicArray<float32> normals = DynamicArray.empty();
+    three(into: ref normals, x: 0.0, y: 0.0, z: 1.0);
+    three(into: ref normals, x: 1.0, y: 0.0, z: 0.0);
+    three(into: ref normals, x: 0.0, y: -1.0, z: 0.0);
+    three(into: ref normals, x: 0.0, y: 0.0, z: 1.006);           // 0.006 off, within the validator's 0.00674
+    isize n = bin.floats(values: normals, shape: "VEC3", size: 3);
+    DynamicArray<float32> tangents = DynamicArray.empty();
+    four(into: ref tangents, x: 1.0, y: 0.0, z: 0.0, w: 1.0);
+    four(into: ref tangents, x: 0.0, y: 1.0, z: 0.0, w: -1.0);
+    four(into: ref tangents, x: 0.0, y: 0.0, z: 1.0, w: 1.0);
+    four(into: ref tangents, x: 0.6, y: 0.8, z: 0.0, w: 1.0);
+    isize t = bin.floats(values: tangents, shape: "VEC4", size: 4);
+    DynamicArray<float32> colours = DynamicArray.empty();
+    four(into: ref colours, x: 0.0, y: 0.5, z: 1.0, w: 1.0);
+    four(into: ref colours, x: 1.0, y: 1.0, z: 1.0, w: 0.0);
+    four(into: ref colours, x: 0.25, y: 0.0, z: 0.0, w: 1.0);
+    four(into: ref colours, x: 0.0, y: 0.0, z: 0.0, w: 0.5);
+    isize c = bin.floats(values: colours, shape: "VEC4", size: 4);
+    isize uv = bin.floats(values: filled(n: 8, value: 0.5), shape: "VEC2", size: 2);
+    isize c1 = bin.u8s(values: bytesOf(n: 16, value: 200), shape: "VEC4", size: 4, normalized: true, stride: 0);
+    isize custom = bin.floats(values: filled(n: 4, value: 7.0), shape: "SCALAR", size: 1);
+    string keeps = "\"POSITION\": ${p}, \"NORMAL\": ${n}, \"TANGENT\": ${t}, \"COLOR_0\": ${c}, \"TEXCOORD_0\": ${uv}, "
+        + "\"COLOR_1\": ${c1}, \"TEXCOORD_10\": ${uv}, \"_ID\": ${custom}";
+    found.add(name: "glTF issues: a file that keeps every mesh rule lists none: unit normals and tangents, a clamped float COLOR_0, a bounded POSITION, aligned data, glTF's names and allowed formats",
+              why: expect(got: issuesOf(bin: ref bin, rest: meshOf(attributes: keeps)), want: ""));
+
+    // a NORMAL off unit length past the validator's 0.00674, as its UnitVec3FloatChecker finds it
+    DynamicArray<float32> lengthy = DynamicArray.empty();
+    three(into: ref lengthy, x: 1.0, y: 0.0, z: 0.0);
+    three(into: ref lengthy, x: 0.0, y: 2.0, z: 0.0);
+    three(into: ref lengthy, x: 0.0, y: 0.0, z: 1.006);
+    three(into: ref lengthy, x: 0.0, y: 0.0, z: 1.007);
+    isize bad = bin.floats(values: lengthy, shape: "VEC3", size: 3);
+    found.add(name: "glTF issues: a NORMAL off unit length past glTF-Validator's 0.00674 is named at its attribute, ACCESSOR_VECTOR3_NON_UNIT, and one within it is not",
+              why: expect(got: issuesOf(bin: ref bin, rest: meshOf(attributes: "\"POSITION\": ${p}, \"NORMAL\": ${bad}")),
+                           want: at + "NORMAL ACCESSOR_VECTOR3_NON_UNIT"));
+
+    // a TANGENT's x, y and z off unit length, its w aside
+    DynamicArray<float32> bent = DynamicArray.empty();
+    four(into: ref bent, x: 1.0, y: 0.0, z: 0.0, w: 1.0);
+    four(into: ref bent, x: 0.0, y: 0.0, z: 0.0, w: 1.0);
+    four(into: ref bent, x: 0.0, y: 1.0, z: 0.0, w: -1.0);
+    four(into: ref bent, x: 0.0, y: 0.0, z: 3.0, w: 1.0);
+    isize tb = bin.floats(values: bent, shape: "VEC4", size: 4);
+    found.add(name: "glTF issues: a TANGENT's x, y and z off unit length is named at its attribute, ACCESSOR_VECTOR3_NON_UNIT, as the validator's UnitVec3SignFloatChecker",
+              why: expect(got: issuesOf(bin: ref bin, rest: meshOf(attributes: "\"POSITION\": ${p}, \"NORMAL\": ${n}, \"TANGENT\": ${tb}")),
+                           want: at + "TANGENT ACCESSOR_VECTOR3_NON_UNIT"));
+
+    // a float COLOR_0 outside 0 to 1; a float COLOR_1 is not held, as the validator holds COLOR_0 alone
+    DynamicArray<float32> bright = DynamicArray.empty();
+    three(into: ref bright, x: 0.0, y: 0.5, z: 1.0);
+    three(into: ref bright, x: -0.25, y: 0.0, z: 0.0);
+    three(into: ref bright, x: 0.0, y: 0.0, z: 1.5);
+    three(into: ref bright, x: 1.0, y: 1.0, z: 1.0);
+    isize cb = bin.floats(values: bright, shape: "VEC3", size: 3);
+    found.add(name: "glTF issues: a float COLOR_0 outside 0 to 1 is named at its attribute, ACCESSOR_NON_CLAMPED, and a COLOR_1 is not held",
+              why: expect(got: issuesOf(bin: ref bin, rest: meshOf(attributes: "\"POSITION\": ${p}, \"COLOR_0\": ${cb}, \"COLOR_1\": ${cb}")),
+                           want: at + "COLOR_0 ACCESSOR_NON_CLAMPED"));
+
+    // a POSITION without its min and max, or with one of them
+    isize loose = bin.floats(values: corners, shape: "VEC3", size: 3);
+    isize half = bin.floats(values: corners, shape: "VEC3", size: 3);
+    bin.extend(accessor: half, members: "\"min\": [0, 0, 0]");
+    string twoMeshes = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${loose}}}]}, "
+        + "{\"primitives\": [{\"attributes\": {\"POSITION\": ${half}}}, {\"attributes\": {\"POSITION\": ${p}}}]}]";
+    found.add(name: "glTF issues: a POSITION without both min and max is named at its attribute, MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS, and a bounded one is not",
+              why: expect(got: issuesOf(bin: ref bin, rest: twoMeshes),
+                           want: "/meshes/0/primitives/0/attributes/POSITION MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS | "
+                               + "/meshes/1/primitives/0/attributes/POSITION MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS"));
+
+    // data off 4 bytes: an element of 3 bytes with no byteStride, and an accessor's byteOffset of 1; an element of 3
+    // bytes 4 apart is aligned
+    isize packed = bin.u8s(values: bytesOf(n: 12, value: 255), shape: "VEC3", size: 3, normalized: true, stride: 0);
+    isize stridedView = bin.viewCount();
+    isize spare = bin.u8s(values: bytesOf(n: 16, value: 255), shape: "SCALAR", size: 1, normalized: true, stride: 4);
+    isize strided = bin.accessorOf(json: "{\"bufferView\": ${stridedView}, \"componentType\": 5121, \"normalized\": true, \"count\": 4, \"type\": \"VEC3\"}");
+    isize view = bin.viewCount();
+    isize spareToo = bin.u8s(values: bytesOf(n: 20, value: 128), shape: "VEC4", size: 4, normalized: true, stride: 0);
+    isize offset = bin.accessorOf(json: "{\"bufferView\": ${view}, \"byteOffset\": 1, \"componentType\": 5121, \"normalized\": true, \"count\": 4, \"type\": \"VEC4\"}");
+    found.add(name: "glTF issues: data off 4 bytes is named at its attribute, MESH_PRIMITIVE_ACCESSOR_UNALIGNED: 3-byte elements packed, or a byteOffset of 1; 3-byte elements 4 apart are not",
+              why: expect(got: issuesOf(bin: ref bin, rest: meshOf(attributes: "\"POSITION\": ${p}, \"COLOR_0\": ${packed}, \"COLOR_1\": ${strided}, \"COLOR_2\": ${offset}")),
+                           want: at + "COLOR_0 MESH_PRIMITIVE_ACCESSOR_UNALIGNED | " + at + "COLOR_2 MESH_PRIMITIVE_ACCESSOR_UNALIGNED"));
+
+    // names glTF does not define, each at its own pointer escaped as RFC 6901 escapes it; a name from `_` is the
+    // program's own, and TEXCOORD_10 is glTF's
+    // the validator holds a name's accessor to the formats of the name's part before its first `_`, so each such name
+    // here takes an accessor of one of them
+    isize s = bin.floats(values: filled(n: 4, value: 0.0), shape: "SCALAR", size: 1);
+    DynamicArray<uint16> joints = DynamicArray.empty();
+    for (isize i = 0; i < 16; i = i + 1) { joints.add(item: 0); }
+    isize j = bin.u16s(values: joints, shape: "VEC4", size: 4, normalized: false);
+    string names = "\"POSITION\": ${p}, \"FOO\": ${s}, \"TEXCOORD\": ${uv}, \"TEXCOORD_01\": ${uv}, \"TEXCOORD_x\": ${uv}, "
+        + "\"COLOR_0_1\": ${c}, \"texcoord_0\": ${s}, \"a/b~\": ${s}, \"_CUSTOM\": ${s}, \"JOINTS_\": ${j}, \"TEXCOORD_10\": ${uv}";
+    found.add(name: "glTF issues: an attribute name glTF does not define is named at its pointer, MESH_PRIMITIVE_INVALID_ATTRIBUTE, a `_` name and TEXCOORD_10 not, as the validator's checkAttributeSemanticName",
+              why: expect(got: issuesOf(bin: ref bin, rest: meshOf(attributes: names)),
+                           want: at + "FOO MESH_PRIMITIVE_INVALID_ATTRIBUTE | " + at + "TEXCOORD MESH_PRIMITIVE_INVALID_ATTRIBUTE | "
+                               + at + "TEXCOORD_01 MESH_PRIMITIVE_INVALID_ATTRIBUTE | " + at + "TEXCOORD_x MESH_PRIMITIVE_INVALID_ATTRIBUTE | "
+                               + at + "COLOR_0_1 MESH_PRIMITIVE_INVALID_ATTRIBUTE | " + at + "texcoord_0 MESH_PRIMITIVE_INVALID_ATTRIBUTE | "
+                               + at + "a~1b~0 MESH_PRIMITIVE_INVALID_ATTRIBUTE | " + at + "JOINTS_ MESH_PRIMITIVE_INVALID_ATTRIBUTE"));
+
+    // formats glTF does not allow for an attribute, as the validator's attributeAccessorFormats; a NORMAL of one is not
+    // held to unit length, as the validator holds only an allowed one
+    isize u8uv = bin.u8s(values: bytesOf(n: 16, value: 1), shape: "VEC4", size: 4, normalized: false, stride: 0);
+    isize wide = bin.floats(values: filled(n: 16, value: 3.0), shape: "VEC4", size: 4);
+    string formats = "\"POSITION\": ${p}, \"TEXCOORD_0\": ${u8uv}, \"NORMAL\": ${wide}, \"JOINTS_0\": ${wide}, \"WEIGHTS_0\": ${wide}";
+    found.add(name: "glTF issues: an accessor of a format glTF does not allow for its attribute is named at it, MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT, and a NORMAL of one is not held to unit length",
+              why: expect(got: issuesOf(bin: ref bin, rest: meshOf(attributes: formats)),
+                           want: at + "TEXCOORD_0 MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT | " + at + "NORMAL MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT | "
+                               + at + "JOINTS_0 MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT"));
+
+    // each attribute's formats as the validator's attributeAccessorFormats lists them for core glTF, the allowed ones
+    // named nowhere and each other one in its words: four vertices each, of zero bytes where its numbers do not matter
+    isize f2 = bin.floats(values: filled(n: 8, value: 0.5), shape: "VEC2", size: 2);
+    isize f3 = bin.floats(values: filled(n: 12, value: 0.5), shape: "VEC3", size: 3);
+    isize f4 = bin.floats(values: filled(n: 16, value: 0.25), shape: "VEC4", size: 4);
+    isize un8x2 = bin.add(data: bytesOf(n: 16, value: 0), componentType: 5121, shape: "VEC2", count: 4, normalized: true, stride: 4);
+    isize un16x2 = bin.add(data: bytesOf(n: 16, value: 0), componentType: 5123, shape: "VEC2", count: 4, normalized: true, stride: 0);
+    isize sn8x2 = bin.add(data: bytesOf(n: 16, value: 0), componentType: 5120, shape: "VEC2", count: 4, normalized: true, stride: 4);
+    isize u16x2 = bin.add(data: bytesOf(n: 16, value: 0), componentType: 5123, shape: "VEC2", count: 4, normalized: false, stride: 0);
+    isize u32x2 = bin.add(data: bytesOf(n: 32, value: 0), componentType: 5125, shape: "VEC2", count: 4, normalized: false, stride: 0);
+    isize sn16x3 = bin.add(data: bytesOf(n: 32, value: 0), componentType: 5122, shape: "VEC3", count: 4, normalized: true, stride: 8);
+    isize un8x4 = bin.add(data: bytesOf(n: 16, value: 0), componentType: 5121, shape: "VEC4", count: 4, normalized: true, stride: 0);
+    isize un16x3 = bin.add(data: bytesOf(n: 32, value: 0), componentType: 5123, shape: "VEC3", count: 4, normalized: true, stride: 8);
+    isize u8x4 = bin.add(data: bytesOf(n: 16, value: 0), componentType: 5121, shape: "VEC4", count: 4, normalized: false, stride: 0);
+    isize u16x4 = bin.add(data: bytesOf(n: 32, value: 0), componentType: 5123, shape: "VEC4", count: 4, normalized: false, stride: 0);
+    isize un16x4 = bin.add(data: bytesOf(n: 32, value: 0), componentType: 5123, shape: "VEC4", count: 4, normalized: true, stride: 0);
+    string table = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}, \"NORMAL\": ${sn16x3}, \"TANGENT\": ${f3}, "
+        + "\"TEXCOORD_0\": ${f2}, \"TEXCOORD_1\": ${un8x2}, \"TEXCOORD_2\": ${un16x2}, \"TEXCOORD_3\": ${sn8x2}, "
+        + "\"TEXCOORD_4\": ${u16x2}, \"TEXCOORD_5\": ${u32x2}, "
+        + "\"COLOR_0\": ${f3}, \"COLOR_1\": ${un8x4}, \"COLOR_2\": ${un16x3}, \"COLOR_3\": ${f4}, \"COLOR_4\": ${f2}, \"COLOR_5\": ${u16x4}, "
+        + "\"JOINTS_0\": ${u8x4}, \"JOINTS_1\": ${u16x4}, \"JOINTS_2\": ${un8x4}, "
+        + "\"WEIGHTS_0\": ${f4}, \"WEIGHTS_1\": ${un8x4}, \"WEIGHTS_2\": ${un16x4}, \"WEIGHTS_3\": ${u8x4}, \"WEIGHTS_4\": ${f3}}}, "
+        + "{\"attributes\": {\"POSITION\": ${un16x3}, \"NORMAL\": ${f3}, \"TANGENT\": ${f4}}}]}]";
+    string allowsUv = "where glTF allows VEC2 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT";
+    string allowsColour = "where glTF allows VEC3 or VEC4 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT";
+    string allowsWeights = "where glTF allows VEC4 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT";
+    string second = "/meshes/0/primitives/1/attributes/";
+    found.add(name: "glTF issues: each attribute's formats are glTF-Validator's attributeAccessorFormats, each allowed one named nowhere and each other one in its words",
+              why: expect(got: ruledOf(bin: ref bin, rest: table, rule: GLTFRule::MeshPrimitiveAttributesAccessorInvalidFormat),
+                           want: at + "NORMAL: its accessor is VEC3 of normalized SHORT, where glTF allows VEC3 of FLOAT\n"
+                               + at + "TANGENT: its accessor is VEC3 of FLOAT, where glTF allows VEC4 of FLOAT\n"
+                               + at + "TEXCOORD_3: its accessor is VEC2 of normalized BYTE, " + allowsUv + "\n"
+                               + at + "TEXCOORD_4: its accessor is VEC2 of UNSIGNED_SHORT, " + allowsUv + "\n"
+                               + at + "TEXCOORD_5: its accessor is VEC2 of UNSIGNED_INT, " + allowsUv + "\n"
+                               + at + "COLOR_4: its accessor is VEC2 of FLOAT, " + allowsColour + "\n"
+                               + at + "COLOR_5: its accessor is VEC4 of UNSIGNED_SHORT, " + allowsColour + "\n"
+                               + at + "JOINTS_2: its accessor is VEC4 of normalized UNSIGNED_BYTE, where glTF allows VEC4 of UNSIGNED_BYTE or UNSIGNED_SHORT\n"
+                               + at + "WEIGHTS_3: its accessor is VEC4 of UNSIGNED_BYTE, " + allowsWeights + "\n"
+                               + at + "WEIGHTS_4: its accessor is VEC3 of FLOAT, " + allowsWeights + "\n"
+                               + second + "POSITION: its accessor is VEC3 of normalized UNSIGNED_SHORT, where glTF allows VEC3 of FLOAT\n"));
+
+    // a uint32 accessor for an attribute glTF gives no formats, the program's own or a name glTF does not define
+    DynamicArray<uint32> ids = DynamicArray.empty();
+    for (uint32 i = 0; i < 4; i = i + 1) { ids.add(item: i); }
+    isize u32 = bin.u32s(values: ids);
+    found.add(name: "glTF issues: a uint32 accessor for an attribute glTF gives no formats is named, MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT, after an invalid name's own",
+              why: expect(got: issuesOf(bin: ref bin, rest: meshOf(attributes: "\"POSITION\": ${p}, \"_ID\": ${u32}, \"FOO\": ${u32}")),
+                           want: at + "_ID MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT | " + at + "FOO MESH_PRIMITIVE_INVALID_ATTRIBUTE | "
+                               + at + "FOO MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT"));
+
+    // the rules in the validator's order for one attribute, each primitive at its own pointer, two primitives sharing
+    // their accessors each named, and an unused mesh's too
+    string shared = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${loose}, \"NORMAL\": ${bad}}}, "
+        + "{\"attributes\": {\"POSITION\": ${loose}, \"NORMAL\": ${bad}}}]}]";
+    found.add(name: "glTF issues: each primitive is named at its own pointer, two sharing their accessors each, its attributes in the file's order",
+              why: expect(got: issuesOf(bin: ref bin, rest: shared),
+                           want: "/meshes/0/primitives/0/attributes/POSITION MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS | "
+                               + "/meshes/0/primitives/0/attributes/NORMAL ACCESSOR_VECTOR3_NON_UNIT | "
+                               + "/meshes/0/primitives/1/attributes/POSITION MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS | "
+                               + "/meshes/0/primitives/1/attributes/NORMAL ACCESSOR_VECTOR3_NON_UNIT"));
+
+    // each rule's words and the line printed for it, byte for byte
+    string each = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${loose}, \"NORMAL\": ${bad}, \"TANGENT\": ${tb}, "
+        + "\"COLOR_0\": ${packed}, \"COLOR_1\": ${cb}, \"FOO\": ${s}, \"TEXCOORD_0\": ${u8uv}, \"_ID\": ${u32}}}, "
+        + "{\"attributes\": {\"POSITION\": ${p}, \"COLOR_0\": ${cb}, \"COLOR_1\": ${offset}}}]}]";
+    found.add(name: "glTF issues: each issue says what it is and the line printed for it, `glTF: <pointer>, <what> (glTF-Validator: <code>)`",
+              why: expect(got: wordsOf(bin: ref bin, rest: each),
+                           want: "MeshPrimitivePositionAccessorWithoutBounds: its accessor has no min and max, which glTF requires of a POSITION => glTF: /meshes/0/primitives/0/attributes/POSITION, its accessor has no min and max, which glTF requires of a POSITION (glTF-Validator: MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS)\n"
+                               + "AccessorVector3NonUnit: 2 of its 4 vectors are off unit length, the first element 1, 2 long => glTF: /meshes/0/primitives/0/attributes/NORMAL, 2 of its 4 vectors are off unit length, the first element 1, 2 long (glTF-Validator: ACCESSOR_VECTOR3_NON_UNIT)\n"
+                               + "AccessorVector3NonUnit: 2 of its 4 vectors are off unit length, the first element 1, 0 long => glTF: /meshes/0/primitives/0/attributes/TANGENT, 2 of its 4 vectors are off unit length, the first element 1, 0 long (glTF-Validator: ACCESSOR_VECTOR3_NON_UNIT)\n"
+                               + "MeshPrimitiveAccessorUnaligned: its elements, 3 bytes each, are packed with no byteStride, off 4-byte alignment => glTF: /meshes/0/primitives/0/attributes/COLOR_0, its elements, 3 bytes each, are packed with no byteStride, off 4-byte alignment (glTF-Validator: MESH_PRIMITIVE_ACCESSOR_UNALIGNED)\n"
+                               + "MeshPrimitiveInvalidAttribute: glTF does not define the attribute FOO, which is read as foo => glTF: /meshes/0/primitives/0/attributes/FOO, glTF does not define the attribute FOO, which is read as foo (glTF-Validator: MESH_PRIMITIVE_INVALID_ATTRIBUTE)\n"
+                               + "MeshPrimitiveAttributesAccessorInvalidFormat: its accessor is VEC4 of UNSIGNED_BYTE, where glTF allows VEC2 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT => glTF: /meshes/0/primitives/0/attributes/TEXCOORD_0, its accessor is VEC4 of UNSIGNED_BYTE, where glTF allows VEC2 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT (glTF-Validator: MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT)\n"
+                               + "MeshPrimitiveAttributesAccessorUnsignedInt: its accessor is UNSIGNED_INT, which glTF allows for no attribute => glTF: /meshes/0/primitives/0/attributes/_ID, its accessor is UNSIGNED_INT, which glTF allows for no attribute (glTF-Validator: MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT)\n"
+                               + "AccessorNonClamped: 2 of its 12 components are outside 0 to 1, the first element 1's component 0, -0.25 => glTF: /meshes/0/primitives/1/attributes/COLOR_0, 2 of its 12 components are outside 0 to 1, the first element 1's component 0, -0.25 (glTF-Validator: ACCESSOR_NON_CLAMPED)\n"
+                               + "MeshPrimitiveAccessorUnaligned: its byteOffset, 1, is not a multiple of 4 bytes => glTF: /meshes/0/primitives/1/attributes/COLOR_1, its byteOffset, 1, is not a multiple of 4 bytes (glTF-Validator: MESH_PRIMITIVE_ACCESSOR_UNALIGNED)\n"));
+}

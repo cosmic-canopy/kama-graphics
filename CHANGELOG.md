@@ -5,6 +5,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: the glTF loader names the rules a file it draws breaks** (kyoten's rendering.md § Decided, 2026-12-16, the
+  owner's entry on the issues). `GLTF.issues()` lists each, once, at its JSON pointer, typed (`GLTFRule`) and carrying
+  glTF-Validator's own code, so an author finds it in the validator's report: so far the mesh rules, an attribute name
+  glTF does not define, a `POSITION` with no `min` and `max`, an accessor of a format glTF does not allow for its
+  attribute or a `UNSIGNED_INT` one for an attribute of the application's, data off 4-byte alignment, a normal or a
+  tangent off unit length, and a float `COLOR_0` outside 0 to 1. `parse` prints each after what it does not draw,
+  `@kama/graphics: glTF: <pointer>, <what> (glTF-Validator: <code>)`, under the same `printNotices()`.
 - **Added: the glTF loader names what a file holds that the library does not draw yet** (kyoten's rendering.md §
   Decided, 2026-12-14, the owner's entry on what the loader cannot draw yet). `GLTF.notDrawn()` lists each orthographic
   camera, point and spot light, `POINTS`, `LINES`, `LINE_LOOP` and `LINE_STRIP` primitive, and `MASK` and `BLEND`

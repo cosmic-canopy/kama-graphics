@@ -1288,11 +1288,17 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **`what()` and `message()`:** "an orthographic camera", and the line the loader prints for it,
     `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`.
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
-  once, at its JSON pointer, as glTF-Validator would report it (its `main` at 40a561d; kyoten's rendering.md § Decided,
-  2026-12-16), so an author finds the same issue in the validator's report. So far the file's own, the buffer view,
-  accessor, camera, mesh, material and light rules, the file's own first, then the views', the accessors', the
-  cameras', the meshes', the materials' and the lights', as `notDrawn()` lists them, a kind `loadCameras()` or
-  `loadLights()` turned off not listed, and last the data of the accessors the meshes read:
+  once, at its JSON pointer, or a .glb's framing at its byte, as glTF-Validator would report it (its `main` at 40a561d;
+  kyoten's rendering.md § Decided, 2026-12-16), so an author finds the same issue in the validator's report. So far a
+  .glb's framing, the file's own, the buffer, buffer view, accessor, camera, mesh, material and light rules, a .glb's
+  framing first, then the file's own, the buffers', the views', the accessors', the cameras', the meshes', the
+  materials' and the lights', as `notDrawn()` lists them, a kind `loadCameras()` or `loadLights()` turned off not
+  listed, then a .glb's BIN chunk's, and last the data of the accessors the meshes read:
+  - **a .glb's framing,** each at the byte of the chunk header it is found in, in the order the validator's GLB reader
+    comes to it: a chunk's length not a multiple of 4, `GLB_CHUNK_LENGTH_UNALIGNED`; a BIN chunk after a chunk of
+    another type, not second, `GLB_UNEXPECTED_BIN_CHUNK`; an empty BIN chunk, `GLB_EMPTY_BIN_CHUNK`, a note; a chunk of
+    a type glTF does not define, skipped, `GLB_UNKNOWN_CHUNK_TYPE`; and bytes past the header's length, not read,
+    `GLB_EXTRA_DATA` at that length. What the loader refuses of a .glb's framing is not listed: the file does not load;
   - **the file's own,** in the validator's order: `extensionsRequired` without `extensionsUsed`,
     `UNSATISFIED_DEPENDENCY` at it; each extension list empty, `EMPTY_ENTITY` at it, or naming an extension it named
     before, `DUPLICATE_ELEMENTS` where it comes again; each used extension's name not a prefix of capitals and digits,
@@ -1301,6 +1307,15 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     it; and a minor version past glTF 2.0's, `UNKNOWN_ASSET_MINOR_VERSION` at the asset's `version`, read as glTF 2.0.
     What the validator cannot check of an extension it does not know, its `UNSUPPORTED_EXTENSION`, is not a rule the
     file breaks, and is not listed;
+  - **a buffer's,** at its `uri`, in the validator's order: in a .glb, a uri at all, `URI_GLB`, a note; then a data uri
+    that Dart's `UriData` does not parse, a media type with no `/` or more than one, or a parameter with no `=` but a
+    last `base64`, `INVALID_URI`; else, in a .glb, `DATA_URI_GLB`, and a media type, its escapes decoded and
+    `text/plain` where it gives none, other than `application/octet-stream` or `application/gltf-buffer`, its case
+    aside, `BUFFER_DATA_URI_MIME_TYPE_INVALID`; and any other uri whose scheme, the text before a `:` that comes before
+    any `/`, `?` or `#`, is not a letter and then letters, digits, `+`, `-` and `.`, `INVALID_URI`, or that is not a
+    relative reference, `NON_RELATIVE_URI`, named for the first it has of a scheme, an authority, an absolute path, a
+    query and a fragment, as Dart's `Uri.parse` reads it. Dart's other refusals of a uri, an authority's port or IP
+    literal, are not checked;
   - **a buffer view's,** used or not, in the validator's order: a `target` glTF does not define, `VALUE_NOT_IN_LIST` at
     it, read as none; a `byteStride` past its `byteLength`, `BUFFER_VIEW_TOO_BIG_BYTE_STRIDE` at it; and a
     `byteStride` on a view of indices, its `target` `ELEMENT_ARRAY_BUFFER`, `BUFFER_VIEW_INVALID_BYTE_STRIDE` at it;
@@ -1351,6 +1366,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **a material's,** in the validator's order: a `baseColorFactor` number, `metallicFactor`, `roughnessFactor` or
     `emissiveFactor` number outside 0 to 1, and an `alphaCutoff` below 0, `VALUE_NOT_IN_RANGE` at it; and an
     `alphaCutoff` where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it.
+  - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's
+    `byteLength` padded to 4, `BUFFER_GLB_CHUNK_TOO_BIG` at the buffer, as the validator finds it as it loads the
+    file's resources.
   - **the data of each accessor a primitive reads,** after every other kind's, in the file's order of accessors, each
     once however many primitives read it, as the validator checks the data after it links the file: a FLOAT NaN or
     infinite, `ACCESSOR_INVALID_FLOAT` at the accessor, counted, with the first; then each component's `min`, then each
@@ -1368,9 +1386,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   typed, a `GLTFRule`; `code()`, the validator's code for it; `severity()`, a `GLTFSeverity`, the validator's for its
   rule (kyoten's rendering.md § Decided, 2026-12-17): an `Error` breaks a rule a file must follow, a `Warning` one it
   should, and `Information` and `Hint` are notes on a file that breaks none; `pointer()`, as the validator's, such as an
-  attribute's, `/meshes/m/primitives/p/attributes/NAME`; and `what()` and `message()`: "its accessor has no min and max,
-  which glTF requires of a POSITION", and the line the loader prints for it,
-  `glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`. No issue of any severity fails a load.
+  attribute's, `/meshes/m/primitives/p/attributes/NAME`, "" for a .glb's framing; `offset()`, the byte of a .glb's
+  framing, as the validator's report gives an `offset` in place of a `pointer`, `None` for every other; and `what()` and
+  `message()`: "its accessor has no min and max, which glTF requires of a POSITION", and the line the loader prints for
+  it, `glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`, `byte <offset>` for its pointer where it is at a
+  byte. No issue of any severity fails a load.
 - **`GLTFLoader.checkNotes()` says whether a file is checked for the validator's notes,** its `Information` and
   `Hint`, and `issues()` lists them: false by default, since a note costs a pass a game would pay on every load for what
   only an author acts on, and on (`checkNotesMut() = true`) for an author's tool. A file's errors and warnings are

@@ -13,7 +13,8 @@ import {
     std::collections::DynamicArray,
     graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::NoFiles,
     graphics::loaders::GLTFIssue, graphics::loaders::GLTFRule, graphics::loaders::GLTFSeverity,
-    Verdicts, Bin, textBytes,
+    std::io::IoError, graphics::loaders::Resolver,
+    Verdicts, Bin, textBytes, putU32,
 };
 export { gltfIssueCases };
 
@@ -41,11 +42,19 @@ fn Result<GLTF, GLTFError> switched(const ref DynamicArray<uint8> file, bool cam
     return loader.parse(bytes: file.view(), resolver: none);
 }
 
+// Where `issue` is: its byte, `byte <offset>`, for a .glb's framing, else its pointer.
+fn string whereOf(const ref GLTFIssue issue) {
+    return match (issue.offset()) {
+        case Some(value: o): "byte ${o}";
+        case None: issue.pointer();
+    };
+}
+
 // Each of `g`'s issues as `<pointer> <code>`, joined by " | ".
 fn string listed(const ref GLTF g) {
     string out = "";
     for (isize i = 0; i < g.issues().length(); i = i + 1) {
-        string at = g.issues()[i].pointer();
+        string at = whereOf(issue: g.issues()[i]);
         string code = g.issues()[i].code();
         out = out + (i == 0 ? "" : " | ") + at + " " + code;
     }
@@ -142,6 +151,17 @@ fn string ruleName(GLTFRule r) {
         case NonRequiredExtension: "NonRequiredExtension";
         case UnusedExtensionRequired: "UnusedExtensionRequired";
         case UnknownAssetMinorVersion: "UnknownAssetMinorVersion";
+        case GlbChunkLengthUnaligned: "GlbChunkLengthUnaligned";
+        case GlbUnexpectedBinChunk: "GlbUnexpectedBinChunk";
+        case GlbEmptyBinChunk: "GlbEmptyBinChunk";
+        case GlbUnknownChunkType: "GlbUnknownChunkType";
+        case GlbExtraData: "GlbExtraData";
+        case UriGlb: "UriGlb";
+        case DataUriGlb: "DataUriGlb";
+        case BufferDataUriMimeTypeInvalid: "BufferDataUriMimeTypeInvalid";
+        case NonRelativeUri: "NonRelativeUri";
+        case InvalidUri: "InvalidUri";
+        case BufferGlbChunkTooBig: "BufferGlbChunkTooBig";
     };
 }
 
@@ -460,6 +480,7 @@ unsafe fn void gltfIssueCases(ref Verdicts found) {
     gltfUseIssueCases(found: ref found);
     gltfAccessorDataIssueCases(found: ref found);
     gltfFileIssueCases(found: ref found);
+    gltfContainerIssueCases(found: ref found);
 }
 
 // A bounded POSITION of `n` vertices along x, an accessor of `bin`'s.
@@ -1324,4 +1345,374 @@ fn void gltfFileIssueCases(ref Verdicts found) {
                               + "/extensionsUsed/7: it is KHR_, where glTF names an extension by a prefix of capitals and digits, an underscore and its name\n")
                  + expect(got: textRuledOf(json: lists, rule: GLTFRule::NonRequiredExtension),
                           want: "/extensionsUsed/5: it is KHR_mesh_quantization, which the file does not require, where glTF has it required wherever it is used\n"));
+}
+
+// A resolver that serves every file it is asked for, four bytes of zeros, so a file's uri is held to its rules alone.
+type resource AnyFile implements Resolver {
+    public ctor make() { }
+    public fn Result<DynamicArray<uint8>, IoError> read(const ref string uri) {
+        DynamicArray<uint8> zeros = DynamicArray.empty();
+        for (isize i = 0; i < 4; i = i + 1) { zeros.add(item: 0); }
+        return Result::Ok(value: give zeros);
+    }
+}
+
+// The file `file` read with every file served, its notes checked where `notes`.
+fn Result<GLTF, GLTFError> served(const ref DynamicArray<uint8> file, bool notes) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    loader.checkNotesMut() = notes;
+    AnyFile any = AnyFile.make();
+    return loader.parse(bytes: file.view(), resolver: any);
+}
+
+// The issues of `file`, read with every file served, as `issuesOf`.
+fn string servedIssuesOf(const ref DynamicArray<uint8> file, bool notes) {
+    Result<GLTF, GLTFError> r = served(file: file, notes: notes);
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): listed(g: g);
+    };
+}
+
+// The issues of `file` as `<code> <severity>`, its notes checked.
+fn string servedLevelsOf(const ref DynamicArray<uint8> file) {
+    Result<GLTF, GLTFError> r = served(file: file, notes: true);
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.issues().length(); i = i + 1) {
+                string code = g.issues()[i].code();
+                string level = severityName(s: g.issues()[i].severity());
+                out = out + (i == 0 ? "" : " | ") + code + " " + level;
+            }
+            := give out;
+        }
+    };
+}
+
+// Each issue of `file` as its line, its notes checked, a line each.
+fn string servedLinesOf(const ref DynamicArray<uint8> file) {
+    Result<GLTF, GLTFError> r = served(file: file, notes: true);
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.issues().length(); i = i + 1) {
+                string line = g.issues()[i].message();
+                out = out + line + "\n";
+            }
+            := give out;
+        }
+    };
+}
+
+comptime uint32 CHUNK_JSON = 0x4E4F534A;
+comptime uint32 CHUNK_BIN = 0x004E4942;
+comptime uint32 CHUNK_UNKNOWN = 0x004B4E55;      // "UNK\0"
+
+// The bytes of `json`, padded with spaces to a multiple of 4.
+fn DynamicArray<uint8> paddedJson(const ref string json) {
+    DynamicArray<uint8> b = textBytes(s: json);
+    while (b.length() % 4 != 0) { b.add(item: 0x20); }
+    return b;
+}
+
+// `n` bytes of zeros.
+fn DynamicArray<uint8> zeroBytes(isize n) {
+    DynamicArray<uint8> b = DynamicArray.empty();
+    for (isize i = 0; i < n; i = i + 1) { b.add(item: 0); }
+    return b;
+}
+
+// A .glb chunk of type `kind` holding `data` as it is, its length `data`'s, whether or not a multiple of 4.
+fn void rawChunk(ref DynamicArray<uint8> into, uint32 kind, const ref DynamicArray<uint8> data) {
+    putU32(into: ref into, v: cast<uint32>(data.length()));
+    putU32(into: ref into, v: kind);
+    for (isize i = 0; i < data.length(); i = i + 1) { into.add(item: data[i]); }
+}
+
+// A .glb of glTF 2 holding `chunks`, its header's length theirs, then `extra` bytes of zeros past that length.
+fn DynamicArray<uint8> glbOfChunks(const ref DynamicArray<uint8> chunks, isize extra) {
+    DynamicArray<uint8> file = DynamicArray.empty();
+    putU32(into: ref file, v: 0x46546C67);
+    putU32(into: ref file, v: 2);
+    putU32(into: ref file, v: cast<uint32>(12 + chunks.length()));
+    for (isize i = 0; i < chunks.length(); i = i + 1) { file.add(item: chunks[i]); }
+    for (isize i = 0; i < extra; i = i + 1) { file.add(item: 0); }
+    return file;
+}
+
+// A .gltf whose buffers are `buffers`, a JSON list's members.
+fn DynamicArray<uint8> buffered(const ref string buffers) {
+    return textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [" + buffers + "]}");
+}
+
+// What a .glb's framing breaks, each at its byte, and what its buffers' uris and its BIN chunk break, as
+// glTF-Validator (40a561d) finds each: `lib/src/glb_reader.dart`, `lib/src/base/buffer.dart`, `lib/src/utils.dart`'s
+// `getUri` and `lib/src/data_access/resources_loader.dart`.
+fn void gltfContainerIssueCases(ref Verdicts found) {
+    string A = "/accessors/";
+    string oneBuffer = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 4}]}";
+    DynamicArray<uint8> json = paddedJson(json: oneBuffer);
+    DynamicArray<uint8> word4 = zeroBytes(n: 4);
+
+    // a .glb that keeps every rule of its framing
+    DynamicArray<uint8> tidyChunks = DynamicArray.empty();
+    rawChunk(into: ref tidyChunks, kind: CHUNK_JSON, data: json);
+    rawChunk(into: ref tidyChunks, kind: CHUNK_BIN, data: word4);
+    DynamicArray<uint8> tidy = glbOfChunks(chunks: tidyChunks, extra: 0);
+    found.add(name: "glTF issues: a .glb whose framing keeps glTF's rules lists none, its notes checked or not",
+              why: expect(got: servedIssuesOf(file: tidy, notes: false), want: "")
+                 + expect(got: servedIssuesOf(file: tidy, notes: true), want: ""));
+
+    // a chunk's length not a multiple of 4, each chunk at the byte of its header
+    DynamicArray<uint8> odd = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 6}]}");
+    DynamicArray<uint8> unalignedChunks = DynamicArray.empty();
+    rawChunk(into: ref unalignedChunks, kind: CHUNK_JSON, data: odd);
+    DynamicArray<uint8> six = zeroBytes(n: 6);
+    rawChunk(into: ref unalignedChunks, kind: CHUNK_BIN, data: six);
+    DynamicArray<uint8> unaligned = glbOfChunks(chunks: unalignedChunks, extra: 0);
+    isize binAt = 12 + 8 + odd.length();
+    found.add(name: "glTF issues: a .glb chunk whose length is not a multiple of 4 is named at its header's byte, GLB_CHUNK_LENGTH_UNALIGNED, the file read all the same",
+              why: expect(got: servedIssuesOf(file: unaligned, notes: false), want: "byte 12 GLB_CHUNK_LENGTH_UNALIGNED | byte ${binAt} GLB_CHUNK_LENGTH_UNALIGNED"));
+
+    // a chunk of a type glTF does not define, before the BIN chunk and after it
+    isize unknownAt = 12 + 8 + json.length();
+    DynamicArray<uint8> earlyChunks = DynamicArray.empty();
+    rawChunk(into: ref earlyChunks, kind: CHUNK_JSON, data: json);
+    rawChunk(into: ref earlyChunks, kind: CHUNK_UNKNOWN, data: word4);
+    rawChunk(into: ref earlyChunks, kind: CHUNK_BIN, data: word4);
+    DynamicArray<uint8> early = glbOfChunks(chunks: earlyChunks, extra: 0);
+    DynamicArray<uint8> lateChunks = DynamicArray.empty();
+    rawChunk(into: ref lateChunks, kind: CHUNK_JSON, data: json);
+    rawChunk(into: ref lateChunks, kind: CHUNK_BIN, data: word4);
+    rawChunk(into: ref lateChunks, kind: CHUNK_UNKNOWN, data: word4);
+    DynamicArray<uint8> late = glbOfChunks(chunks: lateChunks, extra: 0);
+    isize misplacedAt = unknownAt + 8 + 4;
+    found.add(name: "glTF issues: a .glb chunk of a type glTF does not define is named, GLB_UNKNOWN_CHUNK_TYPE, and a BIN chunk after it, not second, GLB_UNEXPECTED_BIN_CHUNK",
+              why: expect(got: servedIssuesOf(file: early, notes: false),
+                           want: "byte ${unknownAt} GLB_UNKNOWN_CHUNK_TYPE | byte ${misplacedAt} GLB_UNEXPECTED_BIN_CHUNK")
+                 + expect(got: servedIssuesOf(file: late, notes: false), want: "byte ${misplacedAt} GLB_UNKNOWN_CHUNK_TYPE"));
+
+    // bytes past the header's length
+    DynamicArray<uint8> extra = glbOfChunks(chunks: tidyChunks, extra: 8);
+    isize total = 12 + tidyChunks.length();
+    found.add(name: "glTF issues: bytes past a .glb header's length are named at that length, GLB_EXTRA_DATA, and not read",
+              why: expect(got: servedIssuesOf(file: extra, notes: false), want: "byte ${total} GLB_EXTRA_DATA"));
+
+    // an empty BIN chunk, a note
+    DynamicArray<uint8> bare = paddedJson(json: "{\"asset\": {\"version\": \"2.0\"}}");
+    DynamicArray<uint8> emptyChunks = DynamicArray.empty();
+    rawChunk(into: ref emptyChunks, kind: CHUNK_JSON, data: bare);
+    DynamicArray<uint8> nothing = DynamicArray.empty();
+    rawChunk(into: ref emptyChunks, kind: CHUNK_BIN, data: nothing);
+    DynamicArray<uint8> emptyBin = glbOfChunks(chunks: emptyChunks, extra: 0);
+    isize emptyAt = 12 + 8 + bare.length();
+    found.add(name: "glTF issues: an empty BIN chunk is a note, GLB_EMPTY_BIN_CHUNK, listed only when the notes are checked",
+              why: expect(got: servedIssuesOf(file: emptyBin, notes: false), want: "")
+                 + expect(got: servedIssuesOf(file: emptyBin, notes: true), want: "byte ${emptyAt} GLB_EMPTY_BIN_CHUNK"));
+
+    // the framing's first, before the file's own
+    DynamicArray<uint8> newer = paddedJson(json: "{\"asset\": {\"version\": \"2.1\"}}");
+    DynamicArray<uint8> newerChunks = DynamicArray.empty();
+    rawChunk(into: ref newerChunks, kind: CHUNK_JSON, data: newer);
+    rawChunk(into: ref newerChunks, kind: CHUNK_UNKNOWN, data: word4);
+    DynamicArray<uint8> newerFile = glbOfChunks(chunks: newerChunks, extra: 4);
+    isize newerUnknown = 12 + 8 + newer.length();
+    isize newerEnd = newerUnknown + 8 + 4;
+    found.add(name: "glTF issues: a .glb's framing is named first, in the order its bytes come, before the file's own issues",
+              why: expect(got: servedIssuesOf(file: newerFile, notes: false),
+                           want: "byte ${newerUnknown} GLB_UNKNOWN_CHUNK_TYPE | byte ${newerEnd} GLB_EXTRA_DATA | /asset/version UNKNOWN_ASSET_MINOR_VERSION"));
+
+    // a buffer's uri in a .glb
+    DynamicArray<uint8> dataInGlb = paddedJson(json: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"uri\": \"data:application/octet-stream;base64,AAAA\", \"byteLength\": 3}]}");
+    DynamicArray<uint8> dataChunks = DynamicArray.empty();
+    rawChunk(into: ref dataChunks, kind: CHUNK_JSON, data: dataInGlb);
+    DynamicArray<uint8> dataGlb = glbOfChunks(chunks: dataChunks, extra: 0);
+    DynamicArray<uint8> fileInGlb = paddedJson(json: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 4}, {\"uri\": \"more.bin\", \"byteLength\": 4}]}");
+    DynamicArray<uint8> fileChunks = DynamicArray.empty();
+    rawChunk(into: ref fileChunks, kind: CHUNK_JSON, data: fileInGlb);
+    rawChunk(into: ref fileChunks, kind: CHUNK_BIN, data: word4);
+    DynamicArray<uint8> fileGlb = glbOfChunks(chunks: fileChunks, extra: 0);
+    DynamicArray<uint8> dataGltf = buffered(buffers: "{\"uri\": \"data:application/octet-stream;base64,AAAA\", \"byteLength\": 3}");
+    found.add(name: "glTF issues: a .glb's buffer with a data uri is named, DATA_URI_GLB, and one with any uri is a note, URI_GLB, a .gltf's neither",
+              why: expect(got: servedIssuesOf(file: dataGlb, notes: false), want: "/buffers/0/uri DATA_URI_GLB")
+                 + expect(got: servedIssuesOf(file: dataGlb, notes: true), want: "/buffers/0/uri URI_GLB | /buffers/0/uri DATA_URI_GLB")
+                 + expect(got: servedIssuesOf(file: fileGlb, notes: false), want: "")
+                 + expect(got: servedIssuesOf(file: fileGlb, notes: true), want: "/buffers/1/uri URI_GLB")
+                 + expect(got: servedIssuesOf(file: dataGltf, notes: true), want: ""));
+
+    // a data uri's media type
+    DynamicArray<uint8> types = buffered(buffers: "{\"uri\": \"data:application/octet-stream;base64,AAAA\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:application/gltf-buffer;base64,AAAA\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:Application/Octet-Stream;base64,AAAA\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:application/gltf%2Dbuffer;base64,AAAA\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:text/plain;base64,AAAA\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:;base64,AAAA\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:,%00%00%00\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:application/octet-stream;x=y;base64,AAAA\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:application%2Fgltf-buffer;base64,AAAA\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:application/octet-stream;;base64,AAAA\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:a/b/c;base64,AAAA\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:application/octet-stream;base64x,AAAA\", \"byteLength\": 3}, "
+        + "{\"uri\": \"data:application/octet-stream;base64;x=y,AAAA\", \"byteLength\": 3}");
+    found.add(name: "glTF issues: a buffer's data uri of a media type other than application/octet-stream or application/gltf-buffer, its case aside and its escapes decoded, is named, BUFFER_DATA_URI_MIME_TYPE_INVALID, one with none read as text/plain, and one Dart's UriData does not parse, INVALID_URI",
+              why: expect(got: servedIssuesOf(file: types, notes: true),
+                           want: "/buffers/4/uri BUFFER_DATA_URI_MIME_TYPE_INVALID | /buffers/5/uri BUFFER_DATA_URI_MIME_TYPE_INVALID | /buffers/6/uri BUFFER_DATA_URI_MIME_TYPE_INVALID | "
+                               + "/buffers/8/uri INVALID_URI | /buffers/9/uri INVALID_URI | /buffers/10/uri INVALID_URI | /buffers/11/uri INVALID_URI | "
+                               + "/buffers/12/uri INVALID_URI"));
+
+    // a uri not relative to the file, and one whose scheme is not one
+    DynamicArray<uint8> uris = buffered(buffers: "{\"uri\": \"a.bin\", \"byteLength\": 4}, {\"uri\": \"sub%20dir/a%20b.bin\", \"byteLength\": 4}, "
+        + "{\"uri\": \"../a.bin\", \"byteLength\": 4}, {\"uri\": \"dir/a:b.bin\", \"byteLength\": 4}, "
+        + "{\"uri\": \"http://example.com/a.bin\", \"byteLength\": 4}, {\"uri\": \"/a.bin\", \"byteLength\": 4}, "
+        + "{\"uri\": \"//host/a.bin\", \"byteLength\": 4}, {\"uri\": \"a.bin?v=1\", \"byteLength\": 4}, "
+        + "{\"uri\": \"a.bin#x\", \"byteLength\": 4}, {\"uri\": \"C:/a.bin\", \"byteLength\": 4}, "
+        + "{\"uri\": \"x+y-z.w:a.bin\", \"byteLength\": 4}, {\"uri\": \":a.bin\", \"byteLength\": 4}, "
+        + "{\"uri\": \"1a:b.bin\", \"byteLength\": 4}, {\"uri\": \"a!b:c.bin\", \"byteLength\": 4}, "
+        + "{\"uri\": \"+a:b.bin\", \"byteLength\": 4}, {\"uri\": \"a.bin#x?y\", \"byteLength\": 4}, "
+        + "{\"uri\": \"a1:b.bin\", \"byteLength\": 4}, {\"uri\": \"a.bin?x:y\", \"byteLength\": 4}, {\"uri\": \"a.bin#x:y\", \"byteLength\": 4}");
+    found.add(name: "glTF issues: a buffer's uri with a scheme, an authority, an absolute path, a query or a fragment is named, NON_RELATIVE_URI, and one whose scheme is not one, INVALID_URI, as Dart's Uri.parse",
+              why: expect(got: servedIssuesOf(file: uris, notes: false),
+                           want: "/buffers/4/uri NON_RELATIVE_URI | /buffers/5/uri NON_RELATIVE_URI | /buffers/6/uri NON_RELATIVE_URI | "
+                               + "/buffers/7/uri NON_RELATIVE_URI | /buffers/8/uri NON_RELATIVE_URI | /buffers/9/uri NON_RELATIVE_URI | "
+                               + "/buffers/10/uri NON_RELATIVE_URI | /buffers/11/uri INVALID_URI | /buffers/12/uri INVALID_URI | "
+                               + "/buffers/13/uri INVALID_URI | /buffers/14/uri INVALID_URI | /buffers/15/uri NON_RELATIVE_URI | "
+                               + "/buffers/16/uri NON_RELATIVE_URI | /buffers/17/uri NON_RELATIVE_URI | /buffers/18/uri NON_RELATIVE_URI"));
+
+    // a BIN chunk longer than its buffer, padded to 4
+    string eight = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 8}]}";
+    string thirteen = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 13}]}";
+    string sixteen = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 16}]}";
+    string named = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"uri\": \"a.bin\", \"byteLength\": 4}]}";
+    DynamicArray<uint8> bin16 = zeroBytes(n: 16);
+    DynamicArray<uint8> over = DynamicArray.empty();
+    DynamicArray<uint8> eightJson = paddedJson(json: eight);
+    rawChunk(into: ref over, kind: CHUNK_JSON, data: eightJson);
+    rawChunk(into: ref over, kind: CHUNK_BIN, data: bin16);
+    DynamicArray<uint8> fits = DynamicArray.empty();
+    DynamicArray<uint8> thirteenJson = paddedJson(json: thirteen);
+    rawChunk(into: ref fits, kind: CHUNK_JSON, data: thirteenJson);
+    rawChunk(into: ref fits, kind: CHUNK_BIN, data: bin16);
+    DynamicArray<uint8> whole = DynamicArray.empty();
+    DynamicArray<uint8> sixteenJson = paddedJson(json: sixteen);
+    rawChunk(into: ref whole, kind: CHUNK_JSON, data: sixteenJson);
+    rawChunk(into: ref whole, kind: CHUNK_BIN, data: bin16);
+    DynamicArray<uint8> unread = DynamicArray.empty();
+    DynamicArray<uint8> namedJson = paddedJson(json: named);
+    rawChunk(into: ref unread, kind: CHUNK_JSON, data: namedJson);
+    rawChunk(into: ref unread, kind: CHUNK_BIN, data: bin16);
+    found.add(name: "glTF issues: a BIN chunk longer than its buffer's byteLength padded to 4 is named at the buffer, BUFFER_GLB_CHUNK_TOO_BIG, a buffer with a uri not held to it",
+              why: expect(got: servedIssuesOf(file: glbOfChunks(chunks: over, extra: 0), notes: false), want: "/buffers/0 BUFFER_GLB_CHUNK_TOO_BIG")
+                 + expect(got: servedIssuesOf(file: glbOfChunks(chunks: fits, extra: 0), notes: false), want: "")
+                 + expect(got: servedIssuesOf(file: glbOfChunks(chunks: whole, extra: 0), notes: false), want: "")
+                 + expect(got: servedIssuesOf(file: glbOfChunks(chunks: unread, extra: 0), notes: false), want: ""));
+
+    // the buffers' after the file's own and before the views', and the BIN chunk's padding after every kind's but
+    // the data's
+    DynamicArray<uint8> ordered = textBytes(s: "{\"asset\": {\"version\": \"2.1\"}, \"buffers\": [{\"uri\": \"/a.bin\", \"byteLength\": 4}], "
+        + "\"bufferViews\": [{\"buffer\": 0, \"byteLength\": 4, \"target\": 1}]}");
+    Bin padded = Bin.make();
+    isize pq = indicesOf(bin: ref padded, values: quadIndices());
+    isize pp = positions(bin: ref padded, n: 4);
+    padded.extend(accessor: pp, members: "\"min\": [-1, 0, 0]");
+    DynamicArray<uint8> paddedFile = padded.fileLonger(rest: meshOf(attributes: "\"POSITION\": ${pp}", indices: pq)
+        + ", \"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 4, \"znear\": 0.1}}], \"extensionsUsed\": [\"KHR_lights_punctual\"], "
+        + "\"extensions\": {\"KHR_lights_punctual\": {\"lights\": [{\"type\": \"point\", \"intensity\": -1}]}}", extra: 8);
+    found.add(name: "glTF issues: a buffer's issues come after the file's own and before its views', and the BIN chunk's padding after every kind's but the accessors' data",
+              why: expect(got: servedIssuesOf(file: ordered, notes: false),
+                           want: "/asset/version UNKNOWN_ASSET_MINOR_VERSION | /buffers/0/uri NON_RELATIVE_URI | /bufferViews/0/target VALUE_NOT_IN_LIST")
+                 + expect(got: servedIssuesOf(file: paddedFile, notes: false),
+                          want: "/cameras/0/perspective CAMERA_YFOV_GEQUAL_PI | /extensions/KHR_lights_punctual/lights/0/intensity VALUE_NOT_IN_RANGE | "
+                              + "/buffers/0 BUFFER_GLB_CHUNK_TOO_BIG | " + A + "${pp}/min/0 ACCESSOR_MIN_MISMATCH"));
+
+    // each rule's severity, the validator's
+    DynamicArray<uint8> overFile = glbOfChunks(chunks: over, extra: 0);
+    found.add(name: "glTF issues: each rule of a .glb's framing, its buffers' uris and its BIN chunk carries glTF-Validator's severity",
+              why: expect(got: servedLevelsOf(file: unaligned), want: "GLB_CHUNK_LENGTH_UNALIGNED Error | GLB_CHUNK_LENGTH_UNALIGNED Error")
+                 + expect(got: servedLevelsOf(file: early), want: "GLB_UNKNOWN_CHUNK_TYPE Warning | GLB_UNEXPECTED_BIN_CHUNK Error")
+                 + expect(got: servedLevelsOf(file: extra), want: "GLB_EXTRA_DATA Warning")
+                 + expect(got: servedLevelsOf(file: emptyBin), want: "GLB_EMPTY_BIN_CHUNK Information")
+                 + expect(got: servedLevelsOf(file: dataGlb), want: "URI_GLB Information | DATA_URI_GLB Warning")
+                 + expect(got: servedLevelsOf(file: overFile), want: "BUFFER_GLB_CHUNK_TOO_BIG Warning")
+                 + expect(got: servedLevelsOf(file: buffered(buffers: "{\"uri\": \"data:text/plain;base64,AAAA\", \"byteLength\": 3}, "
+                                                                + "{\"uri\": \"http://example.com/a.bin\", \"byteLength\": 4}, {\"uri\": \":a.bin\", \"byteLength\": 4}")),
+                          want: "BUFFER_DATA_URI_MIME_TYPE_INVALID Error | NON_RELATIVE_URI Warning | INVALID_URI Error"));
+
+    // each rule's words and the line printed for it; a chunk of an unknown type whose length is not a multiple of 4
+    // named for its length first
+    DynamicArray<uint8> fiveChunks = DynamicArray.empty();
+    rawChunk(into: ref fiveChunks, kind: CHUNK_JSON, data: bare);
+    DynamicArray<uint8> five = zeroBytes(n: 5);
+    rawChunk(into: ref fiveChunks, kind: CHUNK_UNKNOWN, data: five);
+    DynamicArray<uint8> fiveFile = glbOfChunks(chunks: fiveChunks, extra: 0);
+    isize oddLength = odd.length();
+    string unit = "is ${oddLength} bytes long";
+    isize fiveAt = 12 + 8 + bare.length();
+    found.add(name: "glTF issues: each issue of a .glb's framing, its buffers' uris and its BIN chunk says what it is, a framing's at its byte, and the line printed for it",
+              why: expect(got: servedLinesOf(file: unaligned),
+                           want: "glTF: byte 12, the JSON chunk " + unit + ", where glTF has each chunk a multiple of 4 bytes (glTF-Validator: GLB_CHUNK_LENGTH_UNALIGNED, Error)\n"
+                               + "glTF: byte ${binAt}, the BIN chunk is 6 bytes long, where glTF has each chunk a multiple of 4 bytes (glTF-Validator: GLB_CHUNK_LENGTH_UNALIGNED, Error)\n")
+                 + expect(got: servedLinesOf(file: fiveFile),
+                          want: "glTF: byte ${fiveAt}, the chunk of type 0x004b4e55 is 5 bytes long, where glTF has each chunk a multiple of 4 bytes (glTF-Validator: GLB_CHUNK_LENGTH_UNALIGNED, Error)\n"
+                              + "glTF: byte ${fiveAt}, a chunk of type 0x004b4e55, which glTF does not define, is skipped (glTF-Validator: GLB_UNKNOWN_CHUNK_TYPE, Warning)\n")
+                 + expect(got: servedLinesOf(file: early),
+                          want: "glTF: byte ${unknownAt}, a chunk of type 0x004b4e55, which glTF does not define, is skipped (glTF-Validator: GLB_UNKNOWN_CHUNK_TYPE, Warning)\n"
+                              + "glTF: byte ${misplacedAt}, the BIN chunk comes after a chunk of another type, where glTF has it second, after the JSON chunk (glTF-Validator: GLB_UNEXPECTED_BIN_CHUNK, Error)\n")
+                 + expect(got: servedLinesOf(file: extra),
+                          want: "glTF: byte ${total}, the file has 8 bytes past the ${total} its header gives, which are not read (glTF-Validator: GLB_EXTRA_DATA, Warning)\n")
+                 + expect(got: servedLinesOf(file: emptyBin),
+                          want: "glTF: byte ${emptyAt}, the BIN chunk is empty, where glTF leaves an empty one out (glTF-Validator: GLB_EMPTY_BIN_CHUNK, Information)\n")
+                 + expect(got: servedLinesOf(file: dataGlb),
+                          want: "glTF: /buffers/0/uri, a .glb's buffer names its data by a uri, where a .glb usually holds it in its BIN chunk (glTF-Validator: URI_GLB, Information)\n"
+                              + "glTF: /buffers/0/uri, a .glb's buffer holds its data in a data uri, as text, where its BIN chunk would hold it as bytes (glTF-Validator: DATA_URI_GLB, Warning)\n")
+                 + expect(got: servedLinesOf(file: overFile),
+                          want: "glTF: /buffers/0, the BIN chunk is 16 bytes, 8 more than its byteLength, 8, padded to a multiple of 4 (glTF-Validator: BUFFER_GLB_CHUNK_TOO_BIG, Warning)\n")
+                 + expect(got: servedLinesOf(file: buffered(buffers: "{\"uri\": \"data:text/plain;base64,AAAA\", \"byteLength\": 3}, {\"uri\": \"data:;base64,AAAA\", \"byteLength\": 3}")),
+                          want: "glTF: /buffers/0/uri, its media type is text/plain, where glTF's is application/octet-stream or application/gltf-buffer (glTF-Validator: BUFFER_DATA_URI_MIME_TYPE_INVALID, Error)\n"
+                              + "glTF: /buffers/1/uri, it gives no media type, read as text/plain, where glTF's is application/octet-stream or application/gltf-buffer (glTF-Validator: BUFFER_DATA_URI_MIME_TYPE_INVALID, Error)\n")
+                 + expect(got: servedLinesOf(file: buffered(buffers: "{\"uri\": \"http://example.com/a.bin\", \"byteLength\": 4}, {\"uri\": \"//host/a.bin\", \"byteLength\": 4}, "
+                                                               + "{\"uri\": \"/a.bin\", \"byteLength\": 4}, {\"uri\": \"a.bin?v=1\", \"byteLength\": 4}, {\"uri\": \"a.bin#x\", \"byteLength\": 4}, "
+                                                               + "{\"uri\": \":a.bin\", \"byteLength\": 4}, {\"uri\": \"1a:b.bin\", \"byteLength\": 4}, "
+                                                               + "{\"uri\": \"a.bin#x?y\", \"byteLength\": 4}, {\"uri\": \"a.bin?x:y\", \"byteLength\": 4}")),
+                          want: "glTF: /buffers/0/uri, it is http://example.com/a.bin, which has a scheme, where glTF's uris are relative to the file (glTF-Validator: NON_RELATIVE_URI, Warning)\n"
+                              + "glTF: /buffers/1/uri, it is //host/a.bin, which has an authority, where glTF's uris are relative to the file (glTF-Validator: NON_RELATIVE_URI, Warning)\n"
+                              + "glTF: /buffers/2/uri, it is /a.bin, which is an absolute path, where glTF's uris are relative to the file (glTF-Validator: NON_RELATIVE_URI, Warning)\n"
+                              + "glTF: /buffers/3/uri, it is a.bin?v=1, which has a query, where glTF's uris are relative to the file (glTF-Validator: NON_RELATIVE_URI, Warning)\n"
+                              + "glTF: /buffers/4/uri, it is a.bin#x, which has a fragment, where glTF's uris are relative to the file (glTF-Validator: NON_RELATIVE_URI, Warning)\n"
+                              + "glTF: /buffers/5/uri, it is :a.bin, whose scheme is empty, where a scheme is a letter, then letters, digits, '+', '-' or '.' (glTF-Validator: INVALID_URI, Error)\n"
+                              + "glTF: /buffers/6/uri, it is 1a:b.bin, whose scheme, 1a, is not one, where a scheme is a letter, then letters, digits, '+', '-' or '.' (glTF-Validator: INVALID_URI, Error)\n"
+                              + "glTF: /buffers/7/uri, it is a.bin#x?y, which has a fragment, where glTF's uris are relative to the file (glTF-Validator: NON_RELATIVE_URI, Warning)\n"
+                              + "glTF: /buffers/8/uri, it is a.bin?x:y, which has a query, where glTF's uris are relative to the file (glTF-Validator: NON_RELATIVE_URI, Warning)\n")
+                 + expect(got: servedLinesOf(file: buffered(buffers: "{\"uri\": \"data:application%2Fgltf-buffer;base64,AAAA\", \"byteLength\": 3}, "
+                                                               + "{\"uri\": \"data:a/b/c;base64,AAAA\", \"byteLength\": 3}, {\"uri\": \"data:application/octet-stream;;base64,AAAA\", \"byteLength\": 3}, "
+                                                               + "{\"uri\": \"data:application/octet-stream;base64;x=y,AAAA\", \"byteLength\": 3}")),
+                          want: "glTF: /buffers/0/uri, its media type, application%2Fgltf-buffer, has no '/', where a media type is a type and a subtype (glTF-Validator: INVALID_URI, Error)\n"
+                              + "glTF: /buffers/1/uri, its media type, a/b/c, has more than one '/', where a media type is a type and a subtype (glTF-Validator: INVALID_URI, Error)\n"
+                              + "glTF: /buffers/2/uri, its parameter '' has no '=', where each is a name and a value but a last base64 (glTF-Validator: INVALID_URI, Error)\n"
+                              + "glTF: /buffers/3/uri, its parameter 'base64' has no '=', where each is a name and a value but a last base64 (glTF-Validator: INVALID_URI, Error)\n"));
+
+    // a framing's issue is at a byte and no pointer, and a pointer's at no byte
+    Result<GLTF, GLTFError> atByte = served(file: extra, notes: false);
+    string byteFirst = match (atByte) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string where = g.issues()[0].pointer();
+            string o = match (g.issues()[0].offset()) { case Some(value: v): "${v}"; case None: "none"; };
+            := "pointer '" + where + "', byte " + o;
+        }
+    };
+    Result<GLTF, GLTFError> atPointer = served(file: ordered, notes: false);
+    string pointerFirst = match (atPointer) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string where = g.issues()[0].pointer();
+            string o = match (g.issues()[0].offset()) { case Some(value: v): "${v}"; case None: "none"; };
+            := "pointer '" + where + "', byte " + o;
+        }
+    };
+    found.add(name: "glTF issues: an issue of a .glb's framing has its byte, offset(), and no pointer, and every other issue its pointer and no byte",
+              why: expect(got: byteFirst, want: "pointer '', byte ${total}") + expect(got: pointerFirst, want: "pointer '/asset/version', byte none"));
 }

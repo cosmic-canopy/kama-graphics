@@ -6,8 +6,8 @@
 // bounds. From the-mallow-man's `engine::gltf::glb`, which refused a second chunk of any type; this skips one it does
 // not know.
 
-import { std::collections::ConstView };
-export { GLB_MAGIC, GlbLayout, GlbRefusal, readU32, readGlb };
+import { std::collections::ConstView, std::collections::DynamicArray };
+export { GLB_MAGIC, GLB_JSON, GLB_BIN, GlbLayout, GlbRefusal, GlbBreach, readU32, readGlb };
 
 comptime uint32 GLB_MAGIC = 0x46546C67;    // "glTF"
 comptime uint32 GLB_JSON = 0x4E4F534A;     // "JSON"
@@ -33,6 +33,17 @@ type value GlbLayout {
     }
 }
 
+// What a .glb's framing breaks of glTF's rules and the reader reads past, each at the byte of the chunk header it is
+// found in, or the header's length for data past it, as glTF-Validator's `GlbReader` finds it (40a561d,
+// `lib/src/glb_reader.dart`).
+type enum GlbBreach {
+    ChunkLengthUnaligned(isize offset, uint32 chunk, isize length),   // GLB_CHUNK_LENGTH_UNALIGNED
+    UnexpectedBinChunk(isize offset),                                 // GLB_UNEXPECTED_BIN_CHUNK
+    EmptyBinChunk(isize offset),                                      // GLB_EMPTY_BIN_CHUNK
+    UnknownChunkType(isize offset, uint32 chunk),                     // GLB_UNKNOWN_CHUNK_TYPE
+    ExtraData(isize offset, isize extra)                              // GLB_EXTRA_DATA
+}
+
 // Why a .glb's framing was refused, in words.
 type resource GlbRefusal implements Error {
     string why;
@@ -43,8 +54,10 @@ type resource GlbRefusal implements Error {
 
 fn Result<GlbLayout, GlbRefusal> refusedGlb(string why) { return Result::Err(error: GlbRefusal.because(why: give why)); }
 
-// The chunks of the .glb `bytes`, whose first word the caller has found to be `GLB_MAGIC`.
-fn Result<GlbLayout, GlbRefusal> readGlb(ConstView<uint8> bytes) {
+// The chunks of the .glb `bytes`, whose first word the caller has found to be `GLB_MAGIC`, and what its framing breaks
+// that is read past, added to `found` in the order the reader comes to it: within a chunk's header its length, then
+// where a BIN chunk comes, then its type, as glTF-Validator's `GlbReader` checks them.
+fn Result<GlbLayout, GlbRefusal> readGlb(ConstView<uint8> bytes, ref DynamicArray<GlbBreach> found) {
     isize n = bytes.length();
     if (n < 12) { return refusedGlb(why: "a .glb's header is 12 bytes, and the file is ${n}"); }
     uint32 version = readU32(b: bytes, at: 4);
@@ -55,6 +68,7 @@ fn Result<GlbLayout, GlbRefusal> readGlb(ConstView<uint8> bytes) {
     GlbLayout lay = GlbLayout.none();
     isize at = 12;
     bool first = true;
+    isize number = 0;
     while (at < total) {
         if (at + 8 > total) { return refusedGlb(why: "the chunk header at byte ${at} is cut off by the file's length, ${total}"); }
         isize length = cast<isize>(readU32(b: bytes, at: at));
@@ -63,6 +77,8 @@ fn Result<GlbLayout, GlbRefusal> readGlb(ConstView<uint8> bytes) {
         if (length > total - start) {
             return refusedGlb(why: "the chunk at byte ${at}, ${length} bytes, runs past the file's length, ${total}");
         }
+        if (length % 4 != 0) { found.add(item: GlbBreach::ChunkLengthUnaligned(offset: at, chunk: kind, length: length)); }
+        if (kind == GLB_BIN && number > 1 && !lay.hasBin) { found.add(item: GlbBreach::UnexpectedBinChunk(offset: at)); }
         if (first) {
             if (kind != GLB_JSON) { return refusedGlb(why: "the first chunk is not JSON, as a .glb's must be"); }
             lay.jsonStart = start;
@@ -72,11 +88,16 @@ fn Result<GlbLayout, GlbRefusal> readGlb(ConstView<uint8> bytes) {
             return refusedGlb(why: "a second JSON chunk, at byte ${at}");
         } else if (kind == GLB_BIN) {
             if (lay.hasBin) { return refusedGlb(why: "a second BIN chunk, at byte ${at}"); }
+            if (length == 0) { found.add(item: GlbBreach::EmptyBinChunk(offset: at)); }
             lay.hasBin = true;
             lay.binStart = start;
             lay.binLength = length;
+        } else {
+            found.add(item: GlbBreach::UnknownChunkType(offset: at, chunk: kind));
         }
+        number = number + 1;
         at = start + length;
     }
+    if (n > total) { found.add(item: GlbBreach::ExtraData(offset: total, extra: n - total)); }
     return Result::Ok(value: lay);
 }

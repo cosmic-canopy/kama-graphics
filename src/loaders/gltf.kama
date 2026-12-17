@@ -32,6 +32,7 @@ import {
     graphics::loaders::gltf::Refusal, graphics::loaders::gltf::parentsOf, graphics::loaders::gltf::scenesRefusal,
     graphics::loaders::gltf::NodeTransform, graphics::loaders::gltf::transformOf, graphics::loaders::gltf::UniqueNames,
     graphics::loaders::gltf::GLB_MAGIC, graphics::loaders::gltf::GlbLayout, graphics::loaders::gltf::GlbRefusal,
+    graphics::loaders::gltf::GlbBreach, graphics::loaders::gltf::GLB_JSON, graphics::loaders::gltf::GLB_BIN,
     graphics::loaders::gltf::readU32, graphics::loaders::gltf::readGlb,
     graphics::loaders::gltf::GltfCameraJson, graphics::loaders::gltf::GltfPerspectiveJson,
     graphics::loaders::gltf::GltfLightJson, graphics::loaders::gltf::camerasRefusal, graphics::loaders::gltf::lightsRefusal,
@@ -376,7 +377,18 @@ type enum GLTFRule {
     InvalidExtensionNameFormat,                    // an extension's name not a prefix, an underscore and a name
     NonRequiredExtension,                          // an extension glTF has always required, used and not required
     UnusedExtensionRequired,                       // an extension required and not used
-    UnknownAssetMinorVersion                       // a minor version past glTF 2.0's
+    UnknownAssetMinorVersion,                      // a minor version past glTF 2.0's
+    GlbChunkLengthUnaligned,                       // a .glb chunk's length not a multiple of 4
+    GlbUnexpectedBinChunk,                         // a .glb's BIN chunk not its second
+    GlbEmptyBinChunk,                              // a .glb's BIN chunk empty
+    GlbUnknownChunkType,                           // a .glb chunk of a type glTF does not define
+    GlbExtraData,                                  // bytes past a .glb header's length
+    UriGlb,                                        // a .glb's buffer with a uri
+    DataUriGlb,                                    // a .glb's buffer with a data uri
+    BufferDataUriMimeTypeInvalid,                  // a buffer's data uri of a media type not a buffer's
+    NonRelativeUri,                                // a uri not relative to the file
+    InvalidUri,                                    // a uri that does not parse: its scheme, or a data uri's parameters
+    BufferGlbChunkTooBig                           // a .glb's BIN chunk past its buffer's byteLength padded to 4
 }
 
 // How much an issue weighs, glTF-Validator's four levels (40a561d, `lib/src/errors.dart`'s `Severity`; kyoten's
@@ -437,6 +449,17 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case NonRequiredExtension: GLTFSeverity::Error;
         case UnusedExtensionRequired: GLTFSeverity::Error;
         case UnknownAssetMinorVersion: GLTFSeverity::Warning;
+        case GlbChunkLengthUnaligned: GLTFSeverity::Error;
+        case GlbUnexpectedBinChunk: GLTFSeverity::Error;
+        case GlbEmptyBinChunk: GLTFSeverity::Information;
+        case GlbUnknownChunkType: GLTFSeverity::Warning;
+        case GlbExtraData: GLTFSeverity::Warning;
+        case UriGlb: GLTFSeverity::Information;
+        case DataUriGlb: GLTFSeverity::Warning;
+        case BufferDataUriMimeTypeInvalid: GLTFSeverity::Error;
+        case NonRelativeUri: GLTFSeverity::Warning;
+        case InvalidUri: GLTFSeverity::Error;
+        case BufferGlbChunkTooBig: GLTFSeverity::Warning;
     };
 }
 
@@ -496,16 +519,28 @@ fn string codeOf(GLTFRule rule) {
         case NonRequiredExtension: "NON_REQUIRED_EXTENSION";
         case UnusedExtensionRequired: "UNUSED_EXTENSION_REQUIRED";
         case UnknownAssetMinorVersion: "UNKNOWN_ASSET_MINOR_VERSION";
+        case GlbChunkLengthUnaligned: "GLB_CHUNK_LENGTH_UNALIGNED";
+        case GlbUnexpectedBinChunk: "GLB_UNEXPECTED_BIN_CHUNK";
+        case GlbEmptyBinChunk: "GLB_EMPTY_BIN_CHUNK";
+        case GlbUnknownChunkType: "GLB_UNKNOWN_CHUNK_TYPE";
+        case GlbExtraData: "GLB_EXTRA_DATA";
+        case UriGlb: "URI_GLB";
+        case DataUriGlb: "DATA_URI_GLB";
+        case BufferDataUriMimeTypeInvalid: "BUFFER_DATA_URI_MIME_TYPE_INVALID";
+        case NonRelativeUri: "NON_RELATIVE_URI";
+        case InvalidUri: "INVALID_URI";
+        case BufferGlbChunkTooBig: "BUFFER_GLB_CHUNK_TOO_BIG";
     };
 }
 
-// One rule a file breaks, at the JSON pointer where it breaks it, as glTF-Validator would report it (kyoten's
-// rendering.md § Decided, 2026-12-16): the rule, typed, its code as the validator writes it, so an author finds the same
-// issue in its report, the words for it, and the line the loader prints for it.
+// One rule a file breaks, at the JSON pointer where it breaks it, or a .glb's framing at its byte, as glTF-Validator
+// would report it (kyoten's rendering.md § Decided, 2026-12-16): the rule, typed, its code as the validator writes it, so
+// an author finds the same issue in its report, the words for it, and the line the loader prints for it.
 type resource GLTFIssue {
     GLTFRule r;
     string at;
     string words;
+    Optional<isize> byteAt;
 
     friend GLTFParser[holding];
     friend cameraIssues[holding];
@@ -520,11 +555,21 @@ type resource GLTFIssue {
     friend boundHeld[holding];
     friend fileIssues[holding];
     friend extensionListIssues[holding];
+    friend framingIssues[atByte];
+    friend bufferIssues[holding];
+    friend chunkPadding[holding];
 
     ctor holding(GLTFRule rule, string pointer, string what) {
         this.r = rule;
         this.at = give pointer;
         this.words = give what;
+        this.byteAt = Optional::None;
+    }
+    ctor atByte(GLTFRule rule, isize offset, string what) {
+        this.r = rule;
+        this.at = "";
+        this.words = give what;
+        this.byteAt = Optional::Some(value: offset);
     }
 
     public const fn GLTFRule rule() { return this.r; }
@@ -532,12 +577,17 @@ type resource GLTFIssue {
     public const fn string code() { return codeOf(rule: this.r); }
     // The rule's severity as the validator files it.
     public const fn GLTFSeverity severity() { return severityOf(rule: this.r); }
+    // Its JSON pointer: "" for a .glb's framing, which is at a byte.
     public const fn string pointer() { return copy this.at; }
+    // The byte of a .glb at which its framing breaks the rule, as the validator's report gives an `offset` in place of a
+    // `pointer`: None for every issue at a pointer.
+    public const fn Optional<isize> offset() { return this.byteAt; }
     // What breaks the rule, in words: "2 of its 4 vectors are off unit length, the first element 1, 2 long".
     public const fn string what() { return copy this.words; }
-    // "glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)", the line the loader prints for it.
+    // "glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)", the line the loader prints for it, `byte <offset>`
+    // for its pointer where it is at a byte.
     public const fn string message() {
-        string where = copy this.at;
+        string where = match (this.byteAt) { case Some(value: o): "byte ${o}"; case None: copy this.at; };
         string what = copy this.words;
         string code = codeOf(rule: this.r);
         string level = severityWord(severity: severityOf(rule: this.r));
@@ -723,6 +773,218 @@ fn void fileIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     if (past) {
         out.add(item: GLTFIssue.holding(rule: GLTFRule::UnknownAssetMinorVersion, pointer: "/asset/version",
                                         what: "it is ${version}, of a minor version past glTF 2.0's, read as glTF 2.0"));
+    }
+}
+
+// A .glb chunk of type `kind` in words: the JSON chunk, the BIN chunk, or one of another type, as glTF-Validator writes
+// its type, `0x004b4e55`.
+fn string chunkName(uint32 kind) {
+    if (kind == GLB_JSON) { return "JSON chunk"; }
+    if (kind == GLB_BIN) { return "BIN chunk"; }
+    return "chunk of type 0x${kind:08x}";
+}
+
+// What a .glb's framing breaks, `found` as `readGlb` read it, each its issue at its byte, in the order the reader came to
+// it, as glTF-Validator's `GlbReader` finds it (40a561d, `lib/src/glb_reader.dart`); an empty BIN chunk, a note, only
+// where `notes` asks for the notes.
+fn void framingIssues(const ref DynamicArray<GlbBreach> found, bool notes, ref DynamicArray<GLTFIssue> out) {
+    for (isize i = 0; i < found.length(); i = i + 1) {
+        GlbBreach b = found[i];
+        match (b) {
+            case ChunkLengthUnaligned(offset: o, chunk: c, length: n): {
+                string name = chunkName(kind: c);
+                out.add(item: GLTFIssue.atByte(rule: GLTFRule::GlbChunkLengthUnaligned, offset: o,
+                                               what: "the ${name} is ${n} bytes long, where glTF has each chunk a multiple of 4 bytes"));
+            }
+            case UnexpectedBinChunk(offset: o): {
+                out.add(item: GLTFIssue.atByte(rule: GLTFRule::GlbUnexpectedBinChunk, offset: o,
+                                               what: "the BIN chunk comes after a chunk of another type, where glTF has it second, after the JSON chunk"));
+            }
+            case EmptyBinChunk(offset: o): {
+                if (notes) {
+                    out.add(item: GLTFIssue.atByte(rule: GLTFRule::GlbEmptyBinChunk, offset: o,
+                                                   what: "the BIN chunk is empty, where glTF leaves an empty one out"));
+                }
+            }
+            case UnknownChunkType(offset: o, chunk: c): {
+                out.add(item: GLTFIssue.atByte(rule: GLTFRule::GlbUnknownChunkType, offset: o,
+                                               what: "a chunk of type 0x${c:08x}, which glTF does not define, is skipped"));
+            }
+            case ExtraData(offset: o, extra: e): {
+                out.add(item: GLTFIssue.atByte(rule: GLTFRule::GlbExtraData, offset: o,
+                                               what: "the file has ${e} bytes past the ${o} its header gives, which are not read"));
+            }
+        };
+    }
+}
+
+// Whether the `end` bytes of `uri` before its `:` are a scheme as Dart's `Uri.parse` holds one: a letter, then letters,
+// digits, `+`, `-` and `.`.
+fn bool schemeNamed(const ref string uri, isize end) {
+    for (isize i = 0; i < end; i = i + 1) {
+        uint8 c = uri[i];
+        bool letter = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A);
+        if (i == 0 && !letter) { return false; }
+        if (!letter && !(c >= 0x30 && c <= 0x39) && c != 0x2B && c != 0x2D && c != 0x2E) { return false; }
+    }
+    return true;
+}
+
+// Why the data uri `uri` does not parse as Dart's `UriData._parse` parses one (sdk f7c4c6d7fa, `sdk/lib/core/uri.dart`),
+// which glTF-Validator's `Buffer.fromMap` and `getUri` read it with (40a561d, `lib/src/base/buffer.dart`; its
+// INVALID_URI on an empty parameter, test `buffer/invalid_uri_data.gltf`), "" where it does: its media type, before the
+// first `;` or `,`, empty or with exactly one `/`, then each parameter, up to the `,`, with an `=`, but a last `base64`.
+// The uri has a `,`, since the loader refuses a data uri without one first.
+fn string dataUriFault(const ref string uri) {
+    isize n = uri.length();
+    isize i = 5;
+    isize slash = -1;
+    uint8 c = 0;
+    while (i < n) {
+        c = uri[i];
+        if (c == 0x2C || c == 0x3B) { break; }
+        if (c == 0x2F && slash >= 0) {
+            while (i < n && uri[i] != 0x2C && uri[i] != 0x3B) { i = i + 1; }
+            string media = uri.substring(start: 5, end: i);
+            return "its media type, ${media}, has more than one '/', where a media type is a type and a subtype";
+        }
+        if (c == 0x2F) { slash = i; }
+        i = i + 1;
+    }
+    if (slash < 0 && i > 5) {
+        string media = uri.substring(start: 5, end: i);
+        return "its media type, ${media}, has no '/', where a media type is a type and a subtype";
+    }
+    while (c != 0x2C) {
+        isize last = i;
+        i = i + 1;
+        isize equals = -1;
+        while (i < n) {
+            c = uri[i];
+            if (c == 0x3B || c == 0x2C) { break; }
+            if (c == 0x3D && equals < 0) { equals = i; }
+            i = i + 1;
+        }
+        if (equals < 0) {
+            string parameter = uri.substring(start: last + 1, end: i);
+            if (c == 0x2C && parameter == "base64") { return ""; }
+            return "its parameter '${parameter}' has no '=', where each is a name and a value but a last base64";
+        }
+    }
+    return "";
+}
+
+// The media type of the data uri `uri`, as Dart's `UriData.mimeType` gives it: the text before its first `;` or `,`,
+// percent-decoded, and `text/plain` where it gives none.
+fn string mediaTypeOf(const ref string uri) {
+    isize n = uri.length();
+    isize end = 5;
+    while (end < n && uri[end] != 0x3B && uri[end] != 0x2C) { end = end + 1; }
+    string given = uri.substring(start: 5, end: end);
+    Result<DynamicArray<uint8>, PercentError> p = percentDecode(text: given);
+    DynamicArray<uint8> bytes = match (give p) {
+        case Ok(value: b): give b;
+        case Err(error: _): { return given; }
+    };
+    Result<string, Utf8Error> text = utf8Decode(bytes: bytes.view());
+    return match (give text) {
+        case Ok(value: t): give t;
+        case Err(error: _): copy given;
+    };
+}
+
+// What each buffer's uri breaks, added to `out` as glTF-Validator's `Buffer.fromMap` finds it (40a561d,
+// `lib/src/base/buffer.dart`, with `getUri` in `lib/src/utils.dart`), in its order: in a .glb (`glb`), a uri at all,
+// URI_GLB, a note, only where `notes` asks for them; then a data uri that does not parse, INVALID_URI, else in a .glb
+// DATA_URI_GLB and a media type other than application/octet-stream or application/gltf-buffer, its case aside,
+// BUFFER_DATA_URI_MIME_TYPE_INVALID; and any other uri whose scheme is not one, INVALID_URI, or that is not a relative
+// reference, NON_RELATIVE_URI, named for the first it has of a scheme, an authority, an absolute path, a query and a
+// fragment, as Dart's `Uri.parse` reads it. Dart's other refusals of a uri, an authority's port or IP literal, are not
+// checked here.
+fn void bufferIssues(const ref GltfJson json, bool glb, bool notes, ref DynamicArray<GLTFIssue> out) {
+    for (isize b = 0; b < json.bufferCount(); b = b + 1) {
+        Optional<string> given = json.bufferAt(at: b).uriText();
+        match (given) {
+            case Some(value: uri): {
+                string at = "/buffers/${b}/uri";
+                if (glb && notes) {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::UriGlb, pointer: copy at,
+                        what: "a .glb's buffer names its data by a uri, where a .glb usually holds it in its BIN chunk"));
+                }
+                if (uri.startsWith(prefix: "data:")) {
+                    string fault = dataUriFault(uri: uri);
+                    if (!fault.isEmpty()) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidUri, pointer: copy at, what: copy fault));
+                    } else {
+                        if (glb) {
+                            out.add(item: GLTFIssue.holding(rule: GLTFRule::DataUriGlb, pointer: copy at,
+                                what: "a .glb's buffer holds its data in a data uri, as text, where its BIN chunk would hold it as bytes"));
+                        }
+                        string media = mediaTypeOf(uri: uri);
+                        string lower = copy media;
+                        lower = lower.toLower();
+                        if (media.isEmpty()) {
+                            out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferDataUriMimeTypeInvalid, pointer: copy at,
+                                what: "it gives no media type, read as text/plain, where glTF's is application/octet-stream or application/gltf-buffer"));
+                        } else if (lower != "application/octet-stream" && lower != "application/gltf-buffer") {
+                            out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferDataUriMimeTypeInvalid, pointer: copy at,
+                                what: "its media type is ${media}, where glTF's is application/octet-stream or application/gltf-buffer"));
+                        }
+                    }
+                } else {
+                    isize n = uri.length();
+                    isize colon = -1;
+                    isize mark = -1;
+                    for (isize i = 0; i < n && colon < 0; i = i + 1) {
+                        uint8 c = uri[i];
+                        if (c == 0x2F || c == 0x3F || c == 0x23) { break; }
+                        if (c == 0x3A) { colon = i; }
+                    }
+                    for (isize i = 0; i < n && mark < 0; i = i + 1) {
+                        if (uri[i] == 0x3F || uri[i] == 0x23) { mark = i; }
+                    }
+                    string scheme = colon > 0 ? uri.substring(start: 0, end: colon) : "";
+                    string why = "";
+                    if (colon == 0) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidUri, pointer: copy at,
+                            what: "it is ${uri}, whose scheme is empty, where a scheme is a letter, then letters, digits, '+', '-' or '.'"));
+                    } else if (colon > 0 && !schemeNamed(uri: uri, end: colon)) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidUri, pointer: copy at,
+                            what: "it is ${uri}, whose scheme, ${scheme}, is not one, where a scheme is a letter, then letters, digits, '+', '-' or '.'"));
+                    } else {
+                        if (colon > 0) { why = "has a scheme"; }
+                        else if (uri.startsWith(prefix: "//")) { why = "has an authority"; }
+                        else if (uri.startsWith(prefix: "/")) { why = "is an absolute path"; }
+                        else if (mark >= 0 && uri[mark] == 0x3F) { why = "has a query"; }
+                        else if (mark >= 0) { why = "has a fragment"; }
+                        if (!why.isEmpty()) {
+                            out.add(item: GLTFIssue.holding(rule: GLTFRule::NonRelativeUri, pointer: copy at,
+                                what: "it is ${uri}, which ${why}, where glTF's uris are relative to the file"));
+                        }
+                    }
+                }
+            }
+            case None: { }
+        };
+    }
+}
+
+// What a .glb's BIN chunk, `binLength` bytes, holds past buffer 0's byteLength padded to 4, where buffer 0 has no uri
+// and so is that chunk, as glTF-Validator's resources loader holds it (40a561d,
+// `lib/src/data_access/resources_loader.dart`): BUFFER_GLB_CHUNK_TOO_BIG at the buffer. A buffer 0 with no uri is a
+// .glb's, since the loader refuses one in a .gltf first.
+fn void chunkPadding(const ref GltfJson json, isize binLength, ref DynamicArray<GLTFIssue> out) {
+    if (json.bufferCount() == 0) { return; }
+    Optional<string> given = json.bufferAt(at: 0).uriText();
+    bool named = match (given) { case Some(value: _): true; case None: false; };
+    if (named) { return; }
+    int64 declared = json.bufferAt(at: 0).length();
+    int64 padded = (declared + 3) / 4 * 4;
+    int64 have = cast<int64>(binLength);
+    if (have > padded) {
+        int64 extra = have - padded;
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferGlbChunkTooBig, pointer: "/buffers/0",
+            what: "the BIN chunk is ${have} bytes, ${extra} more than its byteLength, ${declared}, padded to a multiple of 4"));
     }
 }
 
@@ -2580,7 +2842,8 @@ type resource GLTF {
 
 // The file as a `GLTF`, once its nodes and scenes are held to glTF's rules: a refusal is `Invalid` at its pointer.
 unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths,
-                                        bool cameras, bool lights, bool notes) {
+                                        bool cameras, bool lights, bool notes, DynamicArray<GlbBreach> framing, bool glb,
+                                        isize binLength) {
     Result<DynamicArray<isize>, Refusal> held = parentsOf(json: json);
     DynamicArray<isize> parents = match (give held) {
         case Ok(value: p): give p;
@@ -2609,10 +2872,13 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     };
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: json, cameras: cameras, lights: lights);
-    // the rules the file breaks: its own, its views', its accessors', its cameras', then its meshes', found as they are
-    // built, its materials', its lights', and last the data of the accessors the meshes read
+    // the rules the file breaks: a .glb's framing, the file's own, its buffers', its views', its accessors', its
+    // cameras', then its meshes', found as they are built, its materials', its lights', a .glb's BIN chunk's, and last
+    // the data of the accessors the meshes read
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
+    framingIssues(found: framing, notes: notes, out: ref issues);
     fileIssues(json: json, out: ref issues);
+    bufferIssues(json: json, glb: glb, notes: notes, out: ref issues);
     viewIssues(json: json, out: ref issues);
     Uses uses = Uses.of(json: json, notes: notes);
     accessorIssues(json: json, uses: ref uses, out: ref issues);
@@ -2626,6 +2892,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     };
     materialIssues(json: parser.document(), out: ref issues);
     lightIssues(json: parser.document(), lights: lights, notes: notes, out: ref issues);
+    chunkPadding(json: parser.document(), binLength: binLength, out: ref issues);
     data.listed(out: ref issues);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,
@@ -2713,8 +2980,9 @@ type resource GLTFLoader {
         // the container: a .glb's chunks, or the whole file as JSON
         bool glb = bytes.length() >= 4 && readU32(b: bytes, at: 0) == GLB_MAGIC;
         GlbLayout lay = GlbLayout.none();
+        DynamicArray<GlbBreach> framing = DynamicArray.empty();
         if (glb) {
-            Result<GlbLayout, GlbRefusal> framed = readGlb(bytes: bytes);
+            Result<GlbLayout, GlbRefusal> framed = readGlb(bytes: bytes, found: ref framing);
             match (framed) {
                 case Ok(value: l): { lay = l; }
                 case Err(error: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Container, pointer: "", detail: e.message())); }
@@ -2845,7 +3113,8 @@ type resource GLTFLoader {
             lengths.add(item: cast<isize>(declared));
         }
         Result<GLTF, GLTFError> made = built(json: give json, buffers: give buffers, lengths: give lengths,
-                                             cameras: this.withCameras, lights: this.withLights, notes: this.noting);
+                                             cameras: this.withCameras, lights: this.withLights, notes: this.noting,
+                                             framing: give framing, glb: glb, binLength: lay.binLength);
         if (this.printing) {
             match (made) {
                 case Ok(value: g): {

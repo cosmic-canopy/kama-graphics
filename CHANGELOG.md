@@ -7,30 +7,33 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Added: the glTF loader names the rules a file it draws breaks** (kyoten's rendering.md § Decided, 2026-12-16, the
   owner's entry on the issues). `GLTF.issues()` lists each, once, at its JSON pointer, typed (`GLTFRule`) and carrying
-  glTF-Validator's own code, so an author finds it in the validator's report: so far the file's own, its extension
-  lists empty, naming an extension twice or requiring one they do not use, an extension's name of another form,
-  `KHR_mesh_quantization` not required, and a minor version past 2.0; the buffer view rules, a `target`
-  glTF does not define, a `byteStride` past the view's length or on a view of indices; the accessor rules, a
-  `byteOffset` without a `bufferView`, a `min` or `max` empty, of another count than its type's, not integers or outside
-  an integer accessor's range, a matrix off 4 bytes, and a sparse accessor's views with a `byteStride`; the uses, an
-  accessor used as indices and as a vertex attribute, a view used for two kinds of data, its `target` one of them, and
-  a primitive's indices on a view with a `byteStride`; the data of each accessor a primitive reads, a FLOAT NaN or
-  infinite, and a `min` or `max` other than the data's, with the elements past it counted; the mesh rules,
-  an attribute name glTF does not define, a `POSITION` with no `min` and `max`, an accessor of a format glTF does not
-  allow for its attribute or a `UNSIGNED_INT` one for an attribute of the application's, data off 4-byte alignment, a
-  normal or a tangent off unit length, a tangent's w other than 1 or -1, a float `COLOR_0` outside 0 to 1, a primitive
-  with no `POSITION`, a `TANGENT` with no `NORMAL`, sets not numbered from 0 with no gap, JOINTS and WEIGHTS sets that
-  differ, accessors sharing a view with no `byteStride`, and a count a primitive's mode cannot draw whole; the material
-  rules, a factor outside 0 to 1, an `alphaCutoff` below 0 or where `alphaMode` is not `MASK`; the camera rules, both
-  projections, a `yfov` of π or more and a negative `xmag` or `ymag`; and the light rules, a colour outside 0 to 1, a
-  negative intensity, a directional light's `range`, a `spot` on a light that is not one and a spot light without one. A
-  kind `loadCameras()` or `loadLights()` turned off is not listed. `parse` prints each after what it does not draw,
+  glTF-Validator's own code, so an author finds it in the validator's report, or a .glb's framing at its byte,
+  `offset()`: so far a .glb's framing, a chunk's length not a multiple of 4, a BIN chunk not second, an empty one, a
+  chunk of a type glTF does not define and bytes past the header's length; a buffer's uri, any uri in a .glb, a data uri
+  there, a data uri's media type not a buffer's or that does not parse, and a uri with a scheme, an authority, an
+  absolute path, a query or a fragment, or whose scheme is not one; a BIN chunk longer than its buffer; the file's own,
+  its extension lists empty, naming an extension twice or requiring one they do not use, an extension's name of another
+  form, `KHR_mesh_quantization` not required, and a minor version past 2.0; the buffer view rules, a `target` glTF does
+  not define, a `byteStride` past the view's length or on a view of indices; the accessor rules, a `byteOffset` without
+  a `bufferView`, a `min` or `max` empty, of another count than its type's, not integers or outside an integer
+  accessor's range, a matrix off 4 bytes, and a sparse accessor's views with a `byteStride`; the uses, an accessor used
+  as indices and as a vertex attribute, a view used for two kinds of data, its `target` one of them, and a primitive's
+  indices on a view with a `byteStride`; the data of each accessor a primitive reads, a FLOAT NaN or infinite, and a
+  `min` or `max` other than the data's, with the elements past it counted; the mesh rules, an attribute name glTF does
+  not define, a `POSITION` with no `min` and `max`, an accessor of a format glTF does not allow for its attribute or a
+  `UNSIGNED_INT` one for an attribute of the application's, data off 4-byte alignment, a normal or a tangent off unit
+  length, a tangent's w other than 1 or -1, a float `COLOR_0` outside 0 to 1, a primitive with no `POSITION`, a
+  `TANGENT` with no `NORMAL`, sets not numbered from 0 with no gap, JOINTS and WEIGHTS sets that differ, accessors
+  sharing a view with no `byteStride`, and a count a primitive's mode cannot draw whole; the material rules, a factor
+  outside 0 to 1, an `alphaCutoff` below 0 or where `alphaMode` is not `MASK`; the camera rules, both projections, a
+  `yfov` of π or more and a negative `xmag` or `ymag`; and the light rules, a colour outside 0 to 1, a negative
+  intensity, a directional light's `range`, a `spot` on a light that is not one and a spot light without one. A kind
+  `loadCameras()` or `loadLights()` turned off is not listed. `parse` prints each after what it does not draw,
   `@kama/graphics: glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`, under the same `printNotices()`. Each
   issue has its severity, `GLTFSeverity`, the validator's: an Error, a Warning, or a note, Information or a Hint
   (kyoten's rendering.md § Decided, 2026-12-17); the notes are checked and listed only when `GLTFLoader.checkNotes()`
   asks for them, false by default, among them a directional light's `range`, a `spot` on a light that is not one, and a
-  view of vertex data or indices without a `target`; and
-  no issue fails a load.
+  view of vertex data or indices without a `target`; and no issue fails a load.
 - **Added: the glTF loader names what a file holds that the library does not draw yet** (kyoten's rendering.md §
   Decided, 2026-12-14, the owner's entry on what the loader cannot draw yet). `GLTF.notDrawn()` lists each orthographic
   camera, point and spot light, `POINTS`, `LINES`, `LINE_LOOP` and `LINE_STRIP` primitive, and `MASK` and `BLEND`

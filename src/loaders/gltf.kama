@@ -35,7 +35,7 @@ import {
     graphics::loaders::gltf::readU32, graphics::loaders::gltf::readGlb,
     graphics::loaders::gltf::GltfCameraJson, graphics::loaders::gltf::GltfPerspectiveJson,
     graphics::loaders::gltf::GltfLightJson, graphics::loaders::gltf::camerasRefusal, graphics::loaders::gltf::lightsRefusal,
-    graphics::loaders::gltf::SPOT_OUTER, graphics::report::printLine,
+    graphics::loaders::gltf::SPOT_OUTER, graphics::loaders::gltf::PI, graphics::report::printLine,
     graphics::PerspectiveCamera, graphics::DirectionalLight, graphics::LightAim, graphics::Color,
     std::math::F32Vec3, std::math::sqrt, std::math::abs,
     graphics::loaders::gltf::validAttributeName, graphics::loaders::gltf::formatFamily, graphics::loaders::gltf::hasFormats,
@@ -337,7 +337,14 @@ type enum GLTFRule {
     MeshPrimitiveAccessorUnaligned,                // an attribute's data off 4-byte alignment
     MeshPrimitiveInvalidAttribute,                 // an attribute name glTF does not define
     MeshPrimitiveAttributesAccessorInvalidFormat,  // an accessor of a format glTF does not allow for its attribute
-    MeshPrimitiveAttributesAccessorUnsignedInt     // a uint32 accessor for an attribute glTF gives no formats
+    MeshPrimitiveAttributesAccessorUnsignedInt,    // a uint32 accessor for an attribute glTF gives no formats
+    OneOfMismatch,                                 // a camera with both projections
+    CameraYfovGequalPi,                            // a perspective camera's yfov of π or more
+    CameraXmagYmagNegative,                        // an orthographic camera's negative xmag or ymag
+    ValueNotInRange,                               // a light's colour number outside 0 to 1, a negative intensity, a
+                                                   // directional light's range of 0 or less
+    ExtraProperty,                                 // a directional light's range, a spot on a light that is not one
+    UndefinedProperty                              // a spot light without its spot
 }
 
 // The rule's code as glTF-Validator writes it.
@@ -350,6 +357,12 @@ fn string codeOf(GLTFRule rule) {
         case MeshPrimitiveInvalidAttribute: "MESH_PRIMITIVE_INVALID_ATTRIBUTE";
         case MeshPrimitiveAttributesAccessorInvalidFormat: "MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT";
         case MeshPrimitiveAttributesAccessorUnsignedInt: "MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT";
+        case OneOfMismatch: "ONE_OF_MISMATCH";
+        case CameraYfovGequalPi: "CAMERA_YFOV_GEQUAL_PI";
+        case CameraXmagYmagNegative: "CAMERA_XMAG_YMAG_NEGATIVE";
+        case ValueNotInRange: "VALUE_NOT_IN_RANGE";
+        case ExtraProperty: "EXTRA_PROPERTY";
+        case UndefinedProperty: "UNDEFINED_PROPERTY";
     };
 }
 
@@ -362,6 +375,8 @@ type resource GLTFIssue {
     string words;
 
     friend GLTFParser[holding];
+    friend cameraIssues[holding];
+    friend lightIssues[holding];
 
     ctor holding(GLTFRule rule, string pointer, string what) {
         this.r = rule;
@@ -1056,6 +1071,112 @@ fn GLTFPunctual punctualOf(const ref GltfLightJson light) {
     return GLTFPunctual.of(color: color, intensity: intensity, range: range);
 }
 
+// What the file's cameras break of glTF's rules where `cameras` says they are built, each camera's in glTF-Validator's
+// order (40a561d, `lib/src/base/camera.dart`): both projections, then the one its type names, as the validator parses
+// that one alone, a perspective's yfov of π or more and an orthographic's negative xmag, then ymag. For a file the
+// refusals have held to glTF's rules, so a camera has the projection its type names.
+fn DynamicArray<GLTFIssue> cameraIssues(const ref GltfJson json, bool cameras) {
+    DynamicArray<GLTFIssue> out = DynamicArray.empty();
+    if (!cameras) { return out; }
+    for (isize i = 0; i < json.cameraCount(); i = i + 1) {
+        string at = "/cameras/${i}";
+        string kind = json.cameraAt(at: i).typeName();
+        if (json.cameraAt(at: i).perspectiveOf().isSome() && json.cameraAt(at: i).orthographicOf().isSome()) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::OneOfMismatch, pointer: copy at,
+                                            what: "it holds both perspective and orthographic, where glTF allows one, and is read as its type, ${kind}"));
+        }
+        if (kind == "perspective") {
+            match (json.cameraAt(at: i).perspectiveOf()) {
+                case Some(value: p): {
+                    float64 yfov = p.yfov;
+                    if (yfov >= PI) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::CameraYfovGequalPi, pointer: at + "/perspective",
+                                                        what: "its yfov, ${yfov}, is π or more"));
+                    }
+                }
+                case None: { }
+            };
+        } else {
+            match (json.cameraAt(at: i).orthographicOf()) {
+                case Some(value: o): {
+                    float64 xmag = o.xmag;
+                    float64 ymag = o.ymag;
+                    if (xmag < 0.0) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::CameraXmagYmagNegative, pointer: at + "/orthographic/xmag",
+                                                        what: "it is ${xmag}, below 0"));
+                    }
+                    if (ymag < 0.0) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::CameraXmagYmagNegative, pointer: at + "/orthographic/ymag",
+                                                        what: "it is ${ymag}, below 0"));
+                    }
+                }
+                case None: { }
+            };
+        }
+    }
+    return out;
+}
+
+// What the file's lights break of glTF's rules where `lights` says they are built, each light's in glTF-Validator's
+// order (40a561d, `lib/src/ext/KHR_lights_punctual/khr_lights_punctual.dart`, with `getFloat` and `getFloatList` in
+// `lib/src/utils.dart`): each colour number outside 0 to 1, a negative intensity, a spot light without its spot or a
+// spot on a light that is not one, then a directional light's range, out of range at 0 or less, as the validator's
+// `exclMin`, and else unused, each added to `out`. For a file the refusals have held to glTF's rules, so a colour is
+// three numbers.
+fn void lightIssues(const ref GltfJson json, bool lights, ref DynamicArray<GLTFIssue> out) {
+    if (!lights) { return; }
+    for (isize i = 0; i < json.lightCount(); i = i + 1) {
+        string at = "/extensions/KHR_lights_punctual/lights/${i}";
+        borrow json.lightAt(at: i) as light {
+            string kind = light.typeName();
+            match (light.colorOf()) {
+                case Some(value: c): {
+                    for (isize k = 0; k < c.length(); k = k + 1) {
+                        float64 v = c[k];
+                        if (v < 0.0 || v > 1.0) {
+                            out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: at + "/color/${k}",
+                                                            what: "it is ${v}, outside 0 to 1"));
+                        }
+                    }
+                }
+                case None: { }
+            };
+            match (light.intensityOf()) {
+                case Some(value: v): {
+                    if (v < 0.0) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: at + "/intensity",
+                                                        what: "it is ${v}, below 0"));
+                    }
+                }
+                case None: { }
+            };
+            if (kind == "spot") {
+                if (light.spotOf().isNone()) {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::UndefinedProperty, pointer: copy at,
+                                                    what: "a spot light without its spot, which glTF requires, is read with its cone's defaults, 0 and π/4"));
+                }
+            } else if (light.spotOf().isSome()) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::ExtraProperty, pointer: at + "/spot",
+                                                what: "a ${kind} light's spot, which glTF does not use"));
+            }
+            if (kind == "directional") {
+                match (light.rangeOf()) {
+                    case Some(value: r): {
+                        if (r <= 0.0) {
+                            out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: at + "/range",
+                                                            what: "it is ${r}, not above 0"));
+                        } else {
+                            out.add(item: GLTFIssue.holding(rule: GLTFRule::ExtraProperty, pointer: at + "/range",
+                                                            what: "a directional light's range, ${r}, which glTF does not use"));
+                        }
+                    }
+                    case None: { }
+                };
+            }
+        }
+    }
+}
+
 // What the file holds that the library does not draw yet, each once, whether or not a scene reaches it, so nothing is
 // dropped silently (kyoten's rendering.md § Decided, 2026-12-14): its orthographic cameras where `cameras` says the
 // file's cameras are built, then its meshes' POINTS, LINES, LINE_LOOP and LINE_STRIP primitives, then its MASK and BLEND
@@ -1682,13 +1803,15 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     };
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: json, cameras: cameras, lights: lights);
+    // the rules the file breaks: its cameras', then its meshes', found as they are built, then its lights'
+    DynamicArray<GLTFIssue> issues = cameraIssues(json: json, cameras: cameras);
     GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
-    DynamicArray<GLTFIssue> issues = DynamicArray.empty();
     Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes(issues: ref issues);
     BuiltMeshes kept = match (give meshes) {
         case Ok(value: x): give x;
         case Err(error: e): { return Result::Err(error: give e); }
     };
+    lightIssues(json: parser.document(), lights: lights, out: ref issues);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,
                                        notDrawn: give undrawn, issues: give issues));

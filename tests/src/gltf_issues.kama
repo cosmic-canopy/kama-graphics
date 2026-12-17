@@ -23,10 +23,36 @@ fn string expect(const ref string got, const ref string want) {
 }
 
 fn Result<GLTF, GLTFError> quietly(const ref DynamicArray<uint8> file) {
+    return switched(file: file, cameras: true, lights: true);
+}
+
+fn Result<GLTF, GLTFError> switched(const ref DynamicArray<uint8> file, bool cameras, bool lights) {
     GLTFLoader loader = GLTFLoader.make();
     loader.printNoticesMut() = false;
+    loader.loadCamerasMut() = cameras;
+    loader.loadLightsMut() = lights;
     NoFiles none = NoFiles.make();
     return loader.parse(bytes: file.view(), resolver: none);
+}
+
+// Each of `g`'s issues as `<pointer> <code>`, joined by " | ".
+fn string listed(const ref GLTF g) {
+    string out = "";
+    for (isize i = 0; i < g.issues().length(); i = i + 1) {
+        string at = g.issues()[i].pointer();
+        string code = g.issues()[i].code();
+        out = out + (i == 0 ? "" : " | ") + at + " " + code;
+    }
+    return out;
+}
+
+// The file of `rest`'s issues as `listed` gives them, read with its cameras and lights as said, or why it was refused.
+fn string switchedOf(ref Bin bin, const ref string rest, bool cameras, bool lights) {
+    Result<GLTF, GLTFError> r = switched(file: bin.file(rest: rest), cameras: cameras, lights: lights);
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): listed(g: g);
+    };
 }
 
 fn string ruleName(GLTFRule r) {
@@ -38,6 +64,12 @@ fn string ruleName(GLTFRule r) {
         case MeshPrimitiveInvalidAttribute: "MeshPrimitiveInvalidAttribute";
         case MeshPrimitiveAttributesAccessorInvalidFormat: "MeshPrimitiveAttributesAccessorInvalidFormat";
         case MeshPrimitiveAttributesAccessorUnsignedInt: "MeshPrimitiveAttributesAccessorUnsignedInt";
+        case OneOfMismatch: "OneOfMismatch";
+        case CameraYfovGequalPi: "CameraYfovGequalPi";
+        case CameraXmagYmagNegative: "CameraXmagYmagNegative";
+        case ValueNotInRange: "ValueNotInRange";
+        case ExtraProperty: "ExtraProperty";
+        case UndefinedProperty: "UndefinedProperty";
     };
 }
 
@@ -46,15 +78,7 @@ fn string issuesOf(ref Bin bin, const ref string rest) {
     Result<GLTF, GLTFError> r = quietly(file: bin.file(rest: rest));
     return match (r) {
         case Err(error: e): "it was refused: " + e.message();
-        case Ok(value: g): {
-            string out = "";
-            for (isize i = 0; i < g.issues().length(); i = i + 1) {
-                string at = g.issues()[i].pointer();
-                string code = g.issues()[i].code();
-                out = out + (i == 0 ? "" : " | ") + at + " " + code;
-            }
-            := give out;
-        }
+        case Ok(value: g): listed(g: g);
     };
 }
 
@@ -325,4 +349,87 @@ unsafe fn void gltfIssueCases(ref Verdicts found) {
                                + "MeshPrimitiveAttributesAccessorUnsignedInt: its accessor is UNSIGNED_INT, which glTF allows for no attribute => glTF: /meshes/0/primitives/0/attributes/_ID, its accessor is UNSIGNED_INT, which glTF allows for no attribute (glTF-Validator: MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT)\n"
                                + "AccessorNonClamped: 2 of its 12 components are outside 0 to 1, the first element 1's component 0, -0.25 => glTF: /meshes/0/primitives/1/attributes/COLOR_0, 2 of its 12 components are outside 0 to 1, the first element 1's component 0, -0.25 (glTF-Validator: ACCESSOR_NON_CLAMPED)\n"
                                + "MeshPrimitiveAccessorUnaligned: its byteOffset, 1, is not a multiple of 4 bytes => glTF: /meshes/0/primitives/1/attributes/COLOR_1, its byteOffset, 1, is not a multiple of 4 bytes (glTF-Validator: MESH_PRIMITIVE_ACCESSOR_UNALIGNED)\n"));
+
+    gltfViewIssueCases(found: ref found, bin: ref bin, p: p, bad: bad);
+}
+
+// The camera and light rules a file breaks and the loader reads as three.js r187 reads them, each as glTF-Validator
+// (40a561d) finds it: `lib/src/base/camera.dart`, and `lib/src/ext/KHR_lights_punctual/khr_lights_punctual.dart` with
+// `getFloat` and `getFloatList` in `lib/src/utils.dart`. `p` is a bounded POSITION and `bad` a NORMAL off unit length.
+fn void gltfViewIssueCases(ref Verdicts found, ref Bin bin, isize p, isize bad) {
+    string L = "/extensions/KHR_lights_punctual/lights/";
+    string lit = "\"extensionsUsed\": [\"KHR_lights_punctual\"], \"extensions\": {\"KHR_lights_punctual\": {\"lights\": [";
+
+    // a camera and a light of every kind that keep every rule: a yfov just under π, an orthographic's positive halves, a
+    // colour at 0 and 1, an intensity of 0, a point's range and a spot's cone
+    string keeps = "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 3.14159, \"znear\": 0.1}}, "
+        + "{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 2, \"ymag\": 1, \"znear\": 0, \"zfar\": 10}}], "
+        + lit + "{\"type\": \"directional\", \"color\": [1, 0, 0.5], \"intensity\": 0}, "
+        + "{\"type\": \"point\", \"range\": 5}, {\"type\": \"spot\", \"spot\": {\"outerConeAngle\": 0.5}}]}}";
+    found.add(name: "glTF issues: cameras and lights that keep every rule list none: a yfov under π, positive halves, a colour from 0 to 1, an intensity of 0, a point's range and a spot's cone",
+              why: expect(got: issuesOf(bin: ref bin, rest: keeps), want: ""));
+
+    // the cameras: a yfov of π and one past it, a negative xmag, ymag and both, and both projections, where the one its
+    // type does not name is not read, as the validator parses only that one
+    string cameras = "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 3.141592653589793, \"znear\": 0.1}}, "
+        + "{\"type\": \"perspective\", \"perspective\": {\"yfov\": 4, \"znear\": 0.1}}, "
+        + "{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": -2, \"ymag\": 1, \"znear\": 0, \"zfar\": 10}}, "
+        + "{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": 2, \"ymag\": -1, \"znear\": 0, \"zfar\": 10}}, "
+        + "{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": -2, \"ymag\": -1, \"znear\": 0, \"zfar\": 10}}, "
+        + "{\"type\": \"perspective\", \"perspective\": {\"yfov\": 1, \"znear\": 0.1}, \"orthographic\": {\"xmag\": -2, \"ymag\": 1, \"znear\": 0, \"zfar\": 10}}, "
+        + "{\"type\": \"orthographic\", \"perspective\": {\"yfov\": 4, \"znear\": 0.1}, \"orthographic\": {\"xmag\": 2, \"ymag\": -1, \"znear\": 0, \"zfar\": 10}}]";
+    found.add(name: "glTF issues: a camera's yfov of π or more, its negative xmag or ymag and both its projections are named, as the validator's camera.dart, the projection its type does not name not read",
+              why: expect(got: issuesOf(bin: ref bin, rest: cameras),
+                           want: "/cameras/0/perspective CAMERA_YFOV_GEQUAL_PI | /cameras/1/perspective CAMERA_YFOV_GEQUAL_PI | "
+                               + "/cameras/2/orthographic/xmag CAMERA_XMAG_YMAG_NEGATIVE | /cameras/3/orthographic/ymag CAMERA_XMAG_YMAG_NEGATIVE | "
+                               + "/cameras/4/orthographic/xmag CAMERA_XMAG_YMAG_NEGATIVE | /cameras/4/orthographic/ymag CAMERA_XMAG_YMAG_NEGATIVE | "
+                               + "/cameras/5 ONE_OF_MISMATCH | /cameras/6 ONE_OF_MISMATCH | /cameras/6/orthographic/ymag CAMERA_XMAG_YMAG_NEGATIVE"));
+
+    // the lights: each colour number outside 0 to 1, a negative intensity, a directional light's range, above 0 and not,
+    // a spot on a light that is not one, and a spot light with none, each light's in the validator's order
+    string lights = lit + "{\"type\": \"point\", \"color\": [1.5, 0.5, -0.5]}, "
+        + "{\"type\": \"point\", \"intensity\": -1}, "
+        + "{\"type\": \"directional\", \"range\": 10}, {\"type\": \"directional\", \"range\": 0}, {\"type\": \"directional\", \"range\": -1}, "
+        + "{\"type\": \"point\", \"spot\": {}}, {\"type\": \"directional\", \"spot\": {\"outerConeAngle\": 9}}, "
+        + "{\"type\": \"spot\"}, "
+        + "{\"type\": \"directional\", \"color\": [2, 0, 0], \"intensity\": -2, \"spot\": {}, \"range\": 3}]}}";
+    found.add(name: "glTF issues: a light's colour outside 0 to 1, a negative intensity, a directional range, a spot on another type and a spot without one are named, as the validator's khr_lights_punctual.dart",
+              why: expect(got: issuesOf(bin: ref bin, rest: lights),
+                           want: L + "0/color/0 VALUE_NOT_IN_RANGE | " + L + "0/color/2 VALUE_NOT_IN_RANGE | " + L + "1/intensity VALUE_NOT_IN_RANGE | "
+                               + L + "2/range EXTRA_PROPERTY | " + L + "3/range VALUE_NOT_IN_RANGE | " + L + "4/range VALUE_NOT_IN_RANGE | "
+                               + L + "5/spot EXTRA_PROPERTY | " + L + "6/spot EXTRA_PROPERTY | " + L + "7 UNDEFINED_PROPERTY | "
+                               + L + "8/color/0 VALUE_NOT_IN_RANGE | " + L + "8/intensity VALUE_NOT_IN_RANGE | " + L + "8/spot EXTRA_PROPERTY | "
+                               + L + "8/range EXTRA_PROPERTY"));
+
+    // the order across kinds, the cameras', the meshes' and the lights', as notDrawn() lists them; and with either
+    // switch off that kind is not listed, as the program asked for none
+    string kinds = lit + "{\"type\": \"point\", \"intensity\": -1}]}}, "
+        + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}, \"NORMAL\": ${bad}}}]}], "
+        + "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 4, \"znear\": 0.1}}]";
+    string mesh = "/meshes/0/primitives/0/attributes/NORMAL ACCESSOR_VECTOR3_NON_UNIT";
+    found.add(name: "glTF issues: the list is the cameras', then the meshes' and the lights', whatever order the file gives them",
+              why: expect(got: issuesOf(bin: ref bin, rest: kinds),
+                           want: "/cameras/0/perspective CAMERA_YFOV_GEQUAL_PI | " + mesh + " | " + L + "0/intensity VALUE_NOT_IN_RANGE"));
+    found.add(name: "glTF issues: with loadCameras or loadLights off that kind is not listed, as notDrawn() lists it",
+              why: expect(got: switchedOf(bin: ref bin, rest: kinds, cameras: false, lights: true), want: mesh + " | " + L + "0/intensity VALUE_NOT_IN_RANGE")
+                 + expect(got: switchedOf(bin: ref bin, rest: kinds, cameras: true, lights: false), want: "/cameras/0/perspective CAMERA_YFOV_GEQUAL_PI | " + mesh)
+                 + expect(got: switchedOf(bin: ref bin, rest: kinds, cameras: false, lights: false), want: mesh));
+
+    // each rule's words and the line printed for it, byte for byte
+    string each = "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 4, \"znear\": 0.1}, \"orthographic\": {\"xmag\": 1, \"ymag\": 1, \"znear\": 0, \"zfar\": 10}}, "
+        + "{\"type\": \"orthographic\", \"orthographic\": {\"xmag\": -2, \"ymag\": -0.5, \"znear\": 0, \"zfar\": 10}}], "
+        + lit + "{\"type\": \"spot\", \"color\": [1, 1.25, 0], \"intensity\": -3}, "
+        + "{\"type\": \"directional\", \"spot\": {}, \"range\": 10}, {\"type\": \"directional\", \"range\": -1}]}}";
+    found.add(name: "glTF issues: each camera's and light's issue says what it is and the line printed for it, `glTF: <pointer>, <what> (glTF-Validator: <code>)`",
+              why: expect(got: wordsOf(bin: ref bin, rest: each),
+                           want: "OneOfMismatch: it holds both perspective and orthographic, where glTF allows one, and is read as its type, perspective => glTF: /cameras/0, it holds both perspective and orthographic, where glTF allows one, and is read as its type, perspective (glTF-Validator: ONE_OF_MISMATCH)\n"
+                               + "CameraYfovGequalPi: its yfov, 4, is π or more => glTF: /cameras/0/perspective, its yfov, 4, is π or more (glTF-Validator: CAMERA_YFOV_GEQUAL_PI)\n"
+                               + "CameraXmagYmagNegative: it is -2, below 0 => glTF: /cameras/1/orthographic/xmag, it is -2, below 0 (glTF-Validator: CAMERA_XMAG_YMAG_NEGATIVE)\n"
+                               + "CameraXmagYmagNegative: it is -0.5, below 0 => glTF: /cameras/1/orthographic/ymag, it is -0.5, below 0 (glTF-Validator: CAMERA_XMAG_YMAG_NEGATIVE)\n"
+                               + "ValueNotInRange: it is 1.25, outside 0 to 1 => glTF: " + L + "0/color/1, it is 1.25, outside 0 to 1 (glTF-Validator: VALUE_NOT_IN_RANGE)\n"
+                               + "ValueNotInRange: it is -3, below 0 => glTF: " + L + "0/intensity, it is -3, below 0 (glTF-Validator: VALUE_NOT_IN_RANGE)\n"
+                               + "UndefinedProperty: a spot light without its spot, which glTF requires, is read with its cone's defaults, 0 and π/4 => glTF: " + L + "0, a spot light without its spot, which glTF requires, is read with its cone's defaults, 0 and π/4 (glTF-Validator: UNDEFINED_PROPERTY)\n"
+                               + "ExtraProperty: a directional light's spot, which glTF does not use => glTF: " + L + "1/spot, a directional light's spot, which glTF does not use (glTF-Validator: EXTRA_PROPERTY)\n"
+                               + "ExtraProperty: a directional light's range, 10, which glTF does not use => glTF: " + L + "1/range, a directional light's range, 10, which glTF does not use (glTF-Validator: EXTRA_PROPERTY)\n"
+                               + "ValueNotInRange: it is -1, not above 0 => glTF: " + L + "2/range, it is -1, not above 0 (glTF-Validator: VALUE_NOT_IN_RANGE)\n"));
 }

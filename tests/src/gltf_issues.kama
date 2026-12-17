@@ -800,6 +800,20 @@ fn void gltfDataIssueCases(ref Verdicts found) {
                            want: A + "${strided}/sparse/indices/bufferView BUFFER_VIEW_INVALID_BYTE_STRIDE | "
                                + A + "${strided}/sparse/values/bufferView BUFFER_VIEW_INVALID_BYTE_STRIDE"));
 
+    // a bound read only of a type and a component type of glTF's, BYTE's range -128 to 127, and a SHORT's words
+    Bin ranges = Bin.make();
+    ranges.rawView(data: bytesOf(n: 4, value: 0), members: "");
+    ranges.accessorOf(json: "{\"componentType\": 5126, \"count\": 1, \"type\": \"VEC5\", \"min\": [0], \"max\": [0]}");
+    ranges.accessorOf(json: "{\"componentType\": 5000, \"count\": 1, \"type\": \"SCALAR\", \"min\": [1.5], \"max\": [1.5]}");
+    ranges.accessorOf(json: "{\"componentType\": 5120, \"count\": 1, \"type\": \"SCALAR\", \"min\": [-128], \"max\": [127]}");
+    isize outside = ranges.accessorOf(json: "{\"componentType\": 5120, \"count\": 1, \"type\": \"SCALAR\", \"min\": [-129], \"max\": [128]}");
+    isize signed16 = ranges.accessorOf(json: "{\"componentType\": 5122, \"count\": 1, \"type\": \"SCALAR\", \"min\": [0.5]}");
+    found.add(name: "glTF issues: an accessor's bounds are read only where its type and component type are glTF's, as the validator's, a BYTE's from -128 to 127, and a SHORT's words say a SHORT",
+              why: expect(got: issuesOf(bin: ref ranges, rest: ""),
+                           want: A + "${outside}/min INVALID_GL_VALUE | " + A + "${outside}/max INVALID_GL_VALUE | " + A + "${signed16}/min ARRAY_TYPE_MISMATCH")
+                 + expect(got: ruledOf(bin: ref ranges, rest: "", rule: GLTFRule::ArrayTypeMismatch),
+                          want: A + "${signed16}/min: its number 0, 0.5, is not an integer, which a SHORT accessor's bounds are\n"));
+
     // each rule's words and the line printed for it
     Bin words = Bin.make();
     words.rawView(data: bytesOf(n: 12, value: 0), members: "\"byteStride\": 16, \"target\": 7");
@@ -884,7 +898,19 @@ fn void gltfUseIssueCases(ref Verdicts found) {
     isize onValues = sparse.accessorOf(json: "{\"bufferView\": ${values}, \"componentType\": 5126, \"count\": 4, \"type\": \"VEC3\", " + bounds + "}");
     found.add(name: "glTF issues: a sparse accessor's view is of its own use, named at its bufferView where its target says another, BUFFER_VIEW_TARGET_OVERRIDE, and where a mesh then uses it, before the meshes' issues",
               why: expect(got: issuesOf(bin: ref sparse, rest: meshOf(attributes: "\"POSITION\": ${onValues}", indices: sq)),
-                           want: "/accessors/${sparsed}/sparse/indices/bufferView BUFFER_VIEW_TARGET_OVERRIDE | " + P + "0/attributes/POSITION BUFFER_VIEW_TARGET_OVERRIDE"));
+                           want: "/accessors/${sparsed}/sparse/indices/bufferView BUFFER_VIEW_TARGET_OVERRIDE | " + P + "0/attributes/POSITION BUFFER_VIEW_TARGET_OVERRIDE")
+                 + expect(got: notedOf(bin: ref sparse, rest: meshOf(attributes: "\"POSITION\": ${onValues}", indices: sq)),
+                          want: "/accessors/${sparsed}/sparse/indices/bufferView BUFFER_VIEW_TARGET_OVERRIDE | " + P + "0/attributes/POSITION BUFFER_VIEW_TARGET_OVERRIDE | "
+                              + P + "0/indices BUFFER_VIEW_TARGET_MISSING"));
+
+    // a sparse accessor's view below 0, which the file does not have, is used for nothing, as an unused accessor is not
+    // read
+    Bin below = Bin.make();
+    isize belowValues = below.rawView(data: bytesOf(n: 12, value: 0), members: "");
+    below.accessorOf(json: "{\"componentType\": 5126, \"count\": 1, \"type\": \"VEC3\", \"sparse\": {\"count\": 1, "
+        + "\"indices\": {\"bufferView\": -1, \"componentType\": 5123}, \"values\": {\"bufferView\": ${belowValues}}}}");
+    found.add(name: "glTF issues: a sparse accessor's view the file does not have, below 0, is used for nothing, the accessor read by no primitive",
+              why: expect(got: issuesOf(bin: ref below, rest: ""), want: "") + expect(got: notedOf(bin: ref below, rest: ""), want: ""));
 
     // indices on a view with a byteStride, targeted or not
     Bin strided = Bin.make();
@@ -898,7 +924,10 @@ fn void gltfUseIssueCases(ref Verdicts found) {
     found.add(name: "glTF issues: indices on a view with a byteStride are named at the primitive's indices, MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE, a view targeted for indices named at itself too",
               why: expect(got: issuesOf(bin: ref strided, rest: stridedMesh),
                            want: "/bufferViews/${targetedView}/byteStride BUFFER_VIEW_INVALID_BYTE_STRIDE | " + P + "0/indices MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE | "
-                               + P + "1/indices MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE"));
+                               + P + "1/indices MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE")
+                 + expect(got: levelsOf(bin: ref strided, rest: stridedMesh),
+                          want: "BUFFER_VIEW_INVALID_BYTE_STRIDE Error | BUFFER_VIEW_TARGET_MISSING Hint | BUFFER_VIEW_TARGET_MISSING Hint | "
+                              + "MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE Error | MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE Error"));
 
     // a view's first use for vertex data or indices without a target, a Hint, listed only with the notes checked
     Bin missing = Bin.make();
@@ -1001,6 +1030,18 @@ fn void gltfAccessorDataIssueCases(ref Verdicts found) {
                            want: P + "0/attributes/_ID MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_UNSIGNED_INT | "
                                + A + "${nq}/min/0 ACCESSOR_MIN_MISMATCH | " + A + "${nq}/min/0 ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND | " + A + "${nq}/max/0 ACCESSOR_MAX_MISMATCH | "
                                + A + "${nid}/max/0 ACCESSOR_MAX_MISMATCH | " + A + "${nid}/max/0 ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND"));
+
+    // a bound the validator drops is not held to the data: an integer accessor's with a fraction, or past its range
+    Bin broken = Bin.make();
+    isize kq = indicesOf(bin: ref broken, values: quadIndices());
+    isize kp = positions(bin: ref broken, n: 4);
+    DynamicArray<uint16> pairs = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) { pairs.add(item: cast<uint16>(i)); pairs.add(item: 0); }
+    isize kid = broken.u16s(values: pairs, shape: "VEC2", size: 2, normalized: false);
+    broken.extend(accessor: kid, members: "\"min\": [0.5, 0], \"max\": [70000, 0]");
+    found.add(name: "glTF issues: an integer accessor's min or max that the validator drops, a fraction or a number past its component's range, is not held to its data",
+              why: expect(got: issuesOf(bin: ref broken, rest: meshOf(attributes: "\"POSITION\": ${kp}, \"_ID\": ${kid}", indices: kq)),
+                           want: A + "${kid}/min ARRAY_TYPE_MISMATCH | " + A + "${kid}/max INVALID_GL_VALUE"));
 
     // each accessor's once, after every other kind's, in the file's order, and an accessor no primitive reads not
     Bin order = Bin.make();

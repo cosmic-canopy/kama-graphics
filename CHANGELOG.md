@@ -10,7 +10,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   glTF-Validator's own code, so an author finds it in the validator's report: so far the buffer view rules, a `target`
   glTF does not define, a `byteStride` past the view's length or on a view of indices; the accessor rules, a
   `byteOffset` without a `bufferView`, a `min` or `max` empty, of another count than its type's, not integers or outside
-  an integer accessor's range, a matrix off 4 bytes, and a sparse accessor's views with a `byteStride`; the mesh rules,
+  an integer accessor's range, a matrix off 4 bytes, and a sparse accessor's views with a `byteStride`; the uses, an
+  accessor used as indices and as a vertex attribute, a view used for two kinds of data, its `target` one of them, and
+  a primitive's indices on a view with a `byteStride`; the mesh rules,
   an attribute name glTF does not define, a `POSITION` with no `min` and `max`, an accessor of a format glTF does not
   allow for its attribute or a `UNSIGNED_INT` one for an attribute of the application's, data off 4-byte alignment, a
   normal or a tangent off unit length, a tangent's w other than 1 or -1, a float `COLOR_0` outside 0 to 1, a primitive
@@ -23,7 +25,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `@kama/graphics: glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`, under the same `printNotices()`. Each
   issue has its severity, `GLTFSeverity`, the validator's: an Error, a Warning, or a note, Information or a Hint
   (kyoten's rendering.md § Decided, 2026-12-17); the notes are checked and listed only when `GLTFLoader.checkNotes()`
-  asks for them, false by default, among them a directional light's `range` and a `spot` on a light that is not one; and
+  asks for them, false by default, among them a directional light's `range`, a `spot` on a light that is not one, and a
+  view of vertex data or indices without a `target`; and
   no issue fails a load.
 - **Added: the glTF loader names what a file holds that the library does not draw yet** (kyoten's rendering.md §
   Decided, 2026-12-14, the owner's entry on what the loader cannot draw yet). `GLTF.notDrawn()` lists each orthographic

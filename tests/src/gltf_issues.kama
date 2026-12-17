@@ -128,6 +128,10 @@ fn string ruleName(GLTFRule r) {
         case InvalidGlValue: "InvalidGlValue";
         case ArrayTypeMismatch: "ArrayTypeMismatch";
         case AccessorMatrixAlignment: "AccessorMatrixAlignment";
+        case AccessorUsageOverride: "AccessorUsageOverride";
+        case BufferViewTargetOverride: "BufferViewTargetOverride";
+        case BufferViewTargetMissing: "BufferViewTargetMissing";
+        case MeshPrimitiveIndicesAccessorWithByteStride: "MeshPrimitiveIndicesAccessorWithByteStride";
     };
 }
 
@@ -140,9 +144,19 @@ fn string issuesOf(ref Bin bin, const ref string rest) {
     };
 }
 
-// Each of the file of `rest`'s issues, its notes checked too, as its rule, its `what()` and its `message()`, a line each.
+// Each of the file of `rest`'s issues as its rule, its `what()` and its `message()`, a line each.
 fn string wordsOf(ref Bin bin, const ref string rest) {
+    Result<GLTF, GLTFError> r = quietly(file: bin.file(rest: rest));
+    return said(r: r);
+}
+
+// As `wordsOf`, the file's notes checked too.
+fn string notedWordsOf(ref Bin bin, const ref string rest) {
     Result<GLTF, GLTFError> r = noting(file: bin.file(rest: rest));
+    return said(r: r);
+}
+
+fn string said(const ref Result<GLTF, GLTFError> r) {
     return match (r) {
         case Err(error: e): "it was refused: " + e.message();
         case Ok(value: g): {
@@ -150,8 +164,8 @@ fn string wordsOf(ref Bin bin, const ref string rest) {
             for (isize i = 0; i < g.issues().length(); i = i + 1) {
                 string rule = ruleName(r: g.issues()[i].rule());
                 string what = g.issues()[i].what();
-                string said = g.issues()[i].message();
-                out = out + rule + ": " + what + " => " + said + "\n";
+                string line = g.issues()[i].message();
+                out = out + rule + ": " + what + " => " + line + "\n";
             }
             := give out;
         }
@@ -433,6 +447,7 @@ unsafe fn void gltfIssueCases(ref Verdicts found) {
     gltfViewIssueCases(found: ref found, bin: ref bin, p: p, bad: bad, quad: quad);
     gltfPrimitiveIssueCases(found: ref found);
     gltfDataIssueCases(found: ref found);
+    gltfUseIssueCases(found: ref found);
 }
 
 // A bounded POSITION of `n` vertices along x, an accessor of `bin`'s.
@@ -695,7 +710,7 @@ fn void gltfViewIssueCases(ref Verdicts found, ref Bin bin, isize p, isize bad, 
         + lit + "{\"type\": \"spot\", \"color\": [1, 1.25, 0], \"intensity\": -3}, "
         + "{\"type\": \"directional\", \"spot\": {}, \"range\": 10}, {\"type\": \"directional\", \"range\": -1}]}}";
     found.add(name: "glTF issues: each camera's and light's issue says what it is and the line printed for it, `glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`",
-              why: expect(got: wordsOf(bin: ref bin, rest: each),
+              why: expect(got: notedWordsOf(bin: ref bin, rest: each),
                            want: "OneOfMismatch: it holds both perspective and orthographic, where glTF allows one, and is read as its type, perspective => glTF: /cameras/0, it holds both perspective and orthographic, where glTF allows one, and is read as its type, perspective (glTF-Validator: ONE_OF_MISMATCH, Error)\n"
                                + "CameraYfovGequalPi: its yfov, 4, is π or more => glTF: /cameras/0/perspective, its yfov, 4, is π or more (glTF-Validator: CAMERA_YFOV_GEQUAL_PI, Warning)\n"
                                + "CameraXmagYmagNegative: it is -2, below 0 => glTF: /cameras/1/orthographic/xmag, it is -2, below 0 (glTF-Validator: CAMERA_XMAG_YMAG_NEGATIVE, Warning)\n"
@@ -803,6 +818,106 @@ fn void gltfDataIssueCases(ref Verdicts found) {
                                + "ArrayLengthNotInList: it has 0 numbers, where a VEC2 has 2 => glTF: /accessors/1/max, it has 0 numbers, where a VEC2 has 2 (glTF-Validator: ARRAY_LENGTH_NOT_IN_LIST, Error)\n"
                                + "EmptyEntity: it is empty, where a VEC3 has 3 numbers => glTF: /accessors/2/min, it is empty, where a VEC3 has 3 numbers (glTF-Validator: EMPTY_ENTITY, Error)\n"
                                + "AccessorMatrixAlignment: it is 6, off the 4 bytes glTF aligns a matrix to => glTF: /accessors/3/byteOffset, it is 6, off the 4 bytes glTF aligns a matrix to (glTF-Validator: ACCESSOR_MATRIX_ALIGNMENT, Error)\n"
+                               + "BufferViewTargetOverride: view 1 is for indices, and here for a sparse accessor's indices or values, where glTF gives a view one use => glTF: /accessors/4/sparse/indices/bufferView, view 1 is for indices, and here for a sparse accessor's indices or values, where glTF gives a view one use (glTF-Validator: BUFFER_VIEW_TARGET_OVERRIDE, Error)\n"
                                + "BufferViewInvalidByteStride: the view of its sparse indices has a byteStride, which glTF gives vertex data alone => glTF: /accessors/4/sparse/indices/bufferView, the view of its sparse indices has a byteStride, which glTF gives vertex data alone (glTF-Validator: BUFFER_VIEW_INVALID_BYTE_STRIDE, Error)\n"
                                + "BufferViewInvalidByteStride: the view of its sparse values has a byteStride, which glTF gives vertex data alone => glTF: /accessors/4/sparse/values/bufferView, the view of its sparse values has a byteStride, which glTF gives vertex data alone (glTF-Validator: BUFFER_VIEW_INVALID_BYTE_STRIDE, Error)\n"));
+}
+
+// What a file's uses of its accessors and views break, each as glTF-Validator (40a561d) finds it, in
+// `lib/src/base/mesh.dart`'s `link` and `lib/src/base/accessor.dart`'s, with each `setUsage` in
+// `lib/src/base/accessor.dart` and `lib/src/base/buffer_view.dart`: an accessor's first use is its use, and a view's its
+// target or else its first use; a later use of another kind is named where it is made. A view's first use where it has
+// no target is a note, a Hint.
+fn void gltfUseIssueCases(ref Verdicts found) {
+    string P = "/meshes/0/primitives/";
+
+    // an accessor of indices then of a vertex attribute, its view the same: each named at the second use, before the
+    // attribute's own rules
+    Bin twice = Bin.make();
+    isize quad = indicesOf(bin: ref twice, values: quadIndices());
+    isize p4 = positions(bin: ref twice, n: 4);
+    isize p6 = positions(bin: ref twice, n: 6);
+    string both = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p4}}, \"indices\": ${quad}}, "
+        + "{\"attributes\": {\"POSITION\": ${p6}, \"_ID\": ${quad}}}]}]";
+    found.add(name: "glTF issues: an accessor used as indices then as a vertex attribute is named where it is used again, ACCESSOR_USAGE_OVERRIDE, then its view, BUFFER_VIEW_TARGET_OVERRIDE, before the attribute's own rules",
+              why: expect(got: issuesOf(bin: ref twice, rest: both),
+                           want: P + "1/attributes/_ID ACCESSOR_USAGE_OVERRIDE | " + P + "1/attributes/_ID BUFFER_VIEW_TARGET_OVERRIDE | "
+                               + P + "1/attributes/_ID MESH_PRIMITIVE_ACCESSOR_UNALIGNED"));
+
+    // a view's target is its use: vertex data on a view targeted for indices, and indices on one targeted for vertices;
+    // a view of vertex data and indices both, no target, named at its second use; each target kept named nowhere
+    Bin targets = Bin.make();
+    DynamicArray<float32> at = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) { three(into: ref at, x: cast<float32>(i), y: 0.0, z: 0.0); }
+    string bounds = "\"min\": [0, 0, 0], \"max\": [3, 0, 0]";
+    isize forIndices = targets.rawView(data: bytesOf(n: 48, value: 0), members: "\"target\": 34963");
+    isize onIndices = targets.accessorOf(json: "{\"bufferView\": ${forIndices}, \"componentType\": 5126, \"count\": 4, \"type\": \"VEC3\", " + bounds + "}");
+    isize forVertices = targets.rawView(data: bytesOf(n: 12, value: 0), members: "\"target\": 34962");
+    isize onVertices = targets.accessorOf(json: "{\"bufferView\": ${forVertices}, \"componentType\": 5123, \"count\": 6, \"type\": \"SCALAR\"}");
+    isize keptVertices = targets.rawView(data: bytesOf(n: 48, value: 0), members: "\"target\": 34962");
+    isize kept = targets.accessorOf(json: "{\"bufferView\": ${keptVertices}, \"componentType\": 5126, \"count\": 4, \"type\": \"VEC3\", " + bounds + "}");
+    isize keptIndices = targets.rawView(data: bytesOf(n: 12, value: 0), members: "\"target\": 34963");
+    isize keptQuad = targets.accessorOf(json: "{\"bufferView\": ${keptIndices}, \"componentType\": 5123, \"count\": 6, \"type\": \"SCALAR\"}");
+    isize mixed = targets.rawView(data: bytesOf(n: 60, value: 0), members: "");
+    isize mixedAt = targets.accessorOf(json: "{\"bufferView\": ${mixed}, \"componentType\": 5126, \"count\": 4, \"type\": \"VEC3\", " + bounds + "}");
+    isize mixedQuad = targets.accessorOf(json: "{\"bufferView\": ${mixed}, \"byteOffset\": 48, \"componentType\": 5123, \"count\": 6, \"type\": \"SCALAR\"}");
+    string targeted = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${onIndices}}, \"indices\": ${onVertices}}, "
+        + "{\"attributes\": {\"POSITION\": ${kept}}, \"indices\": ${keptQuad}}, {\"attributes\": {\"POSITION\": ${mixedAt}}, \"indices\": ${mixedQuad}}]}]";
+    found.add(name: "glTF issues: a view's target is its use, and a use of another kind is named where it is made, BUFFER_VIEW_TARGET_OVERRIDE, as a view with no target used for vertex data and indices both",
+              why: expect(got: issuesOf(bin: ref targets, rest: targeted),
+                           want: P + "0/attributes/POSITION BUFFER_VIEW_TARGET_OVERRIDE | " + P + "0/indices BUFFER_VIEW_TARGET_OVERRIDE | "
+                               + P + "2/indices BUFFER_VIEW_TARGET_OVERRIDE"));
+
+    // a sparse accessor's views are of its own use, before any mesh's, as the validator links its accessors first
+    Bin sparse = Bin.make();
+    isize sq = indicesOf(bin: ref sparse, values: quadIndices());
+    isize targetedIndices = sparse.rawView(data: bytesOf(n: 4, value: 0), members: "\"target\": 34963");
+    isize values = sparse.rawView(data: bytesOf(n: 48, value: 0), members: "");
+    isize sparsed = sparse.accessorOf(json: "{\"componentType\": 5126, \"count\": 4, \"type\": \"VEC3\", \"sparse\": {\"count\": 1, "
+        + "\"indices\": {\"bufferView\": ${targetedIndices}, \"componentType\": 5123}, \"values\": {\"bufferView\": ${values}}}}");
+    isize onValues = sparse.accessorOf(json: "{\"bufferView\": ${values}, \"componentType\": 5126, \"count\": 4, \"type\": \"VEC3\", " + bounds + "}");
+    found.add(name: "glTF issues: a sparse accessor's view is of its own use, named at its bufferView where its target says another, BUFFER_VIEW_TARGET_OVERRIDE, and where a mesh then uses it, before the meshes' issues",
+              why: expect(got: issuesOf(bin: ref sparse, rest: meshOf(attributes: "\"POSITION\": ${onValues}", indices: sq)),
+                           want: "/accessors/${sparsed}/sparse/indices/bufferView BUFFER_VIEW_TARGET_OVERRIDE | " + P + "0/attributes/POSITION BUFFER_VIEW_TARGET_OVERRIDE"));
+
+    // indices on a view with a byteStride, targeted or not
+    Bin strided = Bin.make();
+    isize sp = positions(bin: ref strided, n: 4);
+    isize stridedView = strided.rawView(data: bytesOf(n: 24, value: 0), members: "\"byteStride\": 4");
+    isize stridedQuad = strided.accessorOf(json: "{\"bufferView\": ${stridedView}, \"componentType\": 5123, \"count\": 6, \"type\": \"SCALAR\"}");
+    isize targetedView = strided.rawView(data: bytesOf(n: 24, value: 0), members: "\"byteStride\": 4, \"target\": 34963");
+    isize targetedQuad = strided.accessorOf(json: "{\"bufferView\": ${targetedView}, \"componentType\": 5123, \"count\": 6, \"type\": \"SCALAR\"}");
+    string stridedMesh = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${sp}}, \"indices\": ${stridedQuad}}, "
+        + "{\"attributes\": {\"POSITION\": ${sp}}, \"indices\": ${targetedQuad}}]}]";
+    found.add(name: "glTF issues: indices on a view with a byteStride are named at the primitive's indices, MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE, a view targeted for indices named at itself too",
+              why: expect(got: issuesOf(bin: ref strided, rest: stridedMesh),
+                           want: "/bufferViews/${targetedView}/byteStride BUFFER_VIEW_INVALID_BYTE_STRIDE | " + P + "0/indices MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE | "
+                               + P + "1/indices MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE"));
+
+    // a view's first use for vertex data or indices without a target, a Hint, listed only with the notes checked
+    Bin missing = Bin.make();
+    isize mq = indicesOf(bin: ref missing, values: quadIndices());
+    isize mp = positions(bin: ref missing, n: 4);
+    string twoUses = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${mp}}, \"indices\": ${mq}}, {\"attributes\": {\"POSITION\": ${mp}}, \"indices\": ${mq}}]}]";
+    found.add(name: "glTF issues: a view's first use for vertex data or indices where it has no target is a note, BUFFER_VIEW_TARGET_MISSING, a Hint, named at that use with the notes checked alone",
+              why: expect(got: issuesOf(bin: ref missing, rest: twoUses), want: "")
+                 + expect(got: notedOf(bin: ref missing, rest: twoUses),
+                          want: P + "0/attributes/POSITION BUFFER_VIEW_TARGET_MISSING | " + P + "0/indices BUFFER_VIEW_TARGET_MISSING")
+                 + expect(got: levelsOf(bin: ref missing, rest: twoUses), want: "BUFFER_VIEW_TARGET_MISSING Hint | BUFFER_VIEW_TARGET_MISSING Hint"));
+
+    // each rule's words and the line printed for it
+    found.add(name: "glTF issues: each use's issue says what it is and the line printed for it",
+              why: expect(got: notedWordsOf(bin: ref twice, rest: both),
+                           want: "BufferViewTargetMissing: its bufferView, 1, has no target, which glTF asks of a view of vertex data or indices => glTF: " + P + "0/attributes/POSITION, its bufferView, 1, has no target, which glTF asks of a view of vertex data or indices (glTF-Validator: BUFFER_VIEW_TARGET_MISSING, Hint)\n"
+                               + "BufferViewTargetMissing: its bufferView, 0, has no target, which glTF asks of a view of vertex data or indices => glTF: " + P + "0/indices, its bufferView, 0, has no target, which glTF asks of a view of vertex data or indices (glTF-Validator: BUFFER_VIEW_TARGET_MISSING, Hint)\n"
+                               + "BufferViewTargetMissing: its bufferView, 2, has no target, which glTF asks of a view of vertex data or indices => glTF: " + P + "1/attributes/POSITION, its bufferView, 2, has no target, which glTF asks of a view of vertex data or indices (glTF-Validator: BUFFER_VIEW_TARGET_MISSING, Hint)\n"
+                               + "AccessorUsageOverride: accessor 0 is used as indices, and here as a vertex attribute, where glTF gives an accessor one use => glTF: " + P + "1/attributes/_ID, accessor 0 is used as indices, and here as a vertex attribute, where glTF gives an accessor one use (glTF-Validator: ACCESSOR_USAGE_OVERRIDE, Error)\n"
+                               + "BufferViewTargetOverride: its bufferView, 0, is for indices, and here for vertex data, where glTF gives a view one use => glTF: " + P + "1/attributes/_ID, its bufferView, 0, is for indices, and here for vertex data, where glTF gives a view one use (glTF-Validator: BUFFER_VIEW_TARGET_OVERRIDE, Error)\n"
+                               + "MeshPrimitiveAccessorUnaligned: its elements, 2 bytes each, are packed with no byteStride, off 4-byte alignment => glTF: " + P + "1/attributes/_ID, its elements, 2 bytes each, are packed with no byteStride, off 4-byte alignment (glTF-Validator: MESH_PRIMITIVE_ACCESSOR_UNALIGNED, Error)\n")
+                 + expect(got: wordsOf(bin: ref sparse, rest: meshOf(attributes: "\"POSITION\": ${onValues}", indices: sq)),
+                          want: "BufferViewTargetOverride: view ${targetedIndices} is for indices, and here for a sparse accessor's indices or values, where glTF gives a view one use => glTF: /accessors/${sparsed}/sparse/indices/bufferView, view ${targetedIndices} is for indices, and here for a sparse accessor's indices or values, where glTF gives a view one use (glTF-Validator: BUFFER_VIEW_TARGET_OVERRIDE, Error)\n"
+                              + "BufferViewTargetOverride: its bufferView, ${values}, is for a sparse accessor's indices or values, and here for vertex data, where glTF gives a view one use => glTF: " + P + "0/attributes/POSITION, its bufferView, ${values}, is for a sparse accessor's indices or values, and here for vertex data, where glTF gives a view one use (glTF-Validator: BUFFER_VIEW_TARGET_OVERRIDE, Error)\n")
+                 + expect(got: ruledOf(bin: ref strided, rest: stridedMesh, rule: GLTFRule::MeshPrimitiveIndicesAccessorWithByteStride),
+                          want: P + "0/indices: its bufferView, ${stridedView}, has a byteStride, which glTF gives vertex data alone\n"
+                              + P + "1/indices: its bufferView, ${targetedView}, has a byteStride, which glTF gives vertex data alone\n"));
 }

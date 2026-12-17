@@ -1301,7 +1301,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `ARRAY_LENGTH_NOT_IN_LIST`, else each number not an integer, `ARRAY_TYPE_MISMATCH`, or outside its component type's
     range, `INVALID_GL_VALUE`, each at it, a bound so broken read as none, as the validator drops it, so a POSITION's is
     missing; a matrix's `byteOffset` off 4 bytes, `ACCESSOR_MATRIX_ALIGNMENT` at it; then a sparse accessor's indices,
-    then values, on a view with a `byteStride`, `BUFFER_VIEW_INVALID_BYTE_STRIDE` at its `bufferView`;
+    then values, each on a view used for vertex data or indices, `BUFFER_VIEW_TARGET_OVERRIDE`, then on a view with a
+    `byteStride`, `BUFFER_VIEW_INVALID_BYTE_STRIDE`, each at its `bufferView`;
   - **a camera's,** in the validator's order: both projections, `ONE_OF_MISMATCH` at the camera, read as its `type`;
     then of the projection its `type` names alone, as the validator parses that one, a `yfov` of π or more,
     `CAMERA_YFOV_GEQUAL_PI` at its `perspective`, and a negative `xmag`, then `ymag`, `CAMERA_XMAG_YMAG_NEGATIVE` at it;
@@ -1317,6 +1318,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     - an attribute name glTF does not define, `MESH_PRIMITIVE_INVALID_ATTRIBUTE`: a semantic not glTF's, upper case, an
       index with a leading zero or none, or a second `_`, where a name starting `_` is the application's own;
     - a `TANGENT` with no `NORMAL` beside it, `MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL`;
+    - its accessor used as indices too, `ACCESSOR_USAGE_OVERRIDE`, then its view used for indices or a sparse
+      accessor's too, `BUFFER_VIEW_TARGET_OVERRIDE`, or its view's first use with no `target`,
+      `BUFFER_VIEW_TARGET_MISSING`, a note;
     - a `POSITION` whose accessor has no `min` and `max`, `MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS`;
     - an accessor of a format glTF does not allow for its attribute, `MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT`,
       looked up by the name's part before its first `_`, as the validator does, and a `UNSIGNED_INT` accessor for an
@@ -1328,6 +1332,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     - of an accessor of a format glTF allows, a `NORMAL`, or a `TANGENT`'s x, y and z, off unit length by more than the
       validator's 0.00674, `ACCESSOR_VECTOR3_NON_UNIT`, a `TANGENT`'s w other than 1 or -1, `ACCESSOR_INVALID_SIGN`,
       and a float `COLOR_0`'s component outside 0 to 1, `ACCESSOR_NON_CLAMPED`, each counted, with the first;
+  - **then its indices',** at its `indices`: its accessor used as a vertex attribute too, `ACCESSOR_USAGE_OVERRIDE`;
+    then its view used for vertex data or a sparse accessor's too, `BUFFER_VIEW_TARGET_OVERRIDE`, or its view's first
+    use with no `target`, `BUFFER_VIEW_TARGET_MISSING`, a note; then a view with a `byteStride`,
+    `MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE`;
   - **then its mode's,** at the primitive: a count its mode cannot draw whole, the indices' where it has them and else
     its first attribute's, `MESH_PRIMITIVE_INCOMPATIBLE_MODE`: `LINES` odd, `LINE_LOOP` and `LINE_STRIP` below 2,
     `TRIANGLES` not a multiple of 3, and `TRIANGLE_STRIP` and `TRIANGLE_FAN` below 3;
@@ -1335,10 +1343,13 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `emissiveFactor` number outside 0 to 1, and an `alphaCutoff` below 0, `VALUE_NOT_IN_RANGE` at it; and an
     `alphaCutoff` where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it.
 
-  A primitive sharing another's accessors has its own. Each item is a `GLTFIssue`: `rule()`, typed, a `GLTFRule`;
-  `code()`, the validator's code for it; `severity()`, a `GLTFSeverity`, the validator's for its rule (kyoten's
-  rendering.md § Decided, 2026-12-17): an `Error` breaks a rule a file must follow, a `Warning` one it should, and
-  `Information` and `Hint` are notes on a file that breaks none; `pointer()`, as the validator's, such as an
+  A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
+  `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the
+  order the validator links the file: the sparse accessors', then each primitive's attributes and then its indices, the
+  meshes in the file's order, so a use of another kind is named where it is made. Each item is a `GLTFIssue`: `rule()`,
+  typed, a `GLTFRule`; `code()`, the validator's code for it; `severity()`, a `GLTFSeverity`, the validator's for its
+  rule (kyoten's rendering.md § Decided, 2026-12-17): an `Error` breaks a rule a file must follow, a `Warning` one it
+  should, and `Information` and `Hint` are notes on a file that breaks none; `pointer()`, as the validator's, such as an
   attribute's, `/meshes/m/primitives/p/attributes/NAME`; and `what()` and `message()`: "its accessor has no min and max,
   which glTF requires of a POSITION", and the line the loader prints for it,
   `glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`. No issue of any severity fails a load.

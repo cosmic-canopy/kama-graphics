@@ -362,7 +362,11 @@ type enum GLTFRule {
     ArrayLengthNotInList,                          // an accessor's min or max of another count than its type's
     InvalidGlValue,                                // an integer accessor's bound outside its component's range
     ArrayTypeMismatch,                             // an integer accessor's bound not an integer
-    AccessorMatrixAlignment                        // a matrix accessor's byteOffset off 4 bytes
+    AccessorMatrixAlignment,                       // a matrix accessor's byteOffset off 4 bytes
+    AccessorUsageOverride,                         // an accessor used as indices and as a vertex attribute
+    BufferViewTargetOverride,                      // a view used for two kinds of data, its target one of them
+    BufferViewTargetMissing,                       // a view of vertex data or indices without a target, a note
+    MeshPrimitiveIndicesAccessorWithByteStride     // a primitive's indices on a view with a byteStride
 }
 
 // How much an issue weighs, glTF-Validator's four levels (40a561d, `lib/src/errors.dart`'s `Severity`; kyoten's
@@ -409,6 +413,10 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case InvalidGlValue: GLTFSeverity::Error;
         case ArrayTypeMismatch: GLTFSeverity::Error;
         case AccessorMatrixAlignment: GLTFSeverity::Error;
+        case AccessorUsageOverride: GLTFSeverity::Error;
+        case BufferViewTargetOverride: GLTFSeverity::Error;
+        case BufferViewTargetMissing: GLTFSeverity::Hint;
+        case MeshPrimitiveIndicesAccessorWithByteStride: GLTFSeverity::Error;
     };
 }
 
@@ -454,6 +462,10 @@ fn string codeOf(GLTFRule rule) {
         case InvalidGlValue: "INVALID_GL_VALUE";
         case ArrayTypeMismatch: "ARRAY_TYPE_MISMATCH";
         case AccessorMatrixAlignment: "ACCESSOR_MATRIX_ALIGNMENT";
+        case AccessorUsageOverride: "ACCESSOR_USAGE_OVERRIDE";
+        case BufferViewTargetOverride: "BUFFER_VIEW_TARGET_OVERRIDE";
+        case BufferViewTargetMissing: "BUFFER_VIEW_TARGET_MISSING";
+        case MeshPrimitiveIndicesAccessorWithByteStride: "MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE";
     };
 }
 
@@ -473,6 +485,7 @@ type resource GLTFIssue {
     friend viewIssues[holding];
     friend accessorIssues[holding];
     friend boundIssues[holding];
+    friend Uses[holding];
 
     ctor holding(GLTFRule rule, string pointer, string what) {
         this.r = rule;
@@ -496,6 +509,69 @@ type resource GLTFIssue {
         string level = severityWord(severity: severityOf(rule: this.r));
         return "glTF: ${where}, ${what} (glTF-Validator: ${code}, ${level})";
     }
+}
+
+// Each view's use and each accessor's, as glTF-Validator's `setUsage` keeps them (40a561d, `lib/src/base/buffer_view.dart`
+// and `lib/src/base/accessor.dart`): a view's its target, else its first use, and an accessor's its first use, each a
+// later use of another kind named where it is made. A view's use is 1 for vertex data, 2 for indices and 3 for a sparse
+// accessor's indices or values; an accessor's 1 for a vertex attribute and 2 for indices; 0 for none yet.
+type resource Uses {
+    DynamicArray<int64> views;
+    DynamicArray<int64> accessors;
+    bool noting;
+    friend GLTFParser[useView, useAccessor];
+    friend accessorIssues[useView];
+    friend built[of];
+
+    // The file's views each of the use its target says, and its accessors of none, the notes checked as `notes` says.
+    ctor of(const ref GltfJson json, bool notes) {
+        this.views = DynamicArray.empty();
+        this.accessors = DynamicArray.empty();
+        this.noting = notes;
+        for (isize i = 0; i < json.viewCount(); i = i + 1) {
+            Optional<int64> given = json.viewAt(at: i).target;
+            int64 target = match (given) { case Some(value: t): t; case None: -1; };
+            this.views.add(item: target == 34962 ? 1 : target == 34963 ? 2 : 0);
+        }
+        for (isize i = 0; i < json.accessorCount(); i = i + 1) { this.accessors.add(item: 0); }
+    }
+
+    // View `v` used for `use` at `at`, `subject` naming it in words: its first use, a Hint where it is for vertex data or
+    // indices and the notes are checked; else one of another kind, named.
+    fn void useView(int64 v, int64 use, const ref string at, const ref string subject, ref DynamicArray<GLTFIssue> out) {
+        if (v < 0 || v >= cast<int64>(this.views.length())) { return; }
+        int64 was = this.views[cast<isize>(v)];
+        if (was == 0) {
+            this.views[cast<isize>(v)] = use;
+            if (this.noting && use != 3) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferViewTargetMissing, pointer: copy at,
+                                                what: "${subject} has no target, which glTF asks of a view of vertex data or indices"));
+            }
+        } else if (was != use) {
+            string before = viewUseWords(use: was);
+            string now = viewUseWords(use: use);
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferViewTargetOverride, pointer: copy at,
+                                            what: "${subject} is for ${before}, and here for ${now}, where glTF gives a view one use"));
+        }
+    }
+
+    // Accessor `a` used for `use` at `at`: its first use, else one of another kind, named.
+    fn void useAccessor(int64 a, int64 use, const ref string at, ref DynamicArray<GLTFIssue> out) {
+        if (a < 0 || a >= cast<int64>(this.accessors.length())) { return; }
+        int64 was = this.accessors[cast<isize>(a)];
+        if (was == 0) {
+            this.accessors[cast<isize>(a)] = use;
+        } else if (was != use) {
+            string before = was == 1 ? "a vertex attribute" : "indices";
+            string now = use == 1 ? "a vertex attribute" : "indices";
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::AccessorUsageOverride, pointer: copy at,
+                                            what: "accessor ${a} is used as ${before}, and here as ${now}, where glTF gives an accessor one use"));
+        }
+    }
+}
+
+fn string viewUseWords(int64 use) {
+    return use == 1 ? "vertex data" : use == 2 ? "indices" : "a sparse accessor's indices or values";
 }
 
 // What an attribute's data breaks, found as its accessor is read: the attribute's name and the rule's words.
@@ -897,7 +973,7 @@ type resource GLTFParser {
     // primitive's geometry, one for primitives of the same accessors, index and mode, as r187's `primitiveCache`, and
     // glTF's default material, one for the file, where a primitive names none. A material a primitive with `COLOR_0`
     // draws has `vertexColors` on, where r187 draws a copy of it: a geometry with no colour draws as with it off.
-    unsafe const fn Result<BuiltMeshes, GLTFError> buildMeshes(ref DynamicArray<GLTFIssue> issues) {
+    unsafe const fn Result<BuiltMeshes, GLTFError> buildMeshes(ref Uses uses, ref DynamicArray<GLTFIssue> issues) {
         DynamicArray<Shared<MeshStandardMaterial>> materials = DynamicArray.empty();
         for (isize i = 0; i < this.json.materialCount(); i = i + 1) {
             Result<Shared<MeshStandardMaterial>, Refusal> made = materialOf(json: this.json.materialAt(at: i), index: i);
@@ -934,7 +1010,7 @@ type resource GLTFParser {
                     geometries.add(item: give held);
                 }
                 Shared<BufferGeometry> geometry = copy geometries[slot];
-                this.attributeIssues(m: m, j: j, breaches: breached[slot], views: ref views, users: ref users, issues: ref issues);
+                this.attributeIssues(m: m, j: j, breaches: breached[slot], views: ref views, users: ref users, uses: ref uses, issues: ref issues);
                 bool coloured = this.json.meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "COLOR_0");
                 Optional<int64> named = this.json.meshAt(at: m).primitiveList()[j].materialIndex();
                 if (named.isNone() && fallback.isNone()) { fallback = Optional::Some(value: defaultMaterialOf()); }
@@ -960,7 +1036,7 @@ type resource GLTFParser {
     // `views` and `users` hold across the file's primitives as pairs, then what `breaches`, its geometry's, found in its
     // data; then a count its mode cannot draw whole, at the primitive.
     const fn void attributeIssues(isize m, isize j, const ref DynamicArray<Breach> breaches, ref DynamicArray<int64> views,
-                                  ref DynamicArray<int64> users, ref DynamicArray<GLTFIssue> issues) {
+                                  ref DynamicArray<int64> users, ref Uses uses, ref DynamicArray<GLTFIssue> issues) {
         string where = "/meshes/${m}/primitives/${j}/attributes";
         bool hasPosition = false;
         bool hasNormal = false;
@@ -1027,6 +1103,12 @@ type resource GLTFParser {
                 issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveTangentWithoutNormal, pointer: copy at,
                                                    what: "it has no NORMAL beside it, which glTF defines a TANGENT against"));
             }
+            // its accessor's use, then its view's, as the validator's link
+            uses.useAccessor(a: cast<int64>(a), use: 1, at: at, out: ref issues);
+            match (view) {
+                case Some(value: v): { uses.useView(v: v, use: 1, at: at, subject: "its bufferView, ${v},", out: ref issues); }
+                case None: { }
+            };
             if (name == "POSITION" && !bounded) {
                 issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitivePositionAccessorWithoutBounds, pointer: copy at,
                                                    what: "its accessor has no min and max, which glTF requires of a POSITION"));
@@ -1083,6 +1165,24 @@ type resource GLTFParser {
                 }
             }
         }
+        // its indices' use, then their view's, then that view's byteStride, as the validator's link
+        match (this.json.meshAt(at: m).primitiveList()[j].indexAccessor()) {
+            case Some(value: i): {
+                string ip = "/meshes/${m}/primitives/${j}/indices";
+                uses.useAccessor(a: i, use: 2, at: ip, out: ref issues);
+                match (this.json.accessorAt(at: cast<isize>(i)).view()) {
+                    case Some(value: v): {
+                        uses.useView(v: v, use: 2, at: ip, subject: "its bufferView, ${v},", out: ref issues);
+                        if (this.json.viewAt(at: cast<isize>(v)).byteStride.isSome()) {
+                            issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveIndicesAccessorWithByteStride, pointer: copy ip,
+                                                               what: "its bufferView, ${v}, has a byteStride, which glTF gives vertex data alone"));
+                        }
+                    }
+                    case None: { }
+                };
+            }
+            case None: { }
+        };
         // the count its mode draws, the indices' where it has them and else its first attribute's, as the validator's link
         int64 count = -1;
         string what = "vertices";
@@ -1415,9 +1515,9 @@ fn bool boundIssues(const ref DynamicArray<float64> bound, const ref string at, 
 // What the file's accessors break of glTF's rules in their JSON, used or not, each added to `out` in the file's order,
 // each accessor's as glTF-Validator finds it (40a561d, `lib/src/base/accessor.dart`'s `fromMap`, then its `link`): a
 // byteOffset without a bufferView; its `min`, then its `max`, as `boundIssues` holds them; a matrix's byteOffset off 4
-// bytes; then a sparse accessor's indices', then values', view with a byteStride. For a file the refusals have held to
+// bytes; then a sparse accessor's indices', then values', view: its use, kept in `uses`, then its byteStride. For a file the refusals have held to
 // glTF's rules, so a type and a component type are glTF's and a sparse accessor's views are the file's.
-fn void accessorIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+fn void accessorIssues(const ref GltfJson json, ref Uses uses, ref DynamicArray<GLTFIssue> out) {
     for (isize i = 0; i < json.accessorCount(); i = i + 1) {
         string at = "/accessors/${i}";
         borrow json.accessorAt(at: i) as accessor {
@@ -1451,10 +1551,14 @@ fn void accessorIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                     isize views = json.viewCount();
                     bool indicesHeld = s.indices.bufferView >= 0 && s.indices.bufferView < cast<int64>(views);
                     bool valuesHeld = s.values.bufferView >= 0 && s.values.bufferView < cast<int64>(views);
+                    int64 iv = s.indices.bufferView;
+                    int64 vv = s.values.bufferView;
+                    uses.useView(v: iv, use: 3, at: at + "/sparse/indices/bufferView", subject: "view ${iv}", out: ref out);
                     if (indicesHeld && json.viewAt(at: cast<isize>(s.indices.bufferView)).byteStride.isSome()) {
                         out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferViewInvalidByteStride, pointer: at + "/sparse/indices/bufferView",
                                                         what: "the view of its sparse indices has a byteStride, which glTF gives vertex data alone"));
                     }
+                    uses.useView(v: vv, use: 3, at: at + "/sparse/values/bufferView", subject: "view ${vv}", out: ref out);
                     if (valuesHeld && json.viewAt(at: cast<isize>(s.values.bufferView)).byteStride.isSome()) {
                         out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferViewInvalidByteStride, pointer: at + "/sparse/values/bufferView",
                                                         what: "the view of its sparse values has a byteStride, which glTF gives vertex data alone"));
@@ -2236,10 +2340,11 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     // materials' and its lights'
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
     viewIssues(json: json, out: ref issues);
-    accessorIssues(json: json, out: ref issues);
+    Uses uses = Uses.of(json: json, notes: notes);
+    accessorIssues(json: json, uses: ref uses, out: ref issues);
     cameraIssues(json: json, cameras: cameras, out: ref issues);
     GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
-    Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes(issues: ref issues);
+    Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes(uses: ref uses, issues: ref issues);
     BuiltMeshes kept = match (give meshes) {
         case Ok(value: x): give x;
         case Err(error: e): { return Result::Err(error: give e); }

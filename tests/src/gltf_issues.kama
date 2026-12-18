@@ -407,7 +407,7 @@ unsafe fn void gltfIssueCases(ref Verdicts found) {
     // bytes 4 apart is aligned
     isize packed = bin.u8s(values: bytesOf(n: 12, value: 255), shape: "VEC3", size: 3, normalized: true, stride: 0);
     isize stridedView = bin.viewCount();
-    isize spare = bin.u8s(values: bytesOf(n: 16, value: 255), shape: "SCALAR", size: 1, normalized: true, stride: 4);
+    isize spare = bin.add(data: bytesOf(n: 16, value: 255), componentType: 5121, shape: "SCALAR", count: 4, normalized: true, stride: 4);
     isize strided = bin.accessorOf(json: "{\"bufferView\": ${stridedView}, \"componentType\": 5121, \"normalized\": true, \"count\": 4, \"type\": \"VEC3\"}");
     isize view = bin.viewCount();
     isize spareToo = bin.u8s(values: bytesOf(n: 20, value: 128), shape: "VEC4", size: 4, normalized: true, stride: 0);
@@ -891,21 +891,31 @@ fn void gltfDataIssueCases(ref Verdicts found) {
                            want: A + "${strided}/sparse/indices/bufferView BUFFER_VIEW_INVALID_BYTE_STRIDE | "
                                + A + "${strided}/sparse/values/bufferView BUFFER_VIEW_INVALID_BYTE_STRIDE"));
 
-    // a bound read only of a type and a component type of glTF's, BYTE's range -128 to 127, and a SHORT's words
+    // a bound read only of a type and a component type of glTF's, BYTE's range -128 to 127, and a SHORT's words; an
+    // accessor of another type or component type refuses the file, every accessor held as the file is read (kyoten's
+    // rendering.md § Decided, 2026-12-18), its bounds not read on the way
     Bin ranges = Bin.make();
     ranges.rawView(data: bytesOf(n: 4, value: 0), members: "");
-    ranges.accessorOf(json: "{\"componentType\": 5126, \"count\": 1, \"type\": \"VEC5\", \"min\": [0], \"max\": [0]}");
-    ranges.accessorOf(json: "{\"componentType\": 5000, \"count\": 1, \"type\": \"SCALAR\", \"min\": [1.5], \"max\": [1.5]}");
+    Bin unshaped = Bin.make();
+    unshaped.rawView(data: bytesOf(n: 4, value: 0), members: "");
+    unshaped.accessorOf(json: "{\"componentType\": 5126, \"count\": 1, \"type\": \"VEC5\", \"min\": [0], \"max\": [0]}");
+    Bin untyped = Bin.make();
+    untyped.rawView(data: bytesOf(n: 4, value: 0), members: "");
+    untyped.accessorOf(json: "{\"componentType\": 5000, \"count\": 1, \"type\": \"SCALAR\", \"min\": [1.5], \"max\": [1.5]}");
     ranges.accessorOf(json: "{\"componentType\": 5120, \"count\": 1, \"type\": \"SCALAR\", \"min\": [-128], \"max\": [127]}");
     isize outside = ranges.accessorOf(json: "{\"componentType\": 5120, \"count\": 1, \"type\": \"SCALAR\", \"min\": [-129], \"max\": [128]}");
     isize signed16 = ranges.accessorOf(json: "{\"componentType\": 5122, \"count\": 1, \"type\": \"SCALAR\", \"min\": [0.5]}");
     isize loose = ranges.accessorOf(json: "{\"byteOffset\": 6, \"componentType\": 5126, \"count\": 1, \"type\": \"MAT2\"}");
-    found.add(name: "glTF issues: an accessor's bounds are read only where its type and component type are glTF's, as the validator's, a BYTE's from -128 to 127, a SHORT's words say a SHORT, and a matrix with no view is not held to its alignment",
+    found.add(name: "glTF issues: an accessor's bounds are read only where its type and component type are glTF's, as the validator's, one of another refusing the file, a BYTE's from -128 to 127, a SHORT's words say a SHORT, and a matrix with no view is not held to its alignment",
               why: expect(got: issuesOf(bin: ref ranges, rest: ""),
                            want: A + "${outside}/min INVALID_GL_VALUE | " + A + "${outside}/max INVALID_GL_VALUE | " + A + "${signed16}/min ARRAY_TYPE_MISMATCH | "
                                + A + "${loose}/byteOffset UNSATISFIED_DEPENDENCY")
                  + expect(got: ruledOf(bin: ref ranges, rest: "", rule: GLTFRule::ArrayTypeMismatch),
-                          want: A + "${signed16}/min: its number 0, 0.5, is not an integer, which a SHORT accessor's bounds are\n"));
+                          want: A + "${signed16}/min: its number 0, 0.5, is not an integer, which a SHORT accessor's bounds are\n")
+                 + expect(got: issuesOf(bin: ref unshaped, rest: ""),
+                          want: "it was refused: glTF, at /accessors/0/type: its type is 'VEC5', which is none of glTF's: SCALAR, VEC2, VEC3, VEC4, MAT2, MAT3 or MAT4")
+                 + expect(got: issuesOf(bin: ref untyped, rest: ""),
+                          want: "it was refused: glTF, at /accessors/0/componentType: its componentType is 5000, which is none of glTF's: 5120, 5121, 5122, 5123, 5125 or 5126"));
 
     // a POSITION with a min and no max, or a max and no min, has no bounds
     Bin half = Bin.make();
@@ -1011,14 +1021,16 @@ fn void gltfUseIssueCases(ref Verdicts found) {
                           want: "/accessors/${sparsed}/sparse/indices/bufferView BUFFER_VIEW_TARGET_OVERRIDE | " + P + "0/attributes/POSITION BUFFER_VIEW_TARGET_OVERRIDE | "
                               + P + "0/indices BUFFER_VIEW_TARGET_MISSING | /accessors/1 UNUSED_OBJECT | /meshes/0 UNUSED_OBJECT"));
 
-    // a sparse accessor's view below 0, which the file does not have, is used for nothing, as an unused accessor is not
-    // read
+    // a sparse accessor's view below 0, which the file does not have, refuses the file though nothing reads the
+    // accessor, every accessor held as the file is read (kyoten's rendering.md § Decided, 2026-12-18), its views' uses
+    // counted first without a trap
     Bin below = Bin.make();
     isize belowValues = below.rawView(data: bytesOf(n: 12, value: 0), members: "");
     below.accessorOf(json: "{\"componentType\": 5126, \"count\": 1, \"type\": \"VEC3\", \"sparse\": {\"count\": 1, "
         + "\"indices\": {\"bufferView\": -1, \"componentType\": 5123}, \"values\": {\"bufferView\": ${belowValues}}}}");
-    found.add(name: "glTF issues: a sparse accessor's view the file does not have, below 0, is used for nothing, the accessor read by no primitive",
-              why: expect(got: issuesOf(bin: ref below, rest: ""), want: "") + expect(got: notedOf(bin: ref below, rest: ""), want: "/accessors/0 UNUSED_OBJECT"));
+    found.add(name: "glTF issues: a sparse accessor's view the file does not have, below 0, refuses the file though no primitive reads the accessor, its use counted first",
+              why: expect(got: issuesOf(bin: ref below, rest: ""),
+                          want: "it was refused: glTF, at /accessors/0/sparse/indices/bufferView: there is no bufferView -1: the file has 1"));
 
     // a sparse accessor's values on a view whose target says vertex data
     Bin aimed = Bin.make();
@@ -1888,10 +1900,8 @@ fn void gltfNoteIssueCases(ref Verdicts found) {
     // names, the material an unused mesh names and the buffer an unused view names are used; each kind of reference the
     // loader reads marks what it names, each of a material's five maps a texture of its own, and the last of each list
     // the loader walks, a collection's, a primitive's targets, a node's children, a skin's joints, an animation's
-    // channels and samplers, a scene's nodes, alone names something, so a walk that stops early is seen; a skin's
-    // skeleton names no node; and one out of range in an object the loader does not read, past the end or below 0, an
-    // unused accessor's view or sparse views or an unused view's buffer, marks nothing. glTF-Validator's npm build
-    // 2.0.0-dev.3.10 lists this file's unused objects as `want` does
+    // channels and samplers, a scene's nodes, alone names something, so a walk that stops early is seen; and a skin's
+    // skeleton names no node. glTF-Validator's npm build 2.0.0-dev.3.10 lists this file's unused objects as `want` does
     string unused = "{\"asset\": {\"version\": \"2.0\"}, \"extensionsUsed\": [\"KHR_lights_punctual\"], "
         + "\"extensions\": {\"KHR_lights_punctual\": {\"lights\": [{\"type\": \"point\"}, "
         + "{\"type\": \"point\"}]}}, \"buffers\": [{\"byteLength\": 64, "
@@ -1901,7 +1911,7 @@ fn void gltfNoteIssueCases(ref Verdicts found) {
         + "\"byteLength\": 36}, {\"buffer\": 0, \"byteOffset\": 36, \"byteLength\": 6}, {\"buffer\": 0, "
         + "\"byteLength\": 4}, {\"buffer\": 0, \"byteLength\": 4}, {\"buffer\": 0, \"byteLength\": 1}, "
         + "{\"buffer\": 0, \"byteLength\": 12}, {\"buffer\": 0, \"byteLength\": 64}, {\"buffer\": 0, "
-        + "\"byteLength\": 12}, {\"buffer\": 9, \"byteLength\": 4}, {\"buffer\": 0, \"byteLength\": 4}, "
+        + "\"byteLength\": 12}, {\"buffer\": 0, \"byteLength\": 4}, {\"buffer\": 0, \"byteLength\": 4}, "
         + "{\"buffer\": 0, \"byteLength\": 4}, {\"buffer\": 2, \"byteLength\": 4}], "
         + "\"accessors\": [{\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\", "
         + "\"min\": [0, 0, 0], \"max\": [0, 0, 0]}, {\"bufferView\": 1, \"componentType\": 5123, \"count\": 3, "
@@ -1911,10 +1921,10 @@ fn void gltfNoteIssueCases(ref Verdicts found) {
         + "\"type\": \"MAT4\"}, {\"bufferView\": 7, \"componentType\": 5126, \"count\": 1, \"type\": \"SCALAR\", "
         + "\"min\": [0], \"max\": [0]}, {\"bufferView\": 7, \"componentType\": 5126, \"count\": 1, "
         + "\"type\": \"VEC3\"}, {\"bufferView\": 7, \"componentType\": 5126, \"count\": 1, \"type\": \"VEC3\"}, "
-        + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\"}, {\"bufferView\": 99, "
+        + "{\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\"}, {\"bufferView\": 0, "
         + "\"componentType\": 5126, \"count\": 1, \"type\": \"SCALAR\"}, {\"bufferView\": 9, "
         + "\"componentType\": 5126, \"count\": 1, \"type\": \"SCALAR\", \"sparse\": {\"count\": 1, "
-        + "\"indices\": {\"bufferView\": -1, \"componentType\": 5121}, \"values\": {\"bufferView\": 97}}}], "
+        + "\"indices\": {\"bufferView\": 4, \"componentType\": 5121}, \"values\": {\"bufferView\": 5}}}], "
         + "\"images\": [{\"bufferView\": 2, \"mimeType\": \"image/png\"}, {\"uri\": \"a.png\"}, "
         + "{\"bufferView\": 10, \"mimeType\": \"image/png\"}], \"samplers\": [{}, {}, {}], "
         + "\"textures\": [{\"source\": 0, \"sampler\": 0}, {\"source\": 0}, {\"source\": 0}, {\"source\": 0}, "

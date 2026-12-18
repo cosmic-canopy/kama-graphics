@@ -5,6 +5,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Changed: the glTF loader checks every bufferView and accessor as it reads the file, whether or not anything reads
+  it** (kyoten's rendering.md § Decided, 2026-12-18), as glTF-Validator and glTF-Transform check every one: a view whose
+  buffer, offset, length or stride glTF forbids, and an accessor whose type, count, bufferView, run in its view or
+  sparse values glTF forbids, refuse the file, each as `loadAccessor` refuses it, the views first. A file whose broken
+  view or accessor nothing drawn reads, an animation's or a skin's among them, was read before.
 - **Added: the glTF loader names a file's morph targets, texture maps, skins and animations** (kyoten's rendering.md §
   Decided, 2026-12-17, the owner's entry on naming them now, and 2026-12-18, on their references). `GLTF.notDrawn()`
   lists each primitive's morph targets after the primitive's own items, `MorphTargets` with how many, at

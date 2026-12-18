@@ -1137,8 +1137,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     padding is skipped. The values are copied out, so the attribute holds its own;
   - **zeros with no bufferView,** refused when the allocator has no room for them;
   - **its sparse values written over them,** each at its index.
-  An accessor is checked when it is read, as three.js's are, and a value glTF forbids is refused as `Invalid` at its
-  pointer:
+  Every bufferView, then every accessor, each in the file's order, is checked as the file is read, whether or not
+  anything reads it, as glTF-Validator and glTF-Transform check every one (kyoten's rendering.md § Decided, 2026-12-18),
+  so whether a file loads does not depend on what the library draws yet, and the same checks hold an accessor
+  `loadAccessor` reads. A value glTF forbids is refused as `Invalid` at its pointer:
   - a `componentType` or `type` that is none of glTF's;
   - a float or 32-bit integer accessor that is `normalized`;
   - a `count` below 1;

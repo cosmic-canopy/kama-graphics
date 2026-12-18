@@ -280,6 +280,33 @@ type value Run {
     public isize stride;
 }
 
+// Where an accessor's values are and how they are laid out, each check reading it makes held: its component type and
+// bytes, its element count and bytes, a matrix's column bytes, its item size and columns, how many values it holds,
+// whether it is normalized, where its bufferView's values are, None with no bufferView, and its sparse values' runs.
+@generate(of)
+type value Placed {
+    public int64 componentType;
+    public int64 component;
+    public int64 count;
+    public int64 element;
+    public int64 columnBytes;
+    public isize itemSize;
+    public isize columns;
+    public isize values;
+    public bool normalized;
+    public Optional<Run> run;
+    public Optional<SparseRuns> sparse;
+}
+
+// Where a sparse accessor's indices and values are: how many it writes, its indices' component type, and their runs.
+@generate(of)
+type value SparseRuns {
+    public int64 written;
+    public int64 indexType;
+    public Run indices;
+    public Run values;
+}
+
 // A primitive's mode, glTF's seven, as three.js's `WEBGL_CONSTANTS` number them from `POINTS`, 0, to `TRIANGLE_FAN`, 6.
 type enum GLTFMode { Points, Lines, LineLoop, LineStrip, Triangles, TriangleStrip, TriangleFan }
 
@@ -1537,7 +1564,7 @@ type resource GLTFParser {
     DynamicArray<DynamicArray<uint8>> buffers;
     DynamicArray<isize> lengths;
 
-    friend built[holding, buildMeshes, document];
+    friend built[holding, buildMeshes, document, heldRefusal];
 
     ctor holding(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths) {
         this.json = give json;
@@ -1564,10 +1591,61 @@ type resource GLTFParser {
     // Accessor `accessorIndex` as a `BufferAttribute` of its own component type and item size, normalized as it says,
     // as three.js's `loadAccessor`: its bufferView's values, de-interleaved when the view is strided, or zeros with no
     // bufferView, and its sparse values written over them. Everything it reads is held to what it reads from first, and
-    // a value glTF forbids is refused at its pointer.
+    // a value glTF forbids is refused at its pointer, as `placeOf` holds it.
     public const fn Result<BufferAttribute, GLTFError> loadAccessor(isize accessorIndex) {
+        Result<Placed, GLTFError> placing = this.placeOf(i: accessorIndex);
+        Placed p = match (give placing) {
+            case Ok(value: x): x;
+            case Err(error: e): { return Result::Err(error: give e); }
+        };
+        int64 count = p.count;
+        Result<AttributeArray, AllocError> made = zerosOf(componentType: p.componentType, n: p.values);
+        AttributeArray data = match (give made) {
+            case Ok(value: d): give d;
+            case Err(error: e): {
+                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/accessors/${accessorIndex}/count",
+                                                 detail: "its count is ${count}, too many values to hold: " + e.message()));
+            }
+        };
+        match (p.run) {
+            case Some(value: run): {
+                DynamicArray<isize> inOrder = DynamicArray.empty();
+                fill(out: ref data, bytes: this.buffers[run.buffer].view(),
+                     l: Layout.of(first: run.start, stride: run.stride, size: p.itemSize, rows: p.columns,
+                                  columnBytes: cast<isize>(p.columnBytes), component: cast<isize>(p.component)),
+                     elements: cast<isize>(count), at: inOrder);
+            }
+            case None: { }
+        };
+        match (p.sparse) {
+            case Some(value: sp): {
+                DynamicArray<isize> targets = DynamicArray.empty();
+                for (isize j = 0; j < cast<isize>(sp.written); j = j + 1) {
+                    int64 x = sparseIndex(b: this.buffers[sp.indices.buffer].view(), at: sp.indices.start + j * sp.indices.stride,
+                                          componentType: sp.indexType);
+                    targets.add(item: cast<isize>(x));
+                }
+                fill(out: ref data, bytes: this.buffers[sp.values.buffer].view(),
+                     l: Layout.of(first: sp.values.start, stride: sp.values.stride, size: p.itemSize, rows: p.columns,
+                                  columnBytes: cast<isize>(p.columnBytes), component: cast<isize>(p.component)),
+                     elements: cast<isize>(sp.written), at: targets);
+            }
+            case None: { }
+        };
+        Result<BufferAttribute, GeometryError> attribute = attributeOf(data: give data, itemSize: p.itemSize, normalized: p.normalized);
+        return match (give attribute) {
+            case Ok(value: a): Result::Ok(value: give a);
+            case Err(error: e): Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/accessors/${accessorIndex}", detail: e.message()));
+        };
+    }
+
+    // Where accessor `i`'s values and its sparse values are, each value glTF forbids refused at its pointer and
+    // everything it reads held to what it reads from first, its values unread: its componentType, type, normalized and
+    // count; its bufferView's run, or with none how many zeros it holds; then its sparse count, its indices' type, their
+    // run, each index within the accessor and above the one before it, and its values' run. Every accessor is placed as
+    // the file is read, whether or not anything reads it (kyoten's rendering.md § Decided, 2026-12-18).
+    const fn Result<Placed, GLTFError> placeOf(isize i) {
         isize n = this.json.accessorCount();
-        isize i = accessorIndex;
         if (i < 0 || i >= n) {
             return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/accessors/${i}",
                                              detail: "there is no accessor ${i}: the file has ${n}"));
@@ -1600,29 +1678,18 @@ type resource GLTFParser {
         int64 element = rows > 0 ? rows * columnBytes : size * component;
         isize itemSize = cast<isize>(size);
         isize columns = cast<isize>(rows > 0 ? rows : size);
-        AttributeArray data = AttributeArray::Uint8(values: DynamicArray::<uint8>.empty());
+        Optional<Run> run = Optional::None;
+        isize values = 0;
         match (this.json.accessorAt(at: i).view()) {
             case Some(value: view): {
                 Result<Run, GLTFError> placed = this.runOf(view: view, offset: this.json.accessorAt(at: i).offset(),
                     component: component, count: count, element: element, accessor: i, pointer: copy where,
                     fitAt: where + "/count", what: "elements", strided: true);
-                Run run = match (give placed) {
-                    case Ok(value: r): r;
+                match (give placed) {
+                    case Ok(value: r): { run = Optional::Some(value: r); }
                     case Err(error: e): { return Result::Err(error: give e); }
                 };
-                Result<AttributeArray, AllocError> made = zerosOf(componentType: componentType, n: cast<isize>(count) * itemSize);
-                data = match (give made) {
-                    case Ok(value: d): give d;
-                    case Err(error: e): {
-                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/count",
-                                                         detail: "its count is ${count}, too many values to hold: " + e.message()));
-                    }
-                };
-                DynamicArray<isize> inOrder = DynamicArray.empty();
-                fill(out: ref data, bytes: this.buffers[run.buffer].view(),
-                     l: Layout.of(first: run.start, stride: run.stride, size: itemSize, rows: columns,
-                                  columnBytes: cast<isize>(columnBytes), component: cast<isize>(component)),
-                     elements: cast<isize>(count), at: inOrder);
+                values = cast<isize>(count) * itemSize;
             }
             case None: {
                 Optional<isize> total = Optional::None;
@@ -1630,24 +1697,17 @@ type resource GLTFParser {
                     Optional<isize> fits = try cast<isize>(count * size);
                     total = fits;
                 }
-                isize values = match (total) {
+                values = match (total) {
                     case Some(value: t): t;
                     case None: {
                         return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/count",
                                                          detail: "its count is ${count}, too many values to hold"));
                     }
                 };
-                Result<AttributeArray, AllocError> made = zerosOf(componentType: componentType, n: values);
-                data = match (give made) {
-                    case Ok(value: d): give d;
-                    case Err(error: e): {
-                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/count",
-                                                         detail: "its count is ${count}, too many values to hold: " + e.message()));
-                    }
-                };
             }
         };
         // its sparse values
+        Optional<SparseRuns> runs = Optional::None;
         match (this.json.accessorAt(at: i).sparseOf()) {
             case Some(value: sparse): {
                 string at = where + "/sparse";
@@ -1669,21 +1729,18 @@ type resource GLTFParser {
                     case Ok(value: r): r;
                     case Err(error: e): { return Result::Err(error: give e); }
                 };
-                DynamicArray<isize> targets = DynamicArray.empty();
+                int64 before = -1;   // below every index, as an unsigned index is never negative
                 for (isize j = 0; j < cast<isize>(written); j = j + 1) {
                     int64 x = sparseIndex(b: this.buffers[ir.buffer].view(), at: ir.start + j * ir.stride, componentType: indexType);
                     if (x >= count) {
                         return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/indices",
                             detail: "its index ${j} is ${x}, past the accessor's ${count} elements"));
                     }
-                    if (j > 0) {
-                        int64 before = cast<int64>(targets[j - 1]);
-                        if (x <= before) {
-                            return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/indices",
-                                detail: "its index ${j} is ${x}, not above the one before it, ${before}: sparse indices increase"));
-                        }
+                    if (x <= before) {
+                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/indices",
+                            detail: "its index ${j} is ${x}, not above the one before it, ${before}: sparse indices increase"));
                     }
-                    targets.add(item: cast<isize>(x));
+                    before = x;
                 }
                 Result<Run, GLTFError> valueRun = this.runOf(view: sparse.values.bufferView, offset: sparse.values.byteOffset,
                     component: component, count: written, element: element, accessor: i, pointer: at + "/values",
@@ -1692,18 +1749,33 @@ type resource GLTFParser {
                     case Ok(value: r): r;
                     case Err(error: e): { return Result::Err(error: give e); }
                 };
-                fill(out: ref data, bytes: this.buffers[vr.buffer].view(),
-                     l: Layout.of(first: vr.start, stride: vr.stride, size: itemSize, rows: columns,
-                                  columnBytes: cast<isize>(columnBytes), component: cast<isize>(component)),
-                     elements: cast<isize>(written), at: targets);
+                runs = Optional::Some(value: SparseRuns.of(written: written, indexType: indexType, indices: ir, values: vr));
             }
             case None: { }
         };
-        Result<BufferAttribute, GeometryError> made = attributeOf(data: give data, itemSize: itemSize, normalized: normalized);
-        return match (give made) {
-            case Ok(value: a): Result::Ok(value: give a);
-            case Err(error: e): Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: copy where, detail: e.message()));
-        };
+        return Result::Ok(value: Placed.of(componentType: componentType, component: component, count: count, element: element,
+                                           columnBytes: columnBytes, itemSize: itemSize, columns: columns, values: values,
+                                           normalized: normalized, run: run, sparse: runs));
+    }
+
+    // Every bufferView, then every accessor, held as reading it holds it, each in the file's order, whether or not
+    // anything reads it (kyoten's rendering.md § Decided, 2026-12-18): Some(why not) at the first that does not fit.
+    const fn Optional<GLTFError> heldRefusal() {
+        for (isize v = 0; v < this.json.viewCount(); v = v + 1) {
+            Optional<GLTFError> bad = this.viewRefusal(v: v);
+            match (give bad) {
+                case Some(value: e): { return Optional::Some(value: give e); }
+                case None: { }
+            };
+        }
+        for (isize a = 0; a < this.json.accessorCount(); a = a + 1) {
+            Result<Placed, GLTFError> placed = this.placeOf(i: a);
+            match (give placed) {
+                case Ok(value: _): { }
+                case Err(error: e): { return Optional::Some(value: give e); }
+            };
+        }
+        return Optional::None;
     }
 
     // Primitive `j` of mesh `m` as a geometry, as r187's `addPrimitiveAttributes` and `loadGeometries` make it: each
@@ -3274,6 +3346,11 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     accessorIssues(json: json, uses: ref uses, out: ref issues);
     cameraIssues(json: json, cameras: cameras, out: ref issues);
     GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
+    Optional<GLTFError> unheld = parser.heldRefusal();
+    match (give unheld) {
+        case Some(value: e): { return Result::Err(error: give e); }
+        case None: { }
+    };
     AccessorData data = AccessorData.of(count: parser.document().accessorCount(), notes: notes);
     Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes(uses: ref uses, data: ref data, issues: ref issues);
     BuiltMeshes kept = match (give meshes) {

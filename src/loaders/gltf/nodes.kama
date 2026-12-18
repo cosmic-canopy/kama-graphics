@@ -1,4 +1,4 @@
-// A glTF file's nodes and scenes held to glTF 2.0's rules as Khronos' glTF-Validator holds them (its `main` at
+// A glTF file's nodes, scenes and skins held to glTF 2.0's rules as Khronos' glTF-Validator holds them (its `main` at
 // 40a561d), a node's transform as three.js r187's `GLTFLoader` sets it, and the names its `createUniqueName` gives.
 // Every check walks the file without recursion, in time linear in its nodes, so a deep or hostile hierarchy is read or
 // refused, never a stack overflow.
@@ -8,7 +8,9 @@ import {
     std::math::F32Vec3, std::math::F32Quat, std::math::sqrt, std::math::abs,
     GltfJson, GltfNodeJson,
 };
-export { Refusal, refused, fitsFloat32, parentsOf, scenesRefusal, NodeTransform, transformOf, UniqueNames };
+export {
+    Refusal, refused, fitsFloat32, parentsOf, scenesRefusal, skinsRefusal, NodeTransform, transformOf, UniqueNames,
+};
 
 comptime float64 UNIT_SLACK = 0.00769;     // glTF-Validator's unitLengthThresholdVec4, how far a rotation may be off unit
 comptime float64 TRS_SLACK = 0.00005;      // glTF-Validator's isTrsDecomposable, how far a matrix may compose back
@@ -310,6 +312,53 @@ fn Optional<Refusal> scenesRefusal(const ref GltfJson json, const ref DynamicArr
             }
             listedBy[node] = si;
         }
+    }
+    return Optional::None;
+}
+
+// The file's skins' references, each held as every reference the loader reads (kyoten's rendering.md § Decided,
+// 2026-12-18): a node's skin, then each skin's joints, its skeleton and its inverse bind matrices, in the file's order,
+// refused at its pointer where the file does not have what it names. A skin is read for these alone until the step that
+// draws skins.
+fn Optional<Refusal> skinsRefusal(const ref GltfJson json) {
+    int64 nodes = cast<int64>(json.nodeCount());
+    int64 skins = cast<int64>(json.skinCount());
+    int64 accessors = cast<int64>(json.accessorCount());
+    for (isize k = 0; k < json.nodeCount(); k = k + 1) {
+        match (json.nodeAt(at: k).skinIndex()) {
+            case Some(value: x): {
+                if (x < 0 || x >= skins) {
+                    return refused(pointer: "/nodes/${k}/skin", why: "there is no skin ${x}: the file has ${skins}");
+                }
+            }
+            case None: { }
+        };
+    }
+    for (isize i = 0; i < json.skinCount(); i = i + 1) {
+        for (isize j = 0; j < json.skinAt(at: i).jointList().length(); j = j + 1) {
+            int64 c = json.skinAt(at: i).jointList()[j];
+            if (c < 0 || c >= nodes) {
+                return refused(pointer: "/skins/${i}/joints/${j}", why: "there is no node ${c}: the file has ${nodes}");
+            }
+        }
+        match (json.skinAt(at: i).skeletonIndex()) {
+            case Some(value: x): {
+                if (x < 0 || x >= nodes) {
+                    return refused(pointer: "/skins/${i}/skeleton",
+                                   why: "there is no node ${x}: the file has ${nodes}");
+                }
+            }
+            case None: { }
+        };
+        match (json.skinAt(at: i).bindMatrices()) {
+            case Some(value: a): {
+                if (a < 0 || a >= accessors) {
+                    return refused(pointer: "/skins/${i}/inverseBindMatrices",
+                                   why: "there is no accessor ${a}: the file has ${accessors}");
+                }
+            }
+            case None: { }
+        };
     }
     return Optional::None;
 }

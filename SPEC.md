@@ -1275,21 +1275,27 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   three.js reads it: a `yfov` of π or more, a negative `xmag` or `ymag`, a camera with both projections, a colour
   outside 0 to 1, a negative intensity, a directional light's `range`, a `spot` on a light that is not one, and a spot
   light with no `spot`. Each is kept in `issues()`, below.
-- **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, so
-  nothing is dropped silently (kyoten's rendering.md § Decided, 2026-12-14): its orthographic cameras, its `POINTS`,
-  `LINES`, `LINE_LOOP` and `LINE_STRIP` primitives, its `MASK` and `BLEND` materials, and its point and spot lights, in
-  that order, each once, whether or not a scene reaches it. A camera or light `loadCameras()` or `loadLights()` turned
-  off is not listed. Each item is a `GLTFNotDrawn`:
+- **A skin's references are held as every other reference the loader reads** (kyoten's rendering.md § Decided,
+  2026-12-18), each refusal `Invalid` at its pointer: a node's `skin` naming a skin the file does not have, and a skin's
+  `joints`, `skeleton` or `inverseBindMatrices` naming a node or an accessor it does not have. A skin with no `joints`,
+  which glTF requires, is `Json` at that member. A skin is read for these alone until the step that draws skins reads
+  it whole, and `notDrawn()` names it.
+- **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, or
+  named by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
+  rendering.md § Decided, 2026-12-14 and 2026-12-17): its orthographic cameras, its `POINTS`, `LINES`, `LINE_LOOP` and
+  `LINE_STRIP` primitives, its `MASK` and `BLEND` materials, its point and spot lights, and its skins, named, in that
+  order, each once, whether or not a scene reaches it. A camera or light `loadCameras()` or `loadLights()` turned off is
+  not listed. Each item is a `GLTFNotDrawn`:
   - **`item()`, what it is, typed, a `GLTFUndrawn`,** with the file's index of it: `OrthographicCamera`, its
     `GLTFOrthographic` projection (`xmag`, `ymag`, `znear`, `zfar`); `PointLight` and `SpotLight`, its `GLTFPunctual`
     (`color`, linear, `intensity` and `range`, `None` where it reaches to infinity, white at 1 where the file gives
     neither) and a spot's `innerConeAngle` and `outerConeAngle`, 0 and π/4 where the file gives none; `Points`, and
     `Lines` with its `GLTFMode`, whose geometry `meshes()` gives; `AlphaMask`, its `alphaCutoff`, 0.5 where the file gives
-    none, and `AlphaBlend`;
-  - **`pointer()`,** where the file holds it: `/cameras/i`, `/meshes/m/primitives/p`, `/materials/i` or
-    `/extensions/KHR_lights_punctual/lights/i`;
+    none, and `AlphaBlend`; and `Skin`, its index alone;
+  - **`pointer()`,** where the file holds it: `/cameras/i`, `/meshes/m/primitives/p`, `/materials/i`,
+    `/extensions/KHR_lights_punctual/lights/i` or `/skins/i`;
   - **`feature()`,** the test name of the FEATURES row that will draw it: `camera-ortho`, `light-point`, `light-spot`,
-    `points`, `lines` or `alpha`;
+    `points`, `lines`, `alpha` or `skinning`;
   - **`what()` and `message()`:** "an orthographic camera", and the line the loader prints for it,
     `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`.
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each

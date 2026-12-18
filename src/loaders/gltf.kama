@@ -31,6 +31,7 @@ import {
     graphics::BufferAttribute, graphics::AttributeArray, graphics::GeometryError, graphics::Group, graphics::Object3D,
     graphics::loaders::gltf::Refusal, graphics::loaders::gltf::parentsOf, graphics::loaders::gltf::scenesRefusal,
     graphics::loaders::gltf::skinsRefusal, graphics::loaders::gltf::animationsRefusal,
+    graphics::loaders::gltf::texturesRefusal, graphics::loaders::gltf::GltfTextureInfoJson,
     graphics::loaders::gltf::NodeTransform, graphics::loaders::gltf::transformOf, graphics::loaders::gltf::UniqueNames,
     graphics::loaders::gltf::GLB_MAGIC, graphics::loaders::gltf::GlbLayout, graphics::loaders::gltf::GlbRefusal,
     graphics::loaders::gltf::GlbBreach, graphics::loaders::gltf::GLB_JSON, graphics::loaders::gltf::GLB_BIN,
@@ -47,7 +48,7 @@ import {
 };
 export {
     GLTFLoader, GLTF, GLTFAsset, GLTFParser, GLTFError, GLTFErrorKind, GLTFMesh, GLTFPrimitive, GLTFMode, GLTFNotDrawn,
-    GLTFUndrawn, GLTFOrthographic, GLTFPunctual, GLTFRule, GLTFIssue, GLTFSeverity,
+    GLTFUndrawn, GLTFOrthographic, GLTFPunctual, GLTFRule, GLTFIssue, GLTFSeverity, GLTFTextureSlot,
 };
 
 // What was wrong with a file.
@@ -1926,13 +1927,17 @@ type value GLTFPunctual {
     public Optional<float32> range;
 }
 
+// Which of a glTF material's texture maps one is, in glTF's order: `pbrMetallicRoughness`' base color and
+// metallic-roughness textures, then its normal, occlusion and emissive textures.
+type enum GLTFTextureSlot { BaseColor, MetallicRoughness, Normal, Occlusion, Emissive }
+
 // What the loader read that the library does not draw yet, typed, each with the file's index of what it is: an
 // orthographic camera, its projection; a point or spot light, its colour, intensity and range, and a spot's cone, 0 to
 // π/4 where the file gives none, in radians from its axis; a POINTS primitive, and a LINES, LINE_LOOP or LINE_STRIP one
 // with its mode, whose geometry `GLTF.meshes()` gives; a MASK material, its `alphaCutoff`, 0.5 where the file gives
 // none, and a BLEND one, each material drawn opaque until the renderer draws alpha; and, each named alone until the
 // step that draws it reads it whole (kyoten's rendering.md § Decided, 2026-12-17), a primitive's morph targets, how
-// many, a skin and an animation.
+// many, a material's texture map, which and the texture it names, a skin and an animation.
 type enum GLTFUndrawn {
     OrthographicCamera(isize camera, GLTFOrthographic projection),
     PointLight(isize light, GLTFPunctual punctual),
@@ -1942,6 +1947,7 @@ type enum GLTFUndrawn {
     MorphTargets(isize mesh, isize primitive, isize targets),
     AlphaMask(isize material, float32 alphaCutoff),
     AlphaBlend(isize material),
+    TextureMap(isize material, GLTFTextureSlot slot, isize texture),
     Skin(isize skin),
     Animation(isize animation)
 }
@@ -1956,6 +1962,7 @@ type resource GLTFNotDrawn {
     string words;
 
     friend notDrawnOf[holding];
+    friend mapNamed[holding];
 
     ctor holding(GLTFUndrawn item, string pointer, string feature, string what) {
         this.it = item;
@@ -2316,12 +2323,40 @@ fn void lightIssues(const ref GltfJson json, bool lights, bool notes, ref Dynami
     }
 }
 
+// Material `material`'s texture map in `slot`, when it has one, added to `out` at its pointer: FEATURES' `normal-maps`
+// for a normal map, and `texture-maps` for the rest.
+fn void mapNamed(Optional<GltfTextureInfoJson> info, isize material, GLTFTextureSlot slot,
+                 ref DynamicArray<GLTFNotDrawn> out) {
+    match (info) {
+        case Some(value: t): {
+            string at = match (slot) {
+                case BaseColor: "/materials/${material}/pbrMetallicRoughness/baseColorTexture";
+                case MetallicRoughness: "/materials/${material}/pbrMetallicRoughness/metallicRoughnessTexture";
+                case Normal: "/materials/${material}/normalTexture";
+                case Occlusion: "/materials/${material}/occlusionTexture";
+                case Emissive: "/materials/${material}/emissiveTexture";
+            };
+            string what = match (slot) {
+                case BaseColor: "a material's base color texture";
+                case MetallicRoughness: "a material's metallic-roughness texture";
+                case Normal: "a material's normal texture";
+                case Occlusion: "a material's occlusion texture";
+                case Emissive: "a material's emissive texture";
+            };
+            string feature = match (slot) { case Normal: "normal-maps"; case _: "texture-maps"; };
+            GLTFUndrawn named = GLTFUndrawn::TextureMap(material: material, slot: slot, texture: cast<isize>(t.index));
+            out.add(item: GLTFNotDrawn.holding(item: named, pointer: give at, feature: give feature, what: give what));
+        }
+        case None: { }
+    };
+}
+
 // What the file holds that the library does not draw yet, each once, whether or not a scene reaches it, so nothing is
 // dropped silently (kyoten's rendering.md § Decided, 2026-12-14): its orthographic cameras where `cameras` says the
 // file's cameras are built, then its meshes' POINTS, LINES, LINE_LOOP and LINE_STRIP primitives, each primitive's morph
-// targets after it, then its MASK and BLEND materials, then its point and spot lights where `lights` says its lights
-// are, then its skins, then its animations. For a file the refusals have held to glTF's rules, so an orthographic
-// camera has its projection and every number fits a float32.
+// targets after it, then its MASK and BLEND materials, each material's texture maps after it, then its point and spot
+// lights where `lights` says its lights are, then its skins, then its animations. For a file the refusals have held to
+// glTF's rules, so an orthographic camera has its projection and every number fits a float32.
 fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, bool lights) {
     DynamicArray<GLTFNotDrawn> out = DynamicArray.empty();
     if (cameras) {
@@ -2369,6 +2404,19 @@ fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, 
             out.add(item: GLTFNotDrawn.holding(item: GLTFUndrawn::AlphaBlend(material: i), pointer: "/materials/${i}",
                                                feature: "alpha", what: "a material of alphaMode BLEND"));
         }
+        match (json.materialAt(at: i).pbr()) {
+            case Some(value: pbr): {
+                mapNamed(info: pbr.baseColorMap(), material: i, slot: GLTFTextureSlot::BaseColor, out: ref out);
+                mapNamed(info: pbr.metallicRoughnessMap(), material: i, slot: GLTFTextureSlot::MetallicRoughness,
+                         out: ref out);
+            }
+            case None: { }
+        };
+        mapNamed(info: json.materialAt(at: i).normalMap(), material: i, slot: GLTFTextureSlot::Normal, out: ref out);
+        mapNamed(info: json.materialAt(at: i).occlusionMap(), material: i, slot: GLTFTextureSlot::Occlusion,
+                 out: ref out);
+        mapNamed(info: json.materialAt(at: i).emissiveMap(), material: i, slot: GLTFTextureSlot::Emissive,
+                 out: ref out);
     }
     if (lights) {
         for (isize i = 0; i < json.lightCount(); i = i + 1) {
@@ -2963,6 +3011,11 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     };
     Optional<Refusal> badAnimation = animationsRefusal(json: json);
     match (give badAnimation) {
+        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
+        case None: { }
+    };
+    Optional<Refusal> badTexture = texturesRefusal(json: json);
+    match (give badTexture) {
         case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
         case None: { }
     };

@@ -162,6 +162,7 @@ that kind needs.
 | Order-independent transparency | three.js's and Bevy's OIT | weighted blended · sorted per object | planned | asked | oit | — |
 | Transmission and refraction | `transmission`, `thickness`; glTF's `KHR_materials_transmission`, `KHR_materials_volume` | ray traced (rt) · screen space, from the opaque pass | planned | viewer | transmission | — |
 | Sides, flat shading and vertex colors | `side`, `flatShading`, `vertexColors` | a material's side, culled as three.js r187's and the normal turned to the camera ✓ · vertex colors, the material's colour times the geometry's, off by default ✓ · flat shading, each face lit by its own normal, worked out while it is drawn, and always over a geometry with no normals ✓ | built | level | material-flags | 189.0 KB, the cube's |
+| Texture maps | `map`, `metalnessMap`, `roughnessMap`, `aoMap`, `emissiveMap`; glTF's base color, metallic-roughness, occlusion and emissive textures | — | planned | level | texture-maps | — |
 | Normal and bump maps | `normalMap`, `bumpMap` | — | planned | level | normal-maps | — |
 | Displacement | `displacementMap`; Unreal's Nanite tessellation | virtualized displacement (a64) · parallax occlusion mapping · vertex displacement | planned | asked | displacement | — |
 | Layered materials | Unreal's Substrate | layers and slabs over the standard model | planned | character | material-layered | — |

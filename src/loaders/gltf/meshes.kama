@@ -7,11 +7,12 @@
 import {
     std::collections::DynamicArray, std::collections::OrderedMap,
     graphics::MeshStandardMaterial, graphics::Color, graphics::Side,
-    GltfJson, GltfMaterialJson, GltfPbrJson, GltfPrimitiveJson, Refusal, refused, fitsFloat32,
+    GltfJson, GltfMaterialJson, GltfPbrJson, GltfPrimitiveJson, GltfTextureInfoJson, GltfTextureJson, GltfImageJson,
+    Refusal, refused, fitsFloat32,
 };
 export {
-    threeName, keyed, primitiveKey, meshesRefusal, materialOf, defaultMaterialOf, validAttributeName, formatFamily,
-    hasFormats, formatAllowed, formatWords, allowedWords, semanticIndex, componentName,
+    threeName, keyed, primitiveKey, meshesRefusal, texturesRefusal, materialOf, defaultMaterialOf, validAttributeName,
+    formatFamily, hasFormats, formatAllowed, formatWords, allowedWords, semanticIndex, componentName,
 };
 
 // The name three.js gives a glTF attribute, r187's `ATTRIBUTES`, and any other lowercased, as its
@@ -321,4 +322,84 @@ unsafe fn Result<Shared<MeshStandardMaterial>, Refusal> materialOf(const ref Glt
     };
     if (json.isDoubleSided()) { m.sideMut() = Side::Double; }
     return Result::Ok(value: give m);
+}
+
+// Where a material's texture map at `at` names a texture the file does not have, of its `textures`: Some(why).
+fn Optional<Refusal> mapRefusal(Optional<GltfTextureInfoJson> info, string at, int64 textures) {
+    return match (info) {
+        case Some(value: t): (t.index < 0 || t.index >= textures)
+            ? refused(pointer: at + "/index", why: "there is no texture ${t.index}: the file has ${textures}")
+            : Optional::None;
+        case None: Optional::None;
+    };
+}
+
+// The file's texture maps' references, each held as every reference the loader reads (kyoten's rendering.md §
+// Decided, 2026-12-18): each material's maps, in glTF's order, base color, metallic-roughness, normal, occlusion and
+// emissive, then each texture's image and sampler, then each image's buffer view, in the file's order, refused at its
+// pointer where the file does not have what it names. Each is read for these alone until the step that draws texture
+// maps.
+fn Optional<Refusal> texturesRefusal(const ref GltfJson json) {
+    int64 textures = cast<int64>(json.textureCount());
+    for (isize i = 0; i < json.materialCount(); i = i + 1) {
+        string at = "/materials/${i}";
+        match (json.materialAt(at: i).pbr()) {
+            case Some(value: pbr): {
+                string pbrAt = at + "/pbrMetallicRoughness";
+                Optional<Refusal> color = mapRefusal(info: pbr.baseColorMap(), at: pbrAt + "/baseColorTexture",
+                                                     textures: textures);
+                if (color.isSome()) { return give color; }
+                Optional<Refusal> mr = mapRefusal(info: pbr.metallicRoughnessMap(),
+                                                  at: pbrAt + "/metallicRoughnessTexture", textures: textures);
+                if (mr.isSome()) { return give mr; }
+            }
+            case None: { }
+        };
+        Optional<Refusal> normal = mapRefusal(info: json.materialAt(at: i).normalMap(), at: at + "/normalTexture",
+                                              textures: textures);
+        if (normal.isSome()) { return give normal; }
+        Optional<Refusal> occlusion = mapRefusal(info: json.materialAt(at: i).occlusionMap(),
+                                                 at: at + "/occlusionTexture", textures: textures);
+        if (occlusion.isSome()) { return give occlusion; }
+        Optional<Refusal> emissive = mapRefusal(info: json.materialAt(at: i).emissiveMap(), at: at + "/emissiveTexture",
+                                                textures: textures);
+        if (emissive.isSome()) { return give emissive; }
+    }
+    int64 images = cast<int64>(json.imageCount());
+    int64 samplers = cast<int64>(json.samplerCount());
+    for (isize t = 0; t < json.textureCount(); t = t + 1) {
+        GltfTextureJson texture = json.textureAt(at: t);
+        match (texture.source) {
+            case Some(value: x): {
+                if (x < 0 || x >= images) {
+                    return refused(pointer: "/textures/${t}/source",
+                                   why: "there is no image ${x}: the file has ${images}");
+                }
+            }
+            case None: { }
+        };
+        match (texture.sampler) {
+            case Some(value: x): {
+                if (x < 0 || x >= samplers) {
+                    return refused(pointer: "/textures/${t}/sampler",
+                                   why: "there is no sampler ${x}: the file has ${samplers}");
+                }
+            }
+            case None: { }
+        };
+    }
+    int64 views = cast<int64>(json.viewCount());
+    for (isize m = 0; m < json.imageCount(); m = m + 1) {
+        GltfImageJson image = json.imageAt(at: m);
+        match (image.bufferView) {
+            case Some(value: x): {
+                if (x < 0 || x >= views) {
+                    return refused(pointer: "/images/${m}/bufferView",
+                                   why: "there is no bufferView ${x}: the file has ${views}");
+                }
+            }
+            case None: { }
+        };
+    }
+    return Optional::None;
 }

@@ -5,6 +5,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: the glTF loader holds each primitive's TEXCOORD sets to its material's texture maps** (kyoten's rendering.md
+  § Decided, 2026-12-18, the owner's entry on reading texCoord now). Each texture map's `texCoord`, 0 where it gives
+  none, and its `KHR_texture_transform`'s are read, the 17 maps of the material extensions' among them: a map reading a
+  set the primitive does not have is `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS`, an Error, at the primitive's `material`, a set
+  no map of its material reads is `UNUSED_OBJECT`, a note, at its attribute, and a `texCoord` below 0 is
+  `VALUE_NOT_IN_RANGE` where its material is read, each in glTF-Validator's order. A map's `scale` and `strength` and
+  the transform's offset, rotation and scale wait for the step that draws texture maps.
 - **Changed: the glTF loader checks every bufferView and accessor as it reads the file, whether or not anything reads
   it** (kyoten's rendering.md § Decided, 2026-12-18), as glTF-Validator and glTF-Transform check every one: a view whose
   buffer, offset, length or stride glTF forbids, and an accessor whose type, count, bufferView, run in its view or

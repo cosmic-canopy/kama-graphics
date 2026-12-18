@@ -1393,9 +1393,19 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **then its mode's,** at the primitive: a count its mode cannot draw whole, the indices' where it has them and else
     its first attribute's, `MESH_PRIMITIVE_INCOMPATIBLE_MODE`: `LINES` odd, `LINE_LOOP` and `LINE_STRIP` below 2,
     `TRIANGLES` not a multiple of 3, and `TRIANGLE_STRIP` and `TRIANGLE_FAN` below 3;
-  - **a material's,** in the validator's order: a `baseColorFactor` number, `metallicFactor`, `roughnessFactor` or
-    `emissiveFactor` number outside 0 to 1, and an `alphaCutoff` below 0, `VALUE_NOT_IN_RANGE` at it; and an
-    `alphaCutoff` where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it.
+  - **then its material's texture maps' sets:** each map's `texCoord`, 0 where it gives none, and its
+    `KHR_texture_transform`'s beside it, under the transform's pointer, where it gives one, in the order the validator
+    links them, the five maps, then their transforms, then each of the material's extensions in the file's order, that
+    extension's transforms before its maps, the 17 maps of the material extensions above read as the five are: one past
+    the primitive's TEXCOORD sets, those numbered from 0 with no gap, `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at its
+    `material`; then each set no map of its material reads, every set of a primitive with no material,
+    `UNUSED_OBJECT` at `/meshes/m/primitives/p/attributes/TEXCOORD_n`, a note;
+  - **a material's,** in the validator's order: a `baseColorFactor` number outside 0 to 1, its base color map's
+    `texCoord` below 0, a `metallicFactor` or `roughnessFactor` outside 0 to 1, its metallic-roughness, normal,
+    occlusion and emissive maps' `texCoord` below 0, an `emissiveFactor` number outside 0 to 1, and an `alphaCutoff`
+    below 0, `VALUE_NOT_IN_RANGE` at it, a map's `KHR_texture_transform`'s `texCoord` before its own; an `alphaCutoff`
+    where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it; then its extensions' maps'
+    `texCoord` below 0, each extension in the file's order, `VALUE_NOT_IN_RANGE`. A set below 0 is held to none.
   - **a node's,** a note: a `matrix` that is the identity, `NODE_MATRIX_DEFAULT` at it, compared in float32, as the
     validator holds a matrix. A node's other rules are refused as it is read (below).
   - **then what the validator finds as it links the file,** a note: an animation's sampler no channel of that

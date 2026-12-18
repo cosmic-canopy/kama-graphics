@@ -19,7 +19,7 @@ export {
     GltfRetroreflectionJson, GltfSheenJson, GltfSpecularJson, GltfTransmissionJson, GltfVolumeJson,
     GltfMaterialExtensionsJson, materialExtensionMapCount, materialExtensionMapPath, GltfVariantsJson, GltfMappingJson,
     GltfPrimitiveVariantsJson, GltfPrimitiveExtensionsJson, GltfDracoJson, GltfInstancingJson, GltfMeshoptJson,
-    GltfBufferViewExtensionsJson,
+    GltfBufferViewExtensionsJson, GltfTextureTransformJson, GltfTextureInfoExtensionsJson, materialExtensionOfMap,
 };
 
 // `asset`: the version is required, the rest is words.
@@ -367,14 +367,42 @@ type resource GltfMeshJson {
     public const fn Optional<string> nameText() { return copy this.name; }
 }
 
-// A material's `textureInfo`: the texture it names, which glTF requires; its `texCoord`, and a normal map's `scale` and
-// an occlusion map's `strength`, are read with the step that draws texture maps (kyoten's rendering.md § Decided,
-// 2026-12-17, the owner's entry on naming a texture map now).
+// A texture map's `KHR_texture_transform`: the TEXCOORD set it reads in place of its map's, where it gives one. Its
+// offset, rotation and scale are read with the step that draws texture maps.
+@generate(Deserializable)
+type value GltfTextureTransformJson {
+    @field public Optional<int64> texCoord = Optional::None;
+
+    public ctor make() { }
+}
+
+// A texture map's `extensions`: its `KHR_texture_transform`.
+@generate(Deserializable)
+type value GltfTextureInfoExtensionsJson {
+    @field(name: "KHR_texture_transform") public Optional<GltfTextureTransformJson> transform = Optional::None;
+
+    public ctor make() { }
+}
+
+// A material's `textureInfo`: the texture it names, which glTF requires, the TEXCOORD set it reads, 0 where it gives
+// none, and its `KHR_texture_transform`'s set (kyoten's rendering.md § Decided, 2026-12-18, the owner's entry on
+// reading texCoord now). A normal map's `scale` and an occlusion map's `strength` are read with the step that draws
+// texture maps (the owner's entry of 2026-12-17 on naming a texture map now).
 @generate(Deserializable)
 type value GltfTextureInfoJson {
     @field public int64 index = 0;
+    @field(default) public int64 texCoord = 0;
+    @field public Optional<GltfTextureInfoExtensionsJson> extensions = Optional::None;
 
     public ctor make() { }
+
+    // Its `KHR_texture_transform`'s `texCoord`, None where it has no transform or the transform gives none.
+    public const fn Optional<int64> transformCoord() {
+        return match (this.extensions) {
+            case Some(value: e): match (e.transform) { case Some(value: t): t.texCoord; case None: Optional::None; };
+            case None: Optional::None;
+        };
+    }
 }
 
 // `materials[i].pbrMetallicRoughness`: its factors, and its base color and metallic-roughness textures, each named.
@@ -477,21 +505,91 @@ type value GltfVolumeJson {
 }
 
 // `materials[i].extensions`: of the extensions the loader reads for their references, those that name textures, in
-// the order `materialExtensionMapPath` gives their maps.
-@generate(Deserializable)
-type value GltfMaterialExtensionsJson {
-    @field(name: "KHR_materials_anisotropy") public Optional<GltfAnisotropyJson> anisotropy = Optional::None;
-    @field(name: "KHR_materials_clearcoat") public Optional<GltfClearcoatJson> clearcoat = Optional::None;
-    @field(name: "KHR_materials_diffuse_transmission") public Optional<GltfDiffuseTransmissionJson> diffuseTransmission = Optional::None;
-    @field(name: "KHR_materials_iridescence") public Optional<GltfIridescenceJson> iridescence = Optional::None;
-    @field(name: "KHR_materials_pbrSpecularGlossiness") public Optional<GltfSpecularGlossinessJson> specularGlossiness = Optional::None;
-    @field(name: "KHR_materials_retroreflection") public Optional<GltfRetroreflectionJson> retroreflection = Optional::None;
-    @field(name: "KHR_materials_sheen") public Optional<GltfSheenJson> sheen = Optional::None;
-    @field(name: "KHR_materials_specular") public Optional<GltfSpecularJson> specular = Optional::None;
-    @field(name: "KHR_materials_transmission") public Optional<GltfTransmissionJson> transmission = Optional::None;
-    @field(name: "KHR_materials_volume") public Optional<GltfVolumeJson> volume = Optional::None;
+// the order `materialExtensionMapPath` gives their maps, and the order the file gives them in, which glTF-Validator
+// links them in (40a561d, `lib/src/utils.dart`'s `getExtensions`). Read by hand for that order, as the derived reader
+// reads it: an error in an extension given with its name, and each other member skipped, a skip that fails ending the
+// read.
+type resource GltfMaterialExtensionsJson implements Deserializable<This> {
+    Optional<GltfAnisotropyJson> anisotropy = Optional::None;
+    Optional<GltfClearcoatJson> clearcoat = Optional::None;
+    Optional<GltfDiffuseTransmissionJson> diffuseTransmission = Optional::None;
+    Optional<GltfIridescenceJson> iridescence = Optional::None;
+    Optional<GltfSpecularGlossinessJson> specularGlossiness = Optional::None;
+    Optional<GltfRetroreflectionJson> retroreflection = Optional::None;
+    Optional<GltfSheenJson> sheen = Optional::None;
+    Optional<GltfSpecularJson> specular = Optional::None;
+    Optional<GltfTransmissionJson> transmission = Optional::None;
+    Optional<GltfVolumeJson> volume = Optional::None;
+    DynamicArray<int64> order = DynamicArray.empty();
 
     public ctor make() { }
+
+    public ctor Result<GltfMaterialExtensionsJson, Owned<Error>> deserialize(Deserializer r) {
+        GltfMaterialExtensionsJson out = GltfMaterialExtensionsJson.make();
+        r.beginObject(count: 0);
+        while (r.moreFields()) {
+            FieldKey key = r.field();
+            string name = match (give key) {
+                case Name(name: n): { := give n; }
+                case Id(id: _): { r.fail(); := ""; }
+                case Position(rank: _): { r.fail(); := ""; }
+            };
+            if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+            int64 given = materialExtensionNumber(name: name);
+            Optional<Owned<Error>> failed = Optional::None;
+            if (given == 0) {
+                Result<GltfAnisotropyJson, Owned<Error>> got = GltfAnisotropyJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.anisotropy = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (given == 1) {
+                Result<GltfClearcoatJson, Owned<Error>> got = GltfClearcoatJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.clearcoat = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (given == 2) {
+                Result<GltfDiffuseTransmissionJson, Owned<Error>> got = GltfDiffuseTransmissionJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.diffuseTransmission = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (given == 3) {
+                Result<GltfIridescenceJson, Owned<Error>> got = GltfIridescenceJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.iridescence = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (given == 4) {
+                Result<GltfSpecularGlossinessJson, Owned<Error>> got = GltfSpecularGlossinessJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.specularGlossiness = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (given == 5) {
+                Result<GltfRetroreflectionJson, Owned<Error>> got = GltfRetroreflectionJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.retroreflection = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (given == 6) {
+                Result<GltfSheenJson, Owned<Error>> got = GltfSheenJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.sheen = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (given == 7) {
+                Result<GltfSpecularJson, Owned<Error>> got = GltfSpecularJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.specular = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (given == 8) {
+                Result<GltfTransmissionJson, Owned<Error>> got = GltfTransmissionJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.transmission = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (given == 9) {
+                Result<GltfVolumeJson, Owned<Error>> got = GltfVolumeJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.volume = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else {
+                r.unknownField();
+            }
+            match (give failed) {
+                case Some(value: e): { return Result::Err(error: DeError::inField(error: give e, name: give name)); }
+                case None: { }
+            };
+            // a name given twice keeps its first place, as a JSON object read into a map keeps it
+            bool placed = false;
+            for (isize k = 0; k < out.order.length(); k = k + 1) {
+                if (out.order[k] == given) { placed = true; }
+            }
+            if (given >= 0 && !placed) { out.order.add(item: given); }
+        }
+        r.endObject();
+        if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+        return Result::Ok(value: give out);
+    }
+
+    // How many of its extensions the loader reads for their maps.
+    public const fn isize givenCount() { return this.order.length(); }
+    // The `n`th of them in the file's order, its number as `materialExtensionOfMap` gives it.
+    public const fn int64 givenAt(isize n) { return this.order[n]; }
 
     // Texture map `k` of the `materialExtensionMapCount()`, where its extension gives it.
     public const fn Optional<GltfTextureInfoJson> mapAt(isize k) {
@@ -518,6 +616,36 @@ type value GltfMaterialExtensionsJson {
 
 // How many texture maps the material extensions the loader reads name, each extension's in its spec's order.
 fn isize materialExtensionMapCount() { return 17; }
+
+// The number of the material extension the loader reads for its maps named `name`, 0 to 9 in the order
+// `materialExtensionMapPath` gives their maps, else -1.
+fn int64 materialExtensionNumber(const ref string name) {
+    if (name == "KHR_materials_anisotropy") { return 0; }
+    if (name == "KHR_materials_clearcoat") { return 1; }
+    if (name == "KHR_materials_diffuse_transmission") { return 2; }
+    if (name == "KHR_materials_iridescence") { return 3; }
+    if (name == "KHR_materials_pbrSpecularGlossiness") { return 4; }
+    if (name == "KHR_materials_retroreflection") { return 5; }
+    if (name == "KHR_materials_sheen") { return 6; }
+    if (name == "KHR_materials_specular") { return 7; }
+    if (name == "KHR_materials_transmission") { return 8; }
+    if (name == "KHR_materials_volume") { return 9; }
+    return -1;
+}
+
+// The number of the extension texture map `k` is of, as `materialExtensionNumber` gives it.
+fn int64 materialExtensionOfMap(isize k) {
+    if (k == 0) { return 0; }
+    if (k <= 3) { return 1; }
+    if (k <= 5) { return 2; }
+    if (k <= 7) { return 3; }
+    if (k <= 9) { return 4; }
+    if (k == 10) { return 5; }
+    if (k <= 12) { return 6; }
+    if (k <= 14) { return 7; }
+    if (k == 15) { return 8; }
+    return 9;
+}
 
 // The path of texture map `k` under a material's `extensions`, its extension's name and its member's.
 fn string materialExtensionMapPath(isize k) {
@@ -565,6 +693,14 @@ type resource GltfMaterialJson {
     // Texture map `k` of its extensions' `materialExtensionMapCount()`, where it has it.
     public const fn Optional<GltfTextureInfoJson> extensionMap(isize k) {
         return match (this.extensions) { case Some(value: e): e.mapAt(k: k); case None: Optional::None; };
+    }
+    // How many of its extensions the loader reads for their maps, and the `n`th in the file's order, as
+    // `materialExtensionOfMap` numbers them.
+    public const fn isize extensionsGiven() {
+        return match (this.extensions) { case Some(value: e): e.givenCount(); case None: 0; };
+    }
+    public const fn int64 extensionGiven(isize n) {
+        return match (this.extensions) { case Some(value: e): e.givenAt(n: n); case None: -1; };
     }
 
     public const fn const ref Optional<GltfPbrJson> pbr() { return this.pbrMetallicRoughness; }

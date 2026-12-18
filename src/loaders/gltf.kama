@@ -32,7 +32,8 @@ import {
     graphics::loaders::gltf::Refusal, graphics::loaders::gltf::parentsOf, graphics::loaders::gltf::scenesRefusal,
     graphics::loaders::gltf::skinsRefusal, graphics::loaders::gltf::animationsRefusal,
     graphics::loaders::gltf::texturesRefusal, graphics::loaders::gltf::GltfTextureInfoJson,
-    graphics::loaders::gltf::materialExtensionMapCount,
+    graphics::loaders::gltf::materialExtensionMapCount, graphics::loaders::gltf::materialExtensionMapPath,
+    graphics::loaders::gltf::materialExtensionOfMap, graphics::loaders::gltf::GltfMaterialJson,
     graphics::loaders::gltf::NodeTransform, graphics::loaders::gltf::transformOf, graphics::loaders::gltf::UniqueNames,
     graphics::loaders::gltf::GLB_MAGIC, graphics::loaders::gltf::GlbLayout, graphics::loaders::gltf::GlbRefusal,
     graphics::loaders::gltf::GlbBreach, graphics::loaders::gltf::GLB_JSON, graphics::loaders::gltf::GLB_BIN,
@@ -384,6 +385,8 @@ type enum GLTFRule {
     MeshPrimitiveJointsWeightsMismatch,            // a primitive's JOINTS sets other in number than its WEIGHTS sets
     MeshPrimitiveAccessorWithoutByteStride,        // an accessor sharing a view that has no byteStride
     MeshPrimitiveIncompatibleMode,                 // a count a primitive's mode cannot draw whole
+    MeshPrimitiveTooFewTexcoords,                  // a texture map of a primitive's material reading a TEXCOORD set
+                                                   // the primitive does not have
     MaterialAlphaCutoffInvalidMode,                // an alphaCutoff where alphaMode is not MASK
     BufferViewTooBigByteStride,                    // a view's byteStride past its byteLength
     ValueNotInList,                                // a view's target glTF does not define
@@ -459,6 +462,7 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case MeshPrimitiveJointsWeightsMismatch: GLTFSeverity::Error;
         case MeshPrimitiveAccessorWithoutByteStride: GLTFSeverity::Error;
         case MeshPrimitiveIncompatibleMode: GLTFSeverity::Warning;
+        case MeshPrimitiveTooFewTexcoords: GLTFSeverity::Error;
         case MaterialAlphaCutoffInvalidMode: GLTFSeverity::Warning;
         case BufferViewTooBigByteStride: GLTFSeverity::Error;
         case ValueNotInList: GLTFSeverity::Warning;
@@ -533,6 +537,7 @@ fn string codeOf(GLTFRule rule) {
         case MeshPrimitiveJointsWeightsMismatch: "MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH";
         case MeshPrimitiveAccessorWithoutByteStride: "MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE";
         case MeshPrimitiveIncompatibleMode: "MESH_PRIMITIVE_INCOMPATIBLE_MODE";
+        case MeshPrimitiveTooFewTexcoords: "MESH_PRIMITIVE_TOO_FEW_TEXCOORDS";
         case MaterialAlphaCutoffInvalidMode: "MATERIAL_ALPHA_CUTOFF_INVALID_MODE";
         case BufferViewTooBigByteStride: "BUFFER_VIEW_TOO_BIG_BYTE_STRIDE";
         case ValueNotInList: "VALUE_NOT_IN_LIST";
@@ -589,6 +594,7 @@ type resource GLTFIssue {
     friend lightIssues[holding];
     friend materialIssues[holding];
     friend factorIssue[holding];
+    friend coordIssues[holding];
     friend viewIssues[holding];
     friend accessorIssues[holding];
     friend boundIssues[holding];
@@ -1914,7 +1920,8 @@ type resource GLTFParser {
                         case None: { }
                     };
                 }
-                this.attributeIssues(m: m, j: j, breaches: breached[slot], views: ref views, users: ref users, uses: ref uses, issues: ref issues);
+                this.attributeIssues(m: m, j: j, breaches: breached[slot], notes: data.noting, views: ref views, users: ref users, uses: ref uses,
+                                     issues: ref issues);
                 bool coloured = this.json.meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "COLOR_0");
                 Optional<int64> named = this.json.meshAt(at: m).primitiveList()[j].materialIndex();
                 if (named.isNone() && fallback.isNone()) { fallback = Optional::Some(value: defaultMaterialOf()); }
@@ -1938,8 +1945,9 @@ type resource GLTFParser {
     // none; then each attribute's, at its pointer, in the file's order: its name, a TANGENT's NORMAL, a POSITION's
     // bounds, its accessor's format, its data's alignment, a view with no byteStride that another accessor shares, which
     // `views` and `users` hold across the file's primitives as pairs, then what `breaches`, its geometry's, found in its
-    // data; then a count its mode cannot draw whole, at the primitive.
-    const fn void attributeIssues(isize m, isize j, const ref DynamicArray<Breach> breaches, ref DynamicArray<int64> views,
+    // data; then a count its mode cannot draw whole, at the primitive; then each texture map of its material reading a
+    // TEXCOORD set past its own, at its material, and each of its sets no map reads, a note checked where `notes` says.
+    const fn void attributeIssues(isize m, isize j, const ref DynamicArray<Breach> breaches, bool notes, ref DynamicArray<int64> views,
                                   ref DynamicArray<int64> users, ref Uses uses, ref DynamicArray<GLTFIssue> issues) {
         string where = "/meshes/${m}/primitives/${j}/attributes";
         bool hasPosition = false;
@@ -2121,6 +2129,39 @@ type resource GLTFParser {
         if (!words.isEmpty()) {
             issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveIncompatibleMode, pointer: "/meshes/${m}/primitives/${j}",
                                                what: copy words));
+        }
+        // its material's maps' TEXCOORD sets, as the validator's link (40a561d, `lib/src/base/mesh.dart:537-561`):
+        // each past its sets, those numbered from 0 with no gap, named at its material, else that set marked read, a
+        // negative one, named where the material is read, reading none; then each set nothing marked
+        int64 sets = counts[3];
+        DynamicArray<bool> read = DynamicArray.empty();
+        for (int64 n = 0; n < sets; n = n + 1) { read.add(item: false); }
+        match (this.json.meshAt(at: m).primitiveList()[j].materialIndex()) {
+            case Some(value: x): {
+                DynamicArray<string> bindings = DynamicArray.empty();
+                DynamicArray<int64> coords = DynamicArray.empty();
+                texCoordsOf(material: this.json.materialAt(at: cast<isize>(x)), index: cast<isize>(x), bindings: ref bindings,
+                            sets: ref coords);
+                for (isize k = 0; k < bindings.length(); k = k + 1) {
+                    int64 c = coords[k];
+                    if (c >= sets) {
+                        string binding = copy bindings[k];
+                        issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveTooFewTexcoords, pointer: "/meshes/${m}/primitives/${j}/material",
+                                                           what: "its texture map at ${binding} reads TEXCOORD_${c}, which the primitive does not have"));
+                    } else if (c >= 0) {
+                        read[cast<isize>(c)] = true;
+                    }
+                }
+            }
+            case None: { }
+        };
+        if (notes) {
+            for (isize n = 0; n < read.length(); n = n + 1) {
+                if (!read[n]) {
+                    issues.add(item: GLTFIssue.holding(rule: GLTFRule::UnusedObject, pointer: where + "/TEXCOORD_${n}",
+                                                       what: "no texture map of its primitive's material reads it, so it may be unused"));
+                }
+            }
         }
     }
 
@@ -2520,11 +2561,108 @@ fn void factorIssue(float64 v, const ref string at, ref DynamicArray<GLTFIssue> 
     }
 }
 
+// Core texture map `k` of `material`, 0 to 4 in glTF's order: its base color and metallic-roughness maps, then its
+// normal, occlusion and emissive maps, where it has it.
+fn Optional<GltfTextureInfoJson> coreMapOf(const ref GltfMaterialJson material, isize k) {
+    if (k < 2) {
+        return match (material.pbr()) {
+            case Some(value: p): k == 0 ? p.baseColorMap() : p.metallicRoughnessMap();
+            case None: Optional::None;
+        };
+    }
+    if (k == 2) { return material.normalMap(); }
+    if (k == 3) { return material.occlusionMap(); }
+    return material.emissiveMap();
+}
+
+// The path of core texture map `k` under its material.
+fn string coreMapPath(isize k) {
+    if (k == 0) { return "pbrMetallicRoughness/baseColorTexture"; }
+    if (k == 1) { return "pbrMetallicRoughness/metallicRoughnessTexture"; }
+    if (k == 2) { return "normalTexture"; }
+    if (k == 3) { return "occlusionTexture"; }
+    return "emissiveTexture";
+}
+
+// Texture map `info` at `at`, where the material has it, added to `bindings` and `sets`: its own TEXCOORD set, or where
+// `transformed`, its KHR_texture_transform's, under the transform's pointer, where it gives one.
+fn void recordCoord(Optional<GltfTextureInfoJson> info, const ref string at, bool transformed, ref DynamicArray<string> bindings,
+                    ref DynamicArray<int64> sets) {
+    match (info) {
+        case Some(value: t): {
+            if (!transformed) {
+                bindings.add(item: copy at);
+                sets.add(item: t.texCoord);
+            } else {
+                match (t.transformCoord()) {
+                    case Some(value: c): { bindings.add(item: at + "/extensions/KHR_texture_transform"); sets.add(item: c); }
+                    case None: { }
+                };
+            }
+        }
+        case None: { }
+    };
+}
+
+// The TEXCOORD set each texture map of material `index` reads, as glTF-Validator records them (40a561d,
+// `lib/src/base/material.dart:308`, `lib/src/ext/KHR_texture_transform/khr_texture_transform.dart:65`): each map's
+// pointer added to `bindings` and its set to `sets`, in the order the validator links them, its five maps, then their
+// transforms, then each of its extensions in the file's order, that extension's transforms before its maps. A map's
+// set is its texCoord, 0 where it gives none, and a transform's is recorded beside it, where it gives one.
+fn void texCoordsOf(const ref GltfMaterialJson material, isize index, ref DynamicArray<string> bindings, ref DynamicArray<int64> sets) {
+    string at = "/materials/${index}/";
+    for (isize k = 0; k < 5; k = k + 1) {
+        recordCoord(info: coreMapOf(material: material, k: k), at: at + coreMapPath(k: k), transformed: false, bindings: ref bindings,
+                    sets: ref sets);
+    }
+    for (isize k = 0; k < 5; k = k + 1) {
+        recordCoord(info: coreMapOf(material: material, k: k), at: at + coreMapPath(k: k), transformed: true, bindings: ref bindings,
+                    sets: ref sets);
+    }
+    for (isize n = 0; n < material.extensionsGiven(); n = n + 1) {
+        int64 e = material.extensionGiven(n: n);
+        for (isize pass = 0; pass < 2; pass = pass + 1) {
+            for (isize k = 0; k < materialExtensionMapCount(); k = k + 1) {
+                if (materialExtensionOfMap(k: k) == e) {
+                    recordCoord(info: material.extensionMap(k: k), at: at + "extensions/" + materialExtensionMapPath(k: k),
+                                transformed: pass == 0, bindings: ref bindings, sets: ref sets);
+                }
+            }
+        }
+    }
+}
+
+// Texture map `info` at `at`'s TEXCOORD sets below 0, where the material has it, each added to `out`: its transform's,
+// then its own, as glTF-Validator reads a texture map (40a561d, `lib/src/base/material.dart`'s `TextureInfo.fromMap`,
+// its extensions read before its members).
+fn void coordIssues(Optional<GltfTextureInfoJson> info, const ref string at, ref DynamicArray<GLTFIssue> out) {
+    match (info) {
+        case Some(value: t): {
+            match (t.transformCoord()) {
+                case Some(value: c): {
+                    if (c < 0) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: at + "/extensions/KHR_texture_transform/texCoord",
+                                                        what: "it is ${c}, below 0"));
+                    }
+                }
+                case None: { }
+            };
+            int64 own = t.texCoord;
+            if (own < 0) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: at + "/texCoord", what: "it is ${own}, below 0"));
+            }
+        }
+        case None: { }
+    };
+}
+
 // What the file's materials break of glTF's rules, each material's in glTF-Validator's order (40a561d,
-// `lib/src/base/material.dart`), each added to `out`: its baseColorFactor's numbers, its metallicFactor and its
-// roughnessFactor outside 0 to 1, its emissiveFactor's numbers outside 0 to 1, its alphaCutoff below 0, and an
-// alphaCutoff where its alphaMode is not MASK, as the validator's `containsKey`. For a file the refusals have held to
-// glTF's rules, so a factor has its count of numbers and an alphaMode is glTF's.
+// `lib/src/base/material.dart`), each added to `out`: its baseColorFactor's numbers outside 0 to 1, its base color
+// map's TEXCOORD sets below 0, its metallicFactor and its roughnessFactor outside 0 to 1, its metallic-roughness,
+// normal, occlusion and emissive maps' sets below 0, its emissiveFactor's numbers outside 0 to 1, its alphaCutoff below
+// 0, an alphaCutoff where its alphaMode is not MASK, as the validator's `containsKey`, then its extensions' maps' sets
+// below 0, each extension in the file's order. For a file the refusals have held to glTF's rules, so a factor has its
+// count of numbers and an alphaMode is glTF's.
 fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     for (isize i = 0; i < json.materialCount(); i = i + 1) {
         string at = "/materials/${i}";
@@ -2539,6 +2677,7 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                         }
                         case None: { }
                     };
+                    coordIssues(info: p.baseColorMap(), at: at + "/pbrMetallicRoughness/baseColorTexture", out: ref out);
                     match (p.metallic()) {
                         case Some(value: v): { factorIssue(v: v, at: at + "/pbrMetallicRoughness/metallicFactor", out: ref out); }
                         case None: { }
@@ -2547,9 +2686,13 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                         case Some(value: v): { factorIssue(v: v, at: at + "/pbrMetallicRoughness/roughnessFactor", out: ref out); }
                         case None: { }
                     };
+                    coordIssues(info: p.metallicRoughnessMap(), at: at + "/pbrMetallicRoughness/metallicRoughnessTexture", out: ref out);
                 }
                 case None: { }
             };
+            coordIssues(info: material.normalMap(), at: at + "/normalTexture", out: ref out);
+            coordIssues(info: material.occlusionMap(), at: at + "/occlusionTexture", out: ref out);
+            coordIssues(info: material.emissiveMap(), at: at + "/emissiveTexture", out: ref out);
             match (material.emissive()) {
                 case Some(value: e): {
                     for (isize k = 0; k < e.length(); k = k + 1) {
@@ -2571,6 +2714,14 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                 }
                 case None: { }
             };
+            for (isize n = 0; n < material.extensionsGiven(); n = n + 1) {
+                int64 e = material.extensionGiven(n: n);
+                for (isize k = 0; k < materialExtensionMapCount(); k = k + 1) {
+                    if (materialExtensionOfMap(k: k) == e) {
+                        coordIssues(info: material.extensionMap(k: k), at: at + "/extensions/" + materialExtensionMapPath(k: k), out: ref out);
+                    }
+                }
+            }
         }
     }
 }

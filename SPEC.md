@@ -1278,13 +1278,20 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **A skin's, an animation's and a texture map's references are held as every other reference the loader reads**
   (kyoten's rendering.md § Decided, 2026-12-18), each refusal `Invalid` at its pointer: a node's `skin` naming a skin
   the file does not have, and a skin's `joints`, `skeleton` or `inverseBindMatrices` naming a node or an accessor it
-  does not have; an animation channel's `sampler` naming a sampler its animation does not have, or its target's `node`
-  a node the file does not have, a channel naming none, as `KHR_animation_pointer`'s, naming nothing here; a sampler's
-  `input` or `output` naming an accessor the file does not have; a material's texture map's `index` naming a texture
-  the file does not have, a texture's `source` an image or its `sampler` a sampler, and an image's `bufferView` a
-  buffer view. A member glTF requires of these left out, a skin's `joints`, an animation's `channels` or `samplers`, a
-  channel's `sampler` or `target`, a sampler's `input` or `output` and a texture map's `index`, is `Json` at that
-  member. Each is read for these alone until the step that draws it reads it whole, and
+  does not have; an animation channel's `sampler` naming a sampler its animation does not have, or its target's `node` a
+  node the file does not have, a channel naming none, as `KHR_animation_pointer`'s, naming nothing here; a sampler's
+  `input` or `output` naming an accessor the file does not have; a material's texture map's `index` naming a texture the
+  file does not have, a texture's `source` an image or its `sampler` a sampler, and an image's `bufferView` a buffer
+  view. So are the references of the extensions glTF-Validator or glTF-Transform reads that name another object
+  (kyoten's rendering.md § Decided, 2026-12-18): the image a texture's `EXT_texture_avif`, `EXT_texture_webp` or
+  `KHR_texture_basisu` gives, after its `source` and `sampler`, in that order; the texture each of the 17 maps of the
+  material extensions that name one gives, after the material's own five maps; a primitive's
+  `KHR_draco_mesh_compression` `bufferView`, then its `KHR_materials_variants` mappings' `variants` and `material`, each
+  mapping's variants before its material, after the primitive's own members; a node's `EXT_mesh_gpu_instancing`
+  attributes' accessors, after its `mesh`; and a buffer view's `EXT_meshopt_compression` `buffer`, held where its view
+  is, after the view's own members. A member glTF requires of these left out, a skin's `joints`, an animation's
+  `channels` or `samplers`, a channel's `sampler` or `target`, a sampler's `input` or `output` and a texture map's
+  `index`, is `Json` at that member. Each is read for these alone until the step that draws it reads it whole, and
   `notDrawn()` names it.
 - **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, or named
   by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
@@ -1401,12 +1408,13 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     sampler and the image EXT_texture_avif, EXT_texture_webp or KHR_texture_basisu gives it, a material its five maps
     and the 17 of its extensions that name textures, KHR_materials_anisotropy's, clearcoat's, diffuse_transmission's,
     iridescence's, pbrSpecularGlossiness', retroreflection's, sheen's, specular's, transmission's and volume's, a
-    primitive its attributes', indices', targets' accessors and its material, and its KHR_materials_variants mappings
-    their variants and materials, a node its children, mesh, camera, skin and light, a skin its joints and inverse bind
-    matrices, an animation its channels' nodes and its samplers' accessors, and a scene its nodes. A skin's `skeleton`
-    names no node, as the validator reads it. An object named by one that is itself unused is named all the same, the
-    validator's one step. The cameras or the lights are not listed where `loadCameras()` or `loadLights()` turns them
-    off.
+    primitive its attributes', indices', targets' accessors and its material, its KHR_draco_mesh_compression its buffer
+    view and its KHR_materials_variants mappings their variants and materials, a node its children, mesh, camera, skin
+    and light and its EXT_mesh_gpu_instancing attributes their accessors, a buffer view's EXT_meshopt_compression its
+    buffer, a skin its joints and inverse bind matrices, an animation its channels' nodes and its samplers' accessors,
+    and a scene its nodes. A skin's `skeleton` names no node, as the validator reads it. An object named by one that is
+    itself unused is named all the same, the validator's one step. The cameras or the lights are not listed where
+    `loadCameras()` or `loadLights()` turns them off.
   - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's
     `byteLength` padded to 4, `BUFFER_GLB_CHUNK_TOO_BIG` at the buffer, as the validator finds it as it loads the
     file's resources.

@@ -18,7 +18,8 @@ export {
     GltfAnisotropyJson, GltfClearcoatJson, GltfDiffuseTransmissionJson, GltfIridescenceJson, GltfSpecularGlossinessJson,
     GltfRetroreflectionJson, GltfSheenJson, GltfSpecularJson, GltfTransmissionJson, GltfVolumeJson,
     GltfMaterialExtensionsJson, materialExtensionMapCount, materialExtensionMapPath, GltfVariantsJson, GltfMappingJson,
-    GltfPrimitiveVariantsJson, GltfPrimitiveExtensionsJson,
+    GltfPrimitiveVariantsJson, GltfPrimitiveExtensionsJson, GltfDracoJson, GltfInstancingJson, GltfMeshoptJson,
+    GltfBufferViewExtensionsJson,
 };
 
 // `asset`: the version is required, the rest is words.
@@ -58,6 +59,33 @@ type value GltfBufferViewJson {
     @field public int64 byteLength = 0;
     @field public Optional<int64> byteStride = Optional::None;
     @field public Optional<int64> target = Optional::None;
+    @field Optional<GltfBufferViewExtensionsJson> extensions = Optional::None;
+
+    public ctor make() { }
+
+    // The buffer its EXT_meshopt_compression names, None where it has none.
+    public const fn Optional<int64> meshoptBuffer() {
+        return match (this.extensions) {
+            case Some(value: e): match (e.meshopt) { case Some(value: m): Optional::Some(value: m.buffer); case None: Optional::None; };
+            case None: Optional::None;
+        };
+    }
+}
+
+// `bufferViews[i].extensions.EXT_meshopt_compression`: the buffer its compressed bytes are in, which the extension
+// requires, read for this reference alone (kyoten's rendering.md § Decided, 2026-12-18): glTF-Transform reads it
+// (c5cfdeb, `meshopt-compression.ts`), and kama-graphics decodes no meshopt.
+@generate(Deserializable)
+type value GltfMeshoptJson {
+    @field public int64 buffer = 0;
+
+    public ctor make() { }
+}
+
+// `bufferViews[i].extensions`: those the loader reads.
+@generate(Deserializable)
+type value GltfBufferViewExtensionsJson {
+    @field(name: "EXT_meshopt_compression") public Optional<GltfMeshoptJson> meshopt = Optional::None;
 
     public ctor make() { }
 }
@@ -145,13 +173,26 @@ type value GltfGivenJson implements Deserializable<This> {
     ctor made() { }
 }
 
+// `nodes[i].extensions.EXT_mesh_gpu_instancing`: its attributes, each a name and an accessor in the file's order, none
+// where it gives none, read for their accessors alone (kyoten's rendering.md § Decided, 2026-12-18): glTF-Transform
+// reads them (c5cfdeb, `mesh-gpu-instancing.ts`), and kama-graphics draws no instances.
+@generate(Deserializable)
+type resource GltfInstancingJson {
+    @field(default) OrderedMap<string, int64> attributes = OrderedMap.empty();
+
+    public ctor make() { }
+
+    public const fn const ref OrderedMap<string, int64> attributeMap() { return this.attributes; }
+}
+
 // `nodes[i].extensions`: those the loader reads, and how many members it has, each counted whether the loader reads
 // it or not, an `extensions` with none counting as none for glTF-Validator's NODE_EMPTY (40a561d,
 // `lib/src/utils.dart`'s `getExtensions`). Read by hand, as a derived reader counts no member it skips (kama's KY-90),
 // as the derived reader reads it: an error in the light given with its name, and each other member skipped, a skip
 // that fails ending the read.
-type value GltfNodeExtensionsJson implements Deserializable<This> {
-    public Optional<GltfNodeLightJson> lightsPunctual = Optional::None;
+type resource GltfNodeExtensionsJson implements Deserializable<This> {
+    Optional<GltfNodeLightJson> lightsPunctual = Optional::None;
+    Optional<GltfInstancingJson> gpuInstancing = Optional::None;
     isize members = 0;
 
     public ctor make() { }
@@ -174,17 +215,27 @@ type value GltfNodeExtensionsJson implements Deserializable<This> {
                     case Ok(value: l): { out.lightsPunctual = Optional::Some(value: l); }
                     case Err(error: e): { return Result::Err(error: DeError::inField(error: give e, name: give name)); }
                 };
+            } else if (name == "EXT_mesh_gpu_instancing") {
+                Result<GltfInstancingJson, Owned<Error>> instancing = GltfInstancingJson.deserialize(r: r);
+                match (give instancing) {
+                    case Ok(value: g): { out.gpuInstancing = Optional::Some(value: give g); }
+                    case Err(error: e): { return Result::Err(error: DeError::inField(error: give e, name: give name)); }
+                };
             } else {
                 r.unknownField();
             }
         }
         r.endObject();
         if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
-        return Result::Ok(value: out);
+        return Result::Ok(value: give out);
     }
 
     // How many members it has, those the loader does not read among them.
     public const fn isize memberCount() { return this.members; }
+    // Its KHR_lights_punctual, None where it has none.
+    public const fn const ref Optional<GltfNodeLightJson> lightOf() { return this.lightsPunctual; }
+    // Its EXT_mesh_gpu_instancing, None where it has none.
+    public const fn const ref Optional<GltfInstancingJson> instancingOf() { return this.gpuInstancing; }
 }
 
 // `nodes[i]`: its children, its transform, a matrix or a translation, rotation and scale, its mesh, its camera, its
@@ -221,9 +272,10 @@ type resource GltfNodeJson {
     // Does it have extras, not null?
     public const fn bool hasExtras() { return this.extras.isSome(); }
     // The light its `KHR_lights_punctual` names, None where it has none.
+    public const fn const ref Optional<GltfNodeExtensionsJson> extensionsOf() { return this.extensions; }
     public const fn Optional<int64> lightIndex() {
         return match (this.extensions) {
-            case Some(value: e): match (e.lightsPunctual) { case Some(value: l): Optional::Some(value: l.light); case None: Optional::None; };
+            case Some(value: e): match (e.lightOf()) { case Some(value: l): Optional::Some(value: l.light); case None: Optional::None; };
             case None: Optional::None;
         };
     }
@@ -257,11 +309,27 @@ type resource GltfPrimitiveVariantsJson {
 // holds that name another object, each read for its references alone until the step that draws it.
 @generate(Deserializable)
 type resource GltfPrimitiveExtensionsJson {
+    @field(name: "KHR_draco_mesh_compression") Optional<GltfDracoJson> dracoMeshCompression = Optional::None;
     @field(name: "KHR_materials_variants") Optional<GltfPrimitiveVariantsJson> materialsVariants = Optional::None;
 
     public ctor make() { }
 
+    // The buffer view its KHR_draco_mesh_compression names, None where it has none.
+    public const fn Optional<int64> dracoView() {
+        return match (this.dracoMeshCompression) { case Some(value: d): Optional::Some(value: d.bufferView); case None: Optional::None; };
+    }
     public const fn const ref Optional<GltfPrimitiveVariantsJson> variantsOf() { return this.materialsVariants; }
+}
+
+// `meshes[i].primitives[j].extensions.KHR_draco_mesh_compression`: the buffer view its compressed mesh is in, which the
+// extension requires, read for this reference alone (kyoten's rendering.md § Decided, 2026-12-18): glTF-Transform reads
+// it (c5cfdeb, `draco-mesh-compression.ts`), and kama-graphics decodes no Draco. Its `attributes` name Draco's own
+// attribute ids, no accessor of the file's.
+@generate(Deserializable)
+type value GltfDracoJson {
+    @field public int64 bufferView = 0;
+
+    public ctor make() { }
 }
 
 // `meshes[i].primitives[j]`: its attributes, each a name and an accessor in the file's order, its index, its material

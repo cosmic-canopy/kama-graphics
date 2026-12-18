@@ -17,7 +17,8 @@ export {
     GltfGivenJson, GltfTextureSourceJson, GltfTextureExtensionsJson, textureSourceExtension,
     GltfAnisotropyJson, GltfClearcoatJson, GltfDiffuseTransmissionJson, GltfIridescenceJson, GltfSpecularGlossinessJson,
     GltfRetroreflectionJson, GltfSheenJson, GltfSpecularJson, GltfTransmissionJson, GltfVolumeJson,
-    GltfMaterialExtensionsJson, materialExtensionMapCount, materialExtensionMapPath,
+    GltfMaterialExtensionsJson, materialExtensionMapCount, materialExtensionMapPath, GltfVariantsJson, GltfMappingJson,
+    GltfPrimitiveVariantsJson, GltfPrimitiveExtensionsJson,
 };
 
 // `asset`: the version is required, the rest is words.
@@ -228,12 +229,48 @@ type resource GltfNodeJson {
     }
 }
 
+// A primitive's KHR_materials_variants mapping: the variants it names and the material it gives them, both of which
+// glTF requires, read for these references alone (kyoten's rendering.md § Decided, 2026-12-18).
+@generate(Deserializable)
+type resource GltfMappingJson {
+    @field DynamicArray<int64> variants = DynamicArray.empty();
+    @field int64 material = 0;
+
+    public ctor make() { }
+
+    public const fn const ref DynamicArray<int64> variantList() { return this.variants; }
+    public const fn int64 materialIndex() { return this.material; }
+}
+
+// `meshes[m].primitives[p].extensions.KHR_materials_variants`: its mappings, none where it gives none, as
+// glTF-Validator reads them.
+@generate(Deserializable)
+type resource GltfPrimitiveVariantsJson {
+    @field(default) DynamicArray<GltfMappingJson> mappings = DynamicArray.empty();
+
+    public ctor make() { }
+
+    public const fn const ref DynamicArray<GltfMappingJson> mappingList() { return this.mappings; }
+}
+
+// `meshes[m].primitives[p].extensions`: of the 34 extensions glTF-Validator or glTF-Transform reads, those a primitive
+// holds that name another object, each read for its references alone until the step that draws it.
+@generate(Deserializable)
+type resource GltfPrimitiveExtensionsJson {
+    @field(name: "KHR_materials_variants") Optional<GltfPrimitiveVariantsJson> materialsVariants = Optional::None;
+
+    public ctor make() { }
+
+    public const fn const ref Optional<GltfPrimitiveVariantsJson> variantsOf() { return this.materialsVariants; }
+}
+
 // `meshes[i].primitives[j]`: its attributes, each a name and an accessor in the file's order, its index, its material
 // and its mode, glTF's 4, triangles, when it gives none, and its morph targets, each a name and an accessor, read for
 // their accessors alone until the step that draws them (kyoten's rendering.md § Decided, 2026-12-17).
 @generate(Deserializable)
 type resource GltfPrimitiveJson {
     @field OrderedMap<string, int64> attributes = OrderedMap.empty();
+    @field Optional<GltfPrimitiveExtensionsJson> extensions = Optional::None;
     @field Optional<int64> indices = Optional::None;
     @field Optional<int64> material = Optional::None;
     @field(default) int64 mode = 4;
@@ -246,6 +283,8 @@ type resource GltfPrimitiveJson {
     public const fn Optional<int64> materialIndex() { return this.material; }
     public const fn int64 modeNumber() { return this.mode; }
     public const fn const ref DynamicArray<OrderedMap<string, int64>> targetList() { return this.targets; }
+    // Its extensions the loader reads for their references, None where it has none.
+    public const fn const ref Optional<GltfPrimitiveExtensionsJson> extensionsOf() { return this.extensions; }
 }
 
 // `meshes[i]`: its primitives and its name. Its weights are read with the morph targets.
@@ -553,16 +592,66 @@ type resource GltfLightsJson {
     public const fn const ref DynamicArray<GltfLightJson> lightList() { return this.lights; }
 }
 
-// The document's `extensions`: those the loader reads, each empty where the file gives none.
+// The document's `extensions.KHR_materials_variants`: its variants, each read for its being there alone, a mapping
+// naming it by its index (kyoten's rendering.md § Decided, 2026-12-18); none where it gives none, as glTF-Validator
+// reads them.
 @generate(Deserializable)
-type resource GltfExtensionsJson {
-    @field(default, name: "KHR_lights_punctual") GltfLightsJson lightsPunctual = GltfLightsJson.make();
+type resource GltfVariantsJson {
+    @field(default) DynamicArray<GltfGivenJson> variants = DynamicArray.empty();
+
+    public ctor make() { }
+
+    public const fn isize count() { return this.variants.length(); }
+}
+
+// The document's `extensions`: those the loader reads, each empty where the file gives none, and whether its
+// KHR_materials_variants comes before its KHR_lights_punctual, the order glTF-Validator lists their unused objects in.
+// Read by hand to know that order, each other member skipped as a derived reader skips it.
+type resource GltfExtensionsJson implements Deserializable<This> {
+    GltfLightsJson lightsPunctual = GltfLightsJson.make();
+    GltfVariantsJson materialsVariants = GltfVariantsJson.make();
+    bool lightsGiven = false;
+    bool variantsFirst = false;
 
     friend GltfJson[lightsPunctual];
 
     public ctor make() { }
 
+    public ctor Result<GltfExtensionsJson, Owned<Error>> deserialize(Deserializer r) {
+        GltfExtensionsJson out = GltfExtensionsJson.make();
+        r.beginObject(count: 0);
+        while (r.moreFields()) {
+            FieldKey key = r.field();
+            string name = match (give key) {
+                case Name(name: n): { := give n; }
+                case Id(id: _): { r.fail(); := ""; }
+                case Position(rank: _): { r.fail(); := ""; }
+            };
+            if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+            if (name == "KHR_lights_punctual") {
+                Result<GltfLightsJson, Owned<Error>> lights = GltfLightsJson.deserialize(r: r);
+                match (give lights) {
+                    case Ok(value: l): { out.lightsPunctual = give l; out.lightsGiven = true; }
+                    case Err(error: e): { return Result::Err(error: DeError::inField(error: give e, name: give name)); }
+                };
+            } else if (name == "KHR_materials_variants") {
+                Result<GltfVariantsJson, Owned<Error>> variants = GltfVariantsJson.deserialize(r: r);
+                match (give variants) {
+                    case Ok(value: v): { out.materialsVariants = give v; out.variantsFirst = !out.lightsGiven; }
+                    case Err(error: e): { return Result::Err(error: DeError::inField(error: give e, name: give name)); }
+                };
+            } else {
+                r.unknownField();
+            }
+        }
+        r.endObject();
+        if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+        return Result::Ok(value: give out);
+    }
+
     public const fn const ref GltfLightsJson lightsOf() { return this.lightsPunctual; }
+    public const fn isize variantCount() { return this.materialsVariants.count(); }
+    public const fn bool variantsBeforeLights() { return this.variantsFirst; }
 }
 
 // `skins[i]`: what it references alone, its joints, which glTF requires, its skeleton's root and its inverse bind
@@ -762,4 +851,8 @@ type resource GltfJson {
     // How many lights the file's `KHR_lights_punctual` has, 0 where it has none.
     public const fn isize lightCount() { return this.extensionsJson.lightsPunctual.lights.length(); }
     public const fn const ref GltfLightJson lightAt(isize at) { return this.extensionsJson.lightsPunctual.lights[at]; }
+    // How many variants the file's `KHR_materials_variants` has, 0 where it has none.
+    public const fn isize variantCount() { return this.extensionsJson.variantCount(); }
+    // Whether its `KHR_materials_variants` comes before its `KHR_lights_punctual` in its `extensions`.
+    public const fn bool variantsBeforeLights() { return this.extensionsJson.variantsBeforeLights(); }
 }

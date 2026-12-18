@@ -46,7 +46,7 @@ fn string modeName(GLTFMode m) {
 fn string maybe(Optional<float32> v) { return match (v) { case Some(value: x): "${x}"; case None: "-"; }; }
 
 // What item `n` holds, typed, as one line: `ortho c1 2 1.5 0.25 40`, `point l0 1 0.5 0.25 i3 r10`,
-// `spot l0 … 0.1 0.5`, `points m0 p1`, `lines m0 p2 Lines`, `mask t2 0.25`, `blend t4`, `skin s1`.
+// `spot l0 … 0.1 0.5`, `points m0 p1`, `lines m0 p2 Lines`, `mask t2 0.25`, `blend t4`, `morph m0 p1 x2`, `skin s1`.
 fn string typed(const ref GLTFNotDrawn n) {
     GLTFUndrawn it = n.item();
     return match (it) {
@@ -80,6 +80,7 @@ fn string typed(const ref GLTFNotDrawn n) {
         }
         case AlphaMask(material: t, alphaCutoff: cut): "mask t${t} ${cut}";
         case AlphaBlend(material: t): "blend t${t}";
+        case MorphTargets(mesh: m, primitive: q, targets: x): "morph m${m} p${q} x${x}";
         case Skin(skin: k): "skin s${k}";
     };
 }
@@ -264,7 +265,8 @@ unsafe fn void gltfNotDrawnCases(ref Verdicts found) {
         + lightsOf(list: "{\"type\": \"point\"}, {\"type\": \"spot\"}")
         + ", \"materials\": [{\"alphaMode\": \"MASK\"}, {\"alphaMode\": \"BLEND\"}], "
         + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 0}, {\"attributes\": {\"POSITION\": ${p}}, \"mode\": 1}, "
-        + "{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 2}, {\"attributes\": {\"POSITION\": ${p}}, \"mode\": 3}]}], "
+        + "{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 2}, "
+        + "{\"attributes\": {\"POSITION\": ${p}}, \"mode\": 3, \"targets\": [{\"POSITION\": ${p}}]}]}], "
         + "\"skins\": [{\"joints\": [0]}], \"nodes\": [{}]";
     found.add(name: "glTF notDrawn: each item says what it is and the line printed for it, `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`",
               why: expect(got: wordsOf(bin: ref bin, rest: rest),
@@ -273,11 +275,23 @@ unsafe fn void gltfNotDrawnCases(ref Verdicts found) {
                                + "a LINES primitive => glTF: /meshes/0/primitives/1, a LINES primitive, is read but not drawn yet (FEATURES: lines)\n"
                                + "a LINE_LOOP primitive => glTF: /meshes/0/primitives/2, a LINE_LOOP primitive, is read but not drawn yet (FEATURES: lines)\n"
                                + "a LINE_STRIP primitive => glTF: /meshes/0/primitives/3, a LINE_STRIP primitive, is read but not drawn yet (FEATURES: lines)\n"
+                               + "a primitive's morph targets => glTF: /meshes/0/primitives/3/targets, a primitive's morph targets, is read but not drawn yet (FEATURES: morph-targets)\n"
                                + "a material of alphaMode MASK => glTF: /materials/0, a material of alphaMode MASK, is read but not drawn yet (FEATURES: alpha)\n"
                                + "a material of alphaMode BLEND => glTF: /materials/1, a material of alphaMode BLEND, is read but not drawn yet (FEATURES: alpha)\n"
                                + "a point light => glTF: /extensions/KHR_lights_punctual/lights/0, a point light, is read but not drawn yet (FEATURES: light-point)\n"
                                + "a spot light => glTF: /extensions/KHR_lights_punctual/lights/1, a spot light, is read but not drawn yet (FEATURES: light-spot)\n"
                                + "a skin => glTF: /skins/0, a skin, is read but not drawn yet (FEATURES: skinning)\n"));
+
+    // a primitive's morph targets, beside its own items, their count, read for their accessors alone (rendering.md §
+    // Decided, 2026-12-17); a primitive with none, or an empty list, not listed
+    rest = "\"meshes\": [{\"primitives\": [" + one + ", {\"attributes\": {\"POSITION\": ${p}}, \"mode\": 1, "
+        + "\"targets\": [{\"POSITION\": ${p}}, {\"POSITION\": ${p}, \"NORMAL\": ${p}}]}]}, "
+        + "{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"targets\": []}, "
+        + "{\"attributes\": {\"POSITION\": ${p}}, \"targets\": [{\"POSITION\": ${p}}]}], \"weights\": [0.5]}]";
+    found.add(name: "glTF notDrawn: a primitive's morph targets are listed at /meshes/m/primitives/p/targets with their count, after the primitive's own (FEATURES: morph-targets)",
+              why: expect(got: listOf(bin: ref bin, rest: rest, cameras: true, lights: true),
+                           want: "/meshes/0/primitives/1 lines lines m0 p1 Lines | /meshes/0/primitives/1/targets morph-targets morph m0 p1 x2 | "
+                               + "/meshes/1/primitives/1/targets morph-targets morph m1 p1 x1"));
 
     // a skin, at its pointer, used by a node or by none, read for its references alone (rendering.md § Decided,
     // 2026-12-17, the owner's entry on naming a skin now)
@@ -317,7 +331,14 @@ unsafe fn void gltfNotDrawnCases(ref Verdicts found) {
                     kind: "Invalid", pointer: "/skins/0/inverseBindMatrices", word: "there is no accessor -1: the file has")
         + refusedAt(bin: ref bin, rest: "\"skins\": [{\"joints\": [0]}, {}], \"nodes\": [{}]",
                     kind: "Json", pointer: "/skins/1/joints", word: "missing");
-    found.add(name: "glTF notDrawn: a skin's references are held as every other reference: a node's skin, a joint, a skeleton or inverse bind matrices the file does not have refused at its pointer, and a skin with no joints refused, as glTF requires them",
+    string morph = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"targets\": [{\"POSITION\": ${p}}, ";
+    bad = bad + refusedAt(bin: ref bin, rest: morph + "{\"POSITION\": 9}]}]}]",
+                          kind: "Invalid", pointer: "/meshes/0/primitives/0/targets/1/POSITION", word: "there is no accessor 9: the file has 1")
+        + refusedAt(bin: ref bin, rest: morph + "{\"POSITION\": ${p}, \"NORMAL\": -1}]}]}]",
+                    kind: "Invalid", pointer: "/meshes/0/primitives/0/targets/1/NORMAL", word: "there is no accessor -1: the file has 1")
+        + refusedAt(bin: ref bin, rest: "\"meshes\": [{\"primitives\": [" + one + ", {\"attributes\": {\"POSITION\": ${p}}, \"targets\": [{\"a/b\": 1}]}]}]",
+                    kind: "Invalid", pointer: "/meshes/0/primitives/1/targets/0/a~1b", word: "there is no accessor 1: the file has 1");
+    found.add(name: "glTF notDrawn: a skin's references are held as every other reference: a node's skin, a joint, a skeleton or inverse bind matrices the file does not have refused at its pointer, and a skin with no joints refused, as glTF requires them; and a morph target's accessors, as a primitive's attributes are",
               why: give bad);
 
     // printing: on by default, and off once a program turns it off

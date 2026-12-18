@@ -1241,9 +1241,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   one `BufferAttribute`, until step 2 binds a buffer of the file's own.
 - **A mesh is refused only where it cannot be drawn as the file means it** (kyoten's rendering.md § Decided,
   2026-12-16), each refusal `Invalid` at its pointer:
-  - an attribute or `indices` naming an accessor the file does not have, or a `material` naming a material it does
-    not have, and a node's `mesh` naming a mesh it does not have. An attribute's name is escaped in its pointer as
-    RFC 6901 escapes it, `~` as `~0` and `/` as `~1`;
+  - an attribute, a morph target's attribute or `indices` naming an accessor the file does not have, or a `material`
+    naming a material it does not have, and a node's `mesh` naming a mesh it does not have. An attribute's name is
+    escaped in its pointer as RFC 6901 escapes it, `~` as `~0` and `/` as `~1`;
   - a primitive's attributes of different counts;
   - an index that is not one unsigned integer an item (uint8, uint16 or uint32, not normalized), an index holding its
     type's largest value, which glTF reserves for primitive restart, or an index past the last vertex;
@@ -1280,22 +1280,22 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   `joints`, `skeleton` or `inverseBindMatrices` naming a node or an accessor it does not have. A skin with no `joints`,
   which glTF requires, is `Json` at that member. A skin is read for these alone until the step that draws skins reads
   it whole, and `notDrawn()` names it.
-- **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, or
-  named by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
+- **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, or named
+  by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
   rendering.md § Decided, 2026-12-14 and 2026-12-17): its orthographic cameras, its `POINTS`, `LINES`, `LINE_LOOP` and
-  `LINE_STRIP` primitives, its `MASK` and `BLEND` materials, its point and spot lights, and its skins, named, in that
-  order, each once, whether or not a scene reaches it. A camera or light `loadCameras()` or `loadLights()` turned off is
-  not listed. Each item is a `GLTFNotDrawn`:
+  `LINE_STRIP` primitives, each primitive's morph targets after it, named, its `MASK` and `BLEND` materials, its point
+  and spot lights, and its skins, named, in that order, each once, whether or not a scene reaches it. A camera or light
+  `loadCameras()` or `loadLights()` turned off is not listed. Each item is a `GLTFNotDrawn`:
   - **`item()`, what it is, typed, a `GLTFUndrawn`,** with the file's index of it: `OrthographicCamera`, its
     `GLTFOrthographic` projection (`xmag`, `ymag`, `znear`, `zfar`); `PointLight` and `SpotLight`, its `GLTFPunctual`
     (`color`, linear, `intensity` and `range`, `None` where it reaches to infinity, white at 1 where the file gives
     neither) and a spot's `innerConeAngle` and `outerConeAngle`, 0 and π/4 where the file gives none; `Points`, and
     `Lines` with its `GLTFMode`, whose geometry `meshes()` gives; `AlphaMask`, its `alphaCutoff`, 0.5 where the file gives
-    none, and `AlphaBlend`; and `Skin`, its index alone;
-  - **`pointer()`,** where the file holds it: `/cameras/i`, `/meshes/m/primitives/p`, `/materials/i`,
-    `/extensions/KHR_lights_punctual/lights/i` or `/skins/i`;
+    none, and `AlphaBlend`; `MorphTargets`, a primitive's, how many it has; and `Skin`, its index alone;
+  - **`pointer()`,** where the file holds it: `/cameras/i`, `/meshes/m/primitives/p`, `/meshes/m/primitives/p/targets`,
+    `/materials/i`, `/extensions/KHR_lights_punctual/lights/i` or `/skins/i`;
   - **`feature()`,** the test name of the FEATURES row that will draw it: `camera-ortho`, `light-point`, `light-spot`,
-    `points`, `lines`, `alpha` or `skinning`;
+    `points`, `lines`, `morph-targets`, `alpha` or `skinning`;
   - **`what()` and `message()`:** "an orthographic camera", and the line the loader prints for it,
     `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`.
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each

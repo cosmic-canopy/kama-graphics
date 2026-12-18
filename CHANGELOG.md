@@ -5,12 +5,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
-- **Added: the glTF loader names a file's skins** (kyoten's rendering.md § Decided, 2026-12-17, the owner's entry on
-  naming them now, and 2026-12-18, on their references). `GLTF.notDrawn()` lists each skin after the lights, `Skin`, at
-  `/skins/i`, FEATURES' `skinning`, once each whether or not a node uses it. A skin is read for its references alone, a
-  node's `skin` and a skin's `joints`, `skeleton` and `inverseBindMatrices`, each refused as `Invalid` at its pointer
-  where the file does not have what it names, as every other reference is, and a skin with no `joints` is refused as
-  `Json`. A file with a broken skin was read before, the skin skipped unread.
+- **Added: the glTF loader names a file's skins and morph targets** (kyoten's rendering.md § Decided, 2026-12-17, the
+  owner's entry on naming them now, and 2026-12-18, on their references). `GLTF.notDrawn()` lists each primitive's
+  morph targets after the primitive's own items, `MorphTargets` with how many, at `/meshes/m/primitives/p/targets`,
+  FEATURES' `morph-targets`, and each skin after the lights, `Skin`, at `/skins/i`, FEATURES' `skinning`, once each
+  whether or not a node uses it. Each is read for its references alone, a morph target's accessors, a node's `skin` and
+  a skin's `joints`, `skeleton` and `inverseBindMatrices`, each refused as `Invalid` at its pointer where the file does
+  not have what it names, as every other reference is, and a skin with no `joints` is refused as `Json`. A file with a
+  broken skin or morph target was read before, the skin or targets skipped unread.
 - **Fixed: the glTF loader reads a buffer's uri as glTF's IRI, as three.js r187 does** (kyoten's rendering.md §
   Decided, 2026-12-17, the owner's entry on the uris). A name in UTF-8, as Khronos' own `Unicode❤♻Test` sample names
   its buffer, and one with a space were refused, each byte outside RFC 3986's ASCII set refused by the percent decoder

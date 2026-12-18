@@ -11,13 +11,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `/meshes/m/primitives/p/targets`, FEATURES' `morph-targets`; each material's texture maps after the material's own,
   `TextureMap` with its `GLTFTextureSlot` and texture, at its own pointer, FEATURES' `normal-maps` for a normal map and
   the new `texture-maps` row for the rest; then, after the lights, each skin, `Skin`, at `/skins/i`, FEATURES'
-  `skinning`, and each animation, `Animation`, at `/animations/i`, FEATURES' `clips`, once each whether or not
-  anything uses it. Each is read for its references alone, a morph target's accessors, a texture map's texture, a
-  texture's image and sampler, an image's buffer view, a node's `skin`, a skin's `joints`, `skeleton` and
-  `inverseBindMatrices`, an animation channel's `sampler` and target `node`, and its samplers' `input` and `output`,
-  each refused as `Invalid` at its pointer where the file does not have what it names, as every other reference is,
-  and a member glTF requires of these left out is refused as `Json`. A file with a broken morph target, texture map,
-  skin or animation was read before, each skipped unread.
+  `skinning`, and each animation, `Animation`, at `/animations/i`, FEATURES' `clips`, once each whether or not anything
+  uses it. Each is read for its references alone, a morph target's accessors, a texture map's texture, a texture's image
+  and sampler, and the image `EXT_texture_avif`, `EXT_texture_webp` or `KHR_texture_basisu` gives it, an image's buffer
+  view, a node's `skin`, a skin's `joints`, `skeleton` and `inverseBindMatrices`, an animation channel's `sampler` and
+  target `node`, and its samplers' `input` and `output`, each refused as `Invalid` at its pointer where the file does
+  not have what it names, as every other reference is, and a member glTF requires of these left out is refused as
+  `Json`. A file with a broken morph target, texture map, skin or animation was read before, each skipped unread.
 - **Fixed: the glTF loader reads a buffer's uri as glTF's IRI, as three.js r187 does** (kyoten's rendering.md §
   Decided, 2026-12-17, the owner's entry on the uris). A name in UTF-8, as Khronos' own `Unicode❤♻Test` sample names
   its buffer, and one with a space were refused, each byte outside RFC 3986's ASCII set refused by the percent decoder

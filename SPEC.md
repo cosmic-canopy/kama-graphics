@@ -1320,10 +1320,13 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
   once, at its JSON pointer, or a .glb's framing at its byte, as glTF-Validator would report it (its `main` at 40a561d;
   kyoten's rendering.md § Decided, 2026-12-16), so an author finds the same issue in the validator's report. So far a
-  .glb's framing, the file's own, the buffer, buffer view, accessor, camera, mesh, material, node and light rules, a
-  .glb's framing first, then the file's own, the buffers', the views', the accessors', the cameras', the meshes', the
-  materials', the nodes' and the lights', as `notDrawn()` lists them, a kind `loadCameras()` or `loadLights()` turned
-  off not listed, then a .glb's BIN chunk's, and last the data of the accessors the meshes read:
+  .glb's framing, the file's own, the buffer, buffer view, accessor, camera, mesh, material, node and light rules, in
+  the validator's order (its `lib/src/base/gltf.dart`'s `fromMap`): a .glb's framing first; then what it finds as it
+  reads the file, the file's own, then the accessors', the buffers', the views', the cameras', the materials', each
+  primitive's own, the nodes' and the lights', a kind `loadCameras()` or `loadLights()` turned off not listed; then
+  what it finds as it links the file, the sparse accessors', then each primitive's, the meshes in the file's order,
+  then the animations'; then what it finds once the file is linked; then a .glb's BIN chunk's; and last the data of the
+  accessors the meshes read:
   - **a .glb's framing,** each at the byte of the chunk header it is found in, in the order the validator's GLB reader
     comes to it: a chunk's length not a multiple of 4, `GLB_CHUNK_LENGTH_UNALIGNED`; a BIN chunk after a chunk of
     another type, not second, `GLB_UNEXPECTED_BIN_CHUNK`; an empty BIN chunk, `GLB_EMPTY_BIN_CHUNK`, a note; a chunk of
@@ -1337,6 +1340,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     it; and a minor version past glTF 2.0's, `UNKNOWN_ASSET_MINOR_VERSION` at the asset's `version`, read as glTF 2.0.
     What the validator cannot check of an extension it does not know, its `UNSUPPORTED_EXTENSION`, is not a rule the
     file breaks, and is not listed;
+  - **an accessor's,** used or not, in the validator's order: a `byteOffset` without a `bufferView`,
+    `UNSATISFIED_DEPENDENCY` at it; its `min`, then its `max`, a FLOAT accessor's empty, `EMPTY_ENTITY`, else of another
+    count than its type's, `ARRAY_LENGTH_NOT_IN_LIST`, and an integer accessor's of another count,
+    `ARRAY_LENGTH_NOT_IN_LIST`, else each number not an integer, `ARRAY_TYPE_MISMATCH`, or outside its component type's
+    range, `INVALID_GL_VALUE`, each at it, a bound so broken read as none, as the validator drops it, so a POSITION's is
+    missing; a matrix's `byteOffset` off 4 bytes, `ACCESSOR_MATRIX_ALIGNMENT` at it;
   - **a buffer's,** at its `uri`, in the validator's order: in a .glb, a uri at all, `URI_GLB`, a note; then a data uri
     that Dart's `UriData` does not parse, a media type with no `/` or more than one, or a parameter with no `=` but a
     last `base64`, `INVALID_URI`; else, in a .glb, `DATA_URI_GLB`, and a media type, its escapes decoded and
@@ -1349,29 +1358,32 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **a buffer view's,** used or not, in the validator's order: a `target` glTF does not define, `VALUE_NOT_IN_LIST` at
     it, read as none; a `byteStride` past its `byteLength`, `BUFFER_VIEW_TOO_BIG_BYTE_STRIDE` at it; and a
     `byteStride` on a view of indices, its `target` `ELEMENT_ARRAY_BUFFER`, `BUFFER_VIEW_INVALID_BYTE_STRIDE` at it;
-  - **an accessor's,** used or not, in the validator's order: a `byteOffset` without a `bufferView`,
-    `UNSATISFIED_DEPENDENCY` at it; its `min`, then its `max`, a FLOAT accessor's empty, `EMPTY_ENTITY`, else of another
-    count than its type's, `ARRAY_LENGTH_NOT_IN_LIST`, and an integer accessor's of another count,
-    `ARRAY_LENGTH_NOT_IN_LIST`, else each number not an integer, `ARRAY_TYPE_MISMATCH`, or outside its component type's
-    range, `INVALID_GL_VALUE`, each at it, a bound so broken read as none, as the validator drops it, so a POSITION's is
-    missing; a matrix's `byteOffset` off 4 bytes, `ACCESSOR_MATRIX_ALIGNMENT` at it; then a sparse accessor's indices,
-    then values, each on a view used for vertex data or indices, `BUFFER_VIEW_TARGET_OVERRIDE`, then on a view with a
-    `byteStride`, `BUFFER_VIEW_INVALID_BYTE_STRIDE`, each at its `bufferView`;
   - **a camera's,** in the validator's order: both projections, `ONE_OF_MISMATCH` at the camera, read as its `type`;
     then of the projection its `type` names alone, as the validator parses that one, a `yfov` of π or more,
     `CAMERA_YFOV_GEQUAL_PI` at its `perspective`, and a negative `xmag`, then `ymag`, `CAMERA_XMAG_YMAG_NEGATIVE` at it;
+  - **a material's,** in the validator's order: a `baseColorFactor` number outside 0 to 1, its base color map's
+    `texCoord` below 0, a `metallicFactor` or `roughnessFactor` outside 0 to 1, its metallic-roughness, normal,
+    occlusion and emissive maps' `texCoord` below 0, an `emissiveFactor` number outside 0 to 1, and an `alphaCutoff`
+    below 0, `VALUE_NOT_IN_RANGE` at it, a map's `KHR_texture_transform`'s `texCoord` before its own; an `alphaCutoff`
+    where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it; then its extensions' maps'
+    `texCoord` below 0, each extension in the file's order, `VALUE_NOT_IN_RANGE`. A set below 0 is held to none.
+  - **a primitive's own,** in the validator's order: each attribute name glTF does not define, as its attributes are
+    read, `MESH_PRIMITIVE_INVALID_ATTRIBUTE` at it: a semantic not glTF's, upper case, an index with a leading zero or
+    none, or a second `_`, where a name starting `_` is the application's own; then, at its `attributes`, no
+    `POSITION`, `MESH_PRIMITIVE_NO_POSITION`; a `TANGENT` with no `NORMAL` beside it,
+    `MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL` at the `TANGENT`; a set not numbered from 0 with no gap, COLOR, JOINTS,
+    WEIGHTS and TEXCOORD in turn, `MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY`; and its JOINTS sets other in number than
+    its WEIGHTS sets, a broken set counting none, `MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH`;
+  - **a node's,** a note: a `matrix` that is the identity, `NODE_MATRIX_DEFAULT` at it, compared in float32, as the
+    validator holds a matrix. A node's other rules are refused as it is read (below).
   - **a light's,** in the validator's order: each `color` number outside 0 to 1 and a negative `intensity`,
     `VALUE_NOT_IN_RANGE` at it; a spot light without its `spot`, `UNDEFINED_PROPERTY` at the light, read with its
     cone's defaults, or a `spot` on a light that is not one, `EXTRA_PROPERTY` at it, a note; and a directional light's
     `range`, `VALUE_NOT_IN_RANGE` at 0 or less, as the validator's `exclMin`, else `EXTRA_PROPERTY`, a note;
-  - **a primitive's own,** at its `attributes`, in the validator's order: no `POSITION`, `MESH_PRIMITIVE_NO_POSITION`;
-    a set not numbered from 0 with no gap, COLOR, JOINTS, WEIGHTS and TEXCOORD in turn,
-    `MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY`; and its JOINTS sets other in number than its WEIGHTS sets, a broken
-    set counting none, `MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH`;
-  - **then its attributes',** in the file's order, each attribute's in this order:
-    - an attribute name glTF does not define, `MESH_PRIMITIVE_INVALID_ATTRIBUTE`: a semantic not glTF's, upper case, an
-      index with a leading zero or none, or a second `_`, where a name starting `_` is the application's own;
-    - a `TANGENT` with no `NORMAL` beside it, `MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL`;
+  - **then, as the file is linked, a sparse accessor's,** used or not: its indices, then its values, each on a view used
+    for vertex data or indices, `BUFFER_VIEW_TARGET_OVERRIDE`, then on a view with a `byteStride`,
+    `BUFFER_VIEW_INVALID_BYTE_STRIDE`, each at its `bufferView`;
+  - **then each primitive's attributes',** in the file's order, each attribute's in this order:
     - its accessor used as indices too, `ACCESSOR_USAGE_OVERRIDE`, then its view used for indices or a sparse
       accessor's too, `BUFFER_VIEW_TARGET_OVERRIDE`, or its view's first use with no `target`,
       `BUFFER_VIEW_TARGET_MISSING`, a note;
@@ -1383,9 +1395,6 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
       elements of a length that is not one, packed in a view with no `byteStride`, once for both;
     - an accessor on a view with no `byteStride` that another accessor of the file's attributes uses before it,
       `MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE`, once for each accessor after the view's first;
-    - of an accessor of a format glTF allows, a `NORMAL`, or a `TANGENT`'s x, y and z, off unit length by more than the
-      validator's 0.00674, `ACCESSOR_VECTOR3_NON_UNIT`, a `TANGENT`'s w other than 1 or -1, `ACCESSOR_INVALID_SIGN`,
-      and a float `COLOR_0`'s component outside 0 to 1, `ACCESSOR_NON_CLAMPED`, each counted, with the first;
   - **then its indices',** at its `indices`: its accessor used as a vertex attribute too, `ACCESSOR_USAGE_OVERRIDE`;
     then its view used for vertex data or a sparse accessor's too, `BUFFER_VIEW_TARGET_OVERRIDE`, or its view's first
     use with no `target`, `BUFFER_VIEW_TARGET_MISSING`, a note; then a view with a `byteStride`,
@@ -1400,16 +1409,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     the primitive's TEXCOORD sets, those numbered from 0 with no gap, `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at its
     `material`; then each set no map of its material reads, every set of a primitive with no material,
     `UNUSED_OBJECT` at `/meshes/m/primitives/p/attributes/TEXCOORD_n`, a note;
-  - **a material's,** in the validator's order: a `baseColorFactor` number outside 0 to 1, its base color map's
-    `texCoord` below 0, a `metallicFactor` or `roughnessFactor` outside 0 to 1, its metallic-roughness, normal,
-    occlusion and emissive maps' `texCoord` below 0, an `emissiveFactor` number outside 0 to 1, and an `alphaCutoff`
-    below 0, `VALUE_NOT_IN_RANGE` at it, a map's `KHR_texture_transform`'s `texCoord` before its own; an `alphaCutoff`
-    where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it; then its extensions' maps'
-    `texCoord` below 0, each extension in the file's order, `VALUE_NOT_IN_RANGE`. A set below 0 is held to none.
-  - **a node's,** a note: a `matrix` that is the identity, `NODE_MATRIX_DEFAULT` at it, compared in float32, as the
-    validator holds a matrix. A node's other rules are refused as it is read (below).
-  - **then what the validator finds as it links the file,** a note: an animation's sampler no channel of that
-    animation names, `UNUSED_OBJECT` at `/animations/i/samplers/k`.
+  - **then an animation's,** as the file is linked, a note: a sampler no channel of that animation names,
+    `UNUSED_OBJECT` at `/animations/i/samplers/k`.
   - **then what it finds once the file is linked,** each a note: a node that is no skin's joint and has no children,
     mesh, camera, member of its `extensions` or `extras` but null, `NODE_EMPTY` at the node, a name or a transform
     holding nothing; then each object nothing the loader reads names, `UNUSED_OBJECT` at it, in the validator's order,
@@ -1430,19 +1431,26 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's
     `byteLength` padded to 4, `BUFFER_GLB_CHUNK_TOO_BIG` at the buffer, as the validator finds it as it loads the
     file's resources.
-  - **the data of each accessor a primitive reads,** after every other kind's, in the file's order of accessors, each
-    once however many primitives read it, as the validator checks the data after it links the file: a FLOAT NaN or
-    infinite, `ACCESSOR_INVALID_FLOAT` at the accessor, counted, with the first; then each component's `min`, then each
-    component's `max`, a kept bound other than the data's least or greatest, `ACCESSOR_MIN_MISMATCH` or
-    `ACCESSOR_MAX_MISMATCH`, then the elements past it, counted, `ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND` or
-    `ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND`, each at the component. A FLOAT accessor's bound is rounded to float32, as the
-    validator reads it, and an integer accessor's is held to its integers as they are, a normalized one's too. The data
-    is as read, a sparse accessor's values put in. An accessor no primitive reads is not read, so its data is not
-    checked, and one of neither a `bufferView` nor sparse values holds zeros, whose data the validator does not check,
-    so neither does the loader, its triangles included. After an accessor's own, a note for each `TRIANGLES` primitive
-    that reads it as indices, in the file's order of meshes: its triangles that name one vertex twice, degenerate,
-    `ACCESSOR_INDEX_TRIANGLE_DEGENERATE` at the primitive's `indices`, counted with its triangles, as the validator
-    checks each primitive's indices.
+  - **the data of each accessor a primitive reads,** after every other kind's, each accessor's once however many
+    primitives read it, in the order the validator checks the data after it links the file
+    (`lib/src/data_access/validate_accessors.dart`), the order it gives each accessor its first checker: each FLOAT
+    accessor and each whose `min` or `max` it holds, in the file's order, as it reads them, then the rest as the meshes
+    link them, each primitive's attributes and then its indices. Of an accessor, first what one of its values breaks,
+    each named in the order of the first value it is found at, a value's in the order the validator adds its checkers,
+    each counted, with the first: a FLOAT NaN or infinite, `ACCESSOR_INVALID_FLOAT` at the accessor; and, for each
+    primitive that reads it with a format glTF allows, at that primitive's attribute, a `NORMAL`, or a `TANGENT`'s x, y
+    and z, off unit length by more than the validator's 0.00674, `ACCESSOR_VECTOR3_NON_UNIT`, a `TANGENT`'s w other than
+    1 or -1, `ACCESSOR_INVALID_SIGN`, and a float `COLOR_0`'s component outside 0 to 1, `ACCESSOR_NON_CLAMPED`; then
+    each component's `min`, then each component's `max`, a kept bound other than the data's least or greatest,
+    `ACCESSOR_MIN_MISMATCH` or `ACCESSOR_MAX_MISMATCH`, then the elements past it, counted,
+    `ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND` or `ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND`, each at the component. A FLOAT
+    accessor's bound is rounded to float32, as the validator reads it, and an integer accessor's is held to its integers
+    as they are, a normalized one's too. The data is as read, a sparse accessor's values put in. An accessor no
+    primitive reads is not read, so its data is not checked, and one of neither a `bufferView` nor sparse values holds
+    zeros, whose data the validator does not check, so neither does the loader, its triangles included. After an
+    accessor's own, a note for each `TRIANGLES` primitive that reads it as indices, in the file's order of meshes: its
+    triangles that name one vertex twice, degenerate, `ACCESSOR_INDEX_TRIANGLE_DEGENERATE` at the primitive's `indices`,
+    counted with its triangles, as the validator checks each primitive's indices.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the

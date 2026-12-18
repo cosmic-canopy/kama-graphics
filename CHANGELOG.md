@@ -5,6 +5,15 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Fixed: the glTF loader lists a file's issues in glTF-Validator's order,** as its `GLTF.issues()` promised: what the
+  validator finds as it reads the file, the file's own, then the accessors', buffers', views', cameras', materials',
+  each primitive's own, the nodes' and the lights'; then what it finds as it links the file, the sparse accessors',
+  each primitive's and the animations'; then once it is linked; then the data. The loader listed each kind's whole,
+  the buffers and views before the accessors and the meshes before the materials, each primitive's own issues beside
+  its links, an invalid attribute name after the sets' numbering, and what an attribute's data breaks with its links.
+  Now each primitive's attribute names glTF does not define come first, as the validator reads them, and an attribute's
+  data breaches come with the data, each accessor's in the order the validator checks them, at the first value each is
+  found at.
 - **Fixed: the glTF loader no longer checks the data of an accessor of neither a `bufferView` nor sparse values,** as
   glTF-Validator does not: such an accessor holds zeros, which named every NORMAL and TANGENT of it off unit length, a
   TANGENT's sign broken, its `min` and `max` other than its data, and, where the notes are checked, every triangle of

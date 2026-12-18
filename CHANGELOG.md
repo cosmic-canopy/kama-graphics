@@ -44,16 +44,17 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   length, a tangent's w other than 1 or -1, a float `COLOR_0` outside 0 to 1, a primitive with no `POSITION`, a
   `TANGENT` with no `NORMAL`, sets not numbered from 0 with no gap, JOINTS and WEIGHTS sets that differ, accessors
   sharing a view with no `byteStride`, and a count a primitive's mode cannot draw whole; the material rules, a factor
-  outside 0 to 1, an `alphaCutoff` below 0 or where `alphaMode` is not `MASK`; a node's matrix the identity; the camera
-  rules, both projections, a `yfov` of π or more and a negative `xmag` or `ymag`; and the light rules, a colour outside
-  0 to 1, a negative intensity, a directional light's `range`, a `spot` on a light that is not one and a spot light
-  without one. A kind `loadCameras()` or `loadLights()` turned off is not listed. `parse` prints each after what it does
-  not draw, `@kama/graphics: glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`, under the same
-  `printNotices()`. Each issue has its severity, `GLTFSeverity`, the validator's: an Error, a Warning, or a note,
-  Information or a Hint (kyoten's rendering.md § Decided, 2026-12-17); the notes are checked and listed only when
-  `GLTFLoader.checkNotes()` asks for them, false by default, among them a directional light's `range`, a `spot` on a
-  light that is not one, a view of vertex data or indices without a `target`, a node's matrix the identity, and a
-  `TRIANGLES` primitive's degenerate triangles, counted; and no issue fails a load.
+  outside 0 to 1, an `alphaCutoff` below 0 or where `alphaMode` is not `MASK`; a node's matrix the identity, and a node
+  that holds nothing; the camera rules, both projections, a `yfov` of π or more and a negative `xmag` or `ymag`; and the
+  light rules, a colour outside 0 to 1, a negative intensity, a directional light's `range`, a `spot` on a light that is
+  not one and a spot light without one. A kind `loadCameras()` or `loadLights()` turned off is not listed. `parse`
+  prints each after what it does not draw,
+  `@kama/graphics: glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`, under the same `printNotices()`. Each
+  issue has its severity, `GLTFSeverity`, the validator's: an Error, a Warning, or a note, Information or a Hint
+  (kyoten's rendering.md § Decided, 2026-12-17); the notes are checked and listed only when `GLTFLoader.checkNotes()`
+  asks for them, false by default, among them a directional light's `range`, a `spot` on a light that is not one, a view
+  of vertex data or indices without a `target`, a node's matrix the identity, and a `TRIANGLES` primitive's degenerate
+  triangles, counted; and no issue fails a load.
 - **Added: the glTF loader names what a file holds that the library does not draw yet** (kyoten's rendering.md §
   Decided, 2026-12-14, the owner's entry on what the loader cannot draw yet). `GLTF.notDrawn()` lists each orthographic
   camera, point and spot light, `POINTS`, `LINES`, `LINE_LOOP` and `LINE_STRIP` primitive, and `MASK` and `BLEND`

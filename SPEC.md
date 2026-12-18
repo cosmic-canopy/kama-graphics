@@ -1389,6 +1389,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `alphaCutoff` where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it.
   - **a node's,** a note: a `matrix` that is the identity, `NODE_MATRIX_DEFAULT` at it, compared in float32, as the
     validator holds a matrix. A node's other rules are refused as it is read (below).
+  - **then what the validator finds once it links the file,** each a note: a node that is no skin's joint and has no
+    children, mesh, camera, member of its `extensions` or `extras` but null, `NODE_EMPTY` at the node, a name or a
+    transform holding nothing.
   - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's
     `byteLength` padded to 4, `BUFFER_GLB_CHUNK_TOO_BIG` at the buffer, as the validator finds it as it loads the
     file's resources.

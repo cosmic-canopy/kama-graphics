@@ -1,19 +1,20 @@
 // The glTF 2.0 document's JSON as typed records, which kama's derived reader fills (`@generate(Deserializable)`, read
-// by `std::serialization::text::json`, not strict). A key a record does not name, as `extras`, an extension the loader
-// does not read or a member a later glTF adds, is skipped. A wrong type, or a member glTF requires left out, is refused
-// with the path to it, which the loader gives as its JSON pointer. Every member glTF makes optional is `Optional` or
-// `@field(default)`, since the reader refuses a member it is not told may be absent. From cosmic-forge's and
-// the-mallow-man's `gltf::schema`, which read the subset their games use; this one grows a step at a time to the whole
-// of glTF 2.0. Integers that count bytes are `int64`, as JSON's integers reach past 32 bits, and every one is held to
-// its range by the loader before it is used.
+// by `std::serialization::text::json`, not strict). A key a record does not name, as a material's `extras`, an
+// extension the loader does not read or a member a later glTF adds, is skipped. A wrong type, or a member glTF requires
+// left out, is refused with the path to it, which the loader gives as its JSON pointer. Every member glTF makes
+// optional is `Optional` or `@field(default)`, since the reader refuses a member it is not told may be absent. From
+// cosmic-forge's and the-mallow-man's `gltf::schema`, which read the subset their games use; this one grows a step at a
+// time to the whole of glTF 2.0. Integers that count bytes are `int64`, as JSON's integers reach past 32 bits, and
+// every one is held to its range by the loader before it is used.
 
-import { std::collections::DynamicArray, std::collections::OrderedMap };
+import { std::collections::DynamicArray, std::collections::OrderedMap, std::memory::Owned };
 export {
     GltfJson, GltfAssetJson, GltfBufferJson, GltfBufferViewJson, GltfAccessorJson, GltfSparseJson, GltfSparseIndicesJson,
     GltfSparseValuesJson, GltfNodeJson, GltfSceneJson, GltfPrimitiveJson, GltfMeshJson, GltfPbrJson, GltfMaterialJson,
     GltfPerspectiveJson, GltfOrthographicJson, GltfCameraJson, GltfSpotJson, GltfLightJson, GltfLightsJson,
     GltfExtensionsJson, GltfNodeLightJson, GltfNodeExtensionsJson, GltfSkinJson, GltfTargetJson, GltfChannelJson,
     GltfSamplerJson, GltfAnimationJson, GltfTextureInfoJson, GltfTextureJson, GltfImageJson, GltfTextureSamplerJson,
+    GltfGivenJson,
 };
 
 // `asset`: the version is required, the rest is words.
@@ -128,16 +129,62 @@ type value GltfNodeLightJson {
     public ctor make() { }
 }
 
-// `nodes[i].extensions`: those the loader reads.
-@generate(Deserializable)
-type value GltfNodeExtensionsJson {
-    @field(name: "KHR_lights_punctual") public Optional<GltfNodeLightJson> lightsPunctual = Optional::None;
+// A member read for whether the file gives it, its value skipped: `Optional` of it is None where the member is absent
+// or null, as glTF-Validator reads a node's `extras` for NODE_EMPTY (40a561d, `lib/src/utils.dart`'s `getExtras`).
+type value GltfGivenJson implements Deserializable<This> {
+    public ctor Result<GltfGivenJson, Owned<Error>> deserialize(Deserializer r) {
+        r.skipValue();
+        if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+        return Result::Ok(value: GltfGivenJson.made());
+    }
+
+    ctor made() { }
+}
+
+// `nodes[i].extensions`: those the loader reads, and how many members it has, each counted whether the loader reads
+// it or not, an `extensions` with none counting as none for glTF-Validator's NODE_EMPTY (40a561d,
+// `lib/src/utils.dart`'s `getExtensions`). Read by hand, as a derived reader counts no member it skips (kama's KY-90),
+// as the derived reader reads it: an error in the light given with its name, and each other member skipped, a skip
+// that fails ending the read.
+type value GltfNodeExtensionsJson implements Deserializable<This> {
+    public Optional<GltfNodeLightJson> lightsPunctual = Optional::None;
+    isize members = 0;
 
     public ctor make() { }
+
+    public ctor Result<GltfNodeExtensionsJson, Owned<Error>> deserialize(Deserializer r) {
+        GltfNodeExtensionsJson out = GltfNodeExtensionsJson.make();
+        r.beginObject(count: 0);
+        while (r.moreFields()) {
+            FieldKey key = r.field();
+            string name = match (give key) {
+                case Name(name: n): { := give n; }
+                case Id(id: _): { r.fail(); := ""; }
+                case Position(rank: _): { r.fail(); := ""; }
+            };
+            if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+            out.members = out.members + 1;
+            if (name == "KHR_lights_punctual") {
+                Result<GltfNodeLightJson, Owned<Error>> light = GltfNodeLightJson.deserialize(r: r);
+                match (give light) {
+                    case Ok(value: l): { out.lightsPunctual = Optional::Some(value: l); }
+                    case Err(error: e): { return Result::Err(error: DeError::inField(error: give e, name: give name)); }
+                };
+            } else {
+                r.unknownField();
+            }
+        }
+        r.endObject();
+        if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+        return Result::Ok(value: out);
+    }
+
+    // How many members it has, those the loader does not read among them.
+    public const fn isize memberCount() { return this.members; }
 }
 
 // `nodes[i]`: its children, its transform, a matrix or a translation, rotation and scale, its mesh, its camera, its
-// light, its skin and its name. Its weights are read with the morph targets.
+// light, its skin and its name, and whether it has extras. Its weights are read with the morph targets.
 @generate(Deserializable)
 type resource GltfNodeJson {
     @field(default) DynamicArray<int64> children = DynamicArray.empty();
@@ -150,6 +197,7 @@ type resource GltfNodeJson {
     @field Optional<DynamicArray<float64>> scale = Optional::None;
     @field Optional<string> name = Optional::None;
     @field Optional<GltfNodeExtensionsJson> extensions = Optional::None;
+    @field Optional<GltfGivenJson> extras = Optional::None;
 
     public ctor make() { }
 
@@ -162,6 +210,12 @@ type resource GltfNodeJson {
     public const fn Optional<int64> meshIndex() { return this.mesh; }
     public const fn Optional<int64> cameraIndex() { return this.camera; }
     public const fn Optional<int64> skinIndex() { return this.skin; }
+    // How many members its `extensions` has, 0 where it has none.
+    public const fn isize extensionCount() {
+        return match (this.extensions) { case Some(value: e): e.memberCount(); case None: 0; };
+    }
+    // Does it have extras, not null?
+    public const fn bool hasExtras() { return this.extras.isSome(); }
     // The light its `KHR_lights_punctual` names, None where it has none.
     public const fn Optional<int64> lightIndex() {
         return match (this.extensions) {

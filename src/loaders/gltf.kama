@@ -392,7 +392,8 @@ type enum GLTFRule {
     InvalidUri,                                    // a uri that does not parse: its scheme, or a data uri's parameters
     BufferGlbChunkTooBig,                          // a .glb's BIN chunk past its buffer's byteLength padded to 4
     NodeMatrixDefault,                             // a node's matrix the identity
-    AccessorIndexTriangleDegenerate                // a TRIANGLES primitive's triangles with two indices the same
+    AccessorIndexTriangleDegenerate,               // a TRIANGLES primitive's triangles with two indices the same
+    NodeEmpty                                      // a node that is no joint and holds nothing
 }
 
 // How much an issue weighs, glTF-Validator's four levels (40a561d, `lib/src/errors.dart`'s `Severity`; kyoten's
@@ -466,6 +467,7 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case BufferGlbChunkTooBig: GLTFSeverity::Warning;
         case NodeMatrixDefault: GLTFSeverity::Information;
         case AccessorIndexTriangleDegenerate: GLTFSeverity::Information;
+        case NodeEmpty: GLTFSeverity::Information;
     };
 }
 
@@ -538,6 +540,7 @@ fn string codeOf(GLTFRule rule) {
         case BufferGlbChunkTooBig: "BUFFER_GLB_CHUNK_TOO_BIG";
         case NodeMatrixDefault: "NODE_MATRIX_DEFAULT";
         case AccessorIndexTriangleDegenerate: "ACCESSOR_INDEX_TRIANGLE_DEGENERATE";
+        case NodeEmpty: "NODE_EMPTY";
     };
 }
 
@@ -567,6 +570,7 @@ type resource GLTFIssue {
     friend bufferIssues[holding];
     friend chunkPadding[holding];
     friend nodeIssues[holding];
+    friend emptyNodeIssues[holding];
     friend AccessorData[holding];
 
     ctor holding(GLTFRule rule, string pointer, string what) {
@@ -1034,6 +1038,29 @@ fn void nodeIssues(const ref GltfJson json, bool notes, ref DynamicArray<GLTFIss
             }
             case None: { }
         };
+    }
+}
+
+// Each node that holds nothing, added to `out` as glTF-Validator finds it once the file is linked (40a561d,
+// `lib/src/base/gltf.dart:283`): no skin's joint, and no children, mesh, camera, member of its `extensions` or
+// `extras` but null, NODE_EMPTY, a note, only where `notes` asks for them. A name or a transform holds nothing.
+fn void emptyNodeIssues(const ref GltfJson json, bool notes, ref DynamicArray<GLTFIssue> out) {
+    if (!notes) { return; }
+    DynamicArray<bool> joint = DynamicArray.empty();
+    for (isize i = 0; i < json.nodeCount(); i = i + 1) { joint.add(item: false); }
+    for (isize k = 0; k < json.skinCount(); k = k + 1) {
+        for (isize j = 0; j < json.skinAt(at: k).jointList().length(); j = j + 1) {
+            joint[cast<isize>(json.skinAt(at: k).jointList()[j])] = true;
+        }
+    }
+    for (isize i = 0; i < json.nodeCount(); i = i + 1) {
+        bool holds = joint[i] || json.nodeAt(at: i).kids().length() > 0 || json.nodeAt(at: i).meshIndex().isSome()
+            || json.nodeAt(at: i).cameraIndex().isSome() || json.nodeAt(at: i).extensionCount() > 0
+            || json.nodeAt(at: i).hasExtras();
+        if (!holds) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::NodeEmpty, pointer: "/nodes/${i}",
+                                            what: "it is no skin's joint and has no children, mesh, camera, extensions or extras"));
+        }
     }
 }
 
@@ -3022,8 +3049,9 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: json, cameras: cameras, lights: lights);
     // the rules the file breaks: a .glb's framing, the file's own, its buffers', its views', its accessors', its
-    // cameras', then its meshes', found as they are built, its materials', its nodes', its lights', a .glb's BIN
-    // chunk's, and last the data of the accessors the meshes read
+    // cameras', then its meshes', found as they are built, its materials', its nodes', its lights', then what the
+    // validator finds once the file is linked, its empty nodes, then a .glb's BIN chunk's, and last the data of the
+    // accessors the meshes read
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
     framingIssues(found: framing, notes: notes, out: ref issues);
     fileIssues(json: json, out: ref issues);
@@ -3042,6 +3070,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     materialIssues(json: parser.document(), out: ref issues);
     nodeIssues(json: parser.document(), notes: notes, out: ref issues);
     lightIssues(json: parser.document(), lights: lights, notes: notes, out: ref issues);
+    emptyNodeIssues(json: parser.document(), notes: notes, out: ref issues);
     chunkPadding(json: parser.document(), binLength: binLength, out: ref issues);
     data.listed(out: ref issues);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);

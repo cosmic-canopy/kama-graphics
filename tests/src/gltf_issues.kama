@@ -164,6 +164,7 @@ fn string ruleName(GLTFRule r) {
         case BufferGlbChunkTooBig: "BufferGlbChunkTooBig";
         case NodeMatrixDefault: "NodeMatrixDefault";
         case AccessorIndexTriangleDegenerate: "AccessorIndexTriangleDegenerate";
+        case NodeEmpty: "NodeEmpty";
     };
 }
 
@@ -1769,6 +1770,12 @@ fn string textNotedOf(const ref string json) {
     };
 }
 
+// As `textRuledOf`, the document's notes checked too.
+fn string textNotedRuledOf(const ref string json, GLTFRule rule) {
+    Result<GLTF, GLTFError> r = noting(file: textBytes(s: json));
+    return ruledIn(r: r, rule: rule);
+}
+
 // The notes the loader checks behind `checkNotes()` beside the ones of each kind's own group, each as glTF-Validator
 // (40a561d) finds it: a node's identity `matrix` (`lib/src/base/node.dart`), and a triangle primitive's degenerate
 // triangles (`lib/src/base/mesh.dart`'s `IndexBufferIntegerChecker`).
@@ -1785,15 +1792,36 @@ fn void gltfNoteIssueCases(ref Verdicts found) {
     string nodes = "{\"asset\": {\"version\": \"2.0\"}, \"nodes\": [{\"matrix\": " + identity + "}, {\"matrix\": " + near + "}, "
         + "{\"matrix\": " + scaled + "}, {\"matrix\": " + moved + "}, {\"translation\": [0, 0, 0]}, {}, {\"matrix\": " + ones + "}]}";
     found.add(name: "glTF issues: a node's matrix that is the identity, as float32 holds it, is a note, NODE_MATRIX_DEFAULT, listed only when the notes are checked",
-              why: expect(got: textNotedOf(json: nodes), want: "/nodes/0/matrix NODE_MATRIX_DEFAULT | /nodes/1/matrix NODE_MATRIX_DEFAULT")
+              why: expect(got: textNotedOf(json: nodes), want: "/nodes/0/matrix NODE_MATRIX_DEFAULT | /nodes/1/matrix NODE_MATRIX_DEFAULT | /nodes/0 NODE_EMPTY | "
+                               + "/nodes/1 NODE_EMPTY | /nodes/2 NODE_EMPTY | /nodes/3 NODE_EMPTY | /nodes/4 NODE_EMPTY | /nodes/5 NODE_EMPTY | /nodes/6 NODE_EMPTY")
                  + expect(got: textIssuesOf(json: nodes), want: ""));
 
     // the nodes' after the materials' and before the lights'
     string around = "{\"asset\": {\"version\": \"2.0\"}, \"materials\": [{\"emissiveFactor\": [0, 3, 0]}], \"nodes\": [{\"matrix\": " + identity + "}], "
         + "\"extensionsUsed\": [\"KHR_lights_punctual\"], \"extensions\": {\"KHR_lights_punctual\": {\"lights\": [{\"type\": \"point\", \"intensity\": -1}]}}}";
-    found.add(name: "glTF issues: a node's issues come after the materials' and before the lights'",
+    found.add(name: "glTF issues: a node's issues come after the materials' and before the lights', and an empty node after the lights', as the validator finds it once the file is linked",
               why: expect(got: textNotedOf(json: around),
-                           want: "/materials/0/emissiveFactor/1 VALUE_NOT_IN_RANGE | /nodes/0/matrix NODE_MATRIX_DEFAULT | /extensions/KHR_lights_punctual/lights/0/intensity VALUE_NOT_IN_RANGE"));
+                           want: "/materials/0/emissiveFactor/1 VALUE_NOT_IN_RANGE | /nodes/0/matrix NODE_MATRIX_DEFAULT | /extensions/KHR_lights_punctual/lights/0/intensity VALUE_NOT_IN_RANGE | "
+                               + "/nodes/0 NODE_EMPTY"));
+
+    // a node that holds nothing, glTF-Validator's NODE_EMPTY (`lib/src/base/gltf.dart:283`): no skin's joint, and no
+    // children, mesh, camera, extensions or extras; a name or a transform holds nothing, and an `extensions` with no
+    // member and an `extras` of null are none, as the validator reads them (`lib/src/utils.dart`'s `getExtensions` and
+    // `getExtras`)
+    string zeros = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    string held = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 36, \"uri\": \"data:application/octet-stream;base64," + zeros + "\"}], "
+        + "\"bufferViews\": [{\"buffer\": 0, \"byteLength\": 36}], \"accessors\": [{\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, "
+        + "\"type\": \"VEC3\", \"min\": [0, 0, 0], \"max\": [0, 0, 0]}], \"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": 0}}]}], "
+        + "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 1, \"znear\": 0.1}}], "
+        + "\"extensionsUsed\": [\"KHR_lights_punctual\", \"EXT_other\"], \"extensions\": {\"KHR_lights_punctual\": {\"lights\": [{\"type\": \"point\"}]}}, "
+        + "\"skins\": [{\"joints\": [11]}], \"nodes\": [{}, {\"children\": [2]}, {\"name\": \"leaf\", \"translation\": [1, 2, 3]}, {\"mesh\": 0}, "
+        + "{\"camera\": 0}, {\"extensions\": {\"KHR_lights_punctual\": {\"light\": 0}}}, {\"extensions\": {\"EXT_other\": {}}}, {\"extensions\": {}}, "
+        + "{\"extras\": {\"note\": 1}}, {\"extras\": 5}, {\"extras\": null}, {}]}";
+    string empty = "it is no skin's joint and has no children, mesh, camera, extensions or extras";
+    found.add(name: "glTF issues: a node that is no skin's joint and has no children, mesh, camera, extensions or extras is a note, NODE_EMPTY, at /nodes/i, an empty extensions or a null extras none, listed only when the notes are checked",
+              why: expect(got: textNotedRuledOf(json: held, rule: GLTFRule::NodeEmpty),
+                          want: "/nodes/0: " + empty + "\n/nodes/2: " + empty + "\n/nodes/7: " + empty + "\n/nodes/10: " + empty + "\n")
+                 + expect(got: textRuledOf(json: held, rule: GLTFRule::NodeEmpty), want: ""));
 
     // a triangle primitive's degenerate triangles, each primitive's that reads them, its first and its last triangle
     // among them, its indices after its positions in the file's accessors
@@ -1824,9 +1852,10 @@ fn void gltfNoteIssueCases(ref Verdicts found) {
                           want: A + "${p}/min/0 ACCESSOR_MIN_MISMATCH | " + A + "${q}/min/0 ACCESSOR_MIN_MISMATCH | " + A + "${q}/min/0 ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND"));
 
     // each note's severity and words
-    found.add(name: "glTF issues: a node's identity matrix and a primitive's degenerate triangles are Information, and each says what it is",
+    found.add(name: "glTF issues: a node's identity matrix, an empty node and a primitive's degenerate triangles are Information, and each says what it is",
               why: expect(got: servedLinesOf(file: textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"nodes\": [{\"matrix\": " + identity + "}]}")),
-                           want: "glTF: /nodes/0/matrix, it is the identity, which a node has where it gives no matrix (glTF-Validator: NODE_MATRIX_DEFAULT, Information)\n")
+                           want: "glTF: /nodes/0/matrix, it is the identity, which a node has where it gives no matrix (glTF-Validator: NODE_MATRIX_DEFAULT, Information)\n"
+                               + "glTF: /nodes/0, it is no skin's joint and has no children, mesh, camera, extensions or extras (glTF-Validator: NODE_EMPTY, Information)\n")
                  + expect(got: notedRuledOf(bin: ref bin, rest: primitives, rule: GLTFRule::AccessorIndexTriangleDegenerate),
                           want: P + "0/indices: 3 of its 5 triangles are degenerate, two of their indices the same\n"
                               + P + "3/indices: 3 of its 5 triangles are degenerate, two of their indices the same\n")

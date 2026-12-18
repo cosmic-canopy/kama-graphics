@@ -1,15 +1,16 @@
-// A glTF file's nodes, scenes and skins held to glTF 2.0's rules as Khronos' glTF-Validator holds them (its `main` at
-// 40a561d), a node's transform as three.js r187's `GLTFLoader` sets it, and the names its `createUniqueName` gives.
-// Every check walks the file without recursion, in time linear in its nodes, so a deep or hostile hierarchy is read or
-// refused, never a stack overflow.
+// A glTF file's nodes, scenes, skins and animations held to glTF 2.0's rules as Khronos' glTF-Validator holds them (its
+// `main` at 40a561d), a node's transform as three.js r187's `GLTFLoader` sets it, and the names its `createUniqueName`
+// gives. Every check walks the file without recursion, in time linear in its nodes, so a deep or hostile hierarchy is
+// read or refused, never a stack overflow.
 
 import {
     std::collections::DynamicArray, std::collections::Map,
     std::math::F32Vec3, std::math::F32Quat, std::math::sqrt, std::math::abs,
-    GltfJson, GltfNodeJson,
+    GltfJson, GltfNodeJson, GltfChannelJson, GltfSamplerJson,
 };
 export {
-    Refusal, refused, fitsFloat32, parentsOf, scenesRefusal, skinsRefusal, NodeTransform, transformOf, UniqueNames,
+    Refusal, refused, fitsFloat32, parentsOf, scenesRefusal, skinsRefusal, animationsRefusal, NodeTransform,
+    transformOf, UniqueNames,
 };
 
 comptime float64 UNIT_SLACK = 0.00769;     // glTF-Validator's unitLengthThresholdVec4, how far a rotation may be off unit
@@ -359,6 +360,50 @@ fn Optional<Refusal> skinsRefusal(const ref GltfJson json) {
             }
             case None: { }
         };
+    }
+    return Optional::None;
+}
+
+// The file's animations' references, each held as every reference the loader reads (kyoten's rendering.md § Decided,
+// 2026-12-18): each channel's sampler, of its animation's own, and the node it animates, then each sampler's input and
+// output accessors, in the file's order, refused at its pointer where the file does not have what it names. A channel
+// that names no node, as `KHR_animation_pointer`'s, names nothing here. An animation is read for these alone until the
+// step that plays clips.
+fn Optional<Refusal> animationsRefusal(const ref GltfJson json) {
+    int64 nodes = cast<int64>(json.nodeCount());
+    int64 accessors = cast<int64>(json.accessorCount());
+    for (isize i = 0; i < json.animationCount(); i = i + 1) {
+        int64 samplers = cast<int64>(json.animationAt(at: i).samplerList().length());
+        for (isize c = 0; c < json.animationAt(at: i).channelList().length(); c = c + 1) {
+            GltfChannelJson channel = json.animationAt(at: i).channelList()[c];
+            int64 s = channel.sampler;
+            if (s < 0 || s >= samplers) {
+                return refused(pointer: "/animations/${i}/channels/${c}/sampler",
+                               why: "there is no sampler ${s}: the animation has ${samplers}");
+            }
+            match (channel.target.node) {
+                case Some(value: x): {
+                    if (x < 0 || x >= nodes) {
+                        return refused(pointer: "/animations/${i}/channels/${c}/target/node",
+                                       why: "there is no node ${x}: the file has ${nodes}");
+                    }
+                }
+                case None: { }
+            };
+        }
+        for (isize k = 0; k < json.animationAt(at: i).samplerList().length(); k = k + 1) {
+            GltfSamplerJson sampler = json.animationAt(at: i).samplerList()[k];
+            int64 input = sampler.input;
+            if (input < 0 || input >= accessors) {
+                return refused(pointer: "/animations/${i}/samplers/${k}/input",
+                               why: "there is no accessor ${input}: the file has ${accessors}");
+            }
+            int64 output = sampler.output;
+            if (output < 0 || output >= accessors) {
+                return refused(pointer: "/animations/${i}/samplers/${k}/output",
+                               why: "there is no accessor ${output}: the file has ${accessors}");
+            }
+        }
     }
     return Optional::None;
 }

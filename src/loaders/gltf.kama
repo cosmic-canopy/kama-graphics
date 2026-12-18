@@ -1419,6 +1419,13 @@ fn string viewUseWords(int64 use) {
     return use == 1 ? "vertex data" : use == 2 ? "indices" : "a sparse accessor's indices or values";
 }
 
+// Whether `accessor` holds data of its own, a bufferView or sparse values: one of neither is zeros, and glTF-Validator
+// checks no data of it (40a561d, `lib/src/data_access/validate_accessors.dart`'s `_guardAccessor`), so neither does the
+// loader.
+fn bool filled(const ref GltfAccessorJson accessor) {
+    return accessor.view().isSome() || accessor.sparseOf().isSome();
+}
+
 // What an attribute's data breaks, found as its accessor is read: the attribute's name and the rule's words.
 type resource Breach {
     string name;
@@ -1817,8 +1824,10 @@ type resource GLTFParser {
             bool normalized = this.json.accessorAt(at: cast<isize>(a)).isNormalized();
             bool allowed = hasFormats(family: family)
                 && formatAllowed(family: family, shape: shape, component: component, normalized: normalized);
-            dataBreaches(name: name, a: attribute, allowed: allowed, floating: component == 5126, into: ref breaches);
-            data.check(a: cast<isize>(a), accessor: this.json.accessorAt(at: cast<isize>(a)), values: attribute);
+            if (filled(accessor: this.json.accessorAt(at: cast<isize>(a)))) {
+                dataBreaches(name: name, a: attribute, allowed: allowed, floating: component == 5126, into: ref breaches);
+                data.check(a: cast<isize>(a), accessor: this.json.accessorAt(at: cast<isize>(a)), values: attribute);
+            }
             g.setAttribute(name: threeName(name: name), attribute: give attribute);
         }
         if (vertices < 0) { vertices = 0; }
@@ -1829,7 +1838,9 @@ type resource GLTFParser {
                     case Ok(value: v): give v;
                     case Err(error: e): { return Result::Err(error: give e); }
                 };
-                data.check(a: cast<isize>(x), accessor: this.json.accessorAt(at: cast<isize>(x)), values: index);
+                if (filled(accessor: this.json.accessorAt(at: cast<isize>(x)))) {
+                    data.check(a: cast<isize>(x), accessor: this.json.accessorAt(at: cast<isize>(x)), values: index);
+                }
                 // refused as `setIndex` refuses it, in the loader's own words
                 Result<Unit, GeometryError> set = g.setIndex(index: give index);
                 match (set) {
@@ -1903,19 +1914,21 @@ type resource GLTFParser {
                 }
                 Shared<BufferGeometry> geometry = copy geometries[slot];
                 // a TRIANGLES primitive's degenerate triangles, each primitive's, its geometry's indices as written, read
-                // only where the notes are checked
+                // only where the notes are checked and the indices hold data of their own
                 if (data.noting && this.json.meshAt(at: m).primitiveList()[j].modeNumber() == 4) {
                     match (this.json.meshAt(at: m).primitiveList()[j].indexAccessor()) {
                         case Some(value: x): {
-                            isize total = geometry.deref().indexCount() / 3;
-                            isize flat = 0;
-                            for (isize t = 0; t < total; t = t + 1) {
-                                uint32 i0 = geometry.deref().indexAt(at: 3 * t);
-                                uint32 i1 = geometry.deref().indexAt(at: 3 * t + 1);
-                                uint32 i2 = geometry.deref().indexAt(at: 3 * t + 2);
-                                if (i0 == i1 || i1 == i2 || i2 == i0) { flat = flat + 1; }
+                            if (filled(accessor: this.json.accessorAt(at: cast<isize>(x)))) {
+                                isize total = geometry.deref().indexCount() / 3;
+                                isize flat = 0;
+                                for (isize t = 0; t < total; t = t + 1) {
+                                    uint32 i0 = geometry.deref().indexAt(at: 3 * t);
+                                    uint32 i1 = geometry.deref().indexAt(at: 3 * t + 1);
+                                    uint32 i2 = geometry.deref().indexAt(at: 3 * t + 2);
+                                    if (i0 == i1 || i1 == i2 || i2 == i0) { flat = flat + 1; }
+                                }
+                                data.degenerate(a: cast<isize>(x), at: "/meshes/${m}/primitives/${j}/indices", count: flat, total: total);
                             }
-                            data.degenerate(a: cast<isize>(x), at: "/meshes/${m}/primitives/${j}/indices", count: flat, total: total);
                         }
                         case None: { }
                     };

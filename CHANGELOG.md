@@ -5,6 +5,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Fixed: the glTF loader no longer checks the data of an accessor of neither a `bufferView` nor sparse values,** as
+  glTF-Validator does not: such an accessor holds zeros, which named every NORMAL and TANGENT of it off unit length, a
+  TANGENT's sign broken, its `min` and `max` other than its data, and, where the notes are checked, every triangle of
+  its indices degenerate.
 - **Added: the glTF loader holds each primitive's TEXCOORD sets to its material's texture maps** (kyoten's rendering.md
   § Decided, 2026-12-18, the owner's entry on reading texCoord now). Each texture map's `texCoord`, 0 where it gives
   none, and its `KHR_texture_transform`'s are read, the 17 maps of the material extensions' among them: a map reading a

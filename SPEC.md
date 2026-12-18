@@ -1438,9 +1438,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND`, each at the component. A FLOAT accessor's bound is rounded to float32, as the
     validator reads it, and an integer accessor's is held to its integers as they are, a normalized one's too. The data
     is as read, a sparse accessor's values put in. An accessor no primitive reads is not read, so its data is not
-    checked. After an accessor's own, a note for each `TRIANGLES` primitive that reads it as indices, in the file's
-    order of meshes: its triangles that name one vertex twice, degenerate, `ACCESSOR_INDEX_TRIANGLE_DEGENERATE` at the
-    primitive's `indices`, counted with its triangles, as the validator checks each primitive's indices.
+    checked, and one of neither a `bufferView` nor sparse values holds zeros, whose data the validator does not check,
+    so neither does the loader, its triangles included. After an accessor's own, a note for each `TRIANGLES` primitive
+    that reads it as indices, in the file's order of meshes: its triangles that name one vertex twice, degenerate,
+    `ACCESSOR_INDEX_TRIANGLE_DEGENERATE` at the primitive's `indices`, counted with its triangles, as the validator
+    checks each primitive's indices.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the

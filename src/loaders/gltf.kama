@@ -393,7 +393,8 @@ type enum GLTFRule {
     BufferGlbChunkTooBig,                          // a .glb's BIN chunk past its buffer's byteLength padded to 4
     NodeMatrixDefault,                             // a node's matrix the identity
     AccessorIndexTriangleDegenerate,               // a TRIANGLES primitive's triangles with two indices the same
-    NodeEmpty                                      // a node that is no joint and holds nothing
+    NodeEmpty,                                     // a node that is no joint and holds nothing
+    UnusedObject                                   // an object nothing in the file names
 }
 
 // How much an issue weighs, glTF-Validator's four levels (40a561d, `lib/src/errors.dart`'s `Severity`; kyoten's
@@ -468,6 +469,7 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case NodeMatrixDefault: GLTFSeverity::Information;
         case AccessorIndexTriangleDegenerate: GLTFSeverity::Information;
         case NodeEmpty: GLTFSeverity::Information;
+        case UnusedObject: GLTFSeverity::Information;
     };
 }
 
@@ -541,6 +543,7 @@ fn string codeOf(GLTFRule rule) {
         case NodeMatrixDefault: "NODE_MATRIX_DEFAULT";
         case AccessorIndexTriangleDegenerate: "ACCESSOR_INDEX_TRIANGLE_DEGENERATE";
         case NodeEmpty: "NODE_EMPTY";
+        case UnusedObject: "UNUSED_OBJECT";
     };
 }
 
@@ -571,6 +574,7 @@ type resource GLTFIssue {
     friend chunkPadding[holding];
     friend nodeIssues[holding];
     friend emptyNodeIssues[holding];
+    friend unusedIn[holding];
     friend AccessorData[holding];
 
     ctor holding(GLTFRule rule, string pointer, string what) {
@@ -1062,6 +1066,140 @@ fn void emptyNodeIssues(const ref GltfJson json, bool notes, ref DynamicArray<GL
                                             what: "it is no skin's joint and has no children, mesh, camera, extensions or extras"));
         }
     }
+}
+
+// `n` falses, none of a collection's `n` objects named yet.
+fn DynamicArray<bool> unnamed(isize n) {
+    DynamicArray<bool> out = DynamicArray.empty();
+    for (isize i = 0; i < n; i = i + 1) { out.add(item: false); }
+    return out;
+}
+
+// Object `at` of a collection named, where the collection has it: a reference in an object the loader does not read,
+// an unused accessor's view or an unused view's buffer, is not held to its range, and names nothing past it.
+fn void markNamed(ref DynamicArray<bool> named, int64 at) {
+    if (at >= 0 && at < cast<int64>(named.length())) { named[cast<isize>(at)] = true; }
+}
+
+// Each of a collection's objects at `at` that `named` does not mark, added to `out`, UNUSED_OBJECT.
+fn void unusedIn(const ref DynamicArray<bool> named, const ref string at, ref DynamicArray<GLTFIssue> out) {
+    for (isize i = 0; i < named.length(); i = i + 1) {
+        if (!named[i]) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::UnusedObject, pointer: at + "/${i}",
+                                            what: "nothing the loader reads names it, so it may be unused"));
+        }
+    }
+}
+
+// Each object nothing in the file names, added to `out` as glTF-Validator finds it once the file is linked (40a561d,
+// `lib/src/base/gltf.dart:340`), UNUSED_OBJECT, a note, only where `notes` asks for them: the validator's collections in
+// its order, accessors, buffers, bufferViews, cameras, images, materials, meshes, nodes, samplers, skins and textures,
+// then the lights. An object another names is used whether that one is used or not, as the validator marks an object
+// used when it links the one that names it. A node is named by a scene, a node's children, a skin's joints and an
+// animation's channels; a skin's skeleton names none, as there. The cameras or the lights are not listed where
+// `cameras` or `lights` turns them off, as the program asked for none.
+fn void unusedIssues(const ref GltfJson json, bool cameras, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
+    if (!notes) { return; }
+    DynamicArray<bool> accessors = unnamed(n: json.accessorCount());
+    DynamicArray<bool> buffers = unnamed(n: json.bufferCount());
+    DynamicArray<bool> views = unnamed(n: json.viewCount());
+    DynamicArray<bool> cams = unnamed(n: json.cameraCount());
+    DynamicArray<bool> images = unnamed(n: json.imageCount());
+    DynamicArray<bool> materials = unnamed(n: json.materialCount());
+    DynamicArray<bool> meshes = unnamed(n: json.meshCount());
+    DynamicArray<bool> nodes = unnamed(n: json.nodeCount());
+    DynamicArray<bool> samplers = unnamed(n: json.samplerCount());
+    DynamicArray<bool> skins = unnamed(n: json.skinCount());
+    DynamicArray<bool> textures = unnamed(n: json.textureCount());
+    DynamicArray<bool> lamps = unnamed(n: json.lightCount());
+    for (isize i = 0; i < json.viewCount(); i = i + 1) { markNamed(named: ref buffers, at: json.viewAt(at: i).buffer); }
+    for (isize i = 0; i < json.accessorCount(); i = i + 1) {
+        match (json.accessorAt(at: i).view()) { case Some(value: v): { markNamed(named: ref views, at: v); } case None: { } };
+        match (json.accessorAt(at: i).sparseOf()) {
+            case Some(value: sparse): {
+                markNamed(named: ref views, at: sparse.indices.bufferView);
+                markNamed(named: ref views, at: sparse.values.bufferView);
+            }
+            case None: { }
+        };
+    }
+    for (isize i = 0; i < json.imageCount(); i = i + 1) {
+        Optional<int64> view = json.imageAt(at: i).bufferView;   // bound first: kama's KY-89
+        match (view) { case Some(value: v): { markNamed(named: ref views, at: v); } case None: { } };
+    }
+    for (isize i = 0; i < json.textureCount(); i = i + 1) {
+        Optional<int64> source = json.textureAt(at: i).source;   // bound first: kama's KY-89
+        Optional<int64> sampler = json.textureAt(at: i).sampler;
+        match (source) { case Some(value: x): { markNamed(named: ref images, at: x); } case None: { } };
+        match (sampler) { case Some(value: x): { markNamed(named: ref samplers, at: x); } case None: { } };
+    }
+    for (isize i = 0; i < json.materialCount(); i = i + 1) {
+        match (json.materialAt(at: i).pbr()) {
+            case Some(value: pbr): {
+                match (pbr.baseColorMap()) { case Some(value: t): { markNamed(named: ref textures, at: t.index); } case None: { } };
+                match (pbr.metallicRoughnessMap()) { case Some(value: t): { markNamed(named: ref textures, at: t.index); } case None: { } };
+            }
+            case None: { }
+        };
+        match (json.materialAt(at: i).normalMap()) { case Some(value: t): { markNamed(named: ref textures, at: t.index); } case None: { } };
+        match (json.materialAt(at: i).occlusionMap()) { case Some(value: t): { markNamed(named: ref textures, at: t.index); } case None: { } };
+        match (json.materialAt(at: i).emissiveMap()) { case Some(value: t): { markNamed(named: ref textures, at: t.index); } case None: { } };
+    }
+    for (isize m = 0; m < json.meshCount(); m = m + 1) {
+        for (isize j = 0; j < json.meshAt(at: m).primitiveList().length(); j = j + 1) {
+            foreach (string key in json.meshAt(at: m).primitiveList()[j].attributeMap()) {
+                match (json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: key)) {
+                    case Some(value: a): { markNamed(named: ref accessors, at: a); }
+                    case None: { }
+                };
+            }
+            match (json.meshAt(at: m).primitiveList()[j].indexAccessor()) { case Some(value: a): { markNamed(named: ref accessors, at: a); } case None: { } };
+            match (json.meshAt(at: m).primitiveList()[j].materialIndex()) { case Some(value: x): { markNamed(named: ref materials, at: x); } case None: { } };
+            for (isize t = 0; t < json.meshAt(at: m).primitiveList()[j].targetList().length(); t = t + 1) {
+                foreach (string key in json.meshAt(at: m).primitiveList()[j].targetList()[t]) {
+                    match (json.meshAt(at: m).primitiveList()[j].targetList()[t].get(key: key)) {
+                        case Some(value: a): { markNamed(named: ref accessors, at: a); }
+                        case None: { }
+                    };
+                }
+            }
+        }
+    }
+    for (isize i = 0; i < json.nodeCount(); i = i + 1) {
+        for (isize k = 0; k < json.nodeAt(at: i).kids().length(); k = k + 1) { markNamed(named: ref nodes, at: json.nodeAt(at: i).kids()[k]); }
+        match (json.nodeAt(at: i).meshIndex()) { case Some(value: x): { markNamed(named: ref meshes, at: x); } case None: { } };
+        match (json.nodeAt(at: i).cameraIndex()) { case Some(value: x): { markNamed(named: ref cams, at: x); } case None: { } };
+        match (json.nodeAt(at: i).skinIndex()) { case Some(value: x): { markNamed(named: ref skins, at: x); } case None: { } };
+        match (json.nodeAt(at: i).lightIndex()) { case Some(value: x): { markNamed(named: ref lamps, at: x); } case None: { } };
+    }
+    for (isize i = 0; i < json.skinCount(); i = i + 1) {
+        for (isize j = 0; j < json.skinAt(at: i).jointList().length(); j = j + 1) { markNamed(named: ref nodes, at: json.skinAt(at: i).jointList()[j]); }
+        match (json.skinAt(at: i).bindMatrices()) { case Some(value: a): { markNamed(named: ref accessors, at: a); } case None: { } };
+    }
+    for (isize i = 0; i < json.animationCount(); i = i + 1) {
+        for (isize c = 0; c < json.animationAt(at: i).channelList().length(); c = c + 1) {
+            match (json.animationAt(at: i).channelList()[c].target.node) { case Some(value: x): { markNamed(named: ref nodes, at: x); } case None: { } };
+        }
+        for (isize k = 0; k < json.animationAt(at: i).samplerList().length(); k = k + 1) {
+            markNamed(named: ref accessors, at: json.animationAt(at: i).samplerList()[k].input);
+            markNamed(named: ref accessors, at: json.animationAt(at: i).samplerList()[k].output);
+        }
+    }
+    for (isize i = 0; i < json.sceneCount(); i = i + 1) {
+        for (isize k = 0; k < json.sceneAt(at: i).roots().length(); k = k + 1) { markNamed(named: ref nodes, at: json.sceneAt(at: i).roots()[k]); }
+    }
+    unusedIn(named: accessors, at: "/accessors", out: ref out);
+    unusedIn(named: buffers, at: "/buffers", out: ref out);
+    unusedIn(named: views, at: "/bufferViews", out: ref out);
+    if (cameras) { unusedIn(named: cams, at: "/cameras", out: ref out); }
+    unusedIn(named: images, at: "/images", out: ref out);
+    unusedIn(named: materials, at: "/materials", out: ref out);
+    unusedIn(named: meshes, at: "/meshes", out: ref out);
+    unusedIn(named: nodes, at: "/nodes", out: ref out);
+    unusedIn(named: samplers, at: "/samplers", out: ref out);
+    unusedIn(named: skins, at: "/skins", out: ref out);
+    unusedIn(named: textures, at: "/textures", out: ref out);
+    if (lights) { unusedIn(named: lamps, at: "/extensions/KHR_lights_punctual/lights", out: ref out); }
 }
 
 // Value `k` of `values` as its accessor holds it, as glTF-Validator's element checkers read it: a FLOAT's number, and
@@ -3050,8 +3188,8 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: json, cameras: cameras, lights: lights);
     // the rules the file breaks: a .glb's framing, the file's own, its buffers', its views', its accessors', its
     // cameras', then its meshes', found as they are built, its materials', its nodes', its lights', then what the
-    // validator finds once the file is linked, its empty nodes, then a .glb's BIN chunk's, and last the data of the
-    // accessors the meshes read
+    // validator finds once the file is linked, its empty nodes and its unused objects, then a .glb's BIN chunk's, and
+    // last the data of the accessors the meshes read
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
     framingIssues(found: framing, notes: notes, out: ref issues);
     fileIssues(json: json, out: ref issues);
@@ -3071,6 +3209,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     nodeIssues(json: parser.document(), notes: notes, out: ref issues);
     lightIssues(json: parser.document(), lights: lights, notes: notes, out: ref issues);
     emptyNodeIssues(json: parser.document(), notes: notes, out: ref issues);
+    unusedIssues(json: parser.document(), cameras: cameras, lights: lights, notes: notes, out: ref issues);
     chunkPadding(json: parser.document(), binLength: binLength, out: ref issues);
     data.listed(out: ref issues);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);

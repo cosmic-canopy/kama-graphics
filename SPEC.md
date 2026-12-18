@@ -1391,7 +1391,15 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     validator holds a matrix. A node's other rules are refused as it is read (below).
   - **then what the validator finds once it links the file,** each a note: a node that is no skin's joint and has no
     children, mesh, camera, member of its `extensions` or `extras` but null, `NODE_EMPTY` at the node, a name or a
-    transform holding nothing.
+    transform holding nothing; then each object nothing the loader reads names, `UNUSED_OBJECT` at it, in the
+    validator's order, the accessors, buffers, buffer views, cameras, images, materials, meshes, nodes, samplers, skins
+    and textures, then the lights. What names an object is what the loader reads: a view names its buffer, an accessor
+    and its sparse parts their views, an image its view, a texture its image and sampler, a material its five maps, a
+    primitive its attributes', indices', targets' accessors and its material, a node its children, mesh, camera, skin
+    and light, a skin its joints and inverse bind matrices, an animation its channels' nodes and its samplers'
+    accessors, and a scene its nodes. A skin's `skeleton` names no node, as the validator reads it. An object named by
+    one that is itself unused is named all the same, the validator's one step. The cameras or the lights are not
+    listed where `loadCameras()` or `loadLights()` turns them off.
   - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's
     `byteLength` padded to 4, `BUFFER_GLB_CHUNK_TOO_BIG` at the buffer, as the validator finds it as it loads the
     file's resources.

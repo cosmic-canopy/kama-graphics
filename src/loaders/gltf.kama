@@ -24,6 +24,7 @@ import {
     graphics::loaders::gltf::GltfJson, graphics::loaders::gltf::GltfAssetJson, graphics::loaders::gltf::GltfBufferJson,
     graphics::loaders::gltf::GltfBufferViewJson, graphics::loaders::gltf::GltfAccessorJson,
     graphics::loaders::gltf::GltfSparseJson, graphics::loaders::gltf::GltfPrimitiveJson,
+    graphics::loaders::gltf::GltfNodeJson, graphics::loaders::gltf::GltfSceneJson,
     graphics::loaders::gltf::threeName, graphics::loaders::gltf::keyed, graphics::loaders::gltf::primitiveKey,
     graphics::loaders::gltf::meshesRefusal, graphics::loaders::gltf::materialOf,
     graphics::loaders::gltf::defaultMaterialOf,
@@ -406,6 +407,9 @@ type enum GLTFRule {
     SkinIbmAccessorWithByteStride,                 // a skin's inverse bind matrices on a view with a byteStride
     SkinIbmInvalidFormat,                          // a skin's inverse bind matrices other than MAT4 of FLOAT
     InvalidIbmAccessorCount,                       // a skin's inverse bind matrices fewer than its joints
+    NodeSkinnedMeshLocalTransforms,                // a node with a skin and a transform, which a skinned mesh ignores
+    NodeSkinnedMeshParentTransforms,               // a node with a skin whose ancestor has a transform
+    NodeSkinNoScene,                               // a node with a skin in a scene without its joints' root
     MaterialAlphaCutoffInvalidMode,                // an alphaCutoff where alphaMode is not MASK
     BufferViewTooBigByteStride,                    // a view's byteStride past its byteLength
     ValueNotInList,                                // a view's target glTF does not define
@@ -446,6 +450,7 @@ type enum GLTFRule {
     NodeMatrixDefault,                             // a node's matrix the identity
     AccessorIndexTriangleDegenerate,               // a TRIANGLES primitive's triangles with two indices the same
     NodeEmpty,                                     // a node that is no joint and holds nothing
+    NodeSkinnedMeshNonRoot,                        // a node with a skin and a parent
     UnusedObject                                   // an object nothing in the file names
 }
 
@@ -497,6 +502,9 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case SkinIbmAccessorWithByteStride: GLTFSeverity::Error;
         case SkinIbmInvalidFormat: GLTFSeverity::Error;
         case InvalidIbmAccessorCount: GLTFSeverity::Error;
+        case NodeSkinnedMeshLocalTransforms: GLTFSeverity::Warning;
+        case NodeSkinnedMeshParentTransforms: GLTFSeverity::Warning;
+        case NodeSkinNoScene: GLTFSeverity::Error;
         case MaterialAlphaCutoffInvalidMode: GLTFSeverity::Warning;
         case BufferViewTooBigByteStride: GLTFSeverity::Error;
         case ValueNotInList: GLTFSeverity::Warning;
@@ -536,6 +544,7 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case NodeMatrixDefault: GLTFSeverity::Information;
         case AccessorIndexTriangleDegenerate: GLTFSeverity::Information;
         case NodeEmpty: GLTFSeverity::Information;
+        case NodeSkinnedMeshNonRoot: GLTFSeverity::Information;
         case UnusedObject: GLTFSeverity::Information;
     };
 }
@@ -586,6 +595,9 @@ fn string codeOf(GLTFRule rule) {
         case SkinIbmAccessorWithByteStride: "SKIN_IBM_ACCESSOR_WITH_BYTESTRIDE";
         case SkinIbmInvalidFormat: "SKIN_IBM_INVALID_FORMAT";
         case InvalidIbmAccessorCount: "INVALID_IBM_ACCESSOR_COUNT";
+        case NodeSkinnedMeshLocalTransforms: "NODE_SKINNED_MESH_LOCAL_TRANSFORMS";
+        case NodeSkinnedMeshParentTransforms: "NODE_SKINNED_MESH_PARENT_TRANSFORMS";
+        case NodeSkinNoScene: "NODE_SKIN_NO_SCENE";
         case MaterialAlphaCutoffInvalidMode: "MATERIAL_ALPHA_CUTOFF_INVALID_MODE";
         case BufferViewTooBigByteStride: "BUFFER_VIEW_TOO_BIG_BYTE_STRIDE";
         case ValueNotInList: "VALUE_NOT_IN_LIST";
@@ -625,6 +637,7 @@ fn string codeOf(GLTFRule rule) {
         case NodeMatrixDefault: "NODE_MATRIX_DEFAULT";
         case AccessorIndexTriangleDegenerate: "ACCESSOR_INDEX_TRIANGLE_DEGENERATE";
         case NodeEmpty: "NODE_EMPTY";
+        case NodeSkinnedMeshNonRoot: "NODE_SKINNED_MESH_NON_ROOT";
         case UnusedObject: "UNUSED_OBJECT";
     };
 }
@@ -659,7 +672,8 @@ type resource GLTFIssue {
     friend bufferIssues[holding];
     friend chunkPadding[holding];
     friend nodeIssues[holding];
-    friend emptyNodeIssues[holding];
+    friend linkedNodeIssues[holding];
+    friend skinnedNodeIssues[holding];
     friend nodeLinkIssues[holding];
     friend skinIssues[holding];
     friend skinLinkIssues[holding];
@@ -1361,27 +1375,113 @@ fn DynamicArray<bool> commonRootsOf(const ref GltfJson json, const ref DynamicAr
     return give roots;
 }
 
-// Each node that holds nothing, added to `out` as glTF-Validator finds it once the file is linked (40a561d,
-// `lib/src/base/gltf.dart:283`): no skin's joint, and no children, mesh, camera, member of its `extensions` or
-// `extras` but null, NODE_EMPTY, a note, only where `notes` asks for them. A name or a transform holds nothing.
-fn void emptyNodeIssues(const ref GltfJson json, bool notes, ref DynamicArray<GLTFIssue> out) {
-    if (!notes) { return; }
-    DynamicArray<bool> joint = DynamicArray.empty();
-    for (isize i = 0; i < json.nodeCount(); i = i + 1) { joint.add(item: false); }
+// Each node as glTF-Validator holds it once the file is linked (40a561d, `lib/src/base/gltf.dart:282-333`), added to
+// `out` at the node, a node's in this order: holding nothing, no skin's joint and no children, mesh, camera, member of
+// its `extensions` or `extras` but null, NODE_EMPTY, a note, only where `notes` asks for them; then, with a skin, what
+// `skinnedNodeIssues` finds. A name or a transform holds nothing. A loop, the validator's NODE_LOOP here, is refused
+// before.
+fn void linkedNodeIssues(const ref GltfJson json, const ref DynamicArray<isize> parents, bool notes, ref DynamicArray<GLTFIssue> out) {
+    DynamicArray<bool> joint = unnamed(n: json.nodeCount());
+    DynamicArray<isize> tops = DynamicArray.empty();
     for (isize k = 0; k < json.skinCount(); k = k + 1) {
         for (isize j = 0; j < json.skinAt(at: k).jointList().length(); j = j + 1) {
             joint[cast<isize>(json.skinAt(at: k).jointList()[j])] = true;
         }
+        tops.add(item: topRootOf(json: json, parents: parents, skin: k));
     }
     for (isize i = 0; i < json.nodeCount(); i = i + 1) {
         bool holds = joint[i] || json.nodeAt(at: i).kids().length() > 0 || json.nodeAt(at: i).meshIndex().isSome()
             || json.nodeAt(at: i).cameraIndex().isSome() || json.nodeAt(at: i).extensionCount() > 0
             || json.nodeAt(at: i).hasExtras();
-        if (!holds) {
+        if (notes && !holds) {
             out.add(item: GLTFIssue.holding(rule: GLTFRule::NodeEmpty, pointer: "/nodes/${i}",
                                             what: "it is no skin's joint and has no children, mesh, camera, extensions or extras"));
         }
+        match (json.nodeAt(at: i).skinIndex()) {
+            case Some(value: k): {
+                skinnedNodeIssues(json: json, parents: parents, node: i, skin: k, top: tops[cast<isize>(k)], notes: notes, out: ref out);
+            }
+            case None: { }
+        };
     }
+}
+
+// What node `node`, with skin `skin`, breaks once the file is linked, as glTF-Validator holds it (40a561d,
+// `lib/src/base/gltf.dart:310-333`), added to `out` at the node in this order: a transform of its own, as
+// `hasTransform` finds it, NODE_SKINNED_MESH_LOCAL_TRANSFORMS; an ancestor with one, the nearest named,
+// NODE_SKINNED_MESH_PARENT_TRANSFORMS; a parent, NODE_SKINNED_MESH_NON_ROOT, a note, only where `notes` asks for them;
+// and a scene that holds it, by its tree's root, without `top`, the root of its skin's joints' common roots,
+// NODE_SKIN_NO_SCENE, the first such scene named. A skin whose joints have no common root, `top` -1, names no scene.
+fn void skinnedNodeIssues(const ref GltfJson json, const ref DynamicArray<isize> parents, isize node, int64 skin, isize top,
+                          bool notes, ref DynamicArray<GLTFIssue> out) {
+    string at = "/nodes/${node}";
+    if (hasTransform(node: json.nodeAt(at: node))) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::NodeSkinnedMeshLocalTransforms, pointer: copy at,
+                                        what: "it has a skin and a transform of its own, which a skinned mesh ignores, its joints placing it"));
+    }
+    isize parent = parents[node];
+    isize up = parent;
+    while (up >= 0 && !hasTransform(node: json.nodeAt(at: up))) { up = parents[up]; }
+    if (up >= 0) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::NodeSkinnedMeshParentTransforms, pointer: copy at,
+                                        what: "it has a skin, and node ${up}, an ancestor, has a transform, which a skinned mesh ignores"));
+    }
+    if (notes && parent >= 0) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::NodeSkinnedMeshNonRoot, pointer: copy at,
+                                        what: "it has a skin and a parent, node ${parent}, whose transforms a skinned mesh ignores"));
+    }
+    if (top < 0) { return; }
+    isize root = node;
+    while (parents[root] >= 0) { root = parents[root]; }
+    for (isize s = 0; s < json.sceneCount(); s = s + 1) {
+        if (lists(scene: json.sceneAt(at: s), node: root) && !lists(scene: json.sceneAt(at: s), node: top)) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::NodeSkinNoScene, pointer: copy at,
+                what: "it has skin ${skin}, and scene ${s} holds it without node ${top}, the root of the skin's joints"));
+            return;
+        }
+    }
+}
+
+// The root of skin `skin`'s joints' common roots, as `commonRootsOf` finds them, the one with no parent, -1 where they
+// have none. The common roots are each a joint's ancestors, so they have one root where they are some.
+fn isize topRootOf(const ref GltfJson json, const ref DynamicArray<isize> parents, isize skin) {
+    DynamicArray<bool> roots = commonRootsOf(json: json, parents: parents, skin: skin);
+    for (isize k = 0; k < roots.length(); k = k + 1) {
+        if (roots[k] && parents[k] < 0) { return k; }
+    }
+    return -1;
+}
+
+// Whether `scene` lists node `node` among its roots.
+fn bool lists(const ref GltfSceneJson scene, isize node) {
+    for (isize k = 0; k < scene.roots().length(); k = k + 1) {
+        if (scene.roots()[k] == cast<int64>(node)) { return true; }
+    }
+    return false;
+}
+
+// Whether `node` has a transform, as glTF-Validator's `hasTransform` finds it (40a561d, `lib/src/base/node.dart:157`):
+// a matrix other than the identity, a translation other than 0, a rotation other than [0, 0, 0, 1] or a scale other
+// than 1, each compared as the float32 the validator holds it in.
+fn bool hasTransform(const ref GltfNodeJson node) {
+    return departs(given: node.matrixOf(), one: 0, every: 5) || departs(given: node.translationOf(), one: 3, every: 1)
+        || departs(given: node.rotationOf(), one: 3, every: 1) || departs(given: node.scaleOf(), one: 0, every: 1);
+}
+
+// Whether `given`, where it is given, holds a value other than its default, compared as float32: 1 at each `every`th
+// element from element `one`, and 0 at every other, so none at all where `one` is past its last.
+fn bool departs(const ref Optional<DynamicArray<float64>> given, isize one, isize every) {
+    return match (given) {
+        case Some(value: v): {
+            bool off = false;
+            for (isize k = 0; k < v.length(); k = k + 1) {
+                float32 want = k >= one && (k - one) % every == 0 ? 1.0 : 0.0;
+                if (cast<float32>(v[k]) != want) { off = true; }
+            }
+            := off;
+        }
+        case None: false;
+    };
 }
 
 // Each animation's sampler no channel of that animation names, added to `out` as glTF-Validator finds it as it links the
@@ -4229,8 +4329,8 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     // the rules the file breaks, in glTF-Validator's order (40a561d, `lib/src/base/gltf.dart`'s `fromMap`): a .glb's
     // framing; then what it finds as it reads the file, the file's own, its accessors', its buffers', its views', its
     // cameras', its materials', its meshes', its nodes', its skins' and its lights', and EXT_structural_metadata's, which
-    // the validator does not read; then what it finds as it links them, the
-    // accessors', the meshes', the nodes', the skins' and the animations' unused samplers; then once the file is linked, its empty nodes and its
+    // the validator does not read; then what it finds as it links them, the accessors', the meshes', the nodes', the
+    // skins' and the animations' unused samplers; then once the file is linked, each node's, empty or skinned, and its
     // unused objects; then a .glb's BIN chunk's, and last the data of the accessors the meshes read
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
     framingIssues(found: framing, notes: notes, out: ref issues);
@@ -4262,7 +4362,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     nodeLinkIssues(json: parser.document(), out: ref issues);
     skinLinkIssues(json: parser.document(), parents: parents, uses: ref uses, out: ref issues);
     unusedSamplerIssues(json: parser.document(), notes: notes, out: ref issues);
-    emptyNodeIssues(json: parser.document(), notes: notes, out: ref issues);
+    linkedNodeIssues(json: parser.document(), parents: parents, notes: notes, out: ref issues);
     unusedIssues(json: parser.document(), cameras: cameras, lights: lights, notes: notes, out: ref issues);
     chunkPadding(json: parser.document(), binLength: binLength, out: ref issues);
     data.listed(out: ref issues);

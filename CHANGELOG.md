@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a skinned node's placing** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the rules of a
+  skin and a morph target): once the file is linked, after a node's `NODE_EMPTY`, a node with a `skin` and a transform
+  of its own, `NODE_SKINNED_MESH_LOCAL_TRANSFORMS`, an ancestor with one, `NODE_SKINNED_MESH_PARENT_TRANSFORMS`, each a
+  Warning, a parent, `NODE_SKINNED_MESH_NON_ROOT`, a note, and in a scene without the root of its joints,
+  `NODE_SKIN_NO_SCENE`, an Error, as glTF-Validator's source names them; its newest npm build, 2.0.0-dev.3.10, predates
+  the second rule and gives the third as a Warning. None of them was named before.
 - **Added: a skin's own rules** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the rules of a skin
   and a morph target): as it is read, after the nodes, empty `joints`, `EMPTY_ENTITY`, and a joint listed twice,
   `DUPLICATE_ELEMENTS`; and as the skins are linked, after the nodes' links and before the animations', joints with no

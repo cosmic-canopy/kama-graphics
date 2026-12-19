@@ -1473,9 +1473,15 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     common root of its joints, `SKIN_SKELETON_INVALID`;
   - **then an animation's,** as the file is linked, a note: a sampler no channel of that animation names,
     `UNUSED_OBJECT` at `/animations/i/samplers/k`.
-  - **then what it finds once the file is linked,** each a note: a node that is no skin's joint and has no children,
-    mesh, camera, member of its `extensions` or `extras` but null, `NODE_EMPTY` at the node, a name or a transform
-    holding nothing; then each object nothing the loader reads names, `UNUSED_OBJECT` at it, in the validator's order,
+  - **then what it finds once the file is linked:** each node's, at the node, in the file's order: one that is no skin's
+    joint and has no children, mesh, camera, member of its `extensions` or `extras` but null, `NODE_EMPTY`, a note, a
+    name or a transform holding nothing; then, with a `skin`, a transform of its own, a matrix other than the identity,
+    a translation other than 0, a rotation other than [0, 0, 0, 1] or a scale other than 1, each compared as float32,
+    `NODE_SKINNED_MESH_LOCAL_TRANSFORMS`, a Warning; an ancestor with one, the nearest named,
+    `NODE_SKINNED_MESH_PARENT_TRANSFORMS`, a Warning; a parent, `NODE_SKINNED_MESH_NON_ROOT`, a note; and a scene that
+    holds it without the root of its joints' common roots, `NODE_SKIN_NO_SCENE`, the first such scene named, a skin
+    whose joints have no common root naming none; then each object nothing the loader reads names, `UNUSED_OBJECT` at
+    it, a note, in the validator's order,
     the accessors, buffers, buffer views, cameras, images, materials, meshes, nodes, samplers, skins and textures, then
     the lights and KHR_materials_variants' variants, at `/extensions/KHR_materials_variants/variants/i`, in the order
     the file's `extensions` gives the two, as the validator links them. What names an object is what the loader reads: a

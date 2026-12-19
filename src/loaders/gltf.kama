@@ -389,6 +389,10 @@ type enum GLTFRule {
     MeshPrimitiveIncompatibleMode,                 // a count a primitive's mode cannot draw whole
     MeshPrimitiveTooFewTexcoords,                  // a texture map of a primitive's material reading a TEXCOORD set
                                                    // the primitive does not have
+    MeshPrimitiveGeneratedTangentSpace,            // a primitive without a NORMAL and a TANGENT whose material needs a
+                                                   // tangent space, generated from its normalTexture
+    MeshPrimitiveNoTangentSpace,                   // the same where the material has no normalTexture to generate it
+    UnusedMeshTangent,                             // a TANGENT no texture map of its primitive's material needs, a note
     MaterialAlphaCutoffInvalidMode,                // an alphaCutoff where alphaMode is not MASK
     BufferViewTooBigByteStride,                    // a view's byteStride past its byteLength
     ValueNotInList,                                // a view's target glTF does not define
@@ -467,6 +471,9 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case MeshPrimitiveAccessorWithoutByteStride: GLTFSeverity::Error;
         case MeshPrimitiveIncompatibleMode: GLTFSeverity::Warning;
         case MeshPrimitiveTooFewTexcoords: GLTFSeverity::Error;
+        case MeshPrimitiveGeneratedTangentSpace: GLTFSeverity::Warning;
+        case MeshPrimitiveNoTangentSpace: GLTFSeverity::Error;
+        case UnusedMeshTangent: GLTFSeverity::Information;
         case MaterialAlphaCutoffInvalidMode: GLTFSeverity::Warning;
         case BufferViewTooBigByteStride: GLTFSeverity::Error;
         case ValueNotInList: GLTFSeverity::Warning;
@@ -543,6 +550,9 @@ fn string codeOf(GLTFRule rule) {
         case MeshPrimitiveAccessorWithoutByteStride: "MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE";
         case MeshPrimitiveIncompatibleMode: "MESH_PRIMITIVE_INCOMPATIBLE_MODE";
         case MeshPrimitiveTooFewTexcoords: "MESH_PRIMITIVE_TOO_FEW_TEXCOORDS";
+        case MeshPrimitiveGeneratedTangentSpace: "MESH_PRIMITIVE_GENERATED_TANGENT_SPACE";
+        case MeshPrimitiveNoTangentSpace: "MESH_PRIMITIVE_NO_TANGENT_SPACE";
+        case UnusedMeshTangent: "UNUSED_MESH_TANGENT";
         case MaterialAlphaCutoffInvalidMode: "MATERIAL_ALPHA_CUTOFF_INVALID_MODE";
         case BufferViewTooBigByteStride: "BUFFER_VIEW_TOO_BIG_BYTE_STRIDE";
         case ValueNotInList: "VALUE_NOT_IN_LIST";
@@ -2336,6 +2346,29 @@ type resource GLTFParser {
             issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveIncompatibleMode, pointer: "/meshes/${m}/primitives/${j}",
                                                what: copy words));
         }
+        // its material's tangent space, as the validator's link (40a561d, `lib/src/base/mesh.dart:529-535`): where a map
+        // of its material needs one, `tangentMapOf`'s, and the primitive has not both a NORMAL and a TANGENT, named at its
+        // material, generated where its material has a normalTexture to generate it from, else missing
+        bool normal = this.json.meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "NORMAL");
+        bool tangent = this.json.meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "TANGENT");
+        string needing = "";
+        match (this.json.meshAt(at: m).primitiveList()[j].materialIndex()) {
+            case Some(value: x): {
+                needing = tangentMapOf(material: this.json.materialAt(at: cast<isize>(x)), index: cast<isize>(x));
+                if (!needing.isEmpty() && !(normal && tangent)) {
+                    string lacks = !normal && !tangent ? "NORMAL or TANGENT" : !normal ? "NORMAL" : "TANGENT";
+                    string space = "/meshes/${m}/primitives/${j}/material";
+                    if (this.json.materialAt(at: cast<isize>(x)).normalMap().isSome()) {
+                        issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveGeneratedTangentSpace, pointer: copy space,
+                                                           what: "its texture map at ${needing} needs a tangent space and the primitive has no ${lacks}, so one is generated, which may differ between renderers"));
+                    } else {
+                        issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveNoTangentSpace, pointer: copy space,
+                                                           what: "its texture map at ${needing} needs a tangent space and the primitive has no ${lacks}, nor its material a normalTexture to generate one from"));
+                    }
+                }
+            }
+            case None: { }
+        };
         // its material's maps' TEXCOORD sets, as the validator's link (40a561d, `lib/src/base/mesh.dart:537-561`):
         // each past its sets, those numbered from 0 with no gap, named at its material, else that set marked read, a
         // negative one, named where the material is read, reading none; then each set nothing marked
@@ -2381,6 +2414,11 @@ type resource GLTFParser {
             }
         }
         if (notes) {
+            // a TANGENT no map of its material needs, before its unused sets, as the validator's link (`mesh.dart:550-555`)
+            if (tangent && needing.isEmpty()) {
+                issues.add(item: GLTFIssue.holding(rule: GLTFRule::UnusedMeshTangent, pointer: where + "/TANGENT",
+                                                   what: "no texture map of its primitive's material needs a tangent space, so it is unused"));
+            }
             for (isize n = 0; n < read.length(); n = n + 1) {
                 if (!read[n]) {
                     issues.add(item: GLTFIssue.holding(rule: GLTFRule::UnusedObject, pointer: where + "/TEXCOORD_${n}",
@@ -2865,6 +2903,22 @@ fn void texCoordsOf(const ref GltfMaterialJson material, isize index, ref Dynami
             }
         }
     }
+}
+
+// The pointer of material `material`'s first texture map that needs a tangent space, as glTF-Validator's `needsTangent`
+// (40a561d): its normalTexture (`lib/src/base/material.dart:247-255`), then in its extensions' order a
+// KHR_materials_anisotropy anisotropyTexture (`lib/src/ext/KHR_materials_anisotropy/khr_materials_anisotropy.dart:59-70`)
+// or a KHR_materials_clearcoat clearcoatNormalTexture, a normal map's info (`khr_materials_clearcoat.dart:60`); "" where
+// none does. An extension the file does not declare is read all the same, as its maps' texCoord is.
+fn string tangentMapOf(const ref GltfMaterialJson material, isize index) {
+    string at = "/materials/${index}/";
+    if (material.normalMap().isSome()) { return at + "normalTexture"; }
+    for (isize n = 0; n < material.extensionsGiven(); n = n + 1) {
+        int64 e = material.extensionGiven(n: n);
+        isize k = e == 0 ? 0 : e == 1 ? 3 : -1;
+        if (k >= 0 && material.extensionMap(k: k).isSome()) { return at + "extensions/" + materialExtensionMapPath(k: k); }
+    }
+    return "";
 }
 
 // Primitive `primitive` at `at`'s EXT_mesh_features feature ID textures, in the file's order, each added to `textures`

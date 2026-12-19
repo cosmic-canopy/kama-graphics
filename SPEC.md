@@ -1424,6 +1424,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **then its mode's,** at the primitive: a count its mode cannot draw whole, the indices' where it has them and else
     its first attribute's, `MESH_PRIMITIVE_INCOMPATIBLE_MODE`: `LINES` odd, `LINE_LOOP` and `LINE_STRIP` below 2,
     `TRIANGLES` not a multiple of 3, and `TRIANGLE_STRIP` and `TRIANGLE_FAN` below 3;
+  - **then its material's tangent space,** at its `material`, where a texture map of its material needs one, its
+    `normalTexture`, then in its extensions' order a `KHR_materials_anisotropy` `anisotropyTexture` or a
+    `KHR_materials_clearcoat` `clearcoatNormalTexture`, as glTF-Validator's `needsTangent`, read where the file does not
+    declare the extension as its maps' `texCoord` is, and the primitive has not both a `NORMAL` and a `TANGENT`:
+    `MESH_PRIMITIVE_GENERATED_TANGENT_SPACE`, a Warning, where the material's `normalTexture` gives one to generate it
+    from, else `MESH_PRIMITIVE_NO_TANGENT_SPACE`, each naming the first such map and what the primitive lacks;
   - **then its material's texture maps' sets:** each map's `texCoord`, 0 where it gives none, and its
     `KHR_texture_transform`'s beside it, under the transform's pointer, where it gives one, in the order the validator
     links them, the five maps, then their transforms, then each of the material's extensions in the file's order, that
@@ -1434,12 +1440,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     sets), in the file's order, its `texCoord`, 0 where it gives none, then its `KHR_texture_transform`'s, one past the
     primitive's sets `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at the texture's `texCoord`, or at the texture where it gives
     none; then, read as those are, the properties of each `EXT_structural_metadata` property texture its
-    `propertyTextures` names, in that list's order, one the file does not have reading none, each texture's properties in
-    the file's order, one past the primitive's sets `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at the property's `texCoord`
+    `propertyTextures` names, in that list's order, one the file does not have reading none, each texture's properties
+    in the file's order, one past the primitive's sets `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at the property's `texCoord`
     under `/extensions/EXT_structural_metadata/propertyTextures/i/properties/`, or at the property where it gives none,
-    naming the primitive that lacks it; then each set nothing above reads, every set of a primitive with no material and
-    no such texture,
-    `UNUSED_OBJECT` at `/meshes/m/primitives/p/attributes/TEXCOORD_n`, a note;
+    naming the primitive that lacks it; then a `TANGENT` no map of its material needs, or of a primitive with no
+    material, `UNUSED_MESH_TANGENT` at it, a note; then each set nothing above reads, every set of a primitive with no
+    material and no such texture, `UNUSED_OBJECT` at `/meshes/m/primitives/p/attributes/TEXCOORD_n`, a note;
   - **then an animation's,** as the file is linked, a note: a sampler no channel of that animation names,
     `UNUSED_OBJECT` at `/animations/i/samplers/k`.
   - **then what it finds once the file is linked,** each a note: a node that is no skin's joint and has no children,

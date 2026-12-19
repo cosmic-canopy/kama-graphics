@@ -5,6 +5,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a primitive's tangent space** (kyoten's rendering.md § Decided, 2026-12-19): where its material has a texture
+  map that needs one, as glTF-Validator's `needsTangent`, its `normalTexture`, a `KHR_materials_clearcoat`
+  `clearcoatNormalTexture` or a `KHR_materials_anisotropy` `anisotropyTexture`, and the primitive has not both a
+  `NORMAL` and a `TANGENT`, `MESH_PRIMITIVE_GENERATED_TANGENT_SPACE`, a Warning, where its `normalTexture` gives one to
+  generate it from, else `MESH_PRIMITIVE_NO_TANGENT_SPACE`, an Error, at the primitive's `material`, before its maps'
+  sets; and a `TANGENT` no map of its material needs, or of a primitive with no material, `UNUSED_MESH_TANGENT`, a note,
+  at it, before its unused sets. None of the three was named before.
 - **Added: `UNSUPPORTED_EXTENSION`, a note** (kyoten's rendering.md § Decided, 2026-12-18, the owner's "Option 1, both
   lists"): `GLTFRule::UnsupportedExtension`, an Information, at `/extensionsUsed/i` for each used extension that neither
   glTF-Validator (its 22) nor glTF-Transform (its 30) reads, each time the list gives it, after its name's

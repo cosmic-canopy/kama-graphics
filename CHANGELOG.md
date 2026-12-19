@@ -16,11 +16,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   neither the validator nor glTF-Transform reads one: a material extension's maps' sets, the tangent space a map needs,
   a `KHR_texture_transform`'s set, the lights, an `EXT_mesh_features` or `EXT_structural_metadata` texture's sets, and
   what it names, so an object only it names is `UNUSED_OBJECT`, and its lights and variants are not listed. Inside an
-  extension the validator loads, each of its 13 material extensions', a texture map's `KHR_texture_transform`'s and a
-  texture's `EXT_texture_webp`'s are named too, after the extension's own members, so those `extensions`, and a
-  `KHR_materials_dispersion`, `_emissive_strength`, `_ior` or `_unlit` read for them, are refused where they are not an
-  object; those inside the lights, the variants, a node's extensions and a channel target's come next. None was named
-  before.
+  extension the validator loads, the names within it are named too, after the extension's own members: each of its 13
+  material extensions', a texture map's `KHR_texture_transform`'s, a texture's `EXT_texture_webp`'s, a channel target's
+  `KHR_animation_pointer`'s, a primitive's `KHR_materials_variants`' and its mappings', a node's `KHR_lights_punctual`'s,
+  `KHR_node_hoverability`'s, `_selectability`'s and `_visibility`'s, and the file's `KHR_lights_punctual`'s, each
+  light's and each spot light's spot's, and its `KHR_materials_variants`' and each variant's, nothing inside
+  `KHR_lights_punctual` where `loadLights()` is off. So those `extensions`, and a `KHR_materials_dispersion`,
+  `_emissive_strength`, `_ior` or `_unlit`, a `KHR_node_*`, a `KHR_animation_pointer` or a variant read for them, are
+  refused where they are not an object. None was named before.
 - **Added: a skinned primitive's influences** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the
   rules of a skin and a morph target): after every accessor's data, each primitive of a mesh a node binds with a skin,
   held to the skin with the fewest joints, walked a component at a time as glTF-Validator walks them: a joint past the

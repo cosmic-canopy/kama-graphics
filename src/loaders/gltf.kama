@@ -1551,9 +1551,11 @@ fn void chunkPadding(const ref GltfJson json, isize binLength, ref DynamicArray<
 // What each node breaks, added to `out` as glTF-Validator's `Node.fromMap` finds it (40a561d,
 // `lib/src/base/node.dart:105-130`): a skin on a node with no mesh, UNSATISFIED_DEPENDENCY at its skin; then a `matrix`
 // that is the identity, as float32 holds it, which vector_math's `Matrix4` stores it in, NODE_MATRIX_DEFAULT, a note,
-// only where `notes` asks for them; then its extensions, as `undeclaredIssues` names them. A node's other rules are
-// refused as it is read.
-fn void nodeIssues(const ref GltfJson json, bool notes, ref DynamicArray<GLTFIssue> out) {
+// only where `notes` asks for them; then its extensions, as `undeclaredIssues` names them, at each one the validator
+// loads the names within it, as its `fromMap` reads them last: its KHR_lights_punctual's, where `lights` says the
+// file's lights are built, and its KHR_node_hoverability's, KHR_node_selectability's and KHR_node_visibility's. A
+// node's other rules are refused as it is read.
+fn void nodeIssues(const ref GltfJson json, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
     for (isize i = 0; i < json.nodeCount(); i = i + 1) {
         if (json.nodeAt(at: i).skinIndex().isSome() && json.nodeAt(at: i).meshIndex().isNone()) {
             out.add(item: GLTFIssue.holding(rule: GLTFRule::UnsatisfiedDependency, pointer: "/nodes/${i}/skin",
@@ -1575,7 +1577,14 @@ fn void nodeIssues(const ref GltfJson json, bool notes, ref DynamicArray<GLTFIss
                 case None: { }
             };
         }
-        undeclaredIssues(json: json, names: json.nodeAt(at: i).extensionNameList(), at: "/nodes/${i}", out: ref out);
+        DynamicArray<string> names = json.nodeAt(at: i).extensionNameList();
+        for (isize n = 0; n < names.length(); n = n + 1) {
+            undeclaredIssue(json: json, name: names[n], at: "/nodes/${i}", out: ref out);
+            if (validatorLoads(json: json, name: names[n]) && (lights || names[n] != "KHR_lights_punctual")) {
+                undeclaredIssues(json: json, names: json.nodeAt(at: i).extensionInnerNameList(name: names[n]),
+                                 at: "/nodes/${i}/extensions/" + keyed(key: names[n]), out: ref out);
+            }
+        }
     }
 }
 
@@ -2384,8 +2393,14 @@ fn void meshReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                 }
                 case None: { }
             };
-            undeclaredIssues(json: json, names: json.meshAt(at: m).primitiveList()[j].extensionNameList(), at: "/meshes/${m}/primitives/${j}",
-                             out: ref out);
+            DynamicArray<string> primitiveNames = json.meshAt(at: m).primitiveList()[j].extensionNameList();
+            for (isize n = 0; n < primitiveNames.length(); n = n + 1) {
+                undeclaredIssue(json: json, name: primitiveNames[n], at: "/meshes/${m}/primitives/${j}", out: ref out);
+                if (primitiveNames[n] == "KHR_materials_variants" && validatorLoads(json: json, name: primitiveNames[n])) {
+                    mappingNameIssues(json: json, primitive: json.meshAt(at: m).primitiveList()[j],
+                                      at: "/meshes/${m}/primitives/${j}/extensions/KHR_materials_variants", out: ref out);
+                }
+            }
             DynamicArray<string> pointers = DynamicArray.empty();
             DynamicArray<GltfDataTextureJson> textures = DynamicArray.empty();
             featureTexturesOf(json: json, primitive: json.meshAt(at: m).primitiveList()[j], at: "/meshes/${m}/primitives/${j}", pointers: ref pointers,
@@ -3631,7 +3646,8 @@ fn void accessorReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> 
 
 // What the file's animations break as glTF-Validator reads them (40a561d, `lib/src/base/animation.dart`'s `fromMap`),
 // each added to `out` in the file's order, as `undeclaredIssues` names them: each channel's target's extensions, which
-// the validator reads first, then its channel's; each sampler's; then the animation's own. Its channels' and samplers'
+// the validator reads first, at its KHR_animation_pointer the names within it, where the validator loads it, then its
+// channel's; each sampler's; then the animation's own. Its channels' and samplers'
 // other rules are refused as they are read, or read with the step that plays clips.
 fn void animationReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     for (isize i = 0; i < json.animationCount(); i = i + 1) {
@@ -3639,8 +3655,14 @@ fn void animationReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue>
         borrow json.animationAt(at: i) as animation {
             for (isize c = 0; c < animation.channelList().length(); c = c + 1) {
                 borrow animation.channelList()[c] as channel {
-                    undeclaredIssues(json: json, names: channel.targetOf().extensionNameList(), at: at + "/channels/${c}/target",
-                                     out: ref out);
+                    DynamicArray<string> names = channel.targetOf().extensionNameList();
+                    for (isize n = 0; n < names.length(); n = n + 1) {
+                        undeclaredIssue(json: json, name: names[n], at: at + "/channels/${c}/target", out: ref out);
+                        if (names[n] == "KHR_animation_pointer" && validatorLoads(json: json, name: names[n])) {
+                            undeclaredIssues(json: json, names: channel.targetOf().pointerNameList(),
+                                             at: at + "/channels/${c}/target/extensions/KHR_animation_pointer", out: ref out);
+                        }
+                    }
                     undeclaredIssues(json: json, names: channel.extensionNameList(), at: at + "/channels/${c}", out: ref out);
                 }
             }
@@ -3700,16 +3722,49 @@ fn void sceneReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out
 
 // What the file's own extensions break, added to `out` as glTF-Validator reads them, last of the file (40a561d,
 // `lib/src/base/gltf.dart:198`), in the order the file gives them: each extensionsUsed does not list, as
-// `undeclaredIssues` names it, and at KHR_lights_punctual's place its lights', as `lightIssues` holds them, where the
-// list names it, as the validator reads nothing inside an extension the list does not.
+// `undeclaredIssues` names it; at KHR_lights_punctual's place its lights', as `lightIssues` holds them, then the
+// names within it, where `lights` says they are built; and at KHR_materials_variants' place the names within each of
+// its variants, then within it; each where the list names it, as the validator reads nothing inside an extension the
+// list does not, and reads an extension's `extensions` last of it.
 fn void rootExtensionIssues(const ref GltfJson json, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
     DynamicArray<string> names = json.extensionNameList();
     for (isize k = 0; k < names.length(); k = k + 1) {
         undeclaredIssue(json: json, name: names[k], at: "", out: ref out);
-        if (names[k] == "KHR_lights_punctual" && usedListed(json: json, name: names[k])) {
+        if (names[k] == "KHR_lights_punctual" && validatorLoads(json: json, name: names[k])) {
             lightIssues(json: json, lights: lights, notes: notes, out: ref out);
+            if (lights) {
+                undeclaredIssues(json: json, names: json.lightsNameList(), at: "/extensions/KHR_lights_punctual", out: ref out);
+            }
+        }
+        if (names[k] == "KHR_materials_variants" && validatorLoads(json: json, name: names[k])) {
+            for (isize v = 0; v < json.variantCount(); v = v + 1) {
+                undeclaredIssues(json: json, names: json.variantNameList(k: v), at: "/extensions/KHR_materials_variants/variants/${v}",
+                                 out: ref out);
+            }
+            undeclaredIssues(json: json, names: json.variantsNameList(), at: "/extensions/KHR_materials_variants", out: ref out);
         }
     }
+}
+
+// The names within `primitive`'s KHR_materials_variants, at `at`, as glTF-Validator reads them last of each object
+// (40a561d, `lib/src/ext/KHR_materials_variants/khr_materials_variants.dart`): each mapping's, then its own, each added
+// to `out` as `undeclaredIssues` names it.
+fn void mappingNameIssues(const ref GltfJson json, const ref GltfPrimitiveJson primitive, const ref string at,
+                          ref DynamicArray<GLTFIssue> out) {
+    match (primitive.extensionsOf()) {
+        case Some(value: e): {
+            match (e.variantsOf()) {
+                case Some(value: v): {
+                    for (isize k = 0; k < v.mappingList().length(); k = k + 1) {
+                        undeclaredIssues(json: json, names: v.mappingList()[k].extensionNameList(), at: at + "/mappings/${k}", out: ref out);
+                    }
+                    undeclaredIssues(json: json, names: v.extensionNameList(), at: at, out: ref out);
+                }
+                case None: { }
+            };
+        }
+        case None: { }
+    };
 }
 
 // What the file's sparse accessors break of glTF's rules as glTF-Validator links them (40a561d,
@@ -4139,7 +4194,8 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
 // order (40a561d, `lib/src/ext/KHR_lights_punctual/khr_lights_punctual.dart`, with `getFloat` and `getFloatList` in
 // `lib/src/utils.dart`): each colour number outside 0 to 1, a negative intensity, a spot light without its spot or a
 // spot on a light that is not one, then a directional light's range, out of range at 0 or less, as the validator's
-// `exclMin`, and else unused, each added to `out`, the two unused ones, notes, only where `notes` asks for them. For a
+// `exclMin`, and else unused, each added to `out`, the two unused ones, notes, only where `notes` asks for them; a spot
+// light's spot's extensions, after its spot, and each light's own, last of it, as `undeclaredIssues` names them. For a
 // file the refusals have held to glTF's rules, so a colour is three numbers.
 fn void lightIssues(const ref GltfJson json, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
     if (!lights) { return; }
@@ -4173,6 +4229,7 @@ fn void lightIssues(const ref GltfJson json, bool lights, bool notes, ref Dynami
                     out.add(item: GLTFIssue.holding(rule: GLTFRule::UndefinedProperty, pointer: copy at,
                                                     what: "a spot light without its spot, which glTF requires, is read with its cone's defaults, 0 and π/4"));
                 }
+                undeclaredIssues(json: json, names: light.spotNameList(), at: at + "/spot", out: ref out);
             } else if (notes && light.spotOf().isSome()) {
                 out.add(item: GLTFIssue.holding(rule: GLTFRule::ExtraProperty, pointer: at + "/spot",
                                                 what: "a ${kind} light's spot, which glTF does not use"));
@@ -4191,6 +4248,7 @@ fn void lightIssues(const ref GltfJson json, bool lights, bool notes, ref Dynami
                     case None: { }
                 };
             }
+            undeclaredIssues(json: json, names: light.extensionNameList(), at: at, out: ref out);
         }
     }
 }
@@ -4305,8 +4363,8 @@ fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, 
                 float32 outer = cast<float32>(SPOT_OUTER);
                 match (json.lightAt(at: i).spotOf()) {
                     case Some(value: s): {
-                        match (s.innerConeAngle) { case Some(value: v): { inner = cast<float32>(v); } case None: { } };
-                        match (s.outerConeAngle) { case Some(value: v): { outer = cast<float32>(v); } case None: { } };
+                        match (s.innerAngle()) { case Some(value: v): { inner = cast<float32>(v); } case None: { } };
+                        match (s.outerAngle()) { case Some(value: v): { outer = cast<float32>(v); } case None: { } };
                     }
                     case None: { }
                 };
@@ -4930,7 +4988,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     };
     materialIssues(json: parser.document(), out: ref issues);
     meshReadIssues(json: parser.document(), out: ref issues);
-    nodeIssues(json: parser.document(), notes: notes, out: ref issues);
+    nodeIssues(json: parser.document(), lights: lights, notes: notes, out: ref issues);
     samplerReadIssues(json: parser.document(), out: ref issues);
     sceneReadIssues(json: parser.document(), out: ref issues);
     skinIssues(json: parser.document(), out: ref issues);

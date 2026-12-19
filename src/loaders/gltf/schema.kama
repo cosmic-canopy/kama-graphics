@@ -21,7 +21,7 @@ export {
     GltfPrimitiveVariantsJson, GltfPrimitiveExtensionsJson, GltfDracoJson, GltfInstancingJson, GltfMeshoptJson,
     GltfBufferViewExtensionsJson, GltfTextureTransformJson, GltfTextureInfoExtensionsJson, materialExtensionOfMap,
     GltfDataTextureJson, GltfFeatureIdJson, GltfMeshFeaturesJson, GltfPrimitiveMetadataJson, GltfTablePropertyJson,
-    GltfPropertyTableJson, GltfPropertyTextureJson, GltfStructuralMetadataJson,
+    GltfPropertyTableJson, GltfPropertyTextureJson, GltfStructuralMetadataJson, GltfExtensionNamesJson, materialExtensionNumber,
 };
 
 // `asset`: the version is required, the rest is words.
@@ -31,6 +31,7 @@ type resource GltfAssetJson {
     @field Optional<string> generator = Optional::None;
     @field Optional<string> copyright = Optional::None;
     @field Optional<string> minVersion = Optional::None;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
 
@@ -38,6 +39,10 @@ type resource GltfAssetJson {
     public const fn Optional<string> generatorText() { return copy this.generator; }
     public const fn Optional<string> copyrightText() { return copy this.copyright; }
     public const fn Optional<string> minVersionText() { return copy this.minVersion; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `buffers[i]`: its length, and where its bytes are: a URI, or in a .glb with none, the BIN chunk.
@@ -45,11 +50,16 @@ type resource GltfAssetJson {
 type resource GltfBufferJson {
     @field Optional<string> uri = Optional::None;
     @field int64 byteLength = 0;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
 
     public const fn Optional<string> uriText() { return copy this.uri; }
     public const fn int64 length() { return this.byteLength; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `bufferViews[i]`: a run of a buffer's bytes, and the bytes from one vertex's element to the next's when they are
@@ -137,6 +147,7 @@ type resource GltfAccessorJson {
     @field Optional<GltfSparseJson> sparse = Optional::None;
     @field(name: "min") Optional<DynamicArray<float64>> least = Optional::None;
     @field(name: "max") Optional<DynamicArray<float64>> most = Optional::None;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
 
@@ -153,6 +164,10 @@ type resource GltfAccessorJson {
     public const fn Optional<GltfSparseJson> sparseOf() { return this.sparse; }
     // Whether it gives both its `min` and its `max`, which glTF requires of a POSITION.
     public const fn bool hasBounds() { return this.least.isSome() && this.most.isSome(); }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `nodes[i].extensions.KHR_lights_punctual`: the light the node holds, which the extension requires.
@@ -173,6 +188,45 @@ type value GltfGivenJson implements Deserializable<This> {
     }
 
     ctor made() { }
+}
+
+// An object's `extensions`, read for its members' names alone, each once in the order the file first gives it, as
+// glTF-Validator reads them into a map (40a561d, `lib/src/utils.dart`'s `getExtensions`), for its UNDECLARED_EXTENSION
+// (kyoten's rendering.md § Decided, 2026-12-19, the owner's "Hand-read names now"). Read by hand, as a derived reader
+// keeps no member it skips (kama's KY-90): each member's value skipped as a derived reader skips it, a skip that fails
+// ending the read.
+type resource GltfExtensionNamesJson implements Deserializable<This> {
+    DynamicArray<string> names = DynamicArray.empty();
+
+    public ctor make() { }
+
+    public ctor Result<GltfExtensionNamesJson, Owned<Error>> deserialize(Deserializer r) {
+        GltfExtensionNamesJson out = GltfExtensionNamesJson.make();
+        r.beginObject(count: 0);
+        while (r.moreFields()) {
+            FieldKey key = r.field();
+            string name = match (give key) {
+                case Name(name: n): { := give n; }
+                case Id(id: _): { r.fail(); := ""; }
+                case Position(rank: _): { r.fail(); := ""; }
+            };
+            if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+            namedOnce(names: ref out.names, name: name);
+            r.unknownField();
+        }
+        r.endObject();
+        if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+        return Result::Ok(value: give out);
+    }
+
+    // Its members' names, each once in the order the file first gives it.
+    public const fn DynamicArray<string> nameList() { return copy this.names; }
+}
+
+// `name` added to `names` where they do not hold it, a name given twice keeping its first place, as a JSON object read
+// into a map keeps it.
+fn void namedOnce(ref DynamicArray<string> names, const ref string name) {
+    if (!names.contains(item: name)) { names.add(item: copy name); }
 }
 
 // `nodes[i].extensions.EXT_mesh_gpu_instancing`: its attributes, each a name and an accessor in the file's order, none
@@ -196,6 +250,7 @@ type resource GltfNodeExtensionsJson implements Deserializable<This> {
     Optional<GltfNodeLightJson> lightsPunctual = Optional::None;
     Optional<GltfInstancingJson> gpuInstancing = Optional::None;
     isize members = 0;
+    DynamicArray<string> names = DynamicArray.empty();
 
     public ctor make() { }
 
@@ -211,6 +266,7 @@ type resource GltfNodeExtensionsJson implements Deserializable<This> {
             };
             if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
             out.members = out.members + 1;
+            namedOnce(names: ref out.names, name: name);
             if (name == "KHR_lights_punctual") {
                 Result<GltfNodeLightJson, Owned<Error>> light = GltfNodeLightJson.deserialize(r: r);
                 match (give light) {
@@ -234,6 +290,8 @@ type resource GltfNodeExtensionsJson implements Deserializable<This> {
 
     // How many members it has, those the loader does not read among them.
     public const fn isize memberCount() { return this.members; }
+    // Its members' names, each once in the order the file first gives it.
+    public const fn DynamicArray<string> nameList() { return copy this.names; }
     // Its KHR_lights_punctual, None where it has none.
     public const fn const ref Optional<GltfNodeLightJson> lightOf() { return this.lightsPunctual; }
     // Its EXT_mesh_gpu_instancing, None where it has none.
@@ -270,6 +328,10 @@ type resource GltfNodeJson {
     // How many members its `extensions` has, 0 where it has none.
     public const fn isize extensionCount() {
         return match (this.extensions) { case Some(value: e): e.memberCount(); case None: 0; };
+    }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensions) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
     }
     // Does it have extras, not null?
     public const fn bool hasExtras() { return this.extras.isSome(); }
@@ -364,15 +426,55 @@ type resource GltfPrimitiveMetadataJson {
 }
 
 // `meshes[m].primitives[p].extensions`: of the 34 extensions glTF-Validator or glTF-Transform reads, those a primitive
-// holds that name another object, each read for its references alone until the step that draws it.
-@generate(Deserializable)
-type resource GltfPrimitiveExtensionsJson {
-    @field(name: "KHR_draco_mesh_compression") Optional<GltfDracoJson> dracoMeshCompression = Optional::None;
-    @field(name: "KHR_materials_variants") Optional<GltfPrimitiveVariantsJson> materialsVariants = Optional::None;
-    @field(name: "EXT_mesh_features") Optional<GltfMeshFeaturesJson> meshFeatures = Optional::None;
-    @field(name: "EXT_structural_metadata") Optional<GltfPrimitiveMetadataJson> structuralMetadata = Optional::None;
+// holds that name another object, each read for its references alone until the step that draws it, and its members'
+// names, each once in the order the file first gives it. Read by hand for its names, as the derived reader reads it: an
+// error in an extension given with its name, and each other member skipped, a skip that fails ending the read.
+type resource GltfPrimitiveExtensionsJson implements Deserializable<This> {
+    Optional<GltfDracoJson> dracoMeshCompression = Optional::None;
+    Optional<GltfPrimitiveVariantsJson> materialsVariants = Optional::None;
+    Optional<GltfMeshFeaturesJson> meshFeatures = Optional::None;
+    Optional<GltfPrimitiveMetadataJson> structuralMetadata = Optional::None;
+    DynamicArray<string> names = DynamicArray.empty();
 
     public ctor make() { }
+
+    public ctor Result<GltfPrimitiveExtensionsJson, Owned<Error>> deserialize(Deserializer r) {
+        GltfPrimitiveExtensionsJson out = GltfPrimitiveExtensionsJson.make();
+        r.beginObject(count: 0);
+        while (r.moreFields()) {
+            FieldKey key = r.field();
+            string name = match (give key) {
+                case Name(name: n): { := give n; }
+                case Id(id: _): { r.fail(); := ""; }
+                case Position(rank: _): { r.fail(); := ""; }
+            };
+            if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+            namedOnce(names: ref out.names, name: name);
+            Optional<Owned<Error>> failed = Optional::None;
+            if (name == "KHR_draco_mesh_compression") {
+                Result<GltfDracoJson, Owned<Error>> got = GltfDracoJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.dracoMeshCompression = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (name == "KHR_materials_variants") {
+                Result<GltfPrimitiveVariantsJson, Owned<Error>> got = GltfPrimitiveVariantsJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.materialsVariants = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (name == "EXT_mesh_features") {
+                Result<GltfMeshFeaturesJson, Owned<Error>> got = GltfMeshFeaturesJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.meshFeatures = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (name == "EXT_structural_metadata") {
+                Result<GltfPrimitiveMetadataJson, Owned<Error>> got = GltfPrimitiveMetadataJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.structuralMetadata = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else {
+                r.unknownField();
+            }
+            match (give failed) {
+                case Some(value: e): { return Result::Err(error: DeError::inField(error: give e, name: give name)); }
+                case None: { }
+            };
+        }
+        r.endObject();
+        if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+        return Result::Ok(value: give out);
+    }
 
     public const fn const ref Optional<GltfMeshFeaturesJson> featuresOf() { return this.meshFeatures; }
     public const fn const ref Optional<GltfPrimitiveMetadataJson> metadataOf() { return this.structuralMetadata; }
@@ -382,6 +484,8 @@ type resource GltfPrimitiveExtensionsJson {
         return match (this.dracoMeshCompression) { case Some(value: d): Optional::Some(value: d.bufferView); case None: Optional::None; };
     }
     public const fn const ref Optional<GltfPrimitiveVariantsJson> variantsOf() { return this.materialsVariants; }
+    // Its members' names, each once in the order the file first gives it.
+    public const fn DynamicArray<string> nameList() { return copy this.names; }
 }
 
 // `meshes[i].primitives[j].extensions.KHR_draco_mesh_compression`: the buffer view its compressed mesh is in, which the
@@ -417,6 +521,10 @@ type resource GltfPrimitiveJson {
     public const fn const ref Optional<DynamicArray<OrderedMap<string, int64>>> targetsOf() { return this.targets; }
     // Its extensions the loader reads for their references, None where it has none.
     public const fn const ref Optional<GltfPrimitiveExtensionsJson> extensionsOf() { return this.extensions; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensions) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `meshes[i]`: its primitives and its name. Its weights are read with the morph targets.
@@ -424,11 +532,16 @@ type resource GltfPrimitiveJson {
 type resource GltfMeshJson {
     @field DynamicArray<GltfPrimitiveJson> primitives = DynamicArray.empty();
     @field Optional<string> name = Optional::None;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
 
     public const fn const ref DynamicArray<GltfPrimitiveJson> primitiveList() { return this.primitives; }
     public const fn Optional<string> nameText() { return copy this.name; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // A texture map's `KHR_texture_transform`: the TEXCOORD set it reads in place of its map's, where it gives one. Its
@@ -477,6 +590,7 @@ type resource GltfPbrJson {
     @field Optional<float64> roughnessFactor = Optional::None;
     @field Optional<GltfTextureInfoJson> baseColorTexture = Optional::None;
     @field Optional<GltfTextureInfoJson> metallicRoughnessTexture = Optional::None;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
 
@@ -486,6 +600,10 @@ type resource GltfPbrJson {
     public const fn const ref Optional<DynamicArray<float64>> baseColor() { return this.baseColorFactor; }
     public const fn Optional<float64> metallic() { return this.metallicFactor; }
     public const fn Optional<float64> roughness() { return this.roughnessFactor; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // Each material extension of the 34 glTF-Validator or glTF-Transform reads that names textures, read for its texture
@@ -585,6 +703,7 @@ type resource GltfMaterialExtensionsJson implements Deserializable<This> {
     Optional<GltfTransmissionJson> transmission = Optional::None;
     Optional<GltfVolumeJson> volume = Optional::None;
     DynamicArray<int64> order = DynamicArray.empty();
+    DynamicArray<string> names = DynamicArray.empty();
 
     public ctor make() { }
 
@@ -599,6 +718,7 @@ type resource GltfMaterialExtensionsJson implements Deserializable<This> {
                 case Position(rank: _): { r.fail(); := ""; }
             };
             if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+            namedOnce(names: ref out.names, name: name);
             int64 given = materialExtensionNumber(name: name);
             Optional<Owned<Error>> failed = Optional::None;
             if (given == 0) {
@@ -650,6 +770,8 @@ type resource GltfMaterialExtensionsJson implements Deserializable<This> {
         return Result::Ok(value: give out);
     }
 
+    // Its members' names, each once in the order the file first gives it.
+    public const fn DynamicArray<string> nameList() { return copy this.names; }
     // How many of its extensions the loader reads for their maps.
     public const fn isize givenCount() { return this.order.length(); }
     // The `n`th of them in the file's order, its number as `materialExtensionOfMap` gives it.
@@ -766,6 +888,10 @@ type resource GltfMaterialJson {
     public const fn int64 extensionGiven(isize n) {
         return match (this.extensions) { case Some(value: e): e.givenAt(n: n); case None: -1; };
     }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensions) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 
     public const fn const ref Optional<GltfPbrJson> pbr() { return this.pbrMetallicRoughness; }
     public const fn const ref Optional<DynamicArray<float64>> emissive() { return this.emissiveFactor; }
@@ -806,6 +932,7 @@ type resource GltfCameraJson {
     @field Optional<GltfPerspectiveJson> perspective = Optional::None;
     @field Optional<GltfOrthographicJson> orthographic = Optional::None;
     @field Optional<string> name = Optional::None;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
 
@@ -813,6 +940,10 @@ type resource GltfCameraJson {
     public const fn Optional<GltfPerspectiveJson> perspectiveOf() { return this.perspective; }
     public const fn Optional<GltfOrthographicJson> orthographicOf() { return this.orthographic; }
     public const fn Optional<string> nameText() { return copy this.name; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `extensions.KHR_lights_punctual.lights[i].spot`: its cone, in radians from its axis: whole inside `innerConeAngle`,
@@ -931,6 +1062,7 @@ type resource GltfExtensionsJson implements Deserializable<This> {
     GltfStructuralMetadataJson structuralMetadata = GltfStructuralMetadataJson.make();
     bool lightsGiven = false;
     bool variantsFirst = false;
+    DynamicArray<string> names = DynamicArray.empty();
 
     friend GltfJson[lightsPunctual];
 
@@ -947,6 +1079,7 @@ type resource GltfExtensionsJson implements Deserializable<This> {
                 case Position(rank: _): { r.fail(); := ""; }
             };
             if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+            namedOnce(names: ref out.names, name: name);
             if (name == "KHR_lights_punctual") {
                 Result<GltfLightsJson, Owned<Error>> lights = GltfLightsJson.deserialize(r: r);
                 match (give lights) {
@@ -978,6 +1111,8 @@ type resource GltfExtensionsJson implements Deserializable<This> {
     public const fn isize variantCount() { return this.materialsVariants.count(); }
     public const fn bool variantsBeforeLights() { return this.variantsFirst; }
     public const fn const ref GltfStructuralMetadataJson metadataOf() { return this.structuralMetadata; }
+    // Its members' names, each once in the order the file first gives it.
+    public const fn DynamicArray<string> nameList() { return copy this.names; }
 }
 
 // `skins[i]`: what it references alone, its joints, which glTF requires, its skeleton's root and its inverse bind
@@ -988,12 +1123,17 @@ type resource GltfSkinJson {
     @field DynamicArray<int64> joints = DynamicArray.empty();
     @field Optional<int64> skeleton = Optional::None;
     @field Optional<int64> inverseBindMatrices = Optional::None;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
 
     public const fn const ref DynamicArray<int64> jointList() { return this.joints; }
     public const fn Optional<int64> skeletonIndex() { return this.skeleton; }
     public const fn Optional<int64> bindMatrices() { return this.inverseBindMatrices; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // The image an extension gives a texture in another format, EXT_texture_avif's, EXT_texture_webp's or
@@ -1095,11 +1235,16 @@ type value GltfSamplerJson {
 type resource GltfAnimationJson {
     @field DynamicArray<GltfChannelJson> channels = DynamicArray.empty();
     @field DynamicArray<GltfSamplerJson> samplers = DynamicArray.empty();
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
 
     public const fn const ref DynamicArray<GltfChannelJson> channelList() { return this.channels; }
     public const fn const ref DynamicArray<GltfSamplerJson> samplerList() { return this.samplers; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `scenes[i]`: its root nodes and its name.
@@ -1107,11 +1252,16 @@ type resource GltfAnimationJson {
 type resource GltfSceneJson {
     @field(default) DynamicArray<int64> nodes = DynamicArray.empty();
     @field Optional<string> name = Optional::None;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
 
     public const fn const ref DynamicArray<int64> roots() { return this.nodes; }
     public const fn Optional<string> nameText() { return copy this.name; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // The document.
@@ -1183,4 +1333,6 @@ type resource GltfJson {
     public const fn bool variantsBeforeLights() { return this.extensionsJson.variantsBeforeLights(); }
     // Its `EXT_structural_metadata`, one with no property table or texture where it gives none.
     public const fn const ref GltfStructuralMetadataJson metadata() { return this.extensionsJson.metadataOf(); }
+    // Its own extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() { return this.extensionsJson.nameList(); }
 }

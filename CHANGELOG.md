@@ -5,6 +5,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: an object's extension `extensionsUsed` does not list** (kyoten's rendering.md § Decided, 2026-12-19, the
+  owner's "Hand-read names now"): `UNDECLARED_EXTENSION`, an Error, at it, its name escaped, as glTF-Validator names it
+  as it reads the object: the asset's, an accessor's, an animation's, a buffer's, a camera's, a material's and its
+  `pbrMetallicRoughness`', a primitive's and its mesh's, a node's, a scene's, a skin's and the file's own. Each of those
+  objects' `extensions` is now read for its members' names, so one that is not an object, or whose JSON is broken, is
+  refused at it, as a node's already was. A buffer view's, a sparse accessor's, a texture map's, a camera projection's,
+  a texture's, an image's, a sampler's, an animation's channels' and samplers', and those inside an extension, come
+  next. None was named before.
 - **Added: a skinned primitive's influences** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the
   rules of a skin and a morph target): after every accessor's data, each primitive of a mesh a node binds with a skin,
   held to the skin with the fewest joints, walked a component at a time as glTF-Validator walks them: a joint past the

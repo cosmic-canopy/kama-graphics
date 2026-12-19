@@ -411,6 +411,11 @@ type enum GLTFRule {
     NodeSkinnedMeshParentTransforms,               // a node with a skin whose ancestor has a transform
     NodeSkinNoScene,                               // a node with a skin in a scene without its joints' root
     AccessorInvalidIbm,                            // a skin's inverse bind matrix whose bottom row is not 0, 0, 0, 1
+    AccessorJointsIndexOob,                        // a skinned vertex's joint past its skin's last
+    AccessorJointsIndexDuplicate,                  // a skinned vertex's joint, with a weight, named twice
+    AccessorWeightsNegative,                       // a skinned vertex's weight below 0
+    AccessorWeightsNonNormalized,                  // a skinned vertex's weights not summing to 1
+    AccessorJointsUsedZeroWeight,                  // a skinned vertex's joint other than 0 with a weight of 0
     MaterialAlphaCutoffInvalidMode,                // an alphaCutoff where alphaMode is not MASK
     BufferViewTooBigByteStride,                    // a view's byteStride past its byteLength
     ValueNotInList,                                // a view's target glTF does not define
@@ -507,6 +512,11 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case NodeSkinnedMeshParentTransforms: GLTFSeverity::Warning;
         case NodeSkinNoScene: GLTFSeverity::Error;
         case AccessorInvalidIbm: GLTFSeverity::Error;
+        case AccessorJointsIndexOob: GLTFSeverity::Error;
+        case AccessorJointsIndexDuplicate: GLTFSeverity::Error;
+        case AccessorWeightsNegative: GLTFSeverity::Error;
+        case AccessorWeightsNonNormalized: GLTFSeverity::Error;
+        case AccessorJointsUsedZeroWeight: GLTFSeverity::Warning;
         case MaterialAlphaCutoffInvalidMode: GLTFSeverity::Warning;
         case BufferViewTooBigByteStride: GLTFSeverity::Error;
         case ValueNotInList: GLTFSeverity::Warning;
@@ -601,6 +611,11 @@ fn string codeOf(GLTFRule rule) {
         case NodeSkinnedMeshParentTransforms: "NODE_SKINNED_MESH_PARENT_TRANSFORMS";
         case NodeSkinNoScene: "NODE_SKIN_NO_SCENE";
         case AccessorInvalidIbm: "ACCESSOR_INVALID_IBM";
+        case AccessorJointsIndexOob: "ACCESSOR_JOINTS_INDEX_OOB";
+        case AccessorJointsIndexDuplicate: "ACCESSOR_JOINTS_INDEX_DUPLICATE";
+        case AccessorWeightsNegative: "ACCESSOR_WEIGHTS_NEGATIVE";
+        case AccessorWeightsNonNormalized: "ACCESSOR_WEIGHTS_NON_NORMALIZED";
+        case AccessorJointsUsedZeroWeight: "ACCESSOR_JOINTS_USED_ZERO_WEIGHT";
         case MaterialAlphaCutoffInvalidMode: "MATERIAL_ALPHA_CUTOFF_INVALID_MODE";
         case BufferViewTooBigByteStride: "BUFFER_VIEW_TOO_BIG_BYTE_STRIDE";
         case ValueNotInList: "VALUE_NOT_IN_LIST";
@@ -677,6 +692,7 @@ type resource GLTFIssue {
     friend nodeIssues[holding];
     friend linkedNodeIssues[holding];
     friend invalidIbmOf[holding];
+    friend Tally[holding];
     friend skinnedNodeIssues[holding];
     friend nodeLinkIssues[holding];
     friend skinIssues[holding];
@@ -873,6 +889,292 @@ type resource AccessorData {
             movedAfter(from: ref this.found[a], to: ref out);
             movedAfter(from: ref this.after[a], to: ref out);
         }
+    }
+}
+
+// Each skinned primitive's influences as glTF-Validator holds them once every accessor's data is checked (40a561d,
+// `lib/src/data_access/validate_accessors.dart:74-241`), added to `out` after the accessors' data issues: each
+// primitive of a mesh a node binds with a skin, held to the skin with the fewest joints of those its nodes bind it
+// with, the first such node's where several tie, a mesh whose such skin has no joints not held; a primitive with JOINTS
+// sets, as `jointSets` counts them, each set's JOINTS and WEIGHTS with data, read through `parser`. Every primitive is
+// walked a component at a time together, as `Influences` walks one, so one's issue at an earlier component comes before
+// another's. Each issue is named once at its attribute, counted, with the first, in the order each was first found. A
+// primitive whose JOINTS are FLOAT is not held: glTF names that format an error, and the validator stops on it with a
+// TypeError (its npm build 2.0.0-dev.3.10). A refusal reading the data, which the parser holds before, is returned.
+fn Optional<GLTFError> influenceIssues(const ref GltfJson json, const ref GLTFParser parser, ref DynamicArray<GLTFIssue> out) {
+    DynamicArray<Influences> walks = DynamicArray.empty();
+    for (isize m = 0; m < json.meshCount(); m = m + 1) {
+        int64 fewest = -1;
+        int64 limiting = -1;
+        for (isize n = 0; n < json.nodeCount(); n = n + 1) {
+            bool binds = match (json.nodeAt(at: n).meshIndex()) {
+                case Some(value: x): x == cast<int64>(m);
+                case None: false;
+            };
+            match (json.nodeAt(at: n).skinIndex()) {
+                case Some(value: k): {
+                    int64 count = cast<int64>(json.skinAt(at: cast<isize>(k)).jointList().length());
+                    if (binds && (fewest == -1 || count < fewest)) {
+                        fewest = count;
+                        limiting = k;
+                    }
+                }
+                case None: { }
+            };
+        }
+        if (fewest < 1) { continue; }
+        for (isize j = 0; j < json.meshAt(at: m).primitiveList().length(); j = j + 1) {
+            int64 sets = jointSets(primitive: json.meshAt(at: m).primitiveList()[j]);
+            string at = "/meshes/${m}/primitives/${j}/attributes";
+            Influences walk = Influences.make(last: fewest - 1, skin: limiting);
+            bool held = sets > 0;
+            for (int64 i = 0; i < sets && held; i = i + 1) {
+                string jn = "JOINTS_${i}";
+                string wn = "WEIGHTS_${i}";
+                int64 ja = match (json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: jn)) { case Some(value: x): x; case None: -1; };
+                int64 wa = match (json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: wn)) { case Some(value: x): x; case None: -1; };
+                if (!filled(accessor: json.accessorAt(at: cast<isize>(ja))) || !filled(accessor: json.accessorAt(at: cast<isize>(wa)))
+                    || json.accessorAt(at: cast<isize>(ja)).component() == 5126) {
+                    held = false;
+                } else {
+                    Result<BufferAttribute, GLTFError> readJoints = parser.loadAccessor(accessorIndex: cast<isize>(ja));
+                    BufferAttribute jv = match (give readJoints) {
+                        case Ok(value: x): give x;
+                        case Err(error: e): { return Optional::Some(value: give e); }
+                    };
+                    Result<BufferAttribute, GLTFError> readWeights = parser.loadAccessor(accessorIndex: cast<isize>(wa));
+                    BufferAttribute wv = match (give readWeights) {
+                        case Ok(value: x): give x;
+                        case Err(error: e): { return Optional::Some(value: give e); }
+                    };
+                    walk.addSet(jointsAt: at + "/" + jn, weightsAt: at + "/" + wn, joints: integersOf(values: jv),
+                                weights: normalizedOf(values: wv, component: json.accessorAt(at: cast<isize>(wa)).component()));
+                }
+            }
+            if (!held) { walk.skip(); }
+            walks.add(item: give walk);
+        }
+    }
+    Tally tally = Tally.make();
+    bool going = walks.length() > 0;
+    while (going) {
+        going = false;
+        for (isize w = 0; w < walks.length(); w = w + 1) {
+            if (!walks[w].ended()) {
+                walks[w].step(tally: ref tally);
+                going = true;
+            }
+        }
+    }
+    tally.listed(out: ref out);
+    return Optional::None;
+}
+
+// Each of `values`' integers, as it holds them.
+fn DynamicArray<int64> integersOf(const ref BufferAttribute values) {
+    DynamicArray<int64> out = DynamicArray.empty();
+    isize total = values.count() * values.itemSize();
+    for (isize k = 0; k < total; k = k + 1) { out.add(item: cast<int64>(heldAt(values: values.array(), k: k))); }
+    return give out;
+}
+
+// Each of `values`' numbers, of component type `component`, as glTF-Validator's `getElementsNormalized` reads them
+// (40a561d, `lib/src/base/accessor.dart:741-755`): a FLOAT's as it is, and an integer times the reciprocal of its
+// type's greatest, whether its accessor is normalized or not, a signed one's no lower than -1.
+fn DynamicArray<float64> normalizedOf(const ref BufferAttribute values, int64 component) {
+    DynamicArray<float64> out = DynamicArray.empty();
+    isize total = values.count() * values.itemSize();
+    bool negatives = component == 5120 || component == 5122;
+    float64 scale = component == 5120 ? 1.0 / 127.0 : component == 5121 ? 1.0 / 255.0 : component == 5122 ? 1.0 / 32767.0
+        : component == 5123 ? 1.0 / 65535.0 : 1.0 / 4294967295.0;
+    for (isize k = 0; k < total; k = k + 1) {
+        float64 v = heldAt(values: values.array(), k: k);
+        if (component == 5126) {
+            out.add(item: v);
+        } else if (negatives) {
+            float64 w = v * scale;
+            out.add(item: w < -1.0 ? -1.0 : w);
+        } else {
+            out.add(item: v * scale);
+        }
+    }
+    return give out;
+}
+
+// The influence issues found, each named once at its attribute, counted, with the first, in the order each was first
+// found: its pointer, its rule, its count, and its words after the count.
+type resource Tally {
+    DynamicArray<string> ats;
+    DynamicArray<GLTFRule> rules;
+    DynamicArray<isize> counts;
+    DynamicArray<string> leads;
+    friend influenceIssues[make, listed];
+    friend Influences[count, add];
+
+    ctor make() {
+        this.ats = DynamicArray.empty();
+        this.rules = DynamicArray.empty();
+        this.counts = DynamicArray.empty();
+        this.leads = DynamicArray.empty();
+    }
+
+    // Issue `slot` found again.
+    fn void count(isize slot) { this.counts[slot] = this.counts[slot] + 1; }
+
+    // Rule `rule` found at `at` the first time, `lead` its words after the count: its slot.
+    fn isize add(string at, GLTFRule rule, string lead) {
+        this.ats.add(item: give at);
+        this.rules.add(item: rule);
+        this.counts.add(item: 1);
+        this.leads.add(item: give lead);
+        return this.counts.length() - 1;
+    }
+
+    // Each issue added to `out`.
+    fn void listed(ref DynamicArray<GLTFIssue> out) {
+        for (isize k = 0; k < this.counts.length(); k = k + 1) {
+            isize n = this.counts[k];
+            out.add(item: GLTFIssue.holding(rule: this.rules[k], pointer: copy this.ats[k], what: "${n}" + this.leads[k]));
+        }
+    }
+}
+
+// One skinned primitive's influences, walked as glTF-Validator's `InfluencesChecker` walks them (40a561d,
+// `lib/src/data_access/validate_accessors.dart:243-336`), a component at a time, its vertex's four in turn: at each,
+// each set's joint, past `last` ACCESSOR_JOINTS_INDEX_OOB at its JOINTS, its weight not read; else a weight other than
+// 0 whose joint its vertex has named before with one, ACCESSOR_JOINTS_INDEX_DUPLICATE at its JOINTS, and a negative
+// one, ACCESSOR_WEIGHTS_NEGATIVE at its WEIGHTS, the rest summed in float32 with 2e-7 of slack each; or a weight of 0
+// whose joint is not 0, ACCESSOR_JOINTS_USED_ZERO_WEIGHT at its JOINTS; then at a vertex's fourth, a sum off 1 by more
+// than its slack, ACCESSOR_WEIGHTS_NON_NORMALIZED at each set's WEIGHTS. It ends where a set's values do.
+type resource Influences {
+    DynamicArray<string> jointsAt;
+    DynamicArray<string> weightsAt;
+    DynamicArray<DynamicArray<int64>> joints;
+    DynamicArray<DynamicArray<float64>> weights;
+    int64 last;
+    int64 skin;
+    DynamicArray<isize> slots;      // each set's five rules' slots in the tally, -1 before the first is found
+    DynamicArray<int64> named;      // the joints its vertex has named with a weight
+    isize index;
+    isize component;
+    float64 sum;
+    float64 slack;
+    bool done;
+    friend influenceIssues[make, addSet, skip, ended, step];
+
+    // A walk held to joints up to `last`, skin `skin`'s last, with no sets yet.
+    ctor make(int64 last, int64 skin) {
+        this.jointsAt = DynamicArray.empty();
+        this.weightsAt = DynamicArray.empty();
+        this.joints = DynamicArray.empty();
+        this.weights = DynamicArray.empty();
+        this.last = last;
+        this.skin = skin;
+        this.slots = DynamicArray.empty();
+        this.named = DynamicArray.empty();
+        this.index = 0;
+        this.component = 0;
+        this.sum = 0.0;
+        this.slack = 0.0;
+        this.done = false;
+    }
+
+    // A set: its JOINTS' values, `joints`, at `jointsAt`, and its WEIGHTS', `weights`, at `weightsAt`.
+    fn void addSet(string jointsAt, string weightsAt, DynamicArray<int64> joints, DynamicArray<float64> weights) {
+        this.jointsAt.add(item: give jointsAt);
+        this.weightsAt.add(item: give weightsAt);
+        this.joints.add(item: give joints);
+        this.weights.add(item: give weights);
+        for (isize r = 0; r < 5; r = r + 1) { this.slots.add(item: -1); }
+    }
+
+    // The walk ended before it starts: a primitive not held.
+    fn void skip() { this.done = true; }
+
+    const fn bool ended() { return this.done; }
+
+    // Whether rule `rule`, by its slot `r`, at set `set` is found before: counted in `tally` where it is.
+    fn bool again(ref Tally tally, isize set, isize r) {
+        isize slot = this.slots[set * 5 + r];
+        if (slot < 0) { return false; }
+        tally.count(slot: slot);
+        return true;
+    }
+
+    // Rule `rule`, by its slot `r`, found at set `set` the first time, at `at`, `lead` its words after the count.
+    fn void first(ref Tally tally, isize set, isize r, string at, GLTFRule rule, string lead) {
+        this.slots[set * 5 + r] = tally.add(at: give at, rule: rule, lead: give lead);
+    }
+
+    // The walk's next component, each issue it finds kept in `tally`.
+    fn void step(ref Tally tally) {
+        isize vertex = this.index / 4;
+        isize part = this.component;
+        for (isize i = 0; i < this.joints.length(); i = i + 1) {
+            if (this.index >= this.joints[i].length()) {
+                this.done = true;
+                return;
+            }
+            int64 joint = this.joints[i][this.index];
+            if (joint > this.last) {
+                if (!this.again(tally: ref tally, set: i, r: 0)) {
+                    int64 limit = this.last;
+                    int64 bound = this.skin;
+                    this.first(tally: ref tally, set: i, r: 0, at: copy this.jointsAt[i], rule: GLTFRule::AccessorJointsIndexOob,
+                        lead: " of its joints are past joint ${limit}, the last of skin ${bound}, which of its mesh's skins has the fewest joints, the first vertex ${vertex}'s component ${part}, ${joint}");
+                }
+                continue;
+            }
+            if (this.index >= this.weights[i].length()) {
+                this.done = true;
+                return;
+            }
+            float64 weight = this.weights[i][this.index];
+            if (weight != 0.0) {
+                bool unique = true;
+                for (isize k = 0; k < this.named.length(); k = k + 1) {
+                    if (this.named[k] == joint) { unique = false; }
+                }
+                if (unique) {
+                    this.named.add(item: joint);
+                } else if (!this.again(tally: ref tally, set: i, r: 1)) {
+                    this.first(tally: ref tally, set: i, r: 1, at: copy this.jointsAt[i], rule: GLTFRule::AccessorJointsIndexDuplicate,
+                        lead: " of its joints with a weight name a joint their vertex names before, the first vertex ${vertex}'s component ${part}, ${joint}");
+                }
+                if (weight < 0.0) {
+                    if (!this.again(tally: ref tally, set: i, r: 2)) {
+                        float32 w = cast<float32>(weight);
+                        this.first(tally: ref tally, set: i, r: 2, at: copy this.weightsAt[i], rule: GLTFRule::AccessorWeightsNegative,
+                            lead: " of its weights are negative, the first vertex ${vertex}'s component ${part}, ${w}");
+                    }
+                } else if (unique) {
+                    this.sum = cast<float64>(cast<float32>(this.sum + weight));
+                    this.slack = this.slack + 0.0000002;
+                }
+            } else if (joint != 0) {
+                if (!this.again(tally: ref tally, set: i, r: 3)) {
+                    this.first(tally: ref tally, set: i, r: 3, at: copy this.jointsAt[i], rule: GLTFRule::AccessorJointsUsedZeroWeight,
+                        lead: " of its joints other than 0 have a weight of 0, the first vertex ${vertex}'s component ${part}, ${joint}");
+                }
+            }
+        }
+        this.component = this.component + 1;
+        if (this.component == 4) {
+            if (abs(x: this.sum - 1.0) > this.slack) {
+                for (isize i = 0; i < this.weights.length(); i = i + 1) {
+                    if (!this.again(tally: ref tally, set: i, r: 4)) {
+                        float32 total = cast<float32>(this.sum);
+                        this.first(tally: ref tally, set: i, r: 4, at: copy this.weightsAt[i], rule: GLTFRule::AccessorWeightsNonNormalized,
+                            lead: " of its vertices' weights, every set's, do not sum to 1, the first vertex ${vertex}'s summing to ${total}");
+                    }
+                }
+            }
+            this.named = DynamicArray.empty();
+            this.component = 0;
+            this.sum = 0.0;
+            this.slack = 0.0;
+        }
+        this.index = this.index + 1;
     }
 }
 
@@ -4385,7 +4687,8 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     // cameras', its materials', its meshes', its nodes', its skins' and its lights', and EXT_structural_metadata's, which
     // the validator does not read; then what it finds as it links them, the accessors', the meshes', the nodes', the
     // skins' and the animations' unused samplers; then once the file is linked, each node's, empty or skinned, and its
-    // unused objects; then a .glb's BIN chunk's, and last the data of the accessors the meshes and the skins read
+    // unused objects; then a .glb's BIN chunk's; then the data of the accessors the meshes and the skins read; and
+    // last each skinned primitive's influences
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
     framingIssues(found: framing, notes: notes, out: ref issues);
     fileIssues(json: json, notes: notes, out: ref issues);
@@ -4425,6 +4728,11 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     unusedIssues(json: parser.document(), cameras: cameras, lights: lights, notes: notes, out: ref issues);
     chunkPadding(json: parser.document(), binLength: binLength, out: ref issues);
     data.listed(out: ref issues);
+    Optional<GLTFError> uninfluenced = influenceIssues(json: parser.document(), parser: parser, out: ref issues);
+    match (give uninfluenced) {
+        case Some(value: e): { return Result::Err(error: give e); }
+        case None: { }
+    };
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,
                                        notDrawn: give undrawn, issues: give issues));

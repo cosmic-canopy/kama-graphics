@@ -5,6 +5,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a skinned primitive's influences** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the
+  rules of a skin and a morph target): after every accessor's data, each primitive of a mesh a node binds with a skin,
+  held to the skin with the fewest joints, walked a component at a time as glTF-Validator walks them: a joint past the
+  skin's last, `ACCESSOR_JOINTS_INDEX_OOB`, one its vertex names before with a weight, `ACCESSOR_JOINTS_INDEX_DUPLICATE`,
+  a negative weight, `ACCESSOR_WEIGHTS_NEGATIVE`, a vertex's weights off 1, `ACCESSOR_WEIGHTS_NON_NORMALIZED`, each an
+  Error, and a joint other than 0 with a weight of 0, `ACCESSOR_JOINTS_USED_ZERO_WEIGHT`, a Warning, each named once at
+  its attribute, counted, with the first. A primitive whose JOINTS are FLOAT is not held, as the validator stops on it.
+  None of them was named before.
 - **Added: a skin's inverse bind matrices' values** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on
   the rules of a skin and a morph target): their data is read and checked as an attribute's is, so a FLOAT NaN or
   infinite and a bound other than the data's are named in them too, and where their format is `MAT4` of `FLOAT`, a

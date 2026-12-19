@@ -1331,9 +1331,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   the validator's order (its `lib/src/base/gltf.dart`'s `fromMap`): a .glb's framing first; then what it finds as it
   reads the file, the file's own, then the accessors', the buffers', the views', the cameras', the materials', each
   primitive's own, the nodes' and the lights', a kind `loadCameras()` or `loadLights()` turned off not listed, and the
-  root's `EXT_structural_metadata`'s, which the validator does not read; then what it finds as it links the file, the sparse accessors', then each primitive's, the meshes in the file's order,
-  then the animations'; then what it finds once the file is linked; then a .glb's BIN chunk's; and last the data of the
-  accessors the meshes and the skins read:
+  root's `EXT_structural_metadata`'s, which the validator does not read; then what it finds as it links the file, the
+  sparse accessors', then each primitive's, the meshes in the file's order, then the animations'; then what it finds
+  once the file is linked; then a .glb's BIN chunk's; then the data of the accessors the meshes and the skins read; and
+  last each skinned primitive's influences:
   - **a .glb's framing,** each at the byte of the chunk header it is found in, in the order the validator's GLB reader
     comes to it: a chunk's length not a multiple of 4, `GLB_CHUNK_LENGTH_UNALIGNED`; a BIN chunk after a chunk of
     another type, not second, `GLB_UNEXPECTED_BIN_CHUNK`; an empty BIN chunk, `GLB_EMPTY_BIN_CHUNK`, a note; a chunk of
@@ -1523,6 +1524,18 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     primitive that reads it as indices, in the file's order of meshes: its triangles that name one vertex twice,
     degenerate, `ACCESSOR_INDEX_TRIANGLE_DEGENERATE` at the primitive's `indices`, counted with its triangles, as the
     validator checks each primitive's indices.
+  - **then each skinned primitive's influences,** as the validator checks them after every accessor's data
+    (`lib/src/data_access/validate_accessors.dart:74-336`): each primitive of a mesh a node binds with a skin, held to the
+    skin with the fewest joints of those its nodes bind it with, the first such node's where several tie, a mesh whose
+    such skin has no joints not held; a primitive with JOINTS sets as the skin's rules count them, each set's JOINTS and
+    WEIGHTS with data, and its JOINTS integers, as the validator stops on FLOAT JOINTS. Every primitive is walked a
+    component at a time together, each vertex's four in turn and each set's at a component in turn: a joint past the
+    skin's last, `ACCESSOR_JOINTS_INDEX_OOB` at its JOINTS, its weight not read; a joint its vertex names before, both
+    with a weight other than 0, `ACCESSOR_JOINTS_INDEX_DUPLICATE` at its JOINTS; a negative weight,
+    `ACCESSOR_WEIGHTS_NEGATIVE` at its WEIGHTS; a weight of 0 whose joint is not 0, `ACCESSOR_JOINTS_USED_ZERO_WEIGHT`, a
+    Warning, at its JOINTS; and a vertex whose other weights, an integer one read normalized whether its accessor says
+    so or not, summed in float32, are off 1 by more than 2e-7 for each, `ACCESSOR_WEIGHTS_NON_NORMALIZED` at each set's
+    WEIGHTS. Each is named once at its attribute, counted, with the first, in the order each is first found.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the

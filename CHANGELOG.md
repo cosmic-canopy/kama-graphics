@@ -5,6 +5,16 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a primitive's morph targets** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the rules of
+  a skin and a morph target): as they are read, after the primitive's sets and before its extensions, an empty `targets`
+  and an empty target, `EMPTY_ENTITY`, and a name a morph target cannot have, JOINTS and WEIGHTS sets among them,
+  `MESH_PRIMITIVE_INVALID_ATTRIBUTE`, at it; once the primitive is read, a count of targets other than its mesh's first
+  primitive's, `MESH_PRIMITIVES_UNEQUAL_TARGETS_COUNT`; and as they are linked, after the primitive's unused sets, each
+  target's attributes in the file's order: its accessor's use and its view's, an attribute its primitive does not have,
+  `MESH_PRIMITIVE_MORPH_TARGET_NO_BASE_ACCESSOR`, or of another count,
+  `MESH_PRIMITIVE_MORPH_TARGET_INVALID_ATTRIBUTE_COUNT`, a `POSITION`'s bounds, its format by a morph target's own list,
+  and its alignment and `byteStride`, each as glTF-Validator names them. A list holding an empty target is read as none,
+  as the validator reads it, so an accessor only it names is now `UNUSED_OBJECT`. None of them was named before.
 - **Added: a primitive's tangent space** (kyoten's rendering.md § Decided, 2026-12-19): where its material has a texture
   map that needs one, as glTF-Validator's `needsTangent`, its `normalTexture`, a `KHR_materials_clearcoat`
   `clearcoatNormalTexture` or a `KHR_materials_anisotropy` `anisotropyTexture`, and the primitive has not both a

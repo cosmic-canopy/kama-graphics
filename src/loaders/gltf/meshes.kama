@@ -14,7 +14,8 @@ import {
 };
 export {
     threeName, keyed, primitiveKey, meshesRefusal, texturesRefusal, metadataRefusal, materialOf, defaultMaterialOf, validAttributeName,
-    formatFamily, hasFormats, formatAllowed, formatWords, allowedWords, semanticIndex, componentName,
+    formatFamily, hasFormats, formatAllowed, formatWords, allowedWords, semanticIndex, componentName, validMorphName, hasMorphFormats,
+    morphFormatAllowed, morphAllowedWords, targetsLinked, targetsRead, emptyTargetHeld,
 };
 
 // The name three.js gives a glTF attribute, r187's `ATTRIBUTES`, and any other lowercased, as its
@@ -52,6 +53,18 @@ fn int64 semanticIndex(const ref string digits) {
 // `_` is the program's own; POSITION, NORMAL and TANGENT; and COLOR_n, JOINTS_n, TEXCOORD_n and WEIGHTS_n, n a run of
 // digits with no leading 0.
 fn bool validAttributeName(const ref string name) {
+    return semanticNamed(name: name, morph: false);
+}
+
+// Whether `name` is one glTF gives a morph target's attribute, as glTF-Validator reads a target's names (40a561d,
+// `lib/src/base/mesh.dart:285-302`): as an attribute's, but no JOINTS_n or WEIGHTS_n.
+fn bool validMorphName(const ref string name) {
+    return semanticNamed(name: name, morph: true);
+}
+
+// Whether `name` starts with `_`, is POSITION, NORMAL or TANGENT, or is a family's and a set's number: COLOR or
+// TEXCOORD's, and where it is no `morph` target's, JOINTS or WEIGHTS' too.
+fn bool semanticNamed(const ref string name, bool morph) {
     if (!name.isEmpty() && name[0] == 0x5F) { return true; }
     if (name == "POSITION" || name == "NORMAL" || name == "TANGENT") { return true; }
     Optional<isize> cut = name.find(substring: "_");
@@ -59,7 +72,7 @@ fn bool validAttributeName(const ref string name) {
     if (at < 0) { return false; }
     string family = name.substring(start: 0, end: at);
     string rest = name.substring(start: at + 1, end: name.length());
-    if (family != "COLOR" && family != "JOINTS" && family != "TEXCOORD" && family != "WEIGHTS") { return false; }
+    if (family != "COLOR" && family != "TEXCOORD" && (morph || (family != "JOINTS" && family != "WEIGHTS"))) { return false; }
     return semanticIndex(digits: rest) >= 0;
 }
 
@@ -113,6 +126,58 @@ fn string allowedWords(const ref string family) {
     if (family == "COLOR") { return "VEC3 or VEC4 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT"; }
     if (family == "JOINTS") { return "VEC4 of UNSIGNED_BYTE or UNSIGNED_SHORT"; }
     return "VEC4 of FLOAT, normalized UNSIGNED_BYTE or normalized UNSIGNED_SHORT";
+}
+
+// Whether glTF gives formats for a morph target's attributes of this family, as glTF-Validator's
+// `morphAttributeAccessorFormats` (`lib/src/context.dart:295-319`).
+fn bool hasMorphFormats(const ref string family) {
+    return family == "POSITION" || family == "NORMAL" || family == "TANGENT" || family == "TEXCOORD" || family == "COLOR";
+}
+
+// Whether an accessor of `shape` and `component`, normalized as said, is a format glTF allows for a morph target's
+// `family`, as glTF-Validator's `morphAttributeAccessorFormats` lists them: offsets, so a VEC3 TANGENT, and every
+// normalized integer, signed or not, for a set.
+fn bool morphFormatAllowed(const ref string family, const ref string shape, int64 component, bool normalized) {
+    bool floating = component == 5126 && !normalized;
+    bool scaled = (component == 5120 || component == 5121 || component == 5122 || component == 5123) && normalized;
+    if (family == "POSITION" || family == "NORMAL" || family == "TANGENT") { return shape == "VEC3" && floating; }
+    if (family == "TEXCOORD") { return shape == "VEC2" && (floating || scaled); }
+    if (family == "COLOR") { return (shape == "VEC3" || shape == "VEC4") && (floating || scaled); }
+    return false;
+}
+
+// The formats glTF allows for a morph target's `family`, in words.
+fn string morphAllowedWords(const ref string family) {
+    string scaled = "FLOAT, normalized BYTE, normalized UNSIGNED_BYTE, normalized SHORT or normalized UNSIGNED_SHORT";
+    if (family == "TEXCOORD") { return "VEC2 of " + scaled; }
+    if (family == "COLOR") { return "VEC3 or VEC4 of " + scaled; }
+    return "VEC3 of FLOAT";
+}
+
+// Whether a primitive's morph targets, `list`, are read whole, as glTF-Validator reads them (40a561d, `lib/src/utils.dart`'s
+// `getIndicesMapsList`): one target or more, none of them empty. It reads a list of any other as none.
+fn bool targetsLinked(const ref DynamicArray<OrderedMap<string, int64>> list) {
+    if (list.length() == 0) { return false; }
+    for (isize t = 0; t < list.length(); t = t + 1) {
+        if (list[t].length() == 0) { return false; }
+    }
+    return true;
+}
+
+// How many morph targets `primitive` has as glTF-Validator counts them, its list's where it is read whole, else none.
+fn isize targetsRead(const ref GltfPrimitiveJson primitive) {
+    return match (primitive.targetsOf()) {
+        case Some(value: list): targetsLinked(list: list) ? list.length() : 0;
+        case None: 0;
+    };
+}
+
+// Whether `primitive` has morph targets that number none as glTF-Validator counts them for one of them being empty.
+fn bool emptyTargetHeld(const ref GltfPrimitiveJson primitive) {
+    return match (primitive.targetsOf()) {
+        case Some(value: list): list.length() > 0 && !targetsLinked(list: list);
+        case None: false;
+    };
 }
 
 // A key as a JSON pointer writes it (RFC 6901): `~` as `~0` and `/` as `~1`.
@@ -189,18 +254,23 @@ unsafe fn Optional<Refusal> meshesRefusal(const ref GltfJson json) {
                                    why: "there is no accessor ${a}: the file has ${accessors}");
                 }
             }
-            for (isize t = 0; t < json.meshAt(at: m).primitiveList()[j].targetList().length(); t = t + 1) {
-                foreach (string name in json.meshAt(at: m).primitiveList()[j].targetList()[t]) {
-                    int64 a = match (json.meshAt(at: m).primitiveList()[j].targetList()[t].get(key: name)) {
-                        case Some(value: v): v;
-                        case None: -1;
-                    };
-                    if (a < 0 || a >= accessors) {
-                        return refused(pointer: at + "/targets/${t}/" + keyed(key: name),
-                                       why: "there is no accessor ${a}: the file has ${accessors}");
+            match (json.meshAt(at: m).primitiveList()[j].targetsOf()) {
+                case Some(value: list): {
+                    for (isize t = 0; t < list.length(); t = t + 1) {
+                        foreach (string name in list[t]) {
+                            int64 a = match (list[t].get(key: name)) {
+                                case Some(value: v): v;
+                                case None: -1;
+                            };
+                            if (a < 0 || a >= accessors) {
+                                return refused(pointer: at + "/targets/${t}/" + keyed(key: name),
+                                               why: "there is no accessor ${a}: the file has ${accessors}");
+                            }
+                        }
                     }
                 }
-            }
+                case None: { }
+            };
             match (json.meshAt(at: m).primitiveList()[j].indexAccessor()) {
                 case Some(value: a): {
                     if (a < 0 || a >= accessors) {

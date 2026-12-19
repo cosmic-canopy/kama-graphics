@@ -1333,7 +1333,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   primitive's own, the nodes' and the lights', a kind `loadCameras()` or `loadLights()` turned off not listed, and the
   root's `EXT_structural_metadata`'s, which the validator does not read; then what it finds as it links the file, the sparse accessors', then each primitive's, the meshes in the file's order,
   then the animations'; then what it finds once the file is linked; then a .glb's BIN chunk's; and last the data of the
-  accessors the meshes read:
+  accessors the meshes and the skins read:
   - **a .glb's framing,** each at the byte of the chunk header it is found in, in the order the validator's GLB reader
     comes to it: a chunk's length not a multiple of 4, `GLB_CHUNK_LENGTH_UNALIGNED`; a BIN chunk after a chunk of
     another type, not second, `GLB_UNEXPECTED_BIN_CHUNK`; an empty BIN chunk, `GLB_EMPTY_BIN_CHUNK`, a note; a chunk of
@@ -1501,8 +1501,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's
     `byteLength` padded to 4, `BUFFER_GLB_CHUNK_TOO_BIG` at the buffer, as the validator finds it as it loads the
     file's resources.
-  - **the data of each accessor a primitive reads,** after every other kind's, each accessor's once however many
-    primitives read it, in the order the validator checks the data after it links the file
+  - **the data of each accessor a primitive or a skin reads,** after every other kind's, each accessor's once however
+    many primitives or skins read it, in the order the validator checks the data after it links the file
     (`lib/src/data_access/validate_accessors.dart`), the order it gives each accessor its first checker: each FLOAT
     accessor and each whose `min` or `max` it holds, in the file's order, as it reads them, then the rest as the meshes
     link them, each primitive's attributes and then its indices. Of an accessor, first what one of its values breaks,
@@ -1510,17 +1510,19 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     each counted, with the first: a FLOAT NaN or infinite, `ACCESSOR_INVALID_FLOAT` at the accessor; and, for each
     primitive that reads it with a format glTF allows, at that primitive's attribute, a `NORMAL`, or a `TANGENT`'s x, y
     and z, off unit length by more than the validator's 0.00674, `ACCESSOR_VECTOR3_NON_UNIT`, a `TANGENT`'s w other than
-    1 or -1, `ACCESSOR_INVALID_SIGN`, and a float `COLOR_0`'s component outside 0 to 1, `ACCESSOR_NON_CLAMPED`; then
-    each component's `min`, then each component's `max`, a kept bound other than the data's least or greatest,
-    `ACCESSOR_MIN_MISMATCH` or `ACCESSOR_MAX_MISMATCH`, then the elements past it, counted,
-    `ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND` or `ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND`, each at the component. A FLOAT
-    accessor's bound is rounded to float32, as the validator reads it, and an integer accessor's is held to its integers
-    as they are, a normalized one's too. The data is as read, a sparse accessor's values put in. An accessor no
-    primitive reads is not read, so its data is not checked, and one of neither a `bufferView` nor sparse values holds
-    zeros, whose data the validator does not check, so neither does the loader, its triangles included. After an
-    accessor's own, a note for each `TRIANGLES` primitive that reads it as indices, in the file's order of meshes: its
-    triangles that name one vertex twice, degenerate, `ACCESSOR_INDEX_TRIANGLE_DEGENERATE` at the primitive's `indices`,
-    counted with its triangles, as the validator checks each primitive's indices.
+    1 or -1, `ACCESSOR_INVALID_SIGN`, and a float `COLOR_0`'s component outside 0 to 1, `ACCESSOR_NON_CLAMPED`; and, for
+    each skin that reads it as inverse bind matrices of `MAT4` of `FLOAT`, at that skin's `inverseBindMatrices`, a
+    matrix's bottom row other than 0, 0, 0, 1, `ACCESSOR_INVALID_IBM`; then each component's `min`, then each
+    component's `max`, a kept bound other than the data's least or greatest, `ACCESSOR_MIN_MISMATCH` or
+    `ACCESSOR_MAX_MISMATCH`, then the elements past it, counted, `ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND` or
+    `ACCESSOR_ELEMENT_OUT_OF_MAX_BOUND`, each at the component. A FLOAT accessor's bound is rounded to float32, as the
+    validator reads it, and an integer accessor's is held to its integers as they are, a normalized one's too. The data
+    is as read, a sparse accessor's values put in. An accessor no primitive or skin reads is not read, so its data is
+    not checked, and one of neither a `bufferView` nor sparse values holds zeros, whose data the validator does not
+    check, so neither does the loader, its triangles included. After an accessor's own, a note for each `TRIANGLES`
+    primitive that reads it as indices, in the file's order of meshes: its triangles that name one vertex twice,
+    degenerate, `ACCESSOR_INDEX_TRIANGLE_DEGENERATE` at the primitive's `indices`, counted with its triangles, as the
+    validator checks each primitive's indices.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the

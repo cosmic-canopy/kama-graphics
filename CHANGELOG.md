@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a skin's inverse bind matrices' values** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on
+  the rules of a skin and a morph target): their data is read and checked as an attribute's is, so a FLOAT NaN or
+  infinite and a bound other than the data's are named in them too, and where their format is `MAT4` of `FLOAT`, a
+  matrix's bottom row other than 0, 0, 0, 1, `ACCESSOR_INVALID_IBM` at the skin's `inverseBindMatrices`, for each skin
+  that reads them, named once, counted, with the first, among their accessor's data issues, as glTF-Validator names it.
+  None of them was named before.
 - **Added: a skinned node's placing** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the rules of a
   skin and a morph target): once the file is linked, after a node's `NODE_EMPTY`, a node with a `skin` and a transform
   of its own, `NODE_SKINNED_MESH_LOCAL_TRANSFORMS`, an ancestor with one, `NODE_SKINNED_MESH_PARENT_TRANSFORMS`, each a

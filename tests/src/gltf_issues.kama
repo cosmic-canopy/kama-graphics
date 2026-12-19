@@ -191,6 +191,7 @@ fn string ruleName(GLTFRule r) {
         case NodeSkinnedMeshParentTransforms: "NodeSkinnedMeshParentTransforms";
         case NodeSkinnedMeshNonRoot: "NodeSkinnedMeshNonRoot";
         case NodeSkinNoScene: "NodeSkinNoScene";
+        case AccessorInvalidIbm: "AccessorInvalidIbm";
         case MaterialAlphaCutoffInvalidMode: "MaterialAlphaCutoffInvalidMode";
         case BufferViewTooBigByteStride: "BufferViewTooBigByteStride";
         case ValueNotInList: "ValueNotInList";
@@ -2993,7 +2994,68 @@ fn void gltfSkinIssueCases(ref Verdicts found) {
                               + "NODE_SKINNED_MESH_LOCAL_TRANSFORMS Warning | NODE_SKINNED_MESH_NON_ROOT Information | NODE_SKIN_NO_SCENE Error | "
                               + "NODE_SKINNED_MESH_PARENT_TRANSFORMS Warning | NODE_SKINNED_MESH_NON_ROOT Information | NODE_SKIN_NO_SCENE Error | "
                               + "NODE_EMPTY Information | NODE_SKINNED_MESH_LOCAL_TRANSFORMS Warning | UNUSED_OBJECT Information"));
+
+    // a skin's inverse bind matrices' values, as the validator's IbmMatrixFloatChecker holds them where their format is
+    // MAT4 of FLOAT (`lib/src/base/skin.dart:116-118, 141-160`): each matrix's bottom row, its components 3, 7, 11 and
+    // 15, 0, 0, 0 and 1, named once at the skin's inverse bind matrices, counted, with the first, among their accessor's
+    // data issues, after any at a value before it and before any at a value after it; for each skin that reads them;
+    // none of another format; and their data read as a mesh's attribute's is, so a NaN is named in any format, and
+    // nothing where they have no data
+    Bin ibm = Bin.make();
+    isize ip = positions(bin: ref ibm, n: 3);
+    isize ij = ibm.u8s(values: bytesOf(n: 12, value: 0), shape: "VEC4", size: 4, normalized: false, stride: 0);
+    DynamicArray<float32> weights = DynamicArray.empty();
+    for (isize v = 0; v < 3; v = v + 1) { four(into: ref weights, x: 1.0, y: 0.0, z: 0.0, w: 0.0); }
+    isize iw = ibm.floats(values: weights, shape: "VEC4", size: 4);
+    DynamicArray<float32> rows = DynamicArray.empty();
+    identityOnto(into: ref rows);
+    identityOnto(into: ref rows);
+    identityOnto(into: ref rows);
+    uint32 nanBits = 0x7fc00000;
+    rows[10] = bitcast<float32>(nanBits);   // matrix 0's component 10, a NaN before its first bottom row broken
+    rows[19] = 2.0;                   // matrix 1's component 3
+    rows[31] = 0.5;                   // matrix 1's component 15
+    rows[43] = -1.0;                  // matrix 2's component 11
+    isize off = ibm.floats(values: rows, shape: "MAT4", size: 16);
+    DynamicArray<float32> one = DynamicArray.empty();
+    identityOnto(into: ref one);
+    one[7] = 1.0;
+    one[15] = bitcast<float32>(nanBits);
+    isize shared = ibm.floats(values: one, shape: "MAT4", size: 16);
+    isize zeros = ibm.accessorOf(json: "{\"componentType\": 5126, \"count\": 1, \"type\": \"MAT4\"}");
+    DynamicArray<float32> vec = DynamicArray.empty();
+    four(into: ref vec, x: bitcast<float32>(nanBits), y: 0.0, z: 0.0, w: 1.0);
+    isize wrong = ibm.floats(values: vec, shape: "VEC4", size: 4);
+    DynamicArray<uint16> shorts = DynamicArray.empty();
+    for (isize k = 0; k < 16; k = k + 1) { shorts.add(item: 0); }
+    isize integral = ibm.u16s(values: shorts, shape: "MAT4", size: 16, normalized: false);
+    string ibmRest = "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${ip}, \"JOINTS_0\": ${ij}, \"WEIGHTS_0\": ${iw}}}]}], "
+        + "\"nodes\": [{\"mesh\": 0, \"skin\": 0}, {}], \"skins\": [{\"joints\": [1], \"inverseBindMatrices\": ${off}}, "
+        + "{\"joints\": [1], \"inverseBindMatrices\": ${shared}}, {\"joints\": [1], \"inverseBindMatrices\": ${shared}}, "
+        + "{\"joints\": [1], \"inverseBindMatrices\": ${zeros}}, {\"joints\": [1], \"inverseBindMatrices\": ${wrong}}, "
+        + "{\"joints\": [1], \"inverseBindMatrices\": ${integral}}], "
+        + "\"scenes\": [{\"nodes\": [0, 1]}], \"scene\": 0";
+    string IB = "/inverseBindMatrices";
+    found.add(name: "glTF issues: a skin's inverse bind matrices of MAT4 of FLOAT whose bottom rows are not 0, 0, 0, 1 are ACCESSOR_INVALID_IBM, an Error, named once at them, counted, with the first, among their accessor's data issues, for each skin that reads them; their data is held as an attribute's, a NaN named in any format, and none where they have no data",
+              why: expect(got: issuesOf(bin: ref ibm, rest: ibmRest),
+                          want: K + "4" + IB + " SKIN_IBM_INVALID_FORMAT | " + K + "5" + IB + " SKIN_IBM_INVALID_FORMAT | /accessors/${off} ACCESSOR_INVALID_FLOAT | "
+                              + K + "0" + IB + " ACCESSOR_INVALID_IBM | " + K + "1" + IB + " ACCESSOR_INVALID_IBM | " + K + "2" + IB + " ACCESSOR_INVALID_IBM | "
+                              + "/accessors/${shared} ACCESSOR_INVALID_FLOAT | /accessors/${wrong} ACCESSOR_INVALID_FLOAT")
+                 + expect(got: ruledOf(bin: ref ibm, rest: ibmRest, rule: GLTFRule::AccessorInvalidIbm),
+                          want: K + "0" + IB + ": 3 of the 12 components of its matrices' bottom rows are not 0, 0, 0 and 1 as glTF asks, the first matrix 1's component 3, 2\n"
+                              + K + "1" + IB + ": 2 of the 4 components of its matrices' bottom rows are not 0, 0, 0 and 1 as glTF asks, the first matrix 0's component 7, 1\n"
+                              + K + "2" + IB + ": 2 of the 4 components of its matrices' bottom rows are not 0, 0, 0 and 1 as glTF asks, the first matrix 0's component 7, 1\n")
+                 + expect(got: levelsOf(bin: ref ibm, rest: ibmRest),
+                          want: "BUFFER_VIEW_TARGET_MISSING Hint | BUFFER_VIEW_TARGET_MISSING Hint | BUFFER_VIEW_TARGET_MISSING Hint | SKIN_IBM_INVALID_FORMAT Error | "
+                              + "SKIN_IBM_INVALID_FORMAT Error | " + unusedLevels(n: 5) + " | ACCESSOR_INVALID_FLOAT Error | ACCESSOR_INVALID_IBM Error | "
+                              + "ACCESSOR_INVALID_IBM Error | ACCESSOR_INVALID_IBM Error | ACCESSOR_INVALID_FLOAT Error | ACCESSOR_INVALID_FLOAT Error"));
 }
+
+// The identity matrix's 16 components added to `into`, by column.
+fn void identityOnto(ref DynamicArray<float32> into) {
+    for (isize k = 0; k < 16; k = k + 1) { into.add(item: k % 5 == 0 ? 1.0 : 0.0); }
+}
+
 
 // The order of the issues across kinds, glTF-Validator's (40a561d, `lib/src/base/gltf.dart`'s `fromMap`): every
 // object's issues found as it is read, in the order the validator reads the kinds, the accessors, buffers, views,

@@ -1289,11 +1289,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   `KHR_texture_basisu` gives, after its `source` and `sampler`, in that order; the texture each of the 17 maps of the
   material extensions that name one gives, after the material's own five maps; a primitive's
   `KHR_draco_mesh_compression` `bufferView`, then its `KHR_materials_variants` mappings' `variants` and `material`, each
-  mapping's variants before its material, after the primitive's own members; a node's `EXT_mesh_gpu_instancing`
+  mapping's variants before its material, after the primitive's own members, then its `EXT_mesh_features` feature ID
+  textures' `texture` `index`, each feature ID in the file's order; a node's `EXT_mesh_gpu_instancing`
   attributes' accessors, after its `mesh`; and a buffer view's `EXT_meshopt_compression` `buffer`, held where its view
   is, after the view's own members. A member glTF requires of these left out, a skin's `joints`, an animation's
-  `channels` or `samplers`, a channel's `sampler` or `target`, a sampler's `input` or `output` and a texture map's
-  `index`, is `Json` at that member. Each is read for these alone until the step that draws it reads it whole, and
+  `channels` or `samplers`, a channel's `sampler` or `target`, a sampler's `input` or `output`, a texture map's
+  `index`, and an `EXT_mesh_features`' `featureIds` and its feature ID texture's `index`, is `Json` at that member. Each is read for these alone until the step that draws it reads it whole, and
   `notDrawn()` names it.
 - **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, or named
   by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
@@ -1373,7 +1374,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `POSITION`, `MESH_PRIMITIVE_NO_POSITION`; a `TANGENT` with no `NORMAL` beside it,
     `MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL` at the `TANGENT`; a set not numbered from 0 with no gap, COLOR, JOINTS,
     WEIGHTS and TEXCOORD in turn, `MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY`; and its JOINTS sets other in number than
-    its WEIGHTS sets, a broken set counting none, `MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH`;
+    its WEIGHTS sets, a broken set counting none, `MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH`; then each of its
+    `EXT_mesh_features` feature ID textures' `texCoord` below 0, its `KHR_texture_transform`'s before its own,
+    `VALUE_NOT_IN_RANGE` at it, which the validator does not read. A set below 0 is held to none;
   - **a node's,** a note: a `matrix` that is the identity, `NODE_MATRIX_DEFAULT` at it, compared in float32, as the
     validator holds a matrix. A node's other rules are refused as it is read (below).
   - **a light's,** in the validator's order: each `color` number outside 0 to 1 and a negative `intensity`,
@@ -1407,7 +1410,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     links them, the five maps, then their transforms, then each of the material's extensions in the file's order, that
     extension's transforms before its maps, the 17 maps of the material extensions above read as the five are: one past
     the primitive's TEXCOORD sets, those numbered from 0 with no gap, `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at its
-    `material`; then each set no map of its material reads, every set of a primitive with no material,
+    `material`; then each of its `EXT_mesh_features` feature ID textures' sets, which the validator does not read and
+    which are held as a material's maps are (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on these
+    sets), in the file's order, its `texCoord`, 0 where it gives none, then its `KHR_texture_transform`'s, one past the
+    primitive's sets `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at the texture's `texCoord`, or at the texture where it gives
+    none; then each set nothing above reads, every set of a primitive with no material and no such texture,
     `UNUSED_OBJECT` at `/meshes/m/primitives/p/attributes/TEXCOORD_n`, a note;
   - **then an animation's,** as the file is linked, a note: a sampler no channel of that animation names,
     `UNUSED_OBJECT` at `/animations/i/samplers/k`.
@@ -1422,7 +1429,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     and the 17 of its extensions that name textures, KHR_materials_anisotropy's, clearcoat's, diffuse_transmission's,
     iridescence's, pbrSpecularGlossiness', retroreflection's, sheen's, specular's, transmission's and volume's, a
     primitive its attributes', indices', targets' accessors and its material, its KHR_draco_mesh_compression its buffer
-    view and its KHR_materials_variants mappings their variants and materials, a node its children, mesh, camera, skin
+    view, its KHR_materials_variants mappings their variants and materials and its EXT_mesh_features feature ID
+    textures their textures, a node its children, mesh, camera, skin
     and light and its EXT_mesh_gpu_instancing attributes their accessors, a buffer view's EXT_meshopt_compression its
     buffer, a skin its joints and inverse bind matrices, an animation its channels' nodes and its samplers' accessors,
     and a scene its nodes. A skin's `skeleton` names no node, as the validator reads it. An object named by one that is

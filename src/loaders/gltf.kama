@@ -32,6 +32,7 @@ import {
     graphics::loaders::gltf::Refusal, graphics::loaders::gltf::parentsOf, graphics::loaders::gltf::scenesRefusal,
     graphics::loaders::gltf::skinsRefusal, graphics::loaders::gltf::animationsRefusal,
     graphics::loaders::gltf::texturesRefusal, graphics::loaders::gltf::GltfTextureInfoJson,
+    graphics::loaders::gltf::GltfDataTextureJson,
     graphics::loaders::gltf::materialExtensionMapCount, graphics::loaders::gltf::materialExtensionMapPath,
     graphics::loaders::gltf::materialExtensionOfMap, graphics::loaders::gltf::GltfMaterialJson,
     graphics::loaders::gltf::NodeTransform, graphics::loaders::gltf::transformOf, graphics::loaders::gltf::UniqueNames,
@@ -595,6 +596,7 @@ type resource GLTFIssue {
     friend materialIssues[holding];
     friend factorIssue[holding];
     friend coordIssues[holding];
+    friend dataCoordIssues[holding];
     friend viewIssues[holding];
     friend accessorReadIssues[holding];
     friend accessorLinkIssues[holding];
@@ -1282,6 +1284,10 @@ fn void unusedIssues(const ref GltfJson json, bool cameras, bool lights, bool no
                 }
                 case None: { }
             };
+            DynamicArray<string> pointers = DynamicArray.empty();
+            DynamicArray<GltfDataTextureJson> featured = DynamicArray.empty();
+            featureTexturesOf(primitive: json.meshAt(at: m).primitiveList()[j], at: "", pointers: ref pointers, textures: ref featured);
+            for (isize k = 0; k < featured.length(); k = k + 1) { markNamed(named: ref textures, at: featured[k].index); }
             for (isize t = 0; t < json.meshAt(at: m).primitiveList()[j].targetList().length(); t = t + 1) {
                 foreach (string key in json.meshAt(at: m).primitiveList()[j].targetList()[t]) {
                     match (json.meshAt(at: m).primitiveList()[j].targetList()[t].get(key: key)) {
@@ -1514,7 +1520,8 @@ fn void setsOf(const ref GltfPrimitiveJson primitive, ref DynamicArray<int64> co
 // `lib/src/base/mesh.dart`'s `fromMap`), each added to `out`, the meshes and their primitives in the file's order: each
 // attribute name glTF does not define, at it, as the attributes are read; then, at its attributes, a POSITION missing; a
 // TANGENT without a NORMAL, at the TANGENT; each set's numbers from 0 with no gap, COLOR, JOINTS, WEIGHTS and TEXCOORD
-// in turn; and as many JOINTS sets as WEIGHTS sets, a broken set counting none.
+// in turn; and as many JOINTS sets as WEIGHTS sets, a broken set counting none; then each of its EXT_mesh_features
+// feature ID textures' sets below 0, which the validator does not read, as `dataCoordIssues` names them.
 fn void meshReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     for (isize m = 0; m < json.meshCount(); m = m + 1) {
         for (isize j = 0; j < json.meshAt(at: m).primitiveList().length(); j = j + 1) {
@@ -1557,6 +1564,13 @@ fn void meshReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                 int64 weights = counts[2];
                 out.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveJointsWeightsMismatch, pointer: copy where,
                                                 what: "its JOINTS sets number ${joints} and its WEIGHTS sets ${weights}, where glTF gives each JOINTS set its WEIGHTS"));
+            }
+            DynamicArray<string> pointers = DynamicArray.empty();
+            DynamicArray<GltfDataTextureJson> textures = DynamicArray.empty();
+            featureTexturesOf(primitive: json.meshAt(at: m).primitiveList()[j], at: "/meshes/${m}/primitives/${j}", pointers: ref pointers,
+                              textures: ref textures);
+            for (isize k = 0; k < textures.length(); k = k + 1) {
+                dataCoordIssues(texture: textures[k], at: pointers[k], out: ref out);
             }
         }
     }
@@ -2295,6 +2309,23 @@ type resource GLTFParser {
             }
             case None: { }
         };
+        // then the sets of its textures that are no map of its material's, as `dataCoordsOf` finds them, each missing one
+        // named at its texture (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on these sets)
+        DynamicArray<string> places = DynamicArray.empty();
+        DynamicArray<string> subjects = DynamicArray.empty();
+        DynamicArray<int64> wants = DynamicArray.empty();
+        dataCoordsOf(primitive: this.json.meshAt(at: m).primitiveList()[j], at: "/meshes/${m}/primitives/${j}", places: ref places,
+                     subjects: ref subjects, sets: ref wants);
+        for (isize k = 0; k < places.length(); k = k + 1) {
+            int64 c = wants[k];
+            if (c >= sets) {
+                string subject = copy subjects[k];
+                issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveTooFewTexcoords, pointer: copy places[k],
+                                                   what: "${subject} reads TEXCOORD_${c}, which the primitive does not have"));
+            } else if (c >= 0) {
+                read[cast<isize>(c)] = true;
+            }
+        }
         if (notes) {
             for (isize n = 0; n < read.length(); n = n + 1) {
                 if (!read[n]) {
@@ -2780,6 +2811,91 @@ fn void texCoordsOf(const ref GltfMaterialJson material, isize index, ref Dynami
             }
         }
     }
+}
+
+// Primitive `primitive` at `at`'s EXT_mesh_features feature ID textures, in the file's order, each added to `textures`
+// and its pointer to `pointers` (kyoten's rendering.md § Decided, 2026-12-18, the owner's entry on what counts as used,
+// and 2026-12-19, on these sets).
+fn void featureTexturesOf(const ref GltfPrimitiveJson primitive, const ref string at, ref DynamicArray<string> pointers,
+                          ref DynamicArray<GltfDataTextureJson> textures) {
+    match (primitive.extensionsOf()) {
+        case Some(value: e): {
+            match (e.featuresOf()) {
+                case Some(value: f): {
+                    for (isize k = 0; k < f.featureIdList().length(); k = k + 1) {
+                        Optional<GltfDataTextureJson> texture = f.featureIdList()[k].texture;   // bound first: kama's KY-89
+                        match (texture) {
+                            case Some(value: t): {
+                                pointers.add(item: at + "/extensions/EXT_mesh_features/featureIds/${k}/texture");
+                                textures.add(item: t);
+                            }
+                            case None: { }
+                        };
+                    }
+                }
+                case None: { }
+            };
+        }
+        case None: { }
+    };
+}
+
+// The TEXCOORD set each texture of `primitive` at `at` that is no map of its material's reads, which glTF-Validator
+// does not read and kyoten's owner holds to the primitive's sets as a material's maps are (rendering.md § Decided,
+// 2026-12-19, the owner's entry on these sets): each of its EXT_mesh_features feature ID textures, in the file's order,
+// its texCoord, 0 where it gives none, then its KHR_texture_transform's, where it gives one. Each is added to `places`,
+// the pointer a missing set is named at, the texture's texCoord where it gives one and else the texture; to
+// `subjects`, the words that name it; and its set to `sets`.
+fn void dataCoordsOf(const ref GltfPrimitiveJson primitive, const ref string at, ref DynamicArray<string> places,
+                     ref DynamicArray<string> subjects, ref DynamicArray<int64> sets) {
+    DynamicArray<string> pointers = DynamicArray.empty();
+    DynamicArray<GltfDataTextureJson> textures = DynamicArray.empty();
+    featureTexturesOf(primitive: primitive, at: at, pointers: ref pointers, textures: ref textures);
+    for (isize k = 0; k < textures.length(); k = k + 1) {
+        dataCoord(texture: textures[k], at: pointers[k], subject: "its feature ID texture", places: ref places, subjects: ref subjects,
+                  sets: ref sets);
+    }
+}
+
+// Texture `texture` at `at`'s sets, as `dataCoordsOf` records them, `subject` naming it.
+fn void dataCoord(const ref GltfDataTextureJson texture, const ref string at, const ref string subject, ref DynamicArray<string> places,
+                  ref DynamicArray<string> subjects, ref DynamicArray<int64> sets) {
+    Optional<int64> given = texture.texCoord;
+    match (given) {
+        case Some(value: c): { places.add(item: at + "/texCoord"); subjects.add(item: copy subject); sets.add(item: c); }
+        case None: { places.add(item: copy at); subjects.add(item: subject + ", which gives no texCoord,"); sets.add(item: 0); }
+    };
+    match (texture.transformCoord()) {
+        case Some(value: c): {
+            places.add(item: at + "/extensions/KHR_texture_transform/texCoord");
+            subjects.add(item: subject + "'s KHR_texture_transform");
+            sets.add(item: c);
+        }
+        case None: { }
+    };
+}
+
+// Texture `texture` at `at`'s TEXCOORD sets below 0, each added to `out`, `VALUE_NOT_IN_RANGE` at it: its transform's,
+// then its own, as `coordIssues` names a material's map's.
+fn void dataCoordIssues(const ref GltfDataTextureJson texture, const ref string at, ref DynamicArray<GLTFIssue> out) {
+    match (texture.transformCoord()) {
+        case Some(value: c): {
+            if (c < 0) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: at + "/extensions/KHR_texture_transform/texCoord",
+                                                what: "it is ${c}, below 0"));
+            }
+        }
+        case None: { }
+    };
+    Optional<int64> given = texture.texCoord;
+    match (given) {
+        case Some(value: c): {
+            if (c < 0) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: at + "/texCoord", what: "it is ${c}, below 0"));
+            }
+        }
+        case None: { }
+    };
 }
 
 // Texture map `info` at `at`'s TEXCOORD sets below 0, where the material has it, each added to `out`: its transform's,

@@ -5,6 +5,16 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: the glTF loader reads `EXT_mesh_features`' feature ID textures** (kyoten's rendering.md § Decided,
+  2026-12-18, the owner's entry on what counts as used, and 2026-12-19, on their sets), which glTF-Transform reads and
+  glTF-Validator does not. Each feature ID's `texture` is read for its texture and its sets alone: a texture the file
+  does not have is refused as `Invalid` at its `index`, after the primitive's `KHR_materials_variants` mappings, and the
+  `featureIds` or a texture's `index` left out as `Json`; the texture it names is used, not `UNUSED_OBJECT`. Its
+  `texCoord`, 0 where it gives none, and its `KHR_texture_transform`'s are held to the primitive's sets after the
+  material's maps: a set the primitive does not have is `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS`, an Error, at the texture's
+  `texCoord`, or at the texture where it gives none, the set it reads is used, and a `texCoord` below 0 is
+  `VALUE_NOT_IN_RANGE` at the end of the primitive's read. A feature ID's count, attribute and property table name no
+  object the loader holds.
 - **Fixed: the glTF loader lists a file's issues in glTF-Validator's order,** as its `GLTF.issues()` promised: what the
   validator finds as it reads the file, the file's own, then the accessors', buffers', views', cameras', materials',
   each primitive's own, the nodes' and the lights'; then what it finds as it links the file, the sparse accessors',

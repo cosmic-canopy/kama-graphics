@@ -1279,6 +1279,13 @@ fn bool usedListed(const ref GltfJson json, const ref string name) {
     return match (json.usedList()) { case Some(value: l): l.contains(item: name); case None: false; };
 }
 
+// Whether glTF-Validator loads extension `name` for the file, so reads the `extensions` within it: one of its 22 that
+// the file's extensionsUsed lists (40a561d, `lib/src/context.dart:206`, and `lib/src/utils.dart:545-575`, its
+// `getExtensions`, which reads nothing inside one it has not loaded and has each one it loads read its own).
+fn bool validatorLoads(const ref GltfJson json, const ref string name) {
+    return usedListed(json: json, name: name) && validatorReads(name: name);
+}
+
 // What the file's own members break, each added to `out` as glTF-Validator finds it (40a561d,
 // `lib/src/base/gltf.dart`'s `fromMap`, with `getStringList` in `lib/src/utils.dart` and `initExtensions` in
 // `lib/src/context.dart`), in its order: extensionsRequired without extensionsUsed; each list's own, as
@@ -3666,12 +3673,19 @@ fn void samplerReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> o
 }
 
 // What the file's textures break as glTF-Validator reads them (40a561d, `lib/src/base/texture.dart`'s `fromMap`), each
-// added to `out` in the file's order: each one's extensions, as `undeclaredIssues` names them. A texture's other rules
-// are refused as it is read.
+// added to `out` in the file's order: each one's extensions, as `undeclaredIssues` names them, and at an
+// EXT_texture_webp's place, where the validator loads it, the extensions within it, as its `fromMap` reads them last
+// (`lib/src/ext/EXT_texture_webp/ext_texture_webp.dart`). A texture's other rules are refused as it is read.
 fn void textureReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     for (isize i = 0; i < json.textureCount(); i = i + 1) {
-        undeclaredIssues(json: json, names: json.textureAt(at: i).extensionNameList(), at: "/textures/${i}",
-                         out: ref out);
+        DynamicArray<string> names = json.textureAt(at: i).extensionNameList();
+        for (isize n = 0; n < names.length(); n = n + 1) {
+            undeclaredIssue(json: json, name: names[n], at: "/textures/${i}", out: ref out);
+            if (names[n] == "EXT_texture_webp" && validatorLoads(json: json, name: names[n])) {
+                undeclaredIssues(json: json, names: json.textureAt(at: i).extensionSourceNameList(k: 1),
+                                 at: "/textures/${i}/extensions/EXT_texture_webp", out: ref out);
+            }
+        }
     }
 }
 
@@ -4006,8 +4020,9 @@ fn void dataCoordIssues(const ref GltfDataTextureJson texture, const ref string 
 // Texture map `info` at `at`, where the material has it, as glTF-Validator reads a texture map (40a561d,
 // `lib/src/base/material.dart`'s `TextureInfo.fromMap`, its extensions read before its members), each added to `out`:
 // its extensions in the order the file gives them, each extensionsUsed does not list as `undeclaredIssue` names it, and
-// a KHR_texture_transform it lists, its set below 0; then its own set below 0. A transform it does not list is not
-// read, as the validator loads an extension only where the list names it.
+// a KHR_texture_transform it lists, its set below 0, then the extensions within it, as its `fromMap` reads them last
+// (`lib/src/ext/KHR_texture_transform/khr_texture_transform.dart`); then its own set below 0. A transform it does not
+// list is not read, as the validator loads an extension only where the list names it.
 fn void coordIssues(const ref GltfJson json, const ref Optional<GltfTextureInfoJson> info, const ref string at,
                     ref DynamicArray<GLTFIssue> out) {
     match (info) {
@@ -4025,6 +4040,7 @@ fn void coordIssues(const ref GltfJson json, const ref Optional<GltfTextureInfoJ
                         }
                         case None: { }
                     };
+                    undeclaredIssues(json: json, names: t.transformNameList(), at: at + "/extensions/KHR_texture_transform", out: ref out);
                 }
             }
             int64 own = t.coord();
@@ -4044,8 +4060,10 @@ fn void coordIssues(const ref GltfJson json, const ref Optional<GltfTextureInfoJ
 // where its alphaMode is not MASK, as the validator's `containsKey`; then its extensions in the file's order, each
 // extensionsUsed does not list as `undeclaredIssues` names it, and each the loader reads for its maps that the list
 // names, its maps' sets below 0, as the validator reads nothing inside an extension the list does not name, the 17 maps
-// alike (kyoten's rendering.md § Decided, 2026-12-18, the owner's entry on reading texCoord now). For a file the
-// refusals have held to glTF's rules, so a factor has its count of numbers and an alphaMode is glTF's.
+// alike (kyoten's rendering.md § Decided, 2026-12-18, the owner's entry on reading texCoord now), then, where the
+// validator loads the extension, as `validatorLoads` says, the extensions within it, as each extension's `fromMap`
+// reads them last. For a file the refusals have held to glTF's rules, so a factor has its count of numbers and an
+// alphaMode is glTF's.
 fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     for (isize i = 0; i < json.materialCount(); i = i + 1) {
         string at = "/materials/${i}";
@@ -4107,6 +4125,10 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                     if (listed && e >= 0 && materialExtensionOfMap(k: k) == e) {
                         coordIssues(json: json, info: material.extensionMap(k: k), at: at + "/extensions/" + materialExtensionMapPath(k: k), out: ref out);
                     }
+                }
+                if (validatorLoads(json: json, name: names[n])) {
+                    undeclaredIssues(json: json, names: material.extensionInnerNameList(name: names[n]), at: at + "/extensions/" + keyed(key: names[n]),
+                                     out: ref out);
                 }
             }
         }

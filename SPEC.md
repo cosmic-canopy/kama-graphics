@@ -1371,7 +1371,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `pbrMetallicRoughness`' after its maps and before its material's normal map; a material's in the order it gives
     them, with the maps of each the loader reads; a primitive's after its `targets` and before its `EXT_mesh_features`
     textures, and a mesh's after its primitives; and the root's own last, in the order it gives them, its
-    `KHR_lights_punctual`'s lights at its place among them. Those inside an extension are not named yet. Nothing inside
+    `KHR_lights_punctual`'s lights at its place among them. Those inside an extension the validator loads, one of its
+    22 the list names, come after the extension's own members, as each extension's `fromMap` reads them last: a material
+    extension's, of the 13 it reads, after its maps, a texture map's `KHR_texture_transform`'s after its `texCoord`, and
+    a texture's `EXT_texture_webp`'s at its place among the texture's; those inside the lights, the variants, a node's
+    extensions and a channel target's are not named yet. Nothing inside
     an extension the list does not name is read for any rule here, an issue, a TEXCOORD set, a tangent space or a use,
     as the validator loads an extension only where the list names it and glTF-Transform reads one only there: its maps'
     and its feature ID and property textures' sets, its lights, a transform's set, and what it names, an object only it

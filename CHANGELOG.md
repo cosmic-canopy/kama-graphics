@@ -5,6 +5,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `UNSUPPORTED_EXTENSION`, a note** (kyoten's rendering.md § Decided, 2026-12-18, the owner's "Option 1, both
+  lists"): `GLTFRule::UnsupportedExtension`, an Information, at `/extensionsUsed/i` for each used extension that neither
+  glTF-Validator (its 22) nor glTF-Transform (its 30) reads, each time the list gives it, after its name's
+  `INVALID_EXTENSION_NAME_FORMAT`, as the validator names one it does not read, and only where `checkNotes()` is on. The
+  12 of the 34 that glTF-Transform alone reads, which the validator names, are not named. It was not listed before.
 - **Added: the glTF loader reads `EXT_structural_metadata`'s references** (kyoten's rendering.md § Decided, 2026-12-18,
   the owner's entry on what counts as used, and 2026-12-19, on the sets its property textures read), which
   glTF-Transform reads and glTF-Validator does not. At the root, after every texture map, texture and image, each

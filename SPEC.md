@@ -1342,11 +1342,21 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **the file's own,** in the validator's order: `extensionsRequired` without `extensionsUsed`,
     `UNSATISFIED_DEPENDENCY` at it; each extension list empty, `EMPTY_ENTITY` at it, or naming an extension it named
     before, `DUPLICATE_ELEMENTS` where it comes again; each used extension's name not a prefix of capitals and digits,
-    an underscore and a name, `INVALID_EXTENSION_NAME_FORMAT`, and `KHR_mesh_quantization` used and not required,
-    `NON_REQUIRED_EXTENSION`, each at it; each required extension the file does not use, `UNUSED_EXTENSION_REQUIRED` at
-    it; and a minor version past glTF 2.0's, `UNKNOWN_ASSET_MINOR_VERSION` at the asset's `version`, read as glTF 2.0.
-    What the validator cannot check of an extension it does not know, its `UNSUPPORTED_EXTENSION`, is not a rule the
-    file breaks, and is not listed;
+    an underscore and a name, `INVALID_EXTENSION_NAME_FORMAT`, then one that neither glTF-Validator nor glTF-Transform
+    reads, `UNSUPPORTED_EXTENSION`, a note, each time the list gives it, as the validator names one it does not read
+    (kyoten's rendering.md § Decided, 2026-12-18, the owner's "Option 1, both lists"), else `KHR_mesh_quantization` used
+    and not required, `NON_REQUIRED_EXTENSION`, each at it; each required extension the file does not use,
+    `UNUSED_EXTENSION_REQUIRED` at it; and a minor version past glTF 2.0's, `UNKNOWN_ASSET_MINOR_VERSION` at the asset's
+    `version`, read as glTF 2.0. The 34 extensions either tool reads, and so the loader reads for what each names, are
+    the validator's 22 (its `kDefaultExtensions`), `EXT_texture_webp`, `KHR_animation_pointer`, `KHR_lights_punctual`,
+    `KHR_materials_anisotropy`, `_clearcoat`, `_dispersion`, `_emissive_strength`, `_ior`, `_iridescence`,
+    `_pbrSpecularGlossiness`, `_retroreflection`, `_sheen`, `_specular`, `_transmission`, `_unlit`, `_variants` and
+    `_volume`, `KHR_mesh_quantization`, `KHR_node_hoverability`, `_selectability` and `_visibility`, and
+    `KHR_texture_transform`; and the 12 more of glTF-Transform's 30 (c5cfdeb, its `ALL_EXTENSIONS`),
+    `EXT_mesh_gpu_instancing`, `EXT_mesh_features`, `EXT_meshopt_compression`, `EXT_structural_metadata`,
+    `EXT_texture_avif`, `KHR_accessor_float16` and `_float64`, `KHR_draco_mesh_compression`,
+    `KHR_materials_diffuse_transmission`, `KHR_mesh_primitive_restart`, `KHR_texture_basisu` and `KHR_xmp_json_ld`. The
+    validator names those 12 `UNSUPPORTED_EXTENSION`, and the loader does not;
   - **an accessor's,** used or not, in the validator's order: a `byteOffset` without a `bufferView`,
     `UNSATISFIED_DEPENDENCY` at it; its `min`, then its `max`, a FLOAT accessor's empty, `EMPTY_ENTITY`, else of another
     count than its type's, `ARRAY_LENGTH_NOT_IN_LIST`, and an integer accessor's of another count,

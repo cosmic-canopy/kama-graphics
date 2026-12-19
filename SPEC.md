@@ -1330,12 +1330,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   .glb's framing, the file's own, an object's undeclared extensions, the buffer, buffer view, accessor, camera, mesh,
   material, node and light rules, in the validator's order (its `lib/src/base/gltf.dart`'s `fromMap`): a .glb's framing
   first; then what it finds as it reads the file, the file's own, then the accessors', the animations', the buffers',
-  the views', the cameras', the materials', each primitive's own and its mesh's, the nodes', the scenes', the skins' and
-  the root's own extensions', the lights' among them, a kind `loadCameras()` or `loadLights()` turned off not listed,
-  and the root's `EXT_structural_metadata`'s, which the validator does not read; then what it finds as it links the
-  file, the sparse accessors', then each primitive's, the meshes in the file's order, then the animations'; then what it
-  finds once the file is linked; then a .glb's BIN chunk's; then the data of the accessors the meshes and the skins
-  read; and last each skinned primitive's influences:
+  the views', the cameras', the images', the materials', each primitive's own and its mesh's, the nodes', the samplers',
+  the scenes', the skins', the textures' and the root's own extensions', the lights' among them, a kind `loadCameras()`
+  or `loadLights()` turned off not listed, and the root's `EXT_structural_metadata`'s, which the validator does not
+  read; then what it finds as it links the file, the sparse accessors', then each primitive's, the meshes in the file's
+  order, then the animations'; then what it finds once the file is linked; then a .glb's BIN chunk's; then the data of
+  the accessors the meshes and the skins read; and last each skinned primitive's influences:
   - **a .glb's framing,** each at the byte of the chunk header it is found in, in the order the validator's GLB reader
     comes to it: a chunk's length not a multiple of 4, `GLB_CHUNK_LENGTH_UNALIGNED`; a BIN chunk after a chunk of
     another type, not second, `GLB_UNEXPECTED_BIN_CHUNK`; an empty BIN chunk, `GLB_EMPTY_BIN_CHUNK`, a note; a chunk of
@@ -1362,14 +1362,16 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **an object's extension that `extensionsUsed` does not list,** `UNDECLARED_EXTENSION` at it, its name escaped, each
     once in the order the object first gives it, at the object's place in what the validator finds as it reads the file
     (kyoten's rendering.md § Decided, 2026-12-19, the owner's "Hand-read names now"): the asset's after the file's own
-    and before its `version`'s; an accessor's, an animation's, a buffer's, a camera's, a node's, a scene's and a skin's
-    after the rest of the object's; a `pbrMetallicRoughness`' after its maps and before its material's normal map; a
-    material's in the order it gives them, with the maps of each the loader reads; a primitive's after its `targets` and
-    before its `EXT_mesh_features` textures, and a mesh's after its primitives; and the root's own last, in the order it
-    gives them, its `KHR_lights_punctual`'s lights at its place among them. Of the objects the validator reads
-    `extensions` on, a buffer view's, a sparse accessor's and its indices' and values', a texture map's, a camera's
-    projection's, a texture's, an image's, a sampler's, an animation's channels', their targets' and its samplers', and
-    those inside an extension, are not named yet;
+    and before its `version`'s; an accessor's, a buffer view's, a camera's, a node's, a scene's and a skin's after the
+    rest of the object's, a sparse accessor's indices', its values' and its own after its accessor's bounds, and a
+    camera's projection's, of the projection its `type` names, after the projection's own; a channel's target's, then
+    its channel's, then each sampler's, before its animation's; an image's, a sampler's and a texture's, each kind in a
+    pass of its own at the validator's place; a texture map's before its `texCoord`'s, in the order it gives them, with
+    a `KHR_texture_transform` `extensionsUsed` lists at its place among them, one it does not list not read; a
+    `pbrMetallicRoughness`' after its maps and before its material's normal map; a material's in the order it gives
+    them, with the maps of each the loader reads; a primitive's after its `targets` and before its `EXT_mesh_features`
+    textures, and a mesh's after its primitives; and the root's own last, in the order it gives them, its
+    `KHR_lights_punctual`'s lights at its place among them. Those inside an extension are not named yet;
   - **an accessor's,** used or not, in the validator's order: a `byteOffset` without a `bufferView`,
     `UNSATISFIED_DEPENDENCY` at it; its `min`, then its `max`, a FLOAT accessor's empty, `EMPTY_ENTITY`, else of another
     count than its type's, `ARRAY_LENGTH_NOT_IN_LIST`, and an integer accessor's of another count,
@@ -1394,10 +1396,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **a material's,** in the validator's order: a `baseColorFactor` number outside 0 to 1, its base color map's
     `texCoord` below 0, a `metallicFactor` or `roughnessFactor` outside 0 to 1, its metallic-roughness, normal,
     occlusion and emissive maps' `texCoord` below 0, an `emissiveFactor` number outside 0 to 1, and an `alphaCutoff`
-    below 0, `VALUE_NOT_IN_RANGE` at it, a map's `KHR_texture_transform`'s `texCoord` before its own; an `alphaCutoff`
-    where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it; then its extensions in the
-    order it gives them, each the loader reads for its maps their `texCoord` below 0, `VALUE_NOT_IN_RANGE`. A set below
-    0 is held to none.
+    below 0, `VALUE_NOT_IN_RANGE` at it, a map's `KHR_texture_transform`'s `texCoord`, where `extensionsUsed` lists the
+    transform, before its own; an `alphaCutoff` where its `alphaMode` is not `MASK`,
+    `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it; then its extensions in the order it gives them, each the loader reads
+    for its maps their `texCoord` below 0, `VALUE_NOT_IN_RANGE`. A set below 0 is held to none.
   - **a primitive's own,** in the validator's order: each attribute name glTF does not define, as its attributes are
     read, `MESH_PRIMITIVE_INVALID_ATTRIBUTE` at it: a semantic not glTF's, upper case, an index with a leading zero or
     none, or a second `_`, where a name starting `_` is the application's own; then, at its `attributes`, no `POSITION`,

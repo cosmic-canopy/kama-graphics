@@ -7,12 +7,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - **Added: an object's extension `extensionsUsed` does not list** (kyoten's rendering.md § Decided, 2026-12-19, the
   owner's "Hand-read names now"): `UNDECLARED_EXTENSION`, an Error, at it, its name escaped, as glTF-Validator names it
-  as it reads the object: the asset's, an accessor's, an animation's, a buffer's, a camera's, a material's and its
-  `pbrMetallicRoughness`', a primitive's and its mesh's, a node's, a scene's, a skin's and the file's own. Each of those
-  objects' `extensions` is now read for its members' names, so one that is not an object, or whose JSON is broken, is
-  refused at it, as a node's already was. A buffer view's, a sparse accessor's, a texture map's, a camera projection's,
-  a texture's, an image's, a sampler's, an animation's channels' and samplers', and those inside an extension, come
-  next. None was named before.
+  as it reads the object: the asset's, an accessor's and a sparse accessor's, its indices' and its values', an
+  animation's, its channels', their targets' and its samplers', a buffer's, a buffer view's, a camera's and its
+  projection's, an image's, a material's, its `pbrMetallicRoughness`' and its texture maps', a primitive's and its
+  mesh's, a node's, a sampler's, a scene's, a skin's, a texture's and the file's own. Each of those objects'
+  `extensions` is now read for its members' names, so one that is not an object, or whose JSON is broken, is refused at
+  it, as a node's already was. A texture map's `KHR_texture_transform` that `extensionsUsed` does not list is no longer
+  read for its `texCoord`, as the validator does not read it. Those inside an extension come next. None was named
+  before.
 - **Added: a skinned primitive's influences** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the
   rules of a skin and a morph target): after every accessor's data, each primitive of a mesh a node binds with a skin,
   held to the skin with the fewest joints, walked a component at a time as glTF-Validator walks them: a joint past the

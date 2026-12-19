@@ -20,8 +20,9 @@ export {
     GltfMaterialExtensionsJson, materialExtensionMapCount, materialExtensionMapPath, GltfVariantsJson, GltfMappingJson,
     GltfPrimitiveVariantsJson, GltfPrimitiveExtensionsJson, GltfDracoJson, GltfInstancingJson, GltfMeshoptJson,
     GltfBufferViewExtensionsJson, GltfTextureTransformJson, GltfTextureInfoExtensionsJson, materialExtensionOfMap,
-    GltfDataTextureJson, GltfFeatureIdJson, GltfMeshFeaturesJson, GltfPrimitiveMetadataJson, GltfTablePropertyJson,
-    GltfPropertyTableJson, GltfPropertyTextureJson, GltfStructuralMetadataJson, GltfExtensionNamesJson, materialExtensionNumber,
+    GltfDataTextureJson, GltfDataTextureExtensionsJson, GltfFeatureIdJson, GltfMeshFeaturesJson, GltfPrimitiveMetadataJson,
+    GltfTablePropertyJson, GltfPropertyTableJson, GltfPropertyTextureJson, GltfStructuralMetadataJson,
+    GltfExtensionNamesJson, materialExtensionNumber,
 };
 
 // `asset`: the version is required, the rest is words.
@@ -65,22 +66,28 @@ type resource GltfBufferJson {
 // `bufferViews[i]`: a run of a buffer's bytes, and the bytes from one vertex's element to the next's when they are
 // interleaved. Its `target` is a hint the loader does not need.
 @generate(Deserializable)
-type value GltfBufferViewJson {
-    @field public int64 buffer = 0;
-    @field(default) public int64 byteOffset = 0;
-    @field public int64 byteLength = 0;
-    @field public Optional<int64> byteStride = Optional::None;
-    @field public Optional<int64> target = Optional::None;
+type resource GltfBufferViewJson {
+    @field int64 buffer = 0;
+    @field(default) int64 byteOffset = 0;
+    @field int64 byteLength = 0;
+    @field Optional<int64> byteStride = Optional::None;
+    @field Optional<int64> target = Optional::None;
     @field Optional<GltfBufferViewExtensionsJson> extensions = Optional::None;
 
     public ctor make() { }
 
+    public const fn int64 bufferIndex() { return this.buffer; }
+    public const fn int64 offset() { return this.byteOffset; }
+    public const fn int64 length() { return this.byteLength; }
+    public const fn Optional<int64> strideOf() { return this.byteStride; }
+    public const fn Optional<int64> targetOf() { return this.target; }
     // The buffer its EXT_meshopt_compression names, None where it has none.
     public const fn Optional<int64> meshoptBuffer() {
-        return match (this.extensions) {
-            case Some(value: e): match (e.meshopt) { case Some(value: m): Optional::Some(value: m.buffer); case None: Optional::None; };
-            case None: Optional::None;
-        };
+        return match (this.extensions) { case Some(value: e): e.meshoptBuffer(); case None: Optional::None; };
+    }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensions) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
     }
 }
 
@@ -94,43 +101,108 @@ type value GltfMeshoptJson {
     public ctor make() { }
 }
 
-// `bufferViews[i].extensions`: those the loader reads.
-@generate(Deserializable)
-type value GltfBufferViewExtensionsJson {
-    @field(name: "EXT_meshopt_compression") public Optional<GltfMeshoptJson> meshopt = Optional::None;
+// `bufferViews[i].extensions`: its EXT_meshopt_compression, which the loader reads, and its members' names, each once
+// in the order the file first gives it. Read by hand for its names, as the derived reader reads it: an error in an
+// extension given with its name, and each other member skipped, a skip that fails ending the read.
+type resource GltfBufferViewExtensionsJson implements Deserializable<This> {
+    Optional<GltfMeshoptJson> meshopt = Optional::None;
+    DynamicArray<string> names = DynamicArray.empty();
 
     public ctor make() { }
+
+    public ctor Result<GltfBufferViewExtensionsJson, Owned<Error>> deserialize(Deserializer r) {
+        GltfBufferViewExtensionsJson out = GltfBufferViewExtensionsJson.make();
+        r.beginObject(count: 0);
+        while (r.moreFields()) {
+            FieldKey key = r.field();
+            string name = match (give key) {
+                case Name(name: n): { := give n; }
+                case Id(id: _): { r.fail(); := ""; }
+                case Position(rank: _): { r.fail(); := ""; }
+            };
+            if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+            namedOnce(names: ref out.names, name: name);
+            Optional<Owned<Error>> failed = Optional::None;
+            if (name == "EXT_meshopt_compression") {
+                Result<GltfMeshoptJson, Owned<Error>> got = GltfMeshoptJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.meshopt = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else {
+                r.unknownField();
+            }
+            match (give failed) {
+                case Some(value: e): { return Result::Err(error: DeError::inField(error: give e, name: give name)); }
+                case None: { }
+            };
+        }
+        r.endObject();
+        if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+        return Result::Ok(value: give out);
+    }
+
+    // Its members' names, each once in the order the file first gives it.
+    public const fn DynamicArray<string> nameList() { return copy this.names; }
+
+    // The buffer its EXT_meshopt_compression names, None where it has none.
+    public const fn Optional<int64> meshoptBuffer() {
+        return match (this.meshopt) { case Some(value: m): Optional::Some(value: m.buffer); case None: Optional::None; };
+    }
 }
 
 // `accessors[i].sparse.indices`: where the indices of the values a sparse accessor replaces are, and their type.
 @generate(Deserializable)
-type value GltfSparseIndicesJson {
-    @field public int64 bufferView = 0;
-    @field(default) public int64 byteOffset = 0;
-    @field public int64 componentType = 0;
+type resource GltfSparseIndicesJson {
+    @field int64 bufferView = 0;
+    @field(default) int64 byteOffset = 0;
+    @field int64 componentType = 0;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
+
+    public const fn int64 viewIndex() { return this.bufferView; }
+    public const fn int64 offset() { return this.byteOffset; }
+    public const fn int64 component() { return this.componentType; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `accessors[i].sparse.values`: where the values a sparse accessor writes are, of the accessor's own type.
 @generate(Deserializable)
-type value GltfSparseValuesJson {
-    @field public int64 bufferView = 0;
-    @field(default) public int64 byteOffset = 0;
+type resource GltfSparseValuesJson {
+    @field int64 bufferView = 0;
+    @field(default) int64 byteOffset = 0;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
+
+    public const fn int64 viewIndex() { return this.bufferView; }
+    public const fn int64 offset() { return this.byteOffset; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `accessors[i].sparse`: how many values it replaces, at which indices, with which values.
 @generate(Deserializable)
-type value GltfSparseJson {
-    @field public int64 count = 0;
-    @field public GltfSparseIndicesJson indices;
-    @field public GltfSparseValuesJson values;
+type resource GltfSparseJson {
+    @field int64 count = 0;
+    @field GltfSparseIndicesJson indices;
+    @field GltfSparseValuesJson values;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() {
         this.indices = GltfSparseIndicesJson.make();
         this.values = GltfSparseValuesJson.make();
+    }
+
+    public const fn int64 elements() { return this.count; }
+    public const fn const ref GltfSparseIndicesJson indicesOf() { return this.indices; }
+    public const fn const ref GltfSparseValuesJson valuesOf() { return this.values; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
     }
 }
 
@@ -161,7 +233,7 @@ type resource GltfAccessorJson {
     public const fn bool isNormalized() { return this.normalized; }
     public const fn int64 elements() { return this.count; }
     public const fn string typeName() { return copy this.shape; }
-    public const fn Optional<GltfSparseJson> sparseOf() { return this.sparse; }
+    public const fn const ref Optional<GltfSparseJson> sparseOf() { return this.sparse; }
     // Whether it gives both its `min` and its `max`, which glTF requires of a POSITION.
     public const fn bool hasBounds() { return this.least.isSome() && this.most.isSome(); }
     // Its extensions' names, each once in the order the file first gives it, none where it has none.
@@ -378,7 +450,7 @@ type resource GltfPrimitiveVariantsJson {
 type value GltfDataTextureJson {
     @field public int64 index = 0;
     @field public Optional<int64> texCoord = Optional::None;
-    @field public Optional<GltfTextureInfoExtensionsJson> extensions = Optional::None;
+    @field public Optional<GltfDataTextureExtensionsJson> extensions = Optional::None;
 
     public ctor make() { }
 
@@ -553,12 +625,61 @@ type value GltfTextureTransformJson {
     public ctor make() { }
 }
 
-// A texture map's `extensions`: its `KHR_texture_transform`.
+// A data texture's `extensions`: its `KHR_texture_transform`. The validator reads no data texture, so its names are not
+// kept.
 @generate(Deserializable)
-type value GltfTextureInfoExtensionsJson {
+type value GltfDataTextureExtensionsJson {
     @field(name: "KHR_texture_transform") public Optional<GltfTextureTransformJson> transform = Optional::None;
 
     public ctor make() { }
+}
+
+// A texture map's `extensions`: its `KHR_texture_transform`, and its members' names, each once in the order the file
+// first gives it. Read by hand for its names, as the derived reader reads it: an error in an extension given with its
+// name, and each other member skipped, a skip that fails ending the read.
+type resource GltfTextureInfoExtensionsJson implements Deserializable<This>, Copyable<This>(bare: copy) {
+    Optional<GltfTextureTransformJson> transform = Optional::None;
+    DynamicArray<string> names = DynamicArray.empty();
+
+    public ctor make() { }
+    public ctor copy(ref This source) { this.transform = source.transform; this.names = copy source.names; }
+
+    public ctor Result<GltfTextureInfoExtensionsJson, Owned<Error>> deserialize(Deserializer r) {
+        GltfTextureInfoExtensionsJson out = GltfTextureInfoExtensionsJson.make();
+        r.beginObject(count: 0);
+        while (r.moreFields()) {
+            FieldKey key = r.field();
+            string name = match (give key) {
+                case Name(name: n): { := give n; }
+                case Id(id: _): { r.fail(); := ""; }
+                case Position(rank: _): { r.fail(); := ""; }
+            };
+            if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+            namedOnce(names: ref out.names, name: name);
+            Optional<Owned<Error>> failed = Optional::None;
+            if (name == "KHR_texture_transform") {
+                Result<GltfTextureTransformJson, Owned<Error>> got = GltfTextureTransformJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.transform = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else {
+                r.unknownField();
+            }
+            match (give failed) {
+                case Some(value: e): { return Result::Err(error: DeError::inField(error: give e, name: give name)); }
+                case None: { }
+            };
+        }
+        r.endObject();
+        if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+        return Result::Ok(value: give out);
+    }
+
+    // Its members' names, each once in the order the file first gives it.
+    public const fn DynamicArray<string> nameList() { return copy this.names; }
+
+    // Its `KHR_texture_transform`'s `texCoord`, None where it has no transform or the transform gives none.
+    public const fn Optional<int64> transformCoord() {
+        return match (this.transform) { case Some(value: t): t.texCoord; case None: Optional::None; };
+    }
 }
 
 // A material's `textureInfo`: the texture it names, which glTF requires, the TEXCOORD set it reads, 0 where it gives
@@ -566,19 +687,27 @@ type value GltfTextureInfoExtensionsJson {
 // reading texCoord now). A normal map's `scale` and an occlusion map's `strength` are read with the step that draws
 // texture maps (the owner's entry of 2026-12-17 on naming a texture map now).
 @generate(Deserializable)
-type value GltfTextureInfoJson {
-    @field public int64 index = 0;
-    @field(default) public int64 texCoord = 0;
-    @field public Optional<GltfTextureInfoExtensionsJson> extensions = Optional::None;
+type resource GltfTextureInfoJson implements Copyable<This>(bare: copy) {
+    @field int64 index = 0;
+    @field(default) int64 texCoord = 0;
+    @field Optional<GltfTextureInfoExtensionsJson> extensions = Optional::None;
 
     public ctor make() { }
+    public ctor copy(ref This source) {
+        this.index = source.index;
+        this.texCoord = source.texCoord;
+        this.extensions = copy source.extensions;
+    }
 
+    public const fn int64 textureIndex() { return this.index; }
+    public const fn int64 coord() { return this.texCoord; }
     // Its `KHR_texture_transform`'s `texCoord`, None where it has no transform or the transform gives none.
     public const fn Optional<int64> transformCoord() {
-        return match (this.extensions) {
-            case Some(value: e): match (e.transform) { case Some(value: t): t.texCoord; case None: Optional::None; };
-            case None: Optional::None;
-        };
+        return match (this.extensions) { case Some(value: e): e.transformCoord(); case None: Optional::None; };
+    }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensions) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
     }
 }
 
@@ -594,8 +723,8 @@ type resource GltfPbrJson {
 
     public ctor make() { }
 
-    public const fn Optional<GltfTextureInfoJson> baseColorMap() { return this.baseColorTexture; }
-    public const fn Optional<GltfTextureInfoJson> metallicRoughnessMap() { return this.metallicRoughnessTexture; }
+    public const fn const ref Optional<GltfTextureInfoJson> baseColorMap() { return this.baseColorTexture; }
+    public const fn const ref Optional<GltfTextureInfoJson> metallicRoughnessMap() { return this.metallicRoughnessTexture; }
 
     public const fn const ref Optional<DynamicArray<float64>> baseColor() { return this.baseColorFactor; }
     public const fn Optional<float64> metallic() { return this.metallicFactor; }
@@ -610,80 +739,129 @@ type resource GltfPbrJson {
 // maps' textures alone (kyoten's rendering.md § Decided, 2026-12-18), until the step that draws it: its maps in its
 // spec's order, each a `textureInfo`.
 @generate(Deserializable)
-type value GltfAnisotropyJson {
-    @field public Optional<GltfTextureInfoJson> anisotropyTexture = Optional::None;
+type resource GltfAnisotropyJson {
+    @field Optional<GltfTextureInfoJson> anisotropyTexture = Optional::None;
 
     public ctor make() { }
+
+    // Its map `k`, in its spec's order, where it gives it.
+    public const fn Optional<GltfTextureInfoJson> mapOf(isize k) { return copy this.anisotropyTexture; }
 }
 
 @generate(Deserializable)
-type value GltfClearcoatJson {
-    @field public Optional<GltfTextureInfoJson> clearcoatTexture = Optional::None;
-    @field public Optional<GltfTextureInfoJson> clearcoatRoughnessTexture = Optional::None;
-    @field public Optional<GltfTextureInfoJson> clearcoatNormalTexture = Optional::None;
+type resource GltfClearcoatJson {
+    @field Optional<GltfTextureInfoJson> clearcoatTexture = Optional::None;
+    @field Optional<GltfTextureInfoJson> clearcoatRoughnessTexture = Optional::None;
+    @field Optional<GltfTextureInfoJson> clearcoatNormalTexture = Optional::None;
 
     public ctor make() { }
+
+    // Its map `k`, in its spec's order, where it gives it.
+    public const fn Optional<GltfTextureInfoJson> mapOf(isize k) {
+        if (k == 0) { return copy this.clearcoatTexture; }
+        if (k == 1) { return copy this.clearcoatRoughnessTexture; }
+        return copy this.clearcoatNormalTexture;
+    }
 }
 
 @generate(Deserializable)
-type value GltfDiffuseTransmissionJson {
-    @field public Optional<GltfTextureInfoJson> diffuseTransmissionTexture = Optional::None;
-    @field public Optional<GltfTextureInfoJson> diffuseTransmissionColorTexture = Optional::None;
+type resource GltfDiffuseTransmissionJson {
+    @field Optional<GltfTextureInfoJson> diffuseTransmissionTexture = Optional::None;
+    @field Optional<GltfTextureInfoJson> diffuseTransmissionColorTexture = Optional::None;
 
     public ctor make() { }
+
+    // Its map `k`, in its spec's order, where it gives it.
+    public const fn Optional<GltfTextureInfoJson> mapOf(isize k) {
+        if (k == 0) { return copy this.diffuseTransmissionTexture; }
+        return copy this.diffuseTransmissionColorTexture;
+    }
 }
 
 @generate(Deserializable)
-type value GltfIridescenceJson {
-    @field public Optional<GltfTextureInfoJson> iridescenceTexture = Optional::None;
-    @field public Optional<GltfTextureInfoJson> iridescenceThicknessTexture = Optional::None;
+type resource GltfIridescenceJson {
+    @field Optional<GltfTextureInfoJson> iridescenceTexture = Optional::None;
+    @field Optional<GltfTextureInfoJson> iridescenceThicknessTexture = Optional::None;
 
     public ctor make() { }
+
+    // Its map `k`, in its spec's order, where it gives it.
+    public const fn Optional<GltfTextureInfoJson> mapOf(isize k) {
+        if (k == 0) { return copy this.iridescenceTexture; }
+        return copy this.iridescenceThicknessTexture;
+    }
 }
 
 @generate(Deserializable)
-type value GltfSpecularGlossinessJson {
-    @field public Optional<GltfTextureInfoJson> diffuseTexture = Optional::None;
-    @field public Optional<GltfTextureInfoJson> specularGlossinessTexture = Optional::None;
+type resource GltfSpecularGlossinessJson {
+    @field Optional<GltfTextureInfoJson> diffuseTexture = Optional::None;
+    @field Optional<GltfTextureInfoJson> specularGlossinessTexture = Optional::None;
 
     public ctor make() { }
+
+    // Its map `k`, in its spec's order, where it gives it.
+    public const fn Optional<GltfTextureInfoJson> mapOf(isize k) {
+        if (k == 0) { return copy this.diffuseTexture; }
+        return copy this.specularGlossinessTexture;
+    }
 }
 
 @generate(Deserializable)
-type value GltfRetroreflectionJson {
-    @field public Optional<GltfTextureInfoJson> retroreflectionTexture = Optional::None;
+type resource GltfRetroreflectionJson {
+    @field Optional<GltfTextureInfoJson> retroreflectionTexture = Optional::None;
 
     public ctor make() { }
+
+    // Its map `k`, in its spec's order, where it gives it.
+    public const fn Optional<GltfTextureInfoJson> mapOf(isize k) { return copy this.retroreflectionTexture; }
 }
 
 @generate(Deserializable)
-type value GltfSheenJson {
-    @field public Optional<GltfTextureInfoJson> sheenColorTexture = Optional::None;
-    @field public Optional<GltfTextureInfoJson> sheenRoughnessTexture = Optional::None;
+type resource GltfSheenJson {
+    @field Optional<GltfTextureInfoJson> sheenColorTexture = Optional::None;
+    @field Optional<GltfTextureInfoJson> sheenRoughnessTexture = Optional::None;
 
     public ctor make() { }
+
+    // Its map `k`, in its spec's order, where it gives it.
+    public const fn Optional<GltfTextureInfoJson> mapOf(isize k) {
+        if (k == 0) { return copy this.sheenColorTexture; }
+        return copy this.sheenRoughnessTexture;
+    }
 }
 
 @generate(Deserializable)
-type value GltfSpecularJson {
-    @field public Optional<GltfTextureInfoJson> specularTexture = Optional::None;
-    @field public Optional<GltfTextureInfoJson> specularColorTexture = Optional::None;
+type resource GltfSpecularJson {
+    @field Optional<GltfTextureInfoJson> specularTexture = Optional::None;
+    @field Optional<GltfTextureInfoJson> specularColorTexture = Optional::None;
 
     public ctor make() { }
+
+    // Its map `k`, in its spec's order, where it gives it.
+    public const fn Optional<GltfTextureInfoJson> mapOf(isize k) {
+        if (k == 0) { return copy this.specularTexture; }
+        return copy this.specularColorTexture;
+    }
 }
 
 @generate(Deserializable)
-type value GltfTransmissionJson {
-    @field public Optional<GltfTextureInfoJson> transmissionTexture = Optional::None;
+type resource GltfTransmissionJson {
+    @field Optional<GltfTextureInfoJson> transmissionTexture = Optional::None;
 
     public ctor make() { }
+
+    // Its map `k`, in its spec's order, where it gives it.
+    public const fn Optional<GltfTextureInfoJson> mapOf(isize k) { return copy this.transmissionTexture; }
 }
 
 @generate(Deserializable)
-type value GltfVolumeJson {
-    @field public Optional<GltfTextureInfoJson> thicknessTexture = Optional::None;
+type resource GltfVolumeJson {
+    @field Optional<GltfTextureInfoJson> thicknessTexture = Optional::None;
 
     public ctor make() { }
+
+    // Its map `k`, in its spec's order, where it gives it.
+    public const fn Optional<GltfTextureInfoJson> mapOf(isize k) { return copy this.thicknessTexture; }
 }
 
 // `materials[i].extensions`: of the extensions the loader reads for their references, those that name textures, in
@@ -723,34 +901,34 @@ type resource GltfMaterialExtensionsJson implements Deserializable<This> {
             Optional<Owned<Error>> failed = Optional::None;
             if (given == 0) {
                 Result<GltfAnisotropyJson, Owned<Error>> got = GltfAnisotropyJson.deserialize(r: r);
-                match (give got) { case Ok(value: v): { out.anisotropy = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+                match (give got) { case Ok(value: v): { out.anisotropy = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
             } else if (given == 1) {
                 Result<GltfClearcoatJson, Owned<Error>> got = GltfClearcoatJson.deserialize(r: r);
-                match (give got) { case Ok(value: v): { out.clearcoat = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+                match (give got) { case Ok(value: v): { out.clearcoat = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
             } else if (given == 2) {
                 Result<GltfDiffuseTransmissionJson, Owned<Error>> got = GltfDiffuseTransmissionJson.deserialize(r: r);
-                match (give got) { case Ok(value: v): { out.diffuseTransmission = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+                match (give got) { case Ok(value: v): { out.diffuseTransmission = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
             } else if (given == 3) {
                 Result<GltfIridescenceJson, Owned<Error>> got = GltfIridescenceJson.deserialize(r: r);
-                match (give got) { case Ok(value: v): { out.iridescence = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+                match (give got) { case Ok(value: v): { out.iridescence = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
             } else if (given == 4) {
                 Result<GltfSpecularGlossinessJson, Owned<Error>> got = GltfSpecularGlossinessJson.deserialize(r: r);
-                match (give got) { case Ok(value: v): { out.specularGlossiness = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+                match (give got) { case Ok(value: v): { out.specularGlossiness = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
             } else if (given == 5) {
                 Result<GltfRetroreflectionJson, Owned<Error>> got = GltfRetroreflectionJson.deserialize(r: r);
-                match (give got) { case Ok(value: v): { out.retroreflection = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+                match (give got) { case Ok(value: v): { out.retroreflection = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
             } else if (given == 6) {
                 Result<GltfSheenJson, Owned<Error>> got = GltfSheenJson.deserialize(r: r);
-                match (give got) { case Ok(value: v): { out.sheen = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+                match (give got) { case Ok(value: v): { out.sheen = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
             } else if (given == 7) {
                 Result<GltfSpecularJson, Owned<Error>> got = GltfSpecularJson.deserialize(r: r);
-                match (give got) { case Ok(value: v): { out.specular = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+                match (give got) { case Ok(value: v): { out.specular = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
             } else if (given == 8) {
                 Result<GltfTransmissionJson, Owned<Error>> got = GltfTransmissionJson.deserialize(r: r);
-                match (give got) { case Ok(value: v): { out.transmission = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+                match (give got) { case Ok(value: v): { out.transmission = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
             } else if (given == 9) {
                 Result<GltfVolumeJson, Owned<Error>> got = GltfVolumeJson.deserialize(r: r);
-                match (give got) { case Ok(value: v): { out.volume = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+                match (give got) { case Ok(value: v): { out.volume = Optional::Some(value: give v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
             } else {
                 r.unknownField();
             }
@@ -779,23 +957,23 @@ type resource GltfMaterialExtensionsJson implements Deserializable<This> {
 
     // Texture map `k` of the `materialExtensionMapCount()`, where its extension gives it.
     public const fn Optional<GltfTextureInfoJson> mapAt(isize k) {
-        if (k == 0) { return match (this.anisotropy) { case Some(value: x): x.anisotropyTexture; case None: Optional::None; }; }
-        if (k == 1) { return match (this.clearcoat) { case Some(value: x): x.clearcoatTexture; case None: Optional::None; }; }
-        if (k == 2) { return match (this.clearcoat) { case Some(value: x): x.clearcoatRoughnessTexture; case None: Optional::None; }; }
-        if (k == 3) { return match (this.clearcoat) { case Some(value: x): x.clearcoatNormalTexture; case None: Optional::None; }; }
-        if (k == 4) { return match (this.diffuseTransmission) { case Some(value: x): x.diffuseTransmissionTexture; case None: Optional::None; }; }
-        if (k == 5) { return match (this.diffuseTransmission) { case Some(value: x): x.diffuseTransmissionColorTexture; case None: Optional::None; }; }
-        if (k == 6) { return match (this.iridescence) { case Some(value: x): x.iridescenceTexture; case None: Optional::None; }; }
-        if (k == 7) { return match (this.iridescence) { case Some(value: x): x.iridescenceThicknessTexture; case None: Optional::None; }; }
-        if (k == 8) { return match (this.specularGlossiness) { case Some(value: x): x.diffuseTexture; case None: Optional::None; }; }
-        if (k == 9) { return match (this.specularGlossiness) { case Some(value: x): x.specularGlossinessTexture; case None: Optional::None; }; }
-        if (k == 10) { return match (this.retroreflection) { case Some(value: x): x.retroreflectionTexture; case None: Optional::None; }; }
-        if (k == 11) { return match (this.sheen) { case Some(value: x): x.sheenColorTexture; case None: Optional::None; }; }
-        if (k == 12) { return match (this.sheen) { case Some(value: x): x.sheenRoughnessTexture; case None: Optional::None; }; }
-        if (k == 13) { return match (this.specular) { case Some(value: x): x.specularTexture; case None: Optional::None; }; }
-        if (k == 14) { return match (this.specular) { case Some(value: x): x.specularColorTexture; case None: Optional::None; }; }
-        if (k == 15) { return match (this.transmission) { case Some(value: x): x.transmissionTexture; case None: Optional::None; }; }
-        if (k == 16) { return match (this.volume) { case Some(value: x): x.thicknessTexture; case None: Optional::None; }; }
+        if (k == 0) { return match (this.anisotropy) { case Some(value: x): x.mapOf(k: 0); case None: Optional::None; }; }
+        if (k == 1) { return match (this.clearcoat) { case Some(value: x): x.mapOf(k: 0); case None: Optional::None; }; }
+        if (k == 2) { return match (this.clearcoat) { case Some(value: x): x.mapOf(k: 1); case None: Optional::None; }; }
+        if (k == 3) { return match (this.clearcoat) { case Some(value: x): x.mapOf(k: 2); case None: Optional::None; }; }
+        if (k == 4) { return match (this.diffuseTransmission) { case Some(value: x): x.mapOf(k: 0); case None: Optional::None; }; }
+        if (k == 5) { return match (this.diffuseTransmission) { case Some(value: x): x.mapOf(k: 1); case None: Optional::None; }; }
+        if (k == 6) { return match (this.iridescence) { case Some(value: x): x.mapOf(k: 0); case None: Optional::None; }; }
+        if (k == 7) { return match (this.iridescence) { case Some(value: x): x.mapOf(k: 1); case None: Optional::None; }; }
+        if (k == 8) { return match (this.specularGlossiness) { case Some(value: x): x.mapOf(k: 0); case None: Optional::None; }; }
+        if (k == 9) { return match (this.specularGlossiness) { case Some(value: x): x.mapOf(k: 1); case None: Optional::None; }; }
+        if (k == 10) { return match (this.retroreflection) { case Some(value: x): x.mapOf(k: 0); case None: Optional::None; }; }
+        if (k == 11) { return match (this.sheen) { case Some(value: x): x.mapOf(k: 0); case None: Optional::None; }; }
+        if (k == 12) { return match (this.sheen) { case Some(value: x): x.mapOf(k: 1); case None: Optional::None; }; }
+        if (k == 13) { return match (this.specular) { case Some(value: x): x.mapOf(k: 0); case None: Optional::None; }; }
+        if (k == 14) { return match (this.specular) { case Some(value: x): x.mapOf(k: 1); case None: Optional::None; }; }
+        if (k == 15) { return match (this.transmission) { case Some(value: x): x.mapOf(k: 0); case None: Optional::None; }; }
+        if (k == 16) { return match (this.volume) { case Some(value: x): x.mapOf(k: 0); case None: Optional::None; }; }
         return Optional::None;
     }
 }
@@ -873,9 +1051,9 @@ type resource GltfMaterialJson {
 
     public ctor make() { }
 
-    public const fn Optional<GltfTextureInfoJson> normalMap() { return this.normalTexture; }
-    public const fn Optional<GltfTextureInfoJson> occlusionMap() { return this.occlusionTexture; }
-    public const fn Optional<GltfTextureInfoJson> emissiveMap() { return this.emissiveTexture; }
+    public const fn const ref Optional<GltfTextureInfoJson> normalMap() { return this.normalTexture; }
+    public const fn const ref Optional<GltfTextureInfoJson> occlusionMap() { return this.occlusionTexture; }
+    public const fn const ref Optional<GltfTextureInfoJson> emissiveMap() { return this.emissiveTexture; }
     // Texture map `k` of its extensions' `materialExtensionMapCount()`, where it has it.
     public const fn Optional<GltfTextureInfoJson> extensionMap(isize k) {
         return match (this.extensions) { case Some(value: e): e.mapAt(k: k); case None: Optional::None; };
@@ -904,24 +1082,44 @@ type resource GltfMaterialJson {
 // `cameras[i].perspective`: its vertical field of view in radians and its near plane, which glTF requires, and its
 // width over height and far plane, absent where the camera follows what it draws into and sees to infinity.
 @generate(Deserializable)
-type value GltfPerspectiveJson {
-    @field public Optional<float64> aspectRatio = Optional::None;
-    @field public float64 yfov = 0.0;
-    @field public Optional<float64> zfar = Optional::None;
-    @field public float64 znear = 0.0;
+type resource GltfPerspectiveJson {
+    @field Optional<float64> aspectRatio = Optional::None;
+    @field float64 yfov = 0.0;
+    @field Optional<float64> zfar = Optional::None;
+    @field float64 znear = 0.0;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
+
+    public const fn Optional<float64> aspectRatioOf() { return this.aspectRatio; }
+    public const fn float64 yfovOf() { return this.yfov; }
+    public const fn Optional<float64> zfarOf() { return this.zfar; }
+    public const fn float64 znearOf() { return this.znear; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `cameras[i].orthographic`: half its width and half its height, and its far and near planes, each required.
 @generate(Deserializable)
-type value GltfOrthographicJson {
-    @field public float64 xmag = 0.0;
-    @field public float64 ymag = 0.0;
-    @field public float64 zfar = 0.0;
-    @field public float64 znear = 0.0;
+type resource GltfOrthographicJson {
+    @field float64 xmag = 0.0;
+    @field float64 ymag = 0.0;
+    @field float64 zfar = 0.0;
+    @field float64 znear = 0.0;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
+
+    public const fn float64 xmagOf() { return this.xmag; }
+    public const fn float64 ymagOf() { return this.ymag; }
+    public const fn float64 zfarOf() { return this.zfar; }
+    public const fn float64 znearOf() { return this.znear; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `cameras[i]`: its type, which glTF requires, "perspective" or "orthographic", the projection of that type, and its
@@ -937,8 +1135,8 @@ type resource GltfCameraJson {
     public ctor make() { }
 
     public const fn string typeName() { return copy this.kind; }
-    public const fn Optional<GltfPerspectiveJson> perspectiveOf() { return this.perspective; }
-    public const fn Optional<GltfOrthographicJson> orthographicOf() { return this.orthographic; }
+    public const fn const ref Optional<GltfPerspectiveJson> perspectiveOf() { return this.perspective; }
+    public const fn const ref Optional<GltfOrthographicJson> orthographicOf() { return this.orthographic; }
     public const fn Optional<string> nameText() { return copy this.name; }
     // Its extensions' names, each once in the order the file first gives it, none where it has none.
     public const fn DynamicArray<string> extensionNameList() {
@@ -1146,37 +1344,87 @@ type value GltfTextureSourceJson {
 }
 
 // `textures[i].extensions`: the extensions of the 34 glTF-Validator or glTF-Transform reads that give a texture an
-// image, each read for its source alone (kyoten's rendering.md § Decided, 2026-12-18), until the step that draws them.
-@generate(Deserializable)
-type value GltfTextureExtensionsJson {
-    @field(name: "EXT_texture_avif") public Optional<GltfTextureSourceJson> avif = Optional::None;
-    @field(name: "EXT_texture_webp") public Optional<GltfTextureSourceJson> webp = Optional::None;
-    @field(name: "KHR_texture_basisu") public Optional<GltfTextureSourceJson> basisu = Optional::None;
+// image, each read for its source alone (kyoten's rendering.md § Decided, 2026-12-18), until the step that draws them,
+// and its members' names, each once in the order the file first gives it. Read by hand for its names, as the derived
+// reader reads it: an error in an extension given with its name, and each other member skipped, a skip that fails
+// ending the read.
+type resource GltfTextureExtensionsJson implements Deserializable<This> {
+    Optional<GltfTextureSourceJson> avif = Optional::None;
+    Optional<GltfTextureSourceJson> webp = Optional::None;
+    Optional<GltfTextureSourceJson> basisu = Optional::None;
+    DynamicArray<string> names = DynamicArray.empty();
 
     public ctor make() { }
+
+    public ctor Result<GltfTextureExtensionsJson, Owned<Error>> deserialize(Deserializer r) {
+        GltfTextureExtensionsJson out = GltfTextureExtensionsJson.make();
+        r.beginObject(count: 0);
+        while (r.moreFields()) {
+            FieldKey key = r.field();
+            string name = match (give key) {
+                case Name(name: n): { := give n; }
+                case Id(id: _): { r.fail(); := ""; }
+                case Position(rank: _): { r.fail(); := ""; }
+            };
+            if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+            namedOnce(names: ref out.names, name: name);
+            Optional<Owned<Error>> failed = Optional::None;
+            if (name == "EXT_texture_avif") {
+                Result<GltfTextureSourceJson, Owned<Error>> got = GltfTextureSourceJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.avif = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (name == "EXT_texture_webp") {
+                Result<GltfTextureSourceJson, Owned<Error>> got = GltfTextureSourceJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.webp = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else if (name == "KHR_texture_basisu") {
+                Result<GltfTextureSourceJson, Owned<Error>> got = GltfTextureSourceJson.deserialize(r: r);
+                match (give got) { case Ok(value: v): { out.basisu = Optional::Some(value: v); } case Err(error: e): { failed = Optional::Some(value: give e); } };
+            } else {
+                r.unknownField();
+            }
+            match (give failed) {
+                case Some(value: e): { return Result::Err(error: DeError::inField(error: give e, name: give name)); }
+                case None: { }
+            };
+        }
+        r.endObject();
+        if (r.failed()) { return Result::Err(error: DeError.make(kind: r.errorKind())); }
+        return Result::Ok(value: give out);
+    }
+
+    // Its members' names, each once in the order the file first gives it.
+    public const fn DynamicArray<string> nameList() { return copy this.names; }
+
+    // The image extension `k` of EXT_texture_avif, EXT_texture_webp and KHR_texture_basisu, in that order, gives, where
+    // it is given.
+    public const fn Optional<int64> sourceOf(isize k) {
+        return match (k == 0 ? this.avif : k == 1 ? this.webp : this.basisu) {
+            case Some(value: x): x.source;
+            case None: Optional::None;
+        };
+    }
 }
 
 // `textures[i]`: what it references alone, its image, none where an extension names one, its sampler, none where it
 // samples as glTF's default does, and the image each extension that gives one names; read whole with the step that
 // draws texture maps.
 @generate(Deserializable)
-type value GltfTextureJson {
-    @field public Optional<int64> source = Optional::None;
-    @field public Optional<int64> sampler = Optional::None;
-    @field public Optional<GltfTextureExtensionsJson> extensions = Optional::None;
+type resource GltfTextureJson {
+    @field Optional<int64> source = Optional::None;
+    @field Optional<int64> sampler = Optional::None;
+    @field Optional<GltfTextureExtensionsJson> extensions = Optional::None;
 
     public ctor make() { }
 
+    public const fn Optional<int64> sourceIndex() { return this.source; }
+    public const fn Optional<int64> samplerIndex() { return this.sampler; }
     // The image extension `k` of EXT_texture_avif, EXT_texture_webp and KHR_texture_basisu, in that order, gives this
     // texture, where it is given.
     public const fn Optional<int64> extensionSource(isize k) {
-        return match (this.extensions) {
-            case Some(value: e): match (k == 0 ? e.avif : k == 1 ? e.webp : e.basisu) {
-                case Some(value: x): x.source;
-                case None: Optional::None;
-            };
-            case None: Optional::None;
-        };
+        return match (this.extensions) { case Some(value: e): e.sourceOf(k: k); case None: Optional::None; };
+    }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensions) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
     }
 }
 
@@ -1188,45 +1436,82 @@ fn string textureSourceExtension(isize k) {
 // `images[i]`: what it references alone, its buffer view, none where a uri gives its bytes; read whole with the step
 // that draws texture maps.
 @generate(Deserializable)
-type value GltfImageJson {
-    @field public Optional<int64> bufferView = Optional::None;
+type resource GltfImageJson {
+    @field Optional<int64> bufferView = Optional::None;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
+
+    public const fn Optional<int64> viewIndex() { return this.bufferView; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `samplers[i]`: how a texture is filtered and wrapped, which references nothing; only how many the file has is read
 // until the step that draws texture maps.
 @generate(Deserializable)
-type value GltfTextureSamplerJson {
+type resource GltfTextureSamplerJson {
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
+
     public ctor make() { }
+
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `animations[i].channels[c].target`: the node it animates, none where an extension names what it does, as
 // `KHR_animation_pointer` does; its path, which glTF requires, is read with the step that plays clips.
 @generate(Deserializable)
-type value GltfTargetJson {
-    @field public Optional<int64> node = Optional::None;
+type resource GltfTargetJson {
+    @field Optional<int64> node = Optional::None;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
+
+    public const fn Optional<int64> nodeIndex() { return this.node; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `animations[i].channels[c]`: its sampler, of the animation's own, and its target, each required.
 @generate(Deserializable)
-type value GltfChannelJson {
-    @field public int64 sampler = 0;
-    @field public GltfTargetJson target;
+type resource GltfChannelJson {
+    @field int64 sampler = 0;
+    @field GltfTargetJson target;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { this.target = GltfTargetJson.make(); }
+
+    public const fn int64 samplerIndex() { return this.sampler; }
+    public const fn const ref GltfTargetJson targetOf() { return this.target; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `animations[i].samplers[s]`: the accessors of its keyframes' times and values, each required; its interpolation is
 // read with the step that plays clips.
 @generate(Deserializable)
-type value GltfSamplerJson {
-    @field public int64 input = 0;
-    @field public int64 output = 0;
+type resource GltfSamplerJson {
+    @field int64 input = 0;
+    @field int64 output = 0;
+    @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
 
     public ctor make() { }
+
+    public const fn int64 inputAccessor() { return this.input; }
+    public const fn int64 outputAccessor() { return this.output; }
+    // Its extensions' names, each once in the order the file first gives it, none where it has none.
+    public const fn DynamicArray<string> extensionNameList() {
+        return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
+    }
 }
 
 // `animations[i]`: what it references alone, its channels and its samplers, each list required (kyoten's rendering.md §
@@ -1301,7 +1586,7 @@ type resource GltfJson {
     public const fn isize bufferCount() { return this.bufferList.length(); }
     public const fn const ref GltfBufferJson bufferAt(isize at) { return this.bufferList[at]; }
     public const fn isize viewCount() { return this.viewList.length(); }
-    public const fn GltfBufferViewJson viewAt(isize at) { return this.viewList[at]; }
+    public const fn const ref GltfBufferViewJson viewAt(isize at) { return this.viewList[at]; }
     public const fn isize accessorCount() { return this.accessorList.length(); }
     public const fn const ref GltfAccessorJson accessorAt(isize at) { return this.accessorList[at]; }
     public const fn Optional<int64> sceneIndex() { return this.scene; }
@@ -1320,10 +1605,11 @@ type resource GltfJson {
     public const fn isize animationCount() { return this.animationList.length(); }
     public const fn const ref GltfAnimationJson animationAt(isize at) { return this.animationList[at]; }
     public const fn isize textureCount() { return this.textureList.length(); }
-    public const fn GltfTextureJson textureAt(isize at) { return this.textureList[at]; }
+    public const fn const ref GltfTextureJson textureAt(isize at) { return this.textureList[at]; }
     public const fn isize imageCount() { return this.imageList.length(); }
-    public const fn GltfImageJson imageAt(isize at) { return this.imageList[at]; }
+    public const fn const ref GltfImageJson imageAt(isize at) { return this.imageList[at]; }
     public const fn isize samplerCount() { return this.samplerList.length(); }
+    public const fn const ref GltfTextureSamplerJson samplerAt(isize at) { return this.samplerList[at]; }
     // How many lights the file's `KHR_lights_punctual` has, 0 where it has none.
     public const fn isize lightCount() { return this.extensionsJson.lightsPunctual.lights.length(); }
     public const fn const ref GltfLightJson lightAt(isize at) { return this.extensionsJson.lightsPunctual.lights[at]; }

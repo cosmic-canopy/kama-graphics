@@ -401,6 +401,11 @@ type enum GLTFRule {
     MeshPrimitivesUnequalTargetsCount,             // a primitive's count of morph targets other than its mesh's first's
     NodeSkinWithNonSkinnedMesh,                    // a node's skin beside a mesh with no JOINTS set
     NodeSkinnedMeshWithoutSkin,                    // a mesh with a JOINTS set on a node with no skin
+    SkinNoCommonRoot,                              // a skin's joints with no common root
+    SkinSkeletonInvalid,                           // a skin's skeleton no common root of its joints
+    SkinIbmAccessorWithByteStride,                 // a skin's inverse bind matrices on a view with a byteStride
+    SkinIbmInvalidFormat,                          // a skin's inverse bind matrices other than MAT4 of FLOAT
+    InvalidIbmAccessorCount,                       // a skin's inverse bind matrices fewer than its joints
     MaterialAlphaCutoffInvalidMode,                // an alphaCutoff where alphaMode is not MASK
     BufferViewTooBigByteStride,                    // a view's byteStride past its byteLength
     ValueNotInList,                                // a view's target glTF does not define
@@ -420,7 +425,7 @@ type enum GLTFRule {
     AccessorMaxMismatch,                           // an accessor's max other than its data's greatest
     AccessorElementOutOfMinBound,                  // an accessor's elements below its min
     AccessorElementOutOfMaxBound,                  // an accessor's elements above its max
-    DuplicateElements,                             // an extension listed twice
+    DuplicateElements,                             // an extension listed twice, or a skin's joint
     InvalidExtensionNameFormat,                    // an extension's name not a prefix, an underscore and a name
     NonRequiredExtension,                          // an extension glTF has always required, used and not required
     UnusedExtensionRequired,                       // an extension required and not used
@@ -487,6 +492,11 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case MeshPrimitivesUnequalTargetsCount: GLTFSeverity::Error;
         case NodeSkinWithNonSkinnedMesh: GLTFSeverity::Error;
         case NodeSkinnedMeshWithoutSkin: GLTFSeverity::Warning;
+        case SkinNoCommonRoot: GLTFSeverity::Error;
+        case SkinSkeletonInvalid: GLTFSeverity::Error;
+        case SkinIbmAccessorWithByteStride: GLTFSeverity::Error;
+        case SkinIbmInvalidFormat: GLTFSeverity::Error;
+        case InvalidIbmAccessorCount: GLTFSeverity::Error;
         case MaterialAlphaCutoffInvalidMode: GLTFSeverity::Warning;
         case BufferViewTooBigByteStride: GLTFSeverity::Error;
         case ValueNotInList: GLTFSeverity::Warning;
@@ -571,6 +581,11 @@ fn string codeOf(GLTFRule rule) {
         case MeshPrimitivesUnequalTargetsCount: "MESH_PRIMITIVES_UNEQUAL_TARGETS_COUNT";
         case NodeSkinWithNonSkinnedMesh: "NODE_SKIN_WITH_NON_SKINNED_MESH";
         case NodeSkinnedMeshWithoutSkin: "NODE_SKINNED_MESH_WITHOUT_SKIN";
+        case SkinNoCommonRoot: "SKIN_NO_COMMON_ROOT";
+        case SkinSkeletonInvalid: "SKIN_SKELETON_INVALID";
+        case SkinIbmAccessorWithByteStride: "SKIN_IBM_ACCESSOR_WITH_BYTESTRIDE";
+        case SkinIbmInvalidFormat: "SKIN_IBM_INVALID_FORMAT";
+        case InvalidIbmAccessorCount: "INVALID_IBM_ACCESSOR_COUNT";
         case MaterialAlphaCutoffInvalidMode: "MATERIAL_ALPHA_CUTOFF_INVALID_MODE";
         case BufferViewTooBigByteStride: "BUFFER_VIEW_TOO_BIG_BYTE_STRIDE";
         case ValueNotInList: "VALUE_NOT_IN_LIST";
@@ -646,6 +661,8 @@ type resource GLTFIssue {
     friend nodeIssues[holding];
     friend emptyNodeIssues[holding];
     friend nodeLinkIssues[holding];
+    friend skinIssues[holding];
+    friend skinLinkIssues[holding];
     friend unusedIn[holding];
     friend unusedSamplerIssues[holding];
     friend AccessorData[holding];
@@ -689,14 +706,15 @@ type resource GLTFIssue {
 // Each view's use and each accessor's, as glTF-Validator's `setUsage` keeps them (40a561d,
 // `lib/src/base/buffer_view.dart` and `lib/src/base/accessor.dart`): a view's its target, else its first use, and an
 // accessor's its first use, each a later use of another kind named where it is made. A view's use is 1 for vertex data,
-// 2 for indices and 3 for a sparse accessor's indices or values; an accessor's 1 for a vertex attribute and 2 for
-// indices; 0 for none yet.
+// 2 for indices, 3 for a sparse accessor's indices or values and 4 for a skin's inverse bind matrices; an accessor's 1
+// for a vertex attribute, 2 for indices and 3 for inverse bind matrices; 0 for none yet.
 type resource Uses {
     DynamicArray<int64> views;
     DynamicArray<int64> accessors;
     bool noting;
     friend GLTFParser[useView, useAccessor];
     friend accessorLinkIssues[useView];
+    friend skinLinkIssues[useView, useAccessor];
     friend built[of];
 
     // The file's views each of the use its target says, and its accessors of none, the notes checked as `notes` says.
@@ -719,7 +737,7 @@ type resource Uses {
         int64 was = this.views[cast<isize>(v)];
         if (was == 0) {
             this.views[cast<isize>(v)] = use;
-            if (this.noting && use != 3) {
+            if (this.noting && (use == 1 || use == 2)) {
                 out.add(item: GLTFIssue.holding(rule: GLTFRule::BufferViewTargetMissing, pointer: copy at,
                                                 what: "${subject} has no target, which glTF asks of a view of vertex data or indices"));
             }
@@ -738,8 +756,8 @@ type resource Uses {
         if (was == 0) {
             this.accessors[cast<isize>(a)] = use;
         } else if (was != use) {
-            string before = was == 1 ? "a vertex attribute" : "indices";
-            string now = use == 1 ? "a vertex attribute" : "indices";
+            string before = accessorUseWords(use: was);
+            string now = accessorUseWords(use: use);
             out.add(item: GLTFIssue.holding(rule: GLTFRule::AccessorUsageOverride, pointer: copy at,
                                             what: "accessor ${a} is used as ${before}, and here as ${now}, where glTF gives an accessor one use"));
         }
@@ -1236,6 +1254,113 @@ fn int64 jointSets(const ref GltfPrimitiveJson primitive) {
     return joints == weights ? joints : 0;
 }
 
+// What each skin's own JSON breaks, added to `out` as glTF-Validator reads its joints (40a561d, `lib/src/utils.dart`'s
+// `getIndicesList`): an empty list, EMPTY_ENTITY at it, else each joint the list names before, DUPLICATE_ELEMENTS at
+// it. A skin with no `joints` is refused as it is read.
+fn void skinIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+    for (isize i = 0; i < json.skinCount(); i = i + 1) {
+        string at = "/skins/${i}/joints";
+        isize n = json.skinAt(at: i).jointList().length();
+        if (n == 0) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::EmptyEntity, pointer: copy at, what: "it is empty, where glTF asks for one joint or more"));
+        }
+        for (isize k = 0; k < n; k = k + 1) {
+            int64 c = json.skinAt(at: i).jointList()[k];
+            bool before = false;
+            for (isize e = 0; e < k; e = e + 1) {
+                if (json.skinAt(at: i).jointList()[e] == c) { before = true; }
+            }
+            if (before) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::DuplicateElements, pointer: at + "/${k}",
+                                                what: "it is node ${c} again, where glTF lists each joint once"));
+            }
+        }
+    }
+}
+
+// Each skin as glTF-Validator links it (40a561d, `lib/src/base/skin.dart:60-136`), after the nodes and before the
+// animations, added to `out` at its pointers: its joints with no common root, as `commonRootsOf` finds them,
+// SKIN_NO_COMMON_ROOT at its joints; then its inverse bind matrices', at them: their accessor's use and its view's, a
+// view with a byteStride, SKIN_IBM_ACCESSOR_WITH_BYTESTRIDE, a format other than MAT4 of FLOAT, SKIN_IBM_INVALID_FORMAT,
+// and fewer than its joints, INVALID_IBM_ACCESSOR_COUNT; then its skeleton no common root, SKIN_SKELETON_INVALID. A skin
+// with no joints has no roots to hold.
+fn void skinLinkIssues(const ref GltfJson json, const ref DynamicArray<isize> parents, ref Uses uses, ref DynamicArray<GLTFIssue> out) {
+    for (isize i = 0; i < json.skinCount(); i = i + 1) {
+        isize n = json.skinAt(at: i).jointList().length();
+        DynamicArray<bool> roots = commonRootsOf(json: json, parents: parents, skin: i);
+        bool rooted = false;
+        for (isize k = 0; k < roots.length(); k = k + 1) {
+            if (roots[k]) { rooted = true; }
+        }
+        if (n > 0 && !rooted) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::SkinNoCommonRoot, pointer: "/skins/${i}/joints",
+                what: "no node is each of them or an ancestor of each, where glTF gives a skin's joints a common root"));
+        }
+        match (json.skinAt(at: i).bindMatrices()) {
+            case Some(value: a): {
+                string at = "/skins/${i}/inverseBindMatrices";
+                uses.useAccessor(a: a, use: 3, at: at, out: ref out);
+                match (json.accessorAt(at: cast<isize>(a)).view()) {
+                    case Some(value: v): {
+                        uses.useView(v: v, use: 4, at: at, subject: "its bufferView, ${v},", out: ref out);
+                        if (json.viewAt(at: cast<isize>(v)).byteStride.isSome()) {
+                            out.add(item: GLTFIssue.holding(rule: GLTFRule::SkinIbmAccessorWithByteStride, pointer: copy at,
+                                                            what: "its bufferView, ${v}, has a byteStride, which glTF gives vertex data alone"));
+                        }
+                    }
+                    case None: { }
+                };
+                string shape = json.accessorAt(at: cast<isize>(a)).typeName();
+                int64 component = json.accessorAt(at: cast<isize>(a)).component();
+                bool normalized = json.accessorAt(at: cast<isize>(a)).isNormalized();
+                if (shape != "MAT4" || component != 5126 || normalized) {
+                    string is = formatWords(shape: shape, component: component, normalized: normalized);
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::SkinIbmInvalidFormat, pointer: copy at,
+                                                    what: "its accessor is ${is}, where glTF allows MAT4 of FLOAT"));
+                }
+                int64 count = json.accessorAt(at: cast<isize>(a)).elements();
+                if (count < cast<int64>(n)) {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidIbmAccessorCount, pointer: copy at,
+                                                    what: "its accessor's count is ${count}, below the skin's ${n} joints, a matrix each"));
+                }
+            }
+            case None: { }
+        };
+        match (json.skinAt(at: i).skeletonIndex()) {
+            case Some(value: x): {
+                if (!roots[cast<isize>(x)]) {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::SkinSkeletonInvalid, pointer: "/skins/${i}/skeleton",
+                        what: "node ${x} is no common root of the skin's joints, each of them or an ancestor of each"));
+                }
+            }
+            case None: { }
+        };
+    }
+}
+
+// The common roots of skin `skin`'s joints, by node, as glTF-Validator walks them (40a561d, `lib/src/base/skin.dart:66-85`):
+// each joint and its ancestors, `parents` giving each node's, kept where the joints before it left some and taken whole
+// where they left none, as the validator starts again from a joint when none are left.
+fn DynamicArray<bool> commonRootsOf(const ref GltfJson json, const ref DynamicArray<isize> parents, isize skin) {
+    DynamicArray<bool> roots = unnamed(n: json.nodeCount());
+    bool empty = true;
+    for (isize j = 0; j < json.skinAt(at: skin).jointList().length(); j = j + 1) {
+        DynamicArray<bool> chain = unnamed(n: json.nodeCount());
+        isize at = cast<isize>(json.skinAt(at: skin).jointList()[j]);
+        while (at >= 0) {
+            chain[at] = true;
+            at = parents[at];
+        }
+        bool fresh = empty;
+        empty = true;
+        for (isize k = 0; k < chain.length(); k = k + 1) {
+            roots[k] = fresh ? chain[k] : roots[k] && chain[k];
+            if (roots[k]) { empty = false; }
+        }
+    }
+    return give roots;
+}
+
 // Each node that holds nothing, added to `out` as glTF-Validator finds it once the file is linked (40a561d,
 // `lib/src/base/gltf.dart:283`): no skin's joint, and no children, mesh, camera, member of its `extensions` or
 // `extras` but null, NODE_EMPTY, a note, only where `notes` asks for them. A name or a transform holds nothing.
@@ -1627,7 +1752,12 @@ fn void boundHeld(const ref BufferAttribute values, const ref DynamicArray<float
 }
 
 fn string viewUseWords(int64 use) {
-    return use == 1 ? "vertex data" : use == 2 ? "indices" : "a sparse accessor's indices or values";
+    return use == 1 ? "vertex data" : use == 2 ? "indices" : use == 3 ? "a sparse accessor's indices or values" : "inverse bind matrices";
+}
+
+// An accessor's use, as `Uses` keeps it, in words.
+fn string accessorUseWords(int64 use) {
+    return use == 1 ? "a vertex attribute" : use == 2 ? "indices" : "inverse bind matrices";
 }
 
 // Which of a primitive's numbered sets `f` names: COLOR, JOINTS, WEIGHTS or TEXCOORD, as glTF-Validator counts them.
@@ -4098,9 +4228,9 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: json, cameras: cameras, lights: lights);
     // the rules the file breaks, in glTF-Validator's order (40a561d, `lib/src/base/gltf.dart`'s `fromMap`): a .glb's
     // framing; then what it finds as it reads the file, the file's own, its accessors', its buffers', its views', its
-    // cameras', its materials', its meshes', its nodes' and its lights', and EXT_structural_metadata's, which the
-    // validator does not read; then what it finds as it links them, the
-    // accessors', the meshes', the nodes' and the animations' unused samplers; then once the file is linked, its empty nodes and its
+    // cameras', its materials', its meshes', its nodes', its skins' and its lights', and EXT_structural_metadata's, which
+    // the validator does not read; then what it finds as it links them, the
+    // accessors', the meshes', the nodes', the skins' and the animations' unused samplers; then once the file is linked, its empty nodes and its
     // unused objects; then a .glb's BIN chunk's, and last the data of the accessors the meshes read
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
     framingIssues(found: framing, notes: notes, out: ref issues);
@@ -4118,6 +4248,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     materialIssues(json: parser.document(), out: ref issues);
     meshReadIssues(json: parser.document(), out: ref issues);
     nodeIssues(json: parser.document(), notes: notes, out: ref issues);
+    skinIssues(json: parser.document(), out: ref issues);
     lightIssues(json: parser.document(), lights: lights, notes: notes, out: ref issues);
     metadataIssues(json: parser.document(), out: ref issues);
     Uses uses = Uses.of(json: parser.document(), notes: notes);
@@ -4129,6 +4260,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Err(error: e): { return Result::Err(error: give e); }
     };
     nodeLinkIssues(json: parser.document(), out: ref issues);
+    skinLinkIssues(json: parser.document(), parents: parents, uses: ref uses, out: ref issues);
     unusedSamplerIssues(json: parser.document(), notes: notes, out: ref issues);
     emptyNodeIssues(json: parser.document(), notes: notes, out: ref issues);
     unusedIssues(json: parser.document(), cameras: cameras, lights: lights, notes: notes, out: ref issues);

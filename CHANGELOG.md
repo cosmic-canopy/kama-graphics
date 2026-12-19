@@ -5,6 +5,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a skin's own rules** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the rules of a skin
+  and a morph target): as it is read, after the nodes, empty `joints`, `EMPTY_ENTITY`, and a joint listed twice,
+  `DUPLICATE_ELEMENTS`; and as the skins are linked, after the nodes' links and before the animations', joints with no
+  common root, `SKIN_NO_COMMON_ROOT`, walked as glTF-Validator walks them; the inverse bind matrices' accessor and view
+  used before for another use, `ACCESSOR_USAGE_OVERRIDE` and `BUFFER_VIEW_TARGET_OVERRIDE`, on a view with a
+  `byteStride`, `SKIN_IBM_ACCESSOR_WITH_BYTESTRIDE`, of a format other than `MAT4` of `FLOAT`,
+  `SKIN_IBM_INVALID_FORMAT`, and fewer than the joints, `INVALID_IBM_ACCESSOR_COUNT`; and a `skeleton` no common root,
+  `SKIN_SKELETON_INVALID`. None of them was named before.
 - **Added: a node's skin held to its mesh** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the rules
   of a skin and a morph target): a `skin` on a node with no `mesh`, `UNSATISFIED_DEPENDENCY` at it, as the node is read,
   before its matrix's note; and as the nodes are linked, after the meshes' links, a `skin` beside a mesh no primitive of

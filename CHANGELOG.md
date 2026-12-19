@@ -12,9 +12,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   projection's, an image's, a material's, its `pbrMetallicRoughness`' and its texture maps', a primitive's and its
   mesh's, a node's, a sampler's, a scene's, a skin's, a texture's and the file's own. Each of those objects'
   `extensions` is now read for its members' names, so one that is not an object, or whose JSON is broken, is refused at
-  it, as a node's already was. A texture map's `KHR_texture_transform` that `extensionsUsed` does not list is no longer
-  read for its `texCoord`, as the validator does not read it. Those inside an extension come next. None was named
-  before.
+  it, as a node's already was. Nothing inside an extension `extensionsUsed` does not list is read any longer, as
+  neither the validator nor glTF-Transform reads one: a material extension's maps' sets, the tangent space a map needs,
+  a `KHR_texture_transform`'s set, the lights, an `EXT_mesh_features` or `EXT_structural_metadata` texture's sets, and
+  what it names, so an object only it names is `UNUSED_OBJECT`, and its lights and variants are not listed. Those inside
+  an extension come next. None was named before.
 - **Added: a skinned primitive's influences** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the
   rules of a skin and a morph target): after every accessor's data, each primitive of a mesh a node binds with a skin,
   held to the skin with the fewest joints, walked a component at a time as glTF-Validator walks them: a joint past the

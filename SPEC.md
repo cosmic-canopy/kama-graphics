@@ -1371,7 +1371,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `pbrMetallicRoughness`' after its maps and before its material's normal map; a material's in the order it gives
     them, with the maps of each the loader reads; a primitive's after its `targets` and before its `EXT_mesh_features`
     textures, and a mesh's after its primitives; and the root's own last, in the order it gives them, its
-    `KHR_lights_punctual`'s lights at its place among them. Those inside an extension are not named yet;
+    `KHR_lights_punctual`'s lights at its place among them. Those inside an extension are not named yet. Nothing inside
+    an extension the list does not name is read for any rule here, an issue, a TEXCOORD set, a tangent space or a use,
+    as the validator loads an extension only where the list names it and glTF-Transform reads one only there: its maps'
+    and its feature ID and property textures' sets, its lights, a transform's set, and what it names, an object only it
+    names `UNUSED_OBJECT`, its lights and variants not listed;
   - **an accessor's,** used or not, in the validator's order: a `byteOffset` without a `bufferView`,
     `UNSATISFIED_DEPENDENCY` at it; its `min`, then its `max`, a FLOAT accessor's empty, `EMPTY_ENTITY`, else of another
     count than its type's, `ARRAY_LENGTH_NOT_IN_LIST`, and an integer accessor's of another count,
@@ -1399,7 +1403,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     below 0, `VALUE_NOT_IN_RANGE` at it, a map's `KHR_texture_transform`'s `texCoord`, where `extensionsUsed` lists the
     transform, before its own; an `alphaCutoff` where its `alphaMode` is not `MASK`,
     `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it; then its extensions in the order it gives them, each the loader reads
-    for its maps their `texCoord` below 0, `VALUE_NOT_IN_RANGE`. A set below 0 is held to none.
+    for its maps that `extensionsUsed` lists, the 17 maps alike, their `texCoord` below 0, `VALUE_NOT_IN_RANGE`. A set
+    below 0 is held to none.
   - **a primitive's own,** in the validator's order: each attribute name glTF does not define, as its attributes are
     read, `MESH_PRIMITIVE_INVALID_ATTRIBUTE` at it: a semantic not glTF's, upper case, an index with a leading zero or
     none, or a second `_`, where a name starting `_` is the application's own; then, at its `attributes`, no `POSITION`,
@@ -1450,8 +1455,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `TRIANGLES` not a multiple of 3, and `TRIANGLE_STRIP` and `TRIANGLE_FAN` below 3;
   - **then its material's tangent space,** at its `material`, where a texture map of its material needs one, its
     `normalTexture`, then in its extensions' order a `KHR_materials_anisotropy` `anisotropyTexture` or a
-    `KHR_materials_clearcoat` `clearcoatNormalTexture`, as glTF-Validator's `needsTangent`, read where the file does not
-    declare the extension as its maps' `texCoord` is, and the primitive has not both a `NORMAL` and a `TANGENT`:
+    `KHR_materials_clearcoat` `clearcoatNormalTexture`, as glTF-Validator's `needsTangent`, and the primitive has not
+    both a `NORMAL` and a `TANGENT`:
     `MESH_PRIMITIVE_GENERATED_TANGENT_SPACE`, a Warning, where the material's `normalTexture` gives one to generate it
     from, else `MESH_PRIMITIVE_NO_TANGENT_SPACE`, each naming the first such map and what the primitive lacks;
   - **then its material's texture maps' sets:** each map's `texCoord`, 0 where it gives none, and its

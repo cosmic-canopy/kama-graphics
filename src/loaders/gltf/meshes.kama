@@ -8,12 +8,12 @@ import {
     std::collections::DynamicArray, std::collections::OrderedMap,
     graphics::MeshStandardMaterial, graphics::Color, graphics::Side,
     GltfJson, GltfMaterialJson, GltfPbrJson, GltfPrimitiveJson, GltfTextureInfoJson, GltfTextureJson, GltfImageJson, textureSourceExtension,
-    GltfDataTextureJson,
+    GltfDataTextureJson, GltfTablePropertyJson,
     materialExtensionMapCount, materialExtensionMapPath,
     Refusal, refused, fitsFloat32,
 };
 export {
-    threeName, keyed, primitiveKey, meshesRefusal, texturesRefusal, materialOf, defaultMaterialOf, validAttributeName,
+    threeName, keyed, primitiveKey, meshesRefusal, texturesRefusal, metadataRefusal, materialOf, defaultMaterialOf, validAttributeName,
     formatFamily, hasFormats, formatAllowed, formatWords, allowedWords, semanticIndex, componentName,
 };
 
@@ -496,4 +496,58 @@ fn Optional<Refusal> texturesRefusal(const ref GltfJson json) {
         };
     }
     return Optional::None;
+}
+
+// The file's EXT_structural_metadata's references, each held as every reference the loader reads (kyoten's rendering.md
+// § Decided, 2026-12-18, the owner's entry on what counts as used), where the root extensions are, after the texture
+// maps: each property table's properties' values, array offsets and string offsets, each a buffer view, then each
+// property texture's properties' textures, the tables, the textures and their properties in the file's order, refused at
+// the member that names what the file does not have. A primitive's property textures name the extension's own, no
+// object the loader holds.
+fn Optional<Refusal> metadataRefusal(const ref GltfJson json) {
+    int64 views = cast<int64>(json.viewCount());
+    int64 textures = cast<int64>(json.textureCount());
+    string at = "/extensions/EXT_structural_metadata";
+    for (isize t = 0; t < json.metadata().tableList().length(); t = t + 1) {
+        foreach (string name in json.metadata().tableList()[t].propertyMap()) {
+            Optional<GltfTablePropertyJson> given = json.metadata().tableList()[t].propertyMap().get(key: name);
+            match (given) {
+                case Some(value: property): {
+                    string where = at + "/propertyTables/${t}/properties/" + keyed(key: name);
+                    Optional<Refusal> bad = viewNamed(view: Optional::Some(value: property.values), views: views, at: where + "/values");
+                    if (bad.isSome()) { return bad; }
+                    bad = viewNamed(view: property.arrayOffsets, views: views, at: where + "/arrayOffsets");
+                    if (bad.isSome()) { return bad; }
+                    bad = viewNamed(view: property.stringOffsets, views: views, at: where + "/stringOffsets");
+                    if (bad.isSome()) { return bad; }
+                }
+                case None: { }
+            };
+        }
+    }
+    for (isize t = 0; t < json.metadata().textureList().length(); t = t + 1) {
+        foreach (string name in json.metadata().textureList()[t].propertyMap()) {
+            Optional<GltfDataTextureJson> given = json.metadata().textureList()[t].propertyMap().get(key: name);
+            match (given) {
+                case Some(value: property): {
+                    int64 x = property.index;
+                    if (x < 0 || x >= textures) {
+                        return refused(pointer: at + "/propertyTextures/${t}/properties/" + keyed(key: name) + "/index",
+                                       why: "there is no texture ${x}: the file has ${textures}");
+                    }
+                }
+                case None: { }
+            };
+        }
+    }
+    return Optional::None;
+}
+
+// Where buffer view `view`, at `at`, is one the file does not have, of its `views`: Some(why). None where it is given none.
+fn Optional<Refusal> viewNamed(Optional<int64> view, int64 views, const ref string at) {
+    return match (view) {
+        case Some(value: v): v < 0 || v >= views ? refused(pointer: copy at, why: "there is no bufferView ${v}: the file has ${views}")
+                                                 : Optional::None;
+        case None: Optional::None;
+    };
 }

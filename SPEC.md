@@ -1291,11 +1291,17 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   `KHR_draco_mesh_compression` `bufferView`, then its `KHR_materials_variants` mappings' `variants` and `material`, each
   mapping's variants before its material, after the primitive's own members, then its `EXT_mesh_features` feature ID
   textures' `texture` `index`, each feature ID in the file's order; a node's `EXT_mesh_gpu_instancing`
-  attributes' accessors, after its `mesh`; and a buffer view's `EXT_meshopt_compression` `buffer`, held where its view
-  is, after the view's own members. A member glTF requires of these left out, a skin's `joints`, an animation's
-  `channels` or `samplers`, a channel's `sampler` or `target`, a sampler's `input` or `output`, a texture map's
-  `index`, and an `EXT_mesh_features`' `featureIds` and its feature ID texture's `index`, is `Json` at that member. Each is read for these alone until the step that draws it reads it whole, and
-  `notDrawn()` names it.
+  attributes' accessors, after its `mesh`; a buffer view's `EXT_meshopt_compression` `buffer`, held where its view
+  is, after the view's own members; and the root's `EXT_structural_metadata`, held after every texture map, texture and
+  image: its property tables' properties' `values`, `arrayOffsets` and `stringOffsets`, each a buffer view, then its
+  property textures' properties' `index`, each a texture, each table, texture and property in the file's order, a
+  property's name in the pointer written as a JSON pointer writes it. A primitive's `EXT_structural_metadata`
+  `propertyTextures` and `propertyAttributes`, and a feature ID's `propertyTable`, name the extension's own lists, no
+  object the loader holds, and one past them reads nothing. A member glTF requires of these left out, a skin's
+  `joints`, an animation's `channels` or `samplers`, a channel's `sampler` or `target`, a sampler's `input` or `output`,
+  a texture map's `index`, an `EXT_mesh_features`' `featureIds` and its feature ID texture's `index`, and an
+  `EXT_structural_metadata` table property's `values` and property texture property's `index`, is `Json` at that
+  member. Each is read for these alone until the step that draws it reads it whole, and `notDrawn()` names it.
 - **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, or named
   by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
   rendering.md § Decided, 2026-12-14 and 2026-12-17): its orthographic cameras, its `POINTS`, `LINES`, `LINE_LOOP` and
@@ -1324,8 +1330,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   .glb's framing, the file's own, the buffer, buffer view, accessor, camera, mesh, material, node and light rules, in
   the validator's order (its `lib/src/base/gltf.dart`'s `fromMap`): a .glb's framing first; then what it finds as it
   reads the file, the file's own, then the accessors', the buffers', the views', the cameras', the materials', each
-  primitive's own, the nodes' and the lights', a kind `loadCameras()` or `loadLights()` turned off not listed; then
-  what it finds as it links the file, the sparse accessors', then each primitive's, the meshes in the file's order,
+  primitive's own, the nodes' and the lights', a kind `loadCameras()` or `loadLights()` turned off not listed, and the
+  root's `EXT_structural_metadata`'s, which the validator does not read; then what it finds as it links the file, the sparse accessors', then each primitive's, the meshes in the file's order,
   then the animations'; then what it finds once the file is linked; then a .glb's BIN chunk's; and last the data of the
   accessors the meshes read:
   - **a .glb's framing,** each at the byte of the chunk header it is found in, in the order the validator's GLB reader
@@ -1383,6 +1389,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `VALUE_NOT_IN_RANGE` at it; a spot light without its `spot`, `UNDEFINED_PROPERTY` at the light, read with its
     cone's defaults, or a `spot` on a light that is not one, `EXTRA_PROPERTY` at it, a note; and a directional light's
     `range`, `VALUE_NOT_IN_RANGE` at 0 or less, as the validator's `exclMin`, else `EXTRA_PROPERTY`, a note;
+  - **the root's `EXT_structural_metadata`'s,** which the validator does not read: each property texture's properties'
+    `texCoord` below 0, its `KHR_texture_transform`'s before its own, `VALUE_NOT_IN_RANGE` at it, each texture and
+    property in the file's order. A set below 0 is held to none;
   - **then, as the file is linked, a sparse accessor's,** used or not: its indices, then its values, each on a view used
     for vertex data or indices, `BUFFER_VIEW_TARGET_OVERRIDE`, then on a view with a `byteStride`,
     `BUFFER_VIEW_INVALID_BYTE_STRIDE`, each at its `bufferView`;
@@ -1414,7 +1423,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     which are held as a material's maps are (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on these
     sets), in the file's order, its `texCoord`, 0 where it gives none, then its `KHR_texture_transform`'s, one past the
     primitive's sets `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at the texture's `texCoord`, or at the texture where it gives
-    none; then each set nothing above reads, every set of a primitive with no material and no such texture,
+    none; then, read as those are, the properties of each `EXT_structural_metadata` property texture its
+    `propertyTextures` names, in that list's order, one the file does not have reading none, each texture's properties in
+    the file's order, one past the primitive's sets `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at the property's `texCoord`
+    under `/extensions/EXT_structural_metadata/propertyTextures/i/properties/`, or at the property where it gives none,
+    naming the primitive that lacks it; then each set nothing above reads, every set of a primitive with no material and
+    no such texture,
     `UNUSED_OBJECT` at `/meshes/m/primitives/p/attributes/TEXCOORD_n`, a note;
   - **then an animation's,** as the file is linked, a note: a sampler no channel of that animation names,
     `UNUSED_OBJECT` at `/animations/i/samplers/k`.
@@ -1433,7 +1447,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     textures their textures, a node its children, mesh, camera, skin
     and light and its EXT_mesh_gpu_instancing attributes their accessors, a buffer view's EXT_meshopt_compression its
     buffer, a skin its joints and inverse bind matrices, an animation its channels' nodes and its samplers' accessors,
-    and a scene its nodes. A skin's `skeleton` names no node, as the validator reads it. An object named by one that is
+    a scene its nodes, and the root's EXT_structural_metadata its property tables' properties' buffer views and its
+    property textures' properties' textures. A skin's `skeleton` names no node, as the validator reads it. An object named by one that is
     itself unused is named all the same, the validator's one step. The cameras or the lights are not listed where
     `loadCameras()` or `loadLights()` turns them off.
   - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's

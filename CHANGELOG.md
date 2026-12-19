@@ -5,6 +5,18 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: the glTF loader reads `EXT_structural_metadata`'s references** (kyoten's rendering.md § Decided, 2026-12-18,
+  the owner's entry on what counts as used, and 2026-12-19, on the sets its property textures read), which
+  glTF-Transform reads and glTF-Validator does not. At the root, after every texture map, texture and image, each
+  property table's properties' `values`, `arrayOffsets` and `stringOffsets` name buffer views, and each property
+  texture's properties' `index` a texture: one the file does not have is refused as `Invalid` at that member, and a
+  table property's `values` or a property's `index` left out as `Json`; each it names is used, not `UNUSED_OBJECT`. A
+  property's `texCoord`, 0 where it gives none, and its `KHR_texture_transform`'s are held to the sets of each primitive
+  whose `propertyTextures` names its property texture, after the primitive's feature ID textures: a set the primitive
+  does not have is `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS`, an Error, at the property's `texCoord`, or at the property where
+  it gives none, naming the primitive, the set it reads is used, and a `texCoord` below 0 is `VALUE_NOT_IN_RANGE` after
+  the lights' issues. A primitive's `propertyTextures` and `propertyAttributes` name the extension's own lists, no
+  object the loader holds.
 - **Added: the glTF loader reads `EXT_mesh_features`' feature ID textures** (kyoten's rendering.md § Decided,
   2026-12-18, the owner's entry on what counts as used, and 2026-12-19, on their sets), which glTF-Transform reads and
   glTF-Validator does not. Each feature ID's `texture` is read for its texture and its sets alone: a texture the file

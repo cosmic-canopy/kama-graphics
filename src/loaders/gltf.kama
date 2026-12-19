@@ -32,7 +32,8 @@ import {
     graphics::loaders::gltf::Refusal, graphics::loaders::gltf::parentsOf, graphics::loaders::gltf::scenesRefusal,
     graphics::loaders::gltf::skinsRefusal, graphics::loaders::gltf::animationsRefusal,
     graphics::loaders::gltf::texturesRefusal, graphics::loaders::gltf::GltfTextureInfoJson,
-    graphics::loaders::gltf::GltfDataTextureJson,
+    graphics::loaders::gltf::GltfDataTextureJson, graphics::loaders::gltf::metadataRefusal,
+    graphics::loaders::gltf::GltfTablePropertyJson,
     graphics::loaders::gltf::materialExtensionMapCount, graphics::loaders::gltf::materialExtensionMapPath,
     graphics::loaders::gltf::materialExtensionOfMap, graphics::loaders::gltf::GltfMaterialJson,
     graphics::loaders::gltf::NodeTransform, graphics::loaders::gltf::transformOf, graphics::loaders::gltf::UniqueNames,
@@ -1298,6 +1299,25 @@ fn void unusedIssues(const ref GltfJson json, bool cameras, bool lights, bool no
             }
         }
     }
+    for (isize t = 0; t < json.metadata().tableList().length(); t = t + 1) {
+        foreach (string name in json.metadata().tableList()[t].propertyMap()) {
+            Optional<GltfTablePropertyJson> given = json.metadata().tableList()[t].propertyMap().get(key: name);
+            match (given) {
+                case Some(value: property): {
+                    markNamed(named: ref views, at: property.values);
+                    match (property.arrayOffsets) { case Some(value: v): { markNamed(named: ref views, at: v); } case None: { } };
+                    match (property.stringOffsets) { case Some(value: v): { markNamed(named: ref views, at: v); } case None: { } };
+                }
+                case None: { }
+            };
+        }
+    }
+    for (isize t = 0; t < json.metadata().textureList().length(); t = t + 1) {
+        foreach (string name in json.metadata().textureList()[t].propertyMap()) {
+            Optional<GltfDataTextureJson> given = json.metadata().textureList()[t].propertyMap().get(key: name);
+            match (given) { case Some(value: property): { markNamed(named: ref textures, at: property.index); } case None: { } };
+        }
+    }
     for (isize i = 0; i < json.nodeCount(); i = i + 1) {
         for (isize k = 0; k < json.nodeAt(at: i).kids().length(); k = k + 1) { markNamed(named: ref nodes, at: json.nodeAt(at: i).kids()[k]); }
         match (json.nodeAt(at: i).meshIndex()) { case Some(value: x): { markNamed(named: ref meshes, at: x); } case None: { } };
@@ -2313,15 +2333,17 @@ type resource GLTFParser {
         // named at its texture (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on these sets)
         DynamicArray<string> places = DynamicArray.empty();
         DynamicArray<string> subjects = DynamicArray.empty();
+        DynamicArray<string> lacks = DynamicArray.empty();
         DynamicArray<int64> wants = DynamicArray.empty();
-        dataCoordsOf(primitive: this.json.meshAt(at: m).primitiveList()[j], at: "/meshes/${m}/primitives/${j}", places: ref places,
-                     subjects: ref subjects, sets: ref wants);
+        dataCoordsOf(json: this.json, primitive: this.json.meshAt(at: m).primitiveList()[j], at: "/meshes/${m}/primitives/${j}",
+                     places: ref places, subjects: ref subjects, lacks: ref lacks, sets: ref wants);
         for (isize k = 0; k < places.length(); k = k + 1) {
             int64 c = wants[k];
             if (c >= sets) {
                 string subject = copy subjects[k];
+                string lack = copy lacks[k];
                 issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveTooFewTexcoords, pointer: copy places[k],
-                                                   what: "${subject} reads TEXCOORD_${c}, which the primitive does not have"));
+                                                   what: "${subject} reads TEXCOORD_${c}, which ${lack}"));
             } else if (c >= 0) {
                 read[cast<isize>(c)] = true;
             }
@@ -2843,36 +2865,91 @@ fn void featureTexturesOf(const ref GltfPrimitiveJson primitive, const ref strin
 // The TEXCOORD set each texture of `primitive` at `at` that is no map of its material's reads, which glTF-Validator
 // does not read and kyoten's owner holds to the primitive's sets as a material's maps are (rendering.md § Decided,
 // 2026-12-19, the owner's entry on these sets): each of its EXT_mesh_features feature ID textures, in the file's order,
-// its texCoord, 0 where it gives none, then its KHR_texture_transform's, where it gives one. Each is added to `places`,
-// the pointer a missing set is named at, the texture's texCoord where it gives one and else the texture; to
-// `subjects`, the words that name it; and its set to `sets`.
-fn void dataCoordsOf(const ref GltfPrimitiveJson primitive, const ref string at, ref DynamicArray<string> places,
-                     ref DynamicArray<string> subjects, ref DynamicArray<int64> sets) {
+// then each property of each of the file's EXT_structural_metadata property textures it names, in its list's order,
+// those it names that the file does not have reading none, each property in the file's order; each its texCoord, 0
+// where it gives none, then its KHR_texture_transform's, where it gives one. Each is added to `places`, the pointer a
+// missing set is named at, the texture's texCoord where it gives one and else the texture; to `subjects`, the words
+// that name it; to `lacks`, the words that say what does not have the set; and its set to `sets`.
+fn void dataCoordsOf(const ref GltfJson json, const ref GltfPrimitiveJson primitive, const ref string at,
+                     ref DynamicArray<string> places, ref DynamicArray<string> subjects, ref DynamicArray<string> lacks,
+                     ref DynamicArray<int64> sets) {
     DynamicArray<string> pointers = DynamicArray.empty();
     DynamicArray<GltfDataTextureJson> textures = DynamicArray.empty();
     featureTexturesOf(primitive: primitive, at: at, pointers: ref pointers, textures: ref textures);
     for (isize k = 0; k < textures.length(); k = k + 1) {
-        dataCoord(texture: textures[k], at: pointers[k], subject: "its feature ID texture", places: ref places, subjects: ref subjects,
-                  sets: ref sets);
+        dataCoord(texture: textures[k], at: pointers[k], subject: "its feature ID texture", lack: "the primitive does not have",
+                  places: ref places, subjects: ref subjects, lacks: ref lacks, sets: ref sets);
     }
+    match (primitive.extensionsOf()) {
+        case Some(value: e): {
+            match (e.metadataOf()) {
+                case Some(value: named): {
+                    isize count = json.metadata().textureList().length();
+                    string lack = at + " does not have, naming the property texture in its EXT_structural_metadata";
+                    for (isize q = 0; q < named.textureList().length(); q = q + 1) {
+                        int64 t = named.textureList()[q];
+                        if (t >= 0 && t < cast<int64>(count)) {
+                            isize i = cast<isize>(t);
+                            foreach (string name in json.metadata().textureList()[i].propertyMap()) {
+                                Optional<GltfDataTextureJson> given = json.metadata().textureList()[i].propertyMap().get(key: name);
+                                match (given) {
+                                    case Some(value: property): {
+                                        dataCoord(texture: property,
+                                                  at: "/extensions/EXT_structural_metadata/propertyTextures/${t}/properties/" + keyed(key: name),
+                                                  subject: "property texture ${t}'s property ${name}", lack: lack, places: ref places,
+                                                  subjects: ref subjects, lacks: ref lacks, sets: ref sets);
+                                    }
+                                    case None: { }
+                                };
+                            }
+                        }
+                    }
+                }
+                case None: { }
+            };
+        }
+        case None: { }
+    };
 }
 
-// Texture `texture` at `at`'s sets, as `dataCoordsOf` records them, `subject` naming it.
-fn void dataCoord(const ref GltfDataTextureJson texture, const ref string at, const ref string subject, ref DynamicArray<string> places,
-                  ref DynamicArray<string> subjects, ref DynamicArray<int64> sets) {
+// Texture `texture` at `at`'s sets, as `dataCoordsOf` records them, `subject` naming it and `lack` saying what does not
+// have a set.
+fn void dataCoord(const ref GltfDataTextureJson texture, const ref string at, const ref string subject, const ref string lack,
+                  ref DynamicArray<string> places, ref DynamicArray<string> subjects, ref DynamicArray<string> lacks,
+                  ref DynamicArray<int64> sets) {
     Optional<int64> given = texture.texCoord;
     match (given) {
         case Some(value: c): { places.add(item: at + "/texCoord"); subjects.add(item: copy subject); sets.add(item: c); }
         case None: { places.add(item: copy at); subjects.add(item: subject + ", which gives no texCoord,"); sets.add(item: 0); }
     };
+    lacks.add(item: copy lack);
     match (texture.transformCoord()) {
         case Some(value: c): {
             places.add(item: at + "/extensions/KHR_texture_transform/texCoord");
             subjects.add(item: subject + "'s KHR_texture_transform");
+            lacks.add(item: copy lack);
             sets.add(item: c);
         }
         case None: { }
     };
+}
+
+// What the file's EXT_structural_metadata breaks of glTF's rules as its root extensions are read, which glTF-Validator
+// does not read: each property texture's properties' sets below 0, the textures and their properties in the file's
+// order, as `dataCoordIssues` names them (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on these sets).
+fn void metadataIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+    for (isize t = 0; t < json.metadata().textureList().length(); t = t + 1) {
+        foreach (string name in json.metadata().textureList()[t].propertyMap()) {
+            Optional<GltfDataTextureJson> given = json.metadata().textureList()[t].propertyMap().get(key: name);
+            match (given) {
+                case Some(value: property): {
+                    dataCoordIssues(texture: property, at: "/extensions/EXT_structural_metadata/propertyTextures/${t}/properties/" + keyed(key: name),
+                                    out: ref out);
+                }
+                case None: { }
+            };
+        }
+    }
 }
 
 // Texture `texture` at `at`'s TEXCOORD sets below 0, each added to `out`, `VALUE_NOT_IN_RANGE` at it: its transform's,
@@ -3748,11 +3825,17 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
         case None: { }
     };
+    Optional<Refusal> badMetadata = metadataRefusal(json: json);
+    match (give badMetadata) {
+        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
+        case None: { }
+    };
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: json, cameras: cameras, lights: lights);
     // the rules the file breaks, in glTF-Validator's order (40a561d, `lib/src/base/gltf.dart`'s `fromMap`): a .glb's
     // framing; then what it finds as it reads the file, the file's own, its accessors', its buffers', its views', its
-    // cameras', its materials', its meshes', its nodes' and its lights'; then what it finds as it links them, the
+    // cameras', its materials', its meshes', its nodes' and its lights', and EXT_structural_metadata's, which the
+    // validator does not read; then what it finds as it links them, the
     // accessors', the meshes' and the animations' unused samplers; then once the file is linked, its empty nodes and its
     // unused objects; then a .glb's BIN chunk's, and last the data of the accessors the meshes read
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
@@ -3772,6 +3855,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     meshReadIssues(json: parser.document(), out: ref issues);
     nodeIssues(json: parser.document(), notes: notes, out: ref issues);
     lightIssues(json: parser.document(), lights: lights, notes: notes, out: ref issues);
+    metadataIssues(json: parser.document(), out: ref issues);
     Uses uses = Uses.of(json: parser.document(), notes: notes);
     accessorLinkIssues(json: parser.document(), uses: ref uses, out: ref issues);
     AccessorData data = AccessorData.of(json: parser.document(), notes: notes);

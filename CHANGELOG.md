@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a node's skin held to its mesh** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the rules
+  of a skin and a morph target): a `skin` on a node with no `mesh`, `UNSATISFIED_DEPENDENCY` at it, as the node is read,
+  before its matrix's note; and as the nodes are linked, after the meshes' links, a `skin` beside a mesh no primitive of
+  which has a JOINTS set, `NODE_SKIN_WITH_NON_SKINNED_MESH`, an Error, and a mesh one primitive of which has one on a
+  node with no `skin`, `NODE_SKINNED_MESH_WITHOUT_SKIN`, a Warning, at the node, as glTF-Validator names them. None of
+  them was named before.
 - **Added: a primitive's morph targets** (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the rules of
   a skin and a morph target): as they are read, after the primitive's sets and before its extensions, an empty `targets`
   and an empty target, `EMPTY_ENTITY`, and a name a morph target cannot have, JOINTS and WEIGHTS sets among them,

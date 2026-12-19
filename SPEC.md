@@ -1398,8 +1398,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     count of morph targets other than its mesh's first primitive's, a list read as none counting none,
     `MESH_PRIMITIVES_UNEQUAL_TARGETS_COUNT` at its `targets` where it has some, else at the primitive. A set below 0 is
     held to none;
-  - **a node's,** a note: a `matrix` that is the identity, `NODE_MATRIX_DEFAULT` at it, compared in float32, as the
-    validator holds a matrix. A node's other rules are refused as it is read (below).
+  - **a node's,** a `skin` on a node with no `mesh`, `UNSATISFIED_DEPENDENCY` at it; then a note: a `matrix` that is the
+    identity, `NODE_MATRIX_DEFAULT` at it, compared in float32, as the validator holds a matrix. A node's other rules
+    are refused as it is read (below).
   - **a light's,** in the validator's order: each `color` number outside 0 to 1 and a negative `intensity`,
     `VALUE_NOT_IN_RANGE` at it; a spot light without its `spot`, `UNDEFINED_PROPERTY` at the light, read with its
     cone's defaults, or a `spot` on a light that is not one, `EXTRA_PROPERTY` at it, a note; and a directional light's
@@ -1458,6 +1459,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     accessor of a format glTF does not allow for a morph target, `MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT`, a
     `VEC3` of `FLOAT` for a `POSITION`, `NORMAL` or `TANGENT`, and `FLOAT` or any normalized integer, signed or not, for
     a set, with no rule for `UNSIGNED_INT`; and its data's alignment and its view's `byteStride`, as an attribute's;
+  - **then each node's,** as the nodes are linked, at the node: a `skin` beside a mesh no primitive of which has a
+    JOINTS set, a broken or unpaired set counting none, `NODE_SKIN_WITH_NON_SKINNED_MESH`, and a mesh one primitive of
+    which has one on a node with no `skin`, `NODE_SKINNED_MESH_WITHOUT_SKIN`, a Warning;
   - **then an animation's,** as the file is linked, a note: a sampler no channel of that animation names,
     `UNUSED_OBJECT` at `/animations/i/samplers/k`.
   - **then what it finds once the file is linked,** each a note: a node that is no skin's joint and has no children,

@@ -5,6 +5,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a texture's source of a type the texture does not take** (kyoten's rendering.md § Decided, 2026-12-20, the
+  owner's entries on the image rules, on KTX2 and on AVIF): `TEXTURE_INVALID_IMAGE_MIME_TYPE`, an Error, last, after
+  each skinned primitive's influences, as glTF-Validator holds a texture's source once the file's images are read:
+  first each texture's own source not `image/jpeg` or `image/png`, then texture by texture, in the order the file gives
+  them, an `EXT_texture_webp`'s source not `image/webp` where the validator loads it, and a `KHR_texture_basisu`'s not
+  `image/ktx2` where the file lists it, which the validator does not read, each at the `source`. The type held is the
+  one the image declares; one that declares none is held when `@kama/image` reads its header.
 - **Added: an image's view with a byteStride, and an image's view used otherwise** (kyoten's rendering.md § Decided,
   2026-12-20, the owner's entries on the image rules and on an image's other rules that read no image), as the file is
   linked, after the sparse accessors' and before each primitive's, as glTF-Validator links an image:

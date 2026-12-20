@@ -1335,8 +1335,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   `loadCameras()` or `loadLights()` turned off not listed, and the root's `EXT_structural_metadata`'s, which the
   validator does not read; then what it finds as it links the file, the sparse accessors', the images', then each
   primitive's, the meshes in the file's order, then the animations'; then what it finds once the file is linked; then a
-  .glb's BIN chunk's; then the data of the accessors the meshes and the skins read; and last each skinned primitive's
-  influences:
+  .glb's BIN chunk's; then the data of the accessors the meshes and the skins read; then each skinned primitive's
+  influences; and last each texture's source's type:
   - **a .glb's framing,** each at the byte of the chunk header it is found in, in the order the validator's GLB reader
     comes to it: a chunk's length not a multiple of 4, `GLB_CHUNK_LENGTH_UNALIGNED`; a BIN chunk after a chunk of
     another type, not second, `GLB_UNEXPECTED_BIN_CHUNK`; an empty BIN chunk, `GLB_EMPTY_BIN_CHUNK`, a note; a chunk of
@@ -1602,7 +1602,16 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `ACCESSOR_WEIGHTS_NEGATIVE` at its WEIGHTS; a weight of 0 whose joint is not 0, `ACCESSOR_JOINTS_USED_ZERO_WEIGHT`, a
     Warning, at its JOINTS; and a vertex whose other weights, an integer one read normalized whether its accessor says
     so or not, summed in float32, are off 1 by more than 2e-7 for each, `ACCESSOR_WEIGHTS_NON_NORMALIZED` at each set's
-    WEIGHTS. Each is named once at its attribute, counted, with the first, in the order each is first found.
+    WEIGHTS. Each is named once at its attribute, counted, with the first, in the order each is first found;
+  - **and last each texture's source's type,** as the validator holds it once the file's images are read
+    (`lib/src/base/gltf.dart:403-430`): first each texture's own source of a type other than `image/jpeg` or
+    `image/png`, in the file's order, at its `source`; then texture by texture, each extension in the order the file
+    gives it, an `EXT_texture_webp` the validator loads whose source is not `image/webp`, and a `KHR_texture_basisu`
+    `extensionsUsed` lists whose source is not `image/ktx2`, at its `source`, the validator reading no
+    `KHR_texture_basisu` (its #177); each `TEXTURE_INVALID_IMAGE_MIME_TYPE` (kyoten's rendering.md § Decided,
+    2026-12-20, the owner's entry on the image rules). An `EXT_texture_avif`'s source is not held, as the validator
+    loads none. The type held is the one the image declares, as the validator holds it first; an image that declares
+    none is not held until `@kama/image` reads its header.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the

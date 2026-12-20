@@ -212,6 +212,7 @@ fn string ruleName(GLTFRule r) {
         case BufferViewTargetMissing: "BufferViewTargetMissing";
         case MeshPrimitiveIndicesAccessorWithByteStride: "MeshPrimitiveIndicesAccessorWithByteStride";
         case ImageBufferViewWithByteStride: "ImageBufferViewWithByteStride";
+        case TextureInvalidImageMimeType: "TextureInvalidImageMimeType";
         case AccessorInvalidFloat: "AccessorInvalidFloat";
         case AccessorMinMismatch: "AccessorMinMismatch";
         case AccessorMaxMismatch: "AccessorMaxMismatch";
@@ -3880,6 +3881,7 @@ fn void gltfImageIssueCases(ref Verdicts found) {
     gltfImagePairCases(found: ref found);
     gltfImageUriCases(found: ref found);
     gltfImageLinkCases(found: ref found);
+    gltfTextureTypeCases(found: ref found);
 }
 
 // An image's mimeType as the validator's `Image.fromMap` reads it (`lib/src/base/image.dart:46`, through `getString`'s
@@ -4084,4 +4086,53 @@ fn void gltfImageLinkCases(ref Verdicts found) {
                  + expect(got: textLevelsOf(json: link),
                           want: "UNDECLARED_EXTENSION Error | UNDECLARED_EXTENSION Error | IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE Error | BUFFER_VIEW_TARGET_OVERRIDE Error | "
                               + "BUFFER_VIEW_TARGET_OVERRIDE Error | IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE Error | BUFFER_VIEW_TARGET_OVERRIDE Error | BUFFER_VIEW_TARGET_OVERRIDE Error"));
+}
+
+// A texture's source as the validator's `validateResources` holds it (`lib/src/base/gltf.dart:403-430`), last, after
+// the accessors' data (`lib/src/data_access/resources_loader.dart:68-80`): first each texture's own source of a type
+// other than image/jpeg or image/png (`lib/src/base/texture.dart:72-82`), at it; then texture by texture, each
+// extension in the order the file gives it, an EXT_texture_webp the validator loads whose source is not image/webp
+// (`ext_texture_webp.dart:75-84`), and a KHR_texture_basisu the file lists whose source is not image/ktx2, the loader's
+// departure, as the validator does not read it (its #177); each TEXTURE_INVALID_IMAGE_MIME_TYPE, an Error. An
+// EXT_texture_avif's source is not held, and an image that declares no type is not, until @kama/image reads its header.
+// Each document is listed alike by glTF-Validator's npm build, KHR_texture_basisu's source and image/ktx2 under it
+// aside, each image a uri it cannot fetch.
+fn void gltfTextureTypeCases(ref Verdicts found) {
+    string core = "{\"asset\": {\"version\": \"2.0\"}, \"images\": [{\"uri\": \"a.png\", \"mimeType\": \"image/png\"}, {\"uri\": \"a.png\", \"mimeType\": \"image/jpeg\"}, {\"uri\": \"a.png\", \"mimeType\": \"image/webp\"}, {\"uri\": \"a.png\", \"mimeType\": \"image/ktx2\"}, {\"uri\": \"a.png\", \"mimeType\": \"image/gif\"}, {\"uri\": \"a.png\", \"mimeType\": \"\"}, {\"uri\": \"a.png\"}], \"textures\": [{\"source\": 0}, {\"source\": 1}, {\"source\": 2}, {\"source\": 3}, {\"source\": 4}, {\"source\": 5}, {\"source\": 6}, {}, {\"source\": 2}]}";
+    string T = "/source TEXTURE_INVALID_IMAGE_MIME_TYPE";
+    string N = "/mimeType VALUE_NOT_IN_LIST";
+    found.add(name: "glTF issues: a texture's own source of a type other than image/jpeg or image/png is named at it, TEXTURE_INVALID_IMAGE_MIME_TYPE, one with no type or no source not",
+              why: expect(got: textIssuesOf(json: core),
+                          want: "/images/2" + N + " | /images/3" + N + " | /images/4" + N + " | /images/5" + N + " | /textures/2" + T + " | /textures/3" + T + " | /textures/4" + T
+                              + " | /textures/5" + T + " | /textures/8" + T));
+
+    string ext = "{\"asset\": {\"version\": \"2.0\"}, \"extensionsUsed\": [\"EXT_texture_webp\", \"KHR_texture_basisu\", \"EXT_texture_avif\"], \"images\": [{\"uri\": \"a.png\", \"mimeType\": \"image/png\"}, {\"uri\": \"a.png\", \"mimeType\": \"image/webp\"}, {\"uri\": \"a.png\", \"mimeType\": \"image/ktx2\"}, {\"uri\": \"a.png\", \"mimeType\": \"image/avif\"}, {\"uri\": \"a.png\"}], "
+        + "\"textures\": [{\"source\": 1}, {\"source\": 0, \"extensions\": {\"EXT_texture_webp\": {\"source\": 0}}}, {\"extensions\": {\"KHR_texture_basisu\": {\"source\": 1}, \"EXT_texture_webp\": {\"source\": 2}}}, {\"source\": 2, \"extensions\": {\"EXT_texture_webp\": {\"source\": 1}, \"KHR_texture_basisu\": {\"source\": 2}}}, {\"extensions\": {\"EXT_texture_avif\": {\"source\": 0}}}, {\"source\": 3}, {\"source\": 0, \"extensions\": {\"EXT_texture_webp\": {}}}, {\"extensions\": {\"EXT_texture_webp\": {\"source\": 4}}}]}";
+    string W = "/extensions/EXT_texture_webp" + T;
+    string K = "/extensions/KHR_texture_basisu" + T;
+    found.add(name: "glTF issues: an EXT_texture_webp's source other than image/webp and a KHR_texture_basisu's other than image/ktx2 are named at it, after every texture's own, texture by texture in the order the file gives them, an EXT_texture_avif's not",
+              why: expect(got: textIssuesOf(json: ext),
+                          want: "/images/3" + N + " | /textures/0" + T + " | /textures/3" + T + " | /textures/5" + T + " | /textures/1" + W + " | /textures/2" + K + " | /textures/2" + W));
+
+    string unlisted = "{\"asset\": {\"version\": \"2.0\"}, \"images\": [{\"uri\": \"a.png\", \"mimeType\": \"image/png\"}], \"textures\": [{\"extensions\": {\"EXT_texture_webp\": {\"source\": 0}}}, {\"extensions\": {\"KHR_texture_basisu\": {\"source\": 0}}}]}";
+    found.add(name: "glTF issues: a texture's EXT_texture_webp or KHR_texture_basisu the file does not list holds its source to no type",
+              why: expect(got: textIssuesOf(json: unlisted),
+                          want: "/textures/0/extensions/EXT_texture_webp UNDECLARED_EXTENSION | /textures/1/extensions/KHR_texture_basisu UNDECLARED_EXTENSION"));
+
+    string order = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 36, \"uri\": \"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAA\"}], \"bufferViews\": [{\"buffer\": 0, \"byteLength\": 36, \"target\": 34962}], "
+        + "\"accessors\": [{\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\", \"min\": [-1, 0, 0], \"max\": [1, 1, 0]}], \"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": 0}}]}], \"images\": [{\"uri\": \"a.png\", \"mimeType\": \"image/gif\"}], \"textures\": [{\"source\": 0}]}";
+    found.add(name: "glTF issues: a texture's source type is named last, after the accessors' data",
+              why: expect(got: textIssuesOf(json: order),
+                          want: "/images/0" + N + " | /accessors/0/min/0 ACCESSOR_MIN_MISMATCH | /textures/0" + T));
+
+    // its words, the image's type and what the source is held to, and its severity, an Error
+    string words = "{\"asset\": {\"version\": \"2.0\"}, \"extensionsUsed\": [\"EXT_texture_webp\", \"KHR_texture_basisu\"], \"images\": [{\"uri\": \"a.png\", \"mimeType\": \"image/png\"}, {\"uri\": \"a.png\", \"mimeType\": \"image/webp\"}, {\"uri\": \"a.png\", \"mimeType\": \"\"}], \"textures\": [{\"source\": 1}, {\"source\": 2}, {\"extensions\": {\"EXT_texture_webp\": {\"source\": 0}, \"KHR_texture_basisu\": {\"source\": 1}}}]}";
+    found.add(name: "glTF issues: TEXTURE_INVALID_IMAGE_MIME_TYPE says the type the source's image declares and the type its texture holds it to, an Error",
+              why: expect(got: textRuledOf(json: words, rule: GLTFRule::TextureInvalidImageMimeType),
+                          want: "/textures/0/source: its image, 1, declares image/webp, where a texture's source is image/jpeg or image/png\n"
+                              + "/textures/1/source: its image, 2, declares an empty type, where a texture's source is image/jpeg or image/png\n"
+                              + "/textures/2/extensions/EXT_texture_webp/source: its image, 0, declares image/png, where EXT_texture_webp's source is image/webp\n"
+                              + "/textures/2/extensions/KHR_texture_basisu/source: its image, 1, declares image/webp, where KHR_texture_basisu's source is image/ktx2\n")
+                 + expect(got: textLevelsOf(json: words),
+                          want: "VALUE_NOT_IN_LIST Warning | TEXTURE_INVALID_IMAGE_MIME_TYPE Error | TEXTURE_INVALID_IMAGE_MIME_TYPE Error | TEXTURE_INVALID_IMAGE_MIME_TYPE Error | TEXTURE_INVALID_IMAGE_MIME_TYPE Error"));
 }

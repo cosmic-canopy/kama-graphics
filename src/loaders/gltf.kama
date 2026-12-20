@@ -437,6 +437,7 @@ type enum GLTFRule {
     BufferViewTargetMissing,                       // a view of vertex data or indices without a target, a note
     MeshPrimitiveIndicesAccessorWithByteStride,    // a primitive's indices on a view with a byteStride
     ImageBufferViewWithByteStride,                 // an image on a view with a byteStride
+    TextureInvalidImageMimeType,                   // a texture's source of a type it does not take
     AccessorInvalidFloat,                          // a FLOAT accessor's number NaN or infinite
     AccessorMinMismatch,                           // an accessor's min other than its data's least
     AccessorMaxMismatch,                           // an accessor's max other than its data's greatest
@@ -545,6 +546,7 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case BufferViewTargetMissing: GLTFSeverity::Hint;
         case MeshPrimitiveIndicesAccessorWithByteStride: GLTFSeverity::Error;
         case ImageBufferViewWithByteStride: GLTFSeverity::Error;
+        case TextureInvalidImageMimeType: GLTFSeverity::Error;
         case AccessorInvalidFloat: GLTFSeverity::Error;
         case AccessorMinMismatch: GLTFSeverity::Error;
         case AccessorMaxMismatch: GLTFSeverity::Error;
@@ -649,6 +651,7 @@ fn string codeOf(GLTFRule rule) {
         case BufferViewTargetMissing: "BUFFER_VIEW_TARGET_MISSING";
         case MeshPrimitiveIndicesAccessorWithByteStride: "MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE";
         case ImageBufferViewWithByteStride: "IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE";
+        case TextureInvalidImageMimeType: "TEXTURE_INVALID_IMAGE_MIME_TYPE";
         case AccessorInvalidFloat: "ACCESSOR_INVALID_FLOAT";
         case AccessorMinMismatch: "ACCESSOR_MIN_MISMATCH";
         case AccessorMaxMismatch: "ACCESSOR_MAX_MISMATCH";
@@ -704,6 +707,7 @@ type resource GLTFIssue {
     friend imageReadIssues[holding];
     friend accessorLinkIssues[holding];
     friend imageLinkIssues[holding];
+    friend sourceTypeIssue[holding];
     friend meshReadIssues[holding];
     friend boundIssues[holding];
     friend Uses[holding];
@@ -4010,6 +4014,71 @@ fn void imageLinkIssues(const ref GltfJson json, ref Uses uses, ref DynamicArray
     }
 }
 
+// What the file's textures break once its images are read, as glTF-Validator's `validateResources` finds it (40a561d,
+// `lib/src/base/gltf.dart:403-430`), last, after the accessors' data
+// (`lib/src/data_access/resources_loader.dart:68-80`), each added to `out`: first each texture's own source of a type
+// other than image/jpeg or image/png (`lib/src/base/texture.dart:72-82`), in the file's order; then texture by texture,
+// each extension in the order the file gives it, an EXT_texture_webp the validator loads whose source is not image/webp
+// (`lib/src/ext/EXT_texture_webp/ext_texture_webp.dart:75-84`), and a KHR_texture_basisu `extensionsUsed` lists whose
+// source is not image/ktx2, which the validator does not read (its #177), the loader's departure (kyoten's rendering.md
+// § Decided, 2026-12-20, the owner's entry on the image rules); each TEXTURE_INVALID_IMAGE_MIME_TYPE at the source. An
+// EXT_texture_avif's source is not held, as the validator loads no EXT_texture_avif. The type held is the one the image
+// declares, as the validator holds it first; the one its bytes give where it declares none comes with @kama/image's
+// header read.
+fn void textureTypeIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+    for (isize i = 0; i < json.textureCount(); i = i + 1) {
+        Optional<int64> source = json.textureAt(at: i).sourceIndex();   // bound first: kama's KY-89
+        match (source) {
+            case Some(value: s): {
+                sourceTypeIssue(json: json, s: s, k: -1, at: "/textures/${i}/source", out: ref out);
+            }
+            case None: { }
+        };
+    }
+    bool webp = validatorLoads(json: json, name: "EXT_texture_webp");
+    bool ktx2 = usedListed(json: json, name: "KHR_texture_basisu");
+    for (isize i = 0; i < json.textureCount(); i = i + 1) {
+        DynamicArray<GltfExtensionName> names = json.textureAt(at: i).extensionNameList();
+        for (isize n = 0; n < names.length(); n = n + 1) {
+            isize k = webp && names[n].name() == "EXT_texture_webp" ? 1
+                    : ktx2 && names[n].name() == "KHR_texture_basisu" ? 2 : 0;
+            Optional<int64> given = k == 0 ? Optional::None : json.textureAt(at: i).extensionSource(k: k);
+            match (given) {
+                case Some(value: s): {
+                    string name = textureSourceExtension(k: k);
+                    sourceTypeIssue(json: json, s: s, k: k, at: "/textures/${i}/extensions/${name}/source",
+                                    out: ref out);
+                }
+                case None: { }
+            };
+        }
+    }
+}
+
+// TEXTURE_INVALID_IMAGE_MIME_TYPE at `at` where image `s`, a texture's source, declares a type other than the one its
+// texture takes: image `k` of `GltfTextureJson.extensionSource`'s, 1 EXT_texture_webp's image/webp and 2
+// KHR_texture_basisu's image/ktx2, or where `k` is -1, the texture's own, image/jpeg or image/png. An image that
+// declares no type is not held.
+fn void sourceTypeIssue(const ref GltfJson json, int64 s, isize k, const ref string at,
+                        ref DynamicArray<GLTFIssue> out) {
+    Optional<string> declared = json.imageAt(at: cast<isize>(s)).declaredType();   // bound first: kama's KY-89
+    match (declared) {
+        case Some(value: media): {
+            bool fits = k == 1 ? media == "image/webp" : k == 2 ? media == "image/ktx2"
+                      : media == "image/jpeg" || media == "image/png";
+            if (!fits) {
+                string shown = media.isEmpty() ? "an empty type" : copy media;
+                string held = k == 1 ? "EXT_texture_webp's source is image/webp"
+                            : k == 2 ? "KHR_texture_basisu's source is image/ktx2"
+                            : "a texture's source is image/jpeg or image/png";
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::TextureInvalidImageMimeType, pointer: copy at,
+                                                what: "its image, ${s}, declares ${shown}, where ${held}"));
+            }
+        }
+        case None: { }
+    };
+}
+
 // Whether an accessor's `min` and `max` are both kept as glTF-Validator keeps them, each its type's count of numbers,
 // an integer accessor's each an integer of its component's range: a POSITION without them has no bounds.
 fn bool boundsKept(const ref GltfAccessorJson accessor) {
@@ -5233,6 +5302,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Some(value: e): { return Result::Err(error: give e); }
         case None: { }
     };
+    textureTypeIssues(json: parser.document(), out: ref issues);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,
                                        notDrawn: give undrawn, issues: give issues));

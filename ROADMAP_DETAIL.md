@@ -31,7 +31,9 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
   - r187's geometry roughness in `getRoughness`, the largest change of the normal in view space across a pixel, with the
     view matrix in the frame block that it reads: 0 on a flat face, so it comes with the first geometry whose normals
     vary, which a test can hold (SPEC § Typed nodes, `getRoughness`).
-- **It needs** `@kama/gpu`'s timestamps (GPU-6), indirect draws and render bundles (GPU-7), and texture uploads (GPU-8).
+- **It needs** `@kama/gpu`'s timestamps (GPU-6), indirect draws and render bundles (GPU-7), and texture uploads (GPU-8);
+  and `@kama/image`'s header read (its IMG-14), each image's facts the glTF-Validator image rules read, a KTX2's among
+  them where the file lists `KHR_texture_basisu` (kyoten's rendering.md § Decided, 2026-12-20).
 - **Its first part, the loader core** (kyoten's rendering.md § Decided, 2026-12-13): `GLTFLoader.parse(bytes:, resolver:)`
   and `load(path:)` over it, with no textures: `.gltf` and `.glb`, buffers, accessors, meshes, nodes and scenes,
   metal-roughness factors, cameras and punctual lights, held to Khronos' sample models under CC0-1.0 or CC-BY-4.0 alone,

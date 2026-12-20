@@ -1333,9 +1333,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   buffers', the views', the cameras', the images', the materials', each primitive's own and its mesh's, the nodes', the
   samplers', the scenes', the skins', the textures' and the root's own extensions', the lights' among them, a kind
   `loadCameras()` or `loadLights()` turned off not listed, and the root's `EXT_structural_metadata`'s, which the
-  validator does not read; then what it finds as it links the file, the sparse accessors', then each primitive's, the
-  meshes in the file's order, then the animations'; then what it finds once the file is linked; then a .glb's BIN
-  chunk's; then the data of the accessors the meshes and the skins read; and last each skinned primitive's influences:
+  validator does not read; then what it finds as it links the file, the sparse accessors', the images', then each
+  primitive's, the meshes in the file's order, then the animations'; then what it finds once the file is linked; then a
+  .glb's BIN chunk's; then the data of the accessors the meshes and the skins read; and last each skinned primitive's
+  influences:
   - **a .glb's framing,** each at the byte of the chunk header it is found in, in the order the validator's GLB reader
     comes to it: a chunk's length not a multiple of 4, `GLB_CHUNK_LENGTH_UNALIGNED`; a BIN chunk after a chunk of
     another type, not second, `GLB_UNEXPECTED_BIN_CHUNK`; an empty BIN chunk, `GLB_EMPTY_BIN_CHUNK`, a note; a chunk of
@@ -1475,9 +1476,13 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **then, as the file is linked, a sparse accessor's,** used or not: its indices, then its values, each on a view used
     for vertex data or indices, `BUFFER_VIEW_TARGET_OVERRIDE`, then on a view with a `byteStride`,
     `BUFFER_VIEW_INVALID_BYTE_STRIDE`, each at its `bufferView`;
+  - **then an image's,** at its `bufferView`, in the file's order: its view used for vertex data or indices, by its
+    `target` or a sparse accessor's, `BUFFER_VIEW_TARGET_OVERRIDE`, then on a view with a `byteStride`,
+    `IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE` (kyoten's rendering.md § Decided, 2026-12-20, the owner's entries on the image
+    rules and on an image's other rules that read no image);
   - **then each primitive's attributes',** in the file's order, each attribute's in this order:
-    - its accessor used as indices too, `ACCESSOR_USAGE_OVERRIDE`, then its view used for indices or a sparse
-      accessor's too, `BUFFER_VIEW_TARGET_OVERRIDE`, or its view's first use with no `target`,
+    - its accessor used as indices too, `ACCESSOR_USAGE_OVERRIDE`, then its view used for indices, a sparse
+      accessor's or an image too, `BUFFER_VIEW_TARGET_OVERRIDE`, or its view's first use with no `target`,
       `BUFFER_VIEW_TARGET_MISSING`, a note;
     - a `POSITION` whose accessor has no `min` and `max`, `MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS`;
     - an accessor of a format glTF does not allow for its attribute, `MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT`,
@@ -1488,8 +1493,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     - an accessor on a view with no `byteStride` that another accessor of the file's attributes uses before it,
       `MESH_PRIMITIVE_ACCESSOR_WITHOUT_BYTESTRIDE`, once for each accessor after the view's first;
   - **then its indices',** at its `indices`: its accessor used as a vertex attribute too, `ACCESSOR_USAGE_OVERRIDE`;
-    then its view used for vertex data or a sparse accessor's too, `BUFFER_VIEW_TARGET_OVERRIDE`, or its view's first
-    use with no `target`, `BUFFER_VIEW_TARGET_MISSING`, a note; then a view with a `byteStride`,
+    then its view used for vertex data, a sparse accessor's or an image too, `BUFFER_VIEW_TARGET_OVERRIDE`, or its
+    view's first use with no `target`, `BUFFER_VIEW_TARGET_MISSING`, a note; then a view with a `byteStride`,
     `MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE`;
   - **then its mode's,** at the primitive: a count its mode cannot draw whole, the indices' where it has them and else
     its first attribute's, `MESH_PRIMITIVE_INCOMPATIBLE_MODE`: `LINES` odd, `LINE_LOOP` and `LINE_STRIP` below 2,
@@ -1601,16 +1606,16 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the
-  order the validator links the file: the sparse accessors', then each primitive's attributes and then its indices, the
-  meshes in the file's order, so a use of another kind is named where it is made. Each item is a `GLTFIssue`: `rule()`,
-  typed, a `GLTFRule`; `code()`, the validator's code for it; `severity()`, a `GLTFSeverity`, the validator's for its
-  rule (kyoten's rendering.md § Decided, 2026-12-17): an `Error` breaks a rule a file must follow, a `Warning` one it
-  should, and `Information` and `Hint` are notes on a file that breaks none; `pointer()`, as the validator's, such as an
-  attribute's, `/meshes/m/primitives/p/attributes/NAME`, "" for a .glb's framing; `offset()`, the byte of a .glb's
-  framing, as the validator's report gives an `offset` in place of a `pointer`, `None` for every other; and `what()` and
-  `message()`: "its accessor has no min and max, which glTF requires of a POSITION", and the line the loader prints for
-  it, `glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`, `byte <offset>` for its pointer where it is at a
-  byte. No issue of any severity fails a load.
+  order the validator links the file: the sparse accessors', then the images', then each primitive's attributes and then
+  its indices, the meshes in the file's order, so a use of another kind is named where it is made. Each item is a
+  `GLTFIssue`: `rule()`, typed, a `GLTFRule`; `code()`, the validator's code for it; `severity()`, a `GLTFSeverity`, the
+  validator's for its rule (kyoten's rendering.md § Decided, 2026-12-17): an `Error` breaks a rule a file must follow, a
+  `Warning` one it should, and `Information` and `Hint` are notes on a file that breaks none; `pointer()`, as the
+  validator's, such as an attribute's, `/meshes/m/primitives/p/attributes/NAME`, "" for a .glb's framing; `offset()`,
+  the byte of a .glb's framing, as the validator's report gives an `offset` in place of a `pointer`, `None` for every
+  other; and `what()` and `message()`: "its accessor has no min and max, which glTF requires of a POSITION", and the
+  line the loader prints for it, `glTF: <pointer>, <what> (glTF-Validator: <code>, <severity>)`, `byte <offset>` for its
+  pointer where it is at a byte. No issue of any severity fails a load.
 - **`GLTFLoader.checkNotes()` says whether a file is checked for the validator's notes,** its `Information` and
   `Hint`, and `issues()` lists them: false by default, since a note costs a pass a game would pay on every load for what
   only an author acts on, and on (`checkNotesMut() = true`) for an author's tool. A file's errors and warnings are

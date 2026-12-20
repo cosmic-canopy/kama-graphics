@@ -436,6 +436,7 @@ type enum GLTFRule {
     BufferViewTargetOverride,                      // a view used for two kinds of data, its target one of them
     BufferViewTargetMissing,                       // a view of vertex data or indices without a target, a note
     MeshPrimitiveIndicesAccessorWithByteStride,    // a primitive's indices on a view with a byteStride
+    ImageBufferViewWithByteStride,                 // an image on a view with a byteStride
     AccessorInvalidFloat,                          // a FLOAT accessor's number NaN or infinite
     AccessorMinMismatch,                           // an accessor's min other than its data's least
     AccessorMaxMismatch,                           // an accessor's max other than its data's greatest
@@ -543,6 +544,7 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case BufferViewTargetOverride: GLTFSeverity::Error;
         case BufferViewTargetMissing: GLTFSeverity::Hint;
         case MeshPrimitiveIndicesAccessorWithByteStride: GLTFSeverity::Error;
+        case ImageBufferViewWithByteStride: GLTFSeverity::Error;
         case AccessorInvalidFloat: GLTFSeverity::Error;
         case AccessorMinMismatch: GLTFSeverity::Error;
         case AccessorMaxMismatch: GLTFSeverity::Error;
@@ -646,6 +648,7 @@ fn string codeOf(GLTFRule rule) {
         case BufferViewTargetOverride: "BUFFER_VIEW_TARGET_OVERRIDE";
         case BufferViewTargetMissing: "BUFFER_VIEW_TARGET_MISSING";
         case MeshPrimitiveIndicesAccessorWithByteStride: "MESH_PRIMITIVE_INDICES_ACCESSOR_WITH_BYTESTRIDE";
+        case ImageBufferViewWithByteStride: "IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE";
         case AccessorInvalidFloat: "ACCESSOR_INVALID_FLOAT";
         case AccessorMinMismatch: "ACCESSOR_MIN_MISMATCH";
         case AccessorMaxMismatch: "ACCESSOR_MAX_MISMATCH";
@@ -700,6 +703,7 @@ type resource GLTFIssue {
     friend accessorReadIssues[holding];
     friend imageReadIssues[holding];
     friend accessorLinkIssues[holding];
+    friend imageLinkIssues[holding];
     friend meshReadIssues[holding];
     friend boundIssues[holding];
     friend Uses[holding];
@@ -763,14 +767,15 @@ type resource GLTFIssue {
 // Each view's use and each accessor's, as glTF-Validator's `setUsage` keeps them (40a561d,
 // `lib/src/base/buffer_view.dart` and `lib/src/base/accessor.dart`): a view's its target, else its first use, and an
 // accessor's its first use, each a later use of another kind named where it is made. A view's use is 1 for vertex data,
-// 2 for indices, 3 for a sparse accessor's indices or values and 4 for a skin's inverse bind matrices; an accessor's 1
-// for a vertex attribute, 2 for indices and 3 for inverse bind matrices; 0 for none yet.
+// 2 for indices, 3 for a sparse accessor's indices or values, 4 for a skin's inverse bind matrices and 5 for an image;
+// an accessor's 1 for a vertex attribute, 2 for indices and 3 for inverse bind matrices; 0 for none yet.
 type resource Uses {
     DynamicArray<int64> views;
     DynamicArray<int64> accessors;
     bool noting;
     friend GLTFParser[useView, useAccessor];
     friend accessorLinkIssues[useView];
+    friend imageLinkIssues[useView];
     friend skinLinkIssues[useView, useAccessor];
     friend built[of];
 
@@ -2397,7 +2402,8 @@ fn void boundHeld(const ref BufferAttribute values, const ref DynamicArray<float
 }
 
 fn string viewUseWords(int64 use) {
-    return use == 1 ? "vertex data" : use == 2 ? "indices" : use == 3 ? "a sparse accessor's indices or values" : "inverse bind matrices";
+    return use == 1 ? "vertex data" : use == 2 ? "indices" : use == 3 ? "a sparse accessor's indices or values"
+         : use == 4 ? "inverse bind matrices" : "an image";
 }
 
 // An accessor's use, as `Uses` keeps it, in words.
@@ -3981,6 +3987,29 @@ fn void accessorLinkIssues(const ref GltfJson json, ref Uses uses, ref DynamicAr
     }
 }
 
+// What the file's images break as glTF-Validator links them (40a561d, `lib/src/base/image.dart:101-115`), after the
+// accessors and before the textures, the materials and the meshes (`lib/src/base/gltf.dart:250-264`), each added to
+// `out` in the file's order, at its bufferView: its view used for an image, as `uses` keeps it, one of another use named
+// BUFFER_VIEW_TARGET_OVERRIDE; then a byteStride on the view, IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE. The view is the file's,
+// as the refusals hold an image's bufferView to the views first.
+fn void imageLinkIssues(const ref GltfJson json, ref Uses uses, ref DynamicArray<GLTFIssue> out) {
+    for (isize i = 0; i < json.imageCount(); i = i + 1) {
+        Optional<int64> given = json.imageAt(at: i).viewIndex();   // bound first: kama's KY-89
+        match (given) {
+            case Some(value: v): {
+                string at = "/images/${i}/bufferView";
+                uses.useView(v: v, use: 5, at: at, subject: "its bufferView, ${v},", out: ref out);
+                Optional<int64> stride = json.viewAt(at: cast<isize>(v)).strideOf();
+                if (stride.isSome()) {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::ImageBufferViewWithByteStride, pointer: copy at,
+                        what: "its bufferView, ${v}, has a byteStride, which glTF gives vertex data alone"));
+                }
+            }
+            case None: { }
+        };
+    }
+}
+
 // Whether an accessor's `min` and `max` are both kept as glTF-Validator keeps them, each its type's count of numbers,
 // an integer accessor's each an integer of its component's range: a POSITION without them has no bounds.
 fn bool boundsKept(const ref GltfAccessorJson accessor) {
@@ -5180,6 +5209,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     metadataIssues(json: parser.document(), out: ref issues);
     Uses uses = Uses.of(json: parser.document(), notes: notes);
     accessorLinkIssues(json: parser.document(), uses: ref uses, out: ref issues);
+    imageLinkIssues(json: parser.document(), uses: ref uses, out: ref issues);
     AccessorData data = AccessorData.of(json: parser.document(), notes: notes);
     Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes(uses: ref uses, data: ref data, issues: ref issues);
     BuiltMeshes kept = match (give meshes) {

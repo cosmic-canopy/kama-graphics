@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: an image's view with a byteStride, and an image's view used otherwise** (kyoten's rendering.md § Decided,
+  2026-12-20, the owner's entries on the image rules and on an image's other rules that read no image), as the file is
+  linked, after the sparse accessors' and before each primitive's, as glTF-Validator links an image:
+  `BUFFER_VIEW_TARGET_OVERRIDE` at an image's `bufferView` on a view used for vertex data or indices, by its `target`
+  or a sparse accessor's, and at a primitive's attribute or indices on a view an image used first, then
+  `IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE`, an Error, at an image's `bufferView` on a view with a `byteStride`.
 - **Added: an image's uri held as a buffer's** (kyoten's rendering.md § Decided, 2026-12-20, the owner's entry on an
   image's other rules that read no image): in a .glb `URI_GLB`, a note, and a data uri's `DATA_URI_GLB`, a Warning; a
   data uri that does not parse, one with no `,` among them, `INVALID_URI`; and any other uri, `INVALID_URI` or

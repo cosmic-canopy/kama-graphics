@@ -5,6 +5,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: an object's extension whose value is not an object** (kyoten's rendering.md § Decided, 2026-12-19, the
+  owner's entry on the three rules beside `UNDECLARED_EXTENSION`): `TYPE_MISMATCH`, an Error, at it, before
+  `UNDECLARED_EXTENSION`, listed or not, as glTF-Validator names it as it reads the object's `extensions`, its words
+  naming the value's kind, the last value where the file gives the name twice. An extension the loader reads stays
+  refused where its value is not an object, null among them.
 - **Added: an object's extension `extensionsUsed` does not list** (kyoten's rendering.md § Decided, 2026-12-19, the
   owner's "Hand-read names now"): `UNDECLARED_EXTENSION`, an Error, at it, its name escaped, as glTF-Validator names it
   as it reads the object: the asset's, an accessor's and a sparse accessor's, its indices' and its values', an

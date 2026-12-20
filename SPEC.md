@@ -1385,6 +1385,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     the validator loads an extension only where the list names it and glTF-Transform reads one only there: its maps' and
     its feature ID and property textures' sets, its lights, a transform's set, and what it names, an object only it
     names `UNUSED_OBJECT`, its lights and variants not listed;
+  - **an object's extension whose value is not an object,** `TYPE_MISMATCH` at it, an Error, null, a boolean, a number,
+    a string or an array, the value the file gives it last where it gives the name twice, as glTF-Validator reads the
+    object's `extensions` into a map (kyoten's rendering.md § Decided, 2026-12-19, the owner's entry on the three rules
+    beside `UNDECLARED_EXTENSION`): at each place `UNDECLARED_EXTENSION` is named, before it, listed or not. An
+    extension the loader reads, listed or not, is refused where its value is not an object, null among them, as every
+    member it reads of the wrong type is;
   - **an accessor's,** used or not, in the validator's order: a `byteOffset` without a `bufferView`,
     `UNSATISFIED_DEPENDENCY` at it; its `min`, then its `max`, a FLOAT accessor's empty, `EMPTY_ENTITY`, else of another
     count than its type's, `ARRAY_LENGTH_NOT_IN_LIST`, and an integer accessor's of another count,

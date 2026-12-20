@@ -380,7 +380,8 @@ type enum GLTFRule {
     MeshPrimitiveInvalidAttribute,                 // an attribute name glTF does not define
     MeshPrimitiveAttributesAccessorInvalidFormat,  // an accessor of a format glTF does not allow for its attribute
     MeshPrimitiveAttributesAccessorUnsignedInt,    // a uint32 accessor for an attribute glTF gives no formats
-    OneOfMismatch,                                 // a camera with both projections
+    OneOfMismatch,                                 // a camera with both projections, an image with both a bufferView
+                                                   // and a uri, or neither
     CameraYfovGequalPi,                            // a perspective camera's yfov of π or more
     CameraXmagYmagNegative,                        // an orthographic camera's negative xmag or ymag
     ValueNotInRange,                               // a light's colour number outside 0 to 1, a negative intensity, a
@@ -424,7 +425,8 @@ type enum GLTFRule {
     ValueNotInList,                                // a view's target glTF does not define, an image's type the file
                                                    // does not allow
     BufferViewInvalidByteStride,                   // a byteStride on a view of indices or of a sparse accessor's
-    UnsatisfiedDependency,                         // an accessor's byteOffset without a bufferView
+    UnsatisfiedDependency,                         // an accessor's byteOffset without a bufferView, an image's
+                                                   // bufferView without a mimeType
     EmptyEntity,                                   // a FLOAT accessor's min or max empty
     ArrayLengthNotInList,                          // an accessor's min or max of another count than its type's
     InvalidGlValue,                                // an integer accessor's bound outside its component's range
@@ -3774,14 +3776,18 @@ fn void animationReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue>
 
 // What the file's images break as glTF-Validator reads them (40a561d, `lib/src/base/image.dart`'s `fromMap`), each
 // added to `out` in the file's order: a mimeType of a type the file does not allow, as `imageTypeAllowed` says,
-// VALUE_NOT_IN_LIST, as given (`:46`, through `getString`'s list); then its extensions, as `extensionIssues` names
-// them. An image's other rules are refused as it is read, or read with the step that draws texture maps.
+// VALUE_NOT_IN_LIST, as given (`:46`, through `getString`'s list); a bufferView with no mimeType,
+// UNSATISFIED_DEPENDENCY at it (`:51`); both a bufferView and a uri, or neither, ONE_OF_MISMATCH at the image (`:57`);
+// then its extensions, as `extensionIssues` names them. An image's other rules are refused as it is read, or read with
+// the step that draws texture maps.
 fn void imageReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     bool webp = validatorLoads(json: json, name: "EXT_texture_webp");
     bool ktx2 = usedListed(json: json, name: "KHR_texture_basisu");
     for (isize i = 0; i < json.imageCount(); i = i + 1) {
         string at = "/images/${i}";
         Optional<string> given = json.imageAt(at: i).declaredType();   // bound first: kama's KY-89
+        Optional<int64> view = json.imageAt(at: i).viewIndex();
+        Optional<string> uri = json.imageAt(at: i).uriText();
         match (given) {
             case Some(value: media): {
                 if (!imageTypeAllowed(media: media, webp: webp, ktx2: ktx2)) {
@@ -3793,6 +3799,22 @@ fn void imageReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out
             }
             case None: { }
         };
+        match (view) {
+            case Some(value: v): {
+                if (given.isNone()) {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::UnsatisfiedDependency, pointer: at + "/bufferView",
+                        what: "it is ${v}, and the image has no mimeType, which an image in a bufferView needs"));
+                }
+            }
+            case None: { }
+        };
+        if (view.isSome() && uri.isSome()) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::OneOfMismatch, pointer: copy at,
+                what: "it has both a bufferView and a uri, where glTF gives an image's bytes by one"));
+        } else if (view.isNone() && uri.isNone()) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::OneOfMismatch, pointer: copy at,
+                what: "it has neither a bufferView nor a uri, where glTF gives an image's bytes by one"));
+        }
         extensionIssues(json: json, names: json.imageAt(at: i).extensionNameList(), at: at, out: ref out);
     }
 }

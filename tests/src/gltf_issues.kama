@@ -3876,6 +3876,7 @@ fn void gltfPhaseIssueCases(ref Verdicts found) {
 // 2026-12-20, the owner's entries on the image rules, on an image's other rules that read none, and on KTX2 and AVIF.
 fn void gltfImageIssueCases(ref Verdicts found) {
     gltfImageTypeCases(found: ref found);
+    gltfImagePairCases(found: ref found);
 }
 
 // An image's mimeType as the validator's `Image.fromMap` reads it (`lib/src/base/image.dart:46`, through `getString`'s
@@ -3933,4 +3934,53 @@ fn void gltfImageTypeCases(ref Verdicts found) {
     };
     found.add(name: "glTF issues: an image's mimeType that is not a string is refused at it",
               why: give refusal);
+}
+
+// The file's buffer 0 and its view 0, a complete 1×1 PNG, 68 bytes, so glTF-Validator, which reads an image in a view
+// whole, finds nothing in the image itself.
+fn string pngView() {
+    return "\"buffers\": [{\"byteLength\": 68, \"uri\": \"data:application/octet-stream;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=\"}], \"bufferViews\": [{\"buffer\": 0, \"byteLength\": 68}]";
+}
+
+// An image's bufferView and uri as the validator's `Image.fromMap` holds them (`lib/src/base/image.dart:50-58`), after
+// its mimeType: a bufferView with no mimeType, UNSATISFIED_DEPENDENCY at it; then both a bufferView and a uri, or
+// neither, ONE_OF_MISMATCH at the image; each an Error, before the image's extensions. An image glTF-Validator must not
+// fetch keeps an extension it does not load. Each document is listed alike by its npm build.
+fn void gltfImagePairCases(ref Verdicts found) {
+    string start = "{\"asset\": {\"version\": \"2.0\"}, " + pngView() + ", \"images\": [";
+    string pair = start + "{\"bufferView\": 0}, {\"bufferView\": 0, \"mimeType\": \"image/png\", \"uri\": \"a.png\"}, {\"mimeType\": \"image/png\"}, {\"bufferView\": 0, \"uri\": \"a.png\"}, {\"bufferView\": 0, \"mimeType\": \"image/gif\", \"extensions\": {\"EXT_x\": {}}}, {}, {\"uri\": \"a.png\"}, {\"bufferView\": 0, \"mimeType\": \"image/png\"}]}";
+    string D = "/bufferView UNSATISFIED_DEPENDENCY";
+    string O = " ONE_OF_MISMATCH";
+    found.add(name: "glTF issues: an image's bufferView with no mimeType is named at it, UNSATISFIED_DEPENDENCY, a mimeType outside the list satisfying it, and an image with both a bufferView and a uri, or neither, ONE_OF_MISMATCH",
+              why: expect(got: textIssuesOf(json: pair),
+                          want: "/images/0" + D + " | /images/1" + O + " | /images/2" + O + " | /images/3" + D + " | /images/3" + O
+                              + " | /images/4/mimeType VALUE_NOT_IN_LIST | /images/4/extensions/EXT_x UNDECLARED_EXTENSION | /images/5" + O));
+
+    string order = start + "{\"bufferView\": 0, \"uri\": \"a.png\", \"mimeType\": \"image/gif\", \"extensions\": {\"EXT_x\": {}}}, {\"bufferView\": 0, \"uri\": \"a.png\", \"extensions\": {\"EXT_x\": {}}}]}";
+    found.add(name: "glTF issues: an image's UNSATISFIED_DEPENDENCY and ONE_OF_MISMATCH come after its mimeType's and before its extensions'",
+              why: expect(got: textIssuesOf(json: order),
+                          want: "/images/0/mimeType VALUE_NOT_IN_LIST | /images/0" + O + " | /images/0/extensions/EXT_x UNDECLARED_EXTENSION | "
+                              + "/images/1" + D + " | /images/1" + O + " | /images/1/extensions/EXT_x UNDECLARED_EXTENSION"));
+
+    // their words and their severity, each an Error
+    string words = start + "{\"bufferView\": 0}, {\"bufferView\": 0, \"mimeType\": \"image/png\", \"uri\": \"a.png\"}, {}]}";
+    found.add(name: "glTF issues: UNSATISFIED_DEPENDENCY at an image's bufferView says it needs a mimeType, and ONE_OF_MISMATCH at an image says which it has, each an Error",
+              why: expect(got: textRuledOf(json: words, rule: GLTFRule::UnsatisfiedDependency),
+                          want: "/images/0/bufferView: it is 0, and the image has no mimeType, which an image in a bufferView needs\n")
+                 + expect(got: textRuledOf(json: words, rule: GLTFRule::OneOfMismatch),
+                          want: "/images/1: it has both a bufferView and a uri, where glTF gives an image's bytes by one\n"
+                              + "/images/2: it has neither a bufferView nor a uri, where glTF gives an image's bytes by one\n")
+                 + expect(got: textLevelsOf(json: words), want: "UNSATISFIED_DEPENDENCY Error | ONE_OF_MISMATCH Error | ONE_OF_MISMATCH Error"));
+
+    // a uri that is not a string, refused at it, as every member of the wrong type is
+    string typed = "{\"asset\": {\"version\": \"2.0\"}, \"images\": [{\"uri\": 5}]}";
+    Result<GLTF, GLTFError> r = quietly(file: textBytes(s: typed));
+    string refusal = match (r) {
+        case Ok(value: _): "it was read, not refused at /images/0/uri";
+        case Err(error: e): {
+            string at = e.pointer();
+            := at == "/images/0/uri" ? "" : "it was refused at " + at + ": " + e.message();
+        }
+    };
+    found.add(name: "glTF issues: an image's uri that is not a string is refused at it", why: give refusal);
 }

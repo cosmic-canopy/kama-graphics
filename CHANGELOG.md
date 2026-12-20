@@ -5,6 +5,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: an image's bufferView with no mimeType, and an image with both a bufferView and a uri, or neither**
+  (kyoten's rendering.md § Decided, 2026-12-20, the owner's entry on an image's other rules that read no image):
+  `UNSATISFIED_DEPENDENCY` at the `bufferView` and `ONE_OF_MISMATCH` at the image, each an Error, after its `mimeType`'s
+  and before its extensions', as glTF-Validator names them. An image's `uri` is now read, so one that is not a string
+  is refused at it.
 - **Added: an image's type outside the ones the file allows** (kyoten's rendering.md § Decided, 2026-12-20, the
   owner's entries on the image rules, on KTX2 and on AVIF): `VALUE_NOT_IN_LIST`, a Warning, at an image's `mimeType`,
   as glTF-Validator names it: `image/jpeg` and `image/png`, `image/webp` where the validator loads `EXT_texture_webp`,

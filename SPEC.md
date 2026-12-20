@@ -1431,8 +1431,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     as given, its case kept: `image/jpeg` and `image/png`, `image/webp` where the validator loads `EXT_texture_webp`,
     and `image/ktx2` where `extensionsUsed` lists `KHR_texture_basisu`, which the validator does not read, its #177, as
     the extension's specification allows it (kyoten's rendering.md § Decided, 2026-12-20, the owner's entries on KTX2
-    and on AVIF); `image/avif` is none, `EXT_texture_avif` not ratified. A `mimeType` that is not a string is refused
-    at it;
+    and on AVIF); `image/avif` is none, `EXT_texture_avif` not ratified; then a `bufferView` with no `mimeType`,
+    `UNSATISFIED_DEPENDENCY` at it; then both a `bufferView` and a `uri`, or neither, `ONE_OF_MISMATCH` at the image
+    (the owner's entry on an image's other rules that read no image, the same day). A `mimeType` or a `uri` that is not
+    a string is refused at it;
   - **a material's,** in the validator's order: a `baseColorFactor` number outside 0 to 1, its base color map's
     `texCoord` below 0, a `metallicFactor` or `roughnessFactor` outside 0 to 1, its metallic-roughness, normal,
     occlusion and emissive maps' `texCoord` below 0, an `emissiveFactor` number outside 0 to 1, and an `alphaCutoff`

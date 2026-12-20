@@ -1433,8 +1433,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     the extension's specification allows it (kyoten's rendering.md § Decided, 2026-12-20, the owner's entries on KTX2
     and on AVIF); `image/avif` is none, `EXT_texture_avif` not ratified; then a `bufferView` with no `mimeType`,
     `UNSATISFIED_DEPENDENCY` at it; then both a `bufferView` and a `uri`, or neither, `ONE_OF_MISMATCH` at the image
-    (the owner's entry on an image's other rules that read no image, the same day). A `mimeType` or a `uri` that is not
-    a string is refused at it;
+    (the owner's entry on an image's other rules that read no image, the same day); then its `uri`, as a buffer's is
+    held below but for its media type: in a .glb `URI_GLB`, a note, then a data uri that does not parse, one with no
+    `,` among them, `INVALID_URI`, else in a .glb `DATA_URI_GLB`, and any other uri `INVALID_URI` or
+    `NON_RELATIVE_URI`, a data uri's own data, its media type against its content among it, read with the header read.
+    A `mimeType` or a `uri` that is not a string is refused at it;
   - **a material's,** in the validator's order: a `baseColorFactor` number outside 0 to 1, its base color map's
     `texCoord` below 0, a `metallicFactor` or `roughnessFactor` outside 0 to 1, its metallic-roughness, normal,
     occlusion and emissive maps' `texCoord` below 0, an `emissiveFactor` number outside 0 to 1, and an `alphaCutoff`

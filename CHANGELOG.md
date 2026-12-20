@@ -5,6 +5,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: an image's uri held as a buffer's** (kyoten's rendering.md § Decided, 2026-12-20, the owner's entry on an
+  image's other rules that read no image): in a .glb `URI_GLB`, a note, and a data uri's `DATA_URI_GLB`, a Warning; a
+  data uri that does not parse, one with no `,` among them, `INVALID_URI`; and any other uri, `INVALID_URI` or
+  `NON_RELATIVE_URI`, as glTF-Validator names them, after the image's `ONE_OF_MISMATCH` and before its extensions'.
 - **Added: an image's bufferView with no mimeType, and an image with both a bufferView and a uri, or neither**
   (kyoten's rendering.md § Decided, 2026-12-20, the owner's entry on an image's other rules that read no image):
   `UNSATISFIED_DEPENDENCY` at the `bufferView` and `ONE_OF_MISMATCH` at the image, each an Error, after its `mimeType`'s

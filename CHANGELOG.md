@@ -5,6 +5,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: an extension glTF-Validator loads on an object it has no reader of it for** (kyoten's rendering.md § Decided,
+  2026-12-19, the owner's entry on the three rules beside `UNDECLARED_EXTENSION`): `UNEXPECTED_EXTENSION_OBJECT`, an
+  Error, at it, after `TYPE_MISMATCH`, where `extensionsUsed` lists one of the validator's 22 on a kind of object it
+  does not apply to, `KHR_mesh_quantization` on any, or one inside another extension. Nothing inside it is read.
 - **Added: an object's extension whose value is not an object** (kyoten's rendering.md § Decided, 2026-12-19, the
   owner's entry on the three rules beside `UNDECLARED_EXTENSION`): `TYPE_MISMATCH`, an Error, at it, before
   `UNDECLARED_EXTENSION`, listed or not, as glTF-Validator names it as it reads the object's `extensions`, its words

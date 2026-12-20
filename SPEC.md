@@ -1391,6 +1391,15 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     beside `UNDECLARED_EXTENSION`): at each place `UNDECLARED_EXTENSION` is named, before it, listed or not. An
     extension the loader reads, listed or not, is refused where its value is not an object, null among them, as every
     member it reads of the wrong type is;
+  - **an extension the validator loads on an object it has no reader of it for,** `UNEXPECTED_EXTENSION_OBJECT` at it,
+    an Error, after `TYPE_MISMATCH`, in place of `UNDECLARED_EXTENSION`, which names one it does not load (kyoten's
+    rendering.md § Decided, 2026-12-19, the owner's entry on the three rules beside `UNDECLARED_EXTENSION`): one of its
+    22 `extensionsUsed` lists anywhere but where the validator's source at 40a561d has a reader of it, the file's
+    `KHR_lights_punctual` and `KHR_materials_variants`, a node's `KHR_lights_punctual` and the three `KHR_node_*`, a
+    material's 13 material extensions, a primitive's `KHR_materials_variants`, a texture's `EXT_texture_webp`, a texture
+    map's `KHR_texture_transform` and a channel target's `KHR_animation_pointer`, so `KHR_mesh_quantization` everywhere
+    and every extension inside another. Nothing inside it is read for any rule here, as the validator reads nothing
+    after naming it;
   - **an accessor's,** used or not, in the validator's order: a `byteOffset` without a `bufferView`,
     `UNSATISFIED_DEPENDENCY` at it; its `min`, then its `max`, a FLOAT accessor's empty, `EMPTY_ENTITY`, else of another
     count than its type's, `ARRAY_LENGTH_NOT_IN_LIST`, and an integer accessor's of another count,

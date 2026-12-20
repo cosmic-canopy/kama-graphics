@@ -5,6 +5,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a material's extension that stands alone beside another** (kyoten's rendering.md § Decided, 2026-12-19, the
+  owner's entry on the three rules beside `UNDECLARED_EXTENSION`): `MULTIPLE_EXTENSIONS`, a Warning, at a listed
+  `KHR_materials_unlit` or `KHR_materials_pbrSpecularGlossiness` on a material with another extension, as
+  glTF-Validator names it. What is inside it is still read.
 - **Added: an extension glTF-Validator loads on an object it has no reader of it for** (kyoten's rendering.md § Decided,
   2026-12-19, the owner's entry on the three rules beside `UNDECLARED_EXTENSION`): `UNEXPECTED_EXTENSION_OBJECT`, an
   Error, at it, after `TYPE_MISMATCH`, where `extensionsUsed` lists one of the validator's 22 on a kind of object it

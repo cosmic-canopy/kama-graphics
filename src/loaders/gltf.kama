@@ -448,6 +448,7 @@ type enum GLTFRule {
     TypeMismatch,                                  // an object's extension whose value is not an object
     UnexpectedExtensionObject,                     // an extension glTF-Validator loads on an object it has no reader
                                                    // of it for
+    MultipleExtensions,                            // a material's extension that stands alone beside another
     UnknownAssetMinorVersion,                      // a minor version past glTF 2.0's
     GlbChunkLengthUnaligned,                       // a .glb chunk's length not a multiple of 4
     GlbUnexpectedBinChunk,                         // a .glb's BIN chunk not its second
@@ -551,6 +552,7 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case UndeclaredExtension: GLTFSeverity::Error;
         case TypeMismatch: GLTFSeverity::Error;
         case UnexpectedExtensionObject: GLTFSeverity::Error;
+        case MultipleExtensions: GLTFSeverity::Warning;
         case UnknownAssetMinorVersion: GLTFSeverity::Warning;
         case GlbChunkLengthUnaligned: GLTFSeverity::Error;
         case GlbUnexpectedBinChunk: GLTFSeverity::Error;
@@ -653,6 +655,7 @@ fn string codeOf(GLTFRule rule) {
         case UndeclaredExtension: "UNDECLARED_EXTENSION";
         case TypeMismatch: "TYPE_MISMATCH";
         case UnexpectedExtensionObject: "UNEXPECTED_EXTENSION_OBJECT";
+        case MultipleExtensions: "MULTIPLE_EXTENSIONS";
         case UnknownAssetMinorVersion: "UNKNOWN_ASSET_MINOR_VERSION";
         case GlbChunkLengthUnaligned: "GLB_CHUNK_LENGTH_UNALIGNED";
         case GlbUnexpectedBinChunk: "GLB_UNEXPECTED_BIN_CHUNK";
@@ -1267,7 +1270,8 @@ fn DynamicArray<string> extensionListIssues(const ref Optional<DynamicArray<stri
 fn void extensionIssues(const ref GltfJson json, const ref DynamicArray<GltfExtensionName> names, const ref string at,
                         ref DynamicArray<GLTFIssue> out) {
     for (isize k = 0; k < names.length(); k = k + 1) {
-        extensionIssue(json: json, ext: names[k], place: ExtensionPlace::Other, at: at, out: ref out);
+        extensionIssue(json: json, ext: names[k], place: ExtensionPlace::Other, members: names.length(), at: at,
+                       out: ref out);
     }
 }
 
@@ -1306,8 +1310,10 @@ fn bool describedAt(ExtensionPlace place, const ref string name) {
 // owner's entry on the three rules beside UNDECLARED_EXTENSION); then, where the file's extensionsUsed does not list
 // it, UNDECLARED_EXTENSION (the owner's "Hand-read names now"), an extension being loaded only where the list names it
 // (`lib/src/context.dart:206`); else, where the validator loads it and has no reader of it at `place`,
-// UNEXPECTED_EXTENSION_OBJECT, after which it reads nothing inside it, as the loader reads nothing inside one there.
-fn void extensionIssue(const ref GltfJson json, const ref GltfExtensionName ext, ExtensionPlace place,
+// UNEXPECTED_EXTENSION_OBJECT, after which it reads nothing inside it, as the loader reads nothing inside one there;
+// else, where it stands alone, as `standsAlone` says, and the object's `extensions` has `members` beside it,
+// MULTIPLE_EXTENSIONS, after which what is inside it is still read.
+fn void extensionIssue(const ref GltfJson json, const ref GltfExtensionName ext, ExtensionPlace place, isize members,
                        const ref string at, ref DynamicArray<GLTFIssue> out) {
     string pointer = at + "/extensions/" + keyed(key: ext.name());
     if (ext.kind() != ValueKind::Object) {
@@ -1320,7 +1326,18 @@ fn void extensionIssue(const ref GltfJson json, const ref GltfExtensionName ext,
     } else if (validatorReads(name: ext.name()) && !describedAt(place: place, name: ext.name())) {
         out.add(item: GLTFIssue.holding(rule: GLTFRule::UnexpectedExtensionObject, pointer: copy pointer,
             what: "the extension does not apply to an object of this kind, so nothing inside it is read"));
+    } else if (members > 1 && standsAlone(place: place, name: ext.name())) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::MultipleExtensions, pointer: copy pointer,
+            what: "the extension stands alone, so it may conflict with the object's other extensions"));
     }
+}
+
+// Whether glTF-Validator's descriptor of extension `name` at `place` is `standalone`, an extension it warns of beside
+// any other (40a561d, `lib/src/ext/extensions.dart:83`): a material's KHR_materials_unlit and
+// KHR_materials_pbrSpecularGlossiness alone.
+fn bool standsAlone(ExtensionPlace place, const ref string name) {
+    return place == ExtensionPlace::Material
+        && (name == "KHR_materials_unlit" || name == "KHR_materials_pbrSpecularGlossiness");
 }
 
 // A JSON value's kind in words, as an issue names it.
@@ -1640,7 +1657,8 @@ fn void nodeIssues(const ref GltfJson json, bool lights, bool notes, ref Dynamic
         }
         DynamicArray<GltfExtensionName> names = json.nodeAt(at: i).extensionNameList();
         for (isize n = 0; n < names.length(); n = n + 1) {
-            extensionIssue(json: json, ext: names[n], place: ExtensionPlace::Node, at: "/nodes/${i}", out: ref out);
+            extensionIssue(json: json, ext: names[n], place: ExtensionPlace::Node, members: names.length(),
+                           at: "/nodes/${i}", out: ref out);
             if (validatorLoads(json: json, name: names[n].name()) && (lights || names[n].name() != "KHR_lights_punctual")) {
                 extensionIssues(json: json, names: json.nodeAt(at: i).extensionInnerNameList(name: names[n].name()),
                                 at: "/nodes/${i}/extensions/" + keyed(key: names[n].name()), out: ref out);
@@ -2457,7 +2475,7 @@ fn void meshReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
             DynamicArray<GltfExtensionName> primitiveNames = json.meshAt(at: m).primitiveList()[j].extensionNameList();
             for (isize n = 0; n < primitiveNames.length(); n = n + 1) {
                 extensionIssue(json: json, ext: primitiveNames[n], place: ExtensionPlace::Primitive,
-                               at: "/meshes/${m}/primitives/${j}", out: ref out);
+                               members: primitiveNames.length(), at: "/meshes/${m}/primitives/${j}", out: ref out);
                 if (primitiveNames[n].name() == "KHR_materials_variants" && validatorLoads(json: json, name: primitiveNames[n].name())) {
                     mappingNameIssues(json: json, primitive: json.meshAt(at: m).primitiveList()[j],
                                       at: "/meshes/${m}/primitives/${j}/extensions/KHR_materials_variants", out: ref out);
@@ -3720,7 +3738,7 @@ fn void animationReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue>
                     DynamicArray<GltfExtensionName> names = channel.targetOf().extensionNameList();
                     for (isize n = 0; n < names.length(); n = n + 1) {
                         extensionIssue(json: json, ext: names[n], place: ExtensionPlace::ChannelTarget,
-                                       at: at + "/channels/${c}/target", out: ref out);
+                                       members: names.length(), at: at + "/channels/${c}/target", out: ref out);
                         if (names[n].name() == "KHR_animation_pointer" && validatorLoads(json: json, name: names[n].name())) {
                             extensionIssues(json: json, names: channel.targetOf().pointerNameList(),
                                             at: at + "/channels/${c}/target/extensions/KHR_animation_pointer", out: ref out);
@@ -3765,8 +3783,8 @@ fn void textureReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> o
     for (isize i = 0; i < json.textureCount(); i = i + 1) {
         DynamicArray<GltfExtensionName> names = json.textureAt(at: i).extensionNameList();
         for (isize n = 0; n < names.length(); n = n + 1) {
-            extensionIssue(json: json, ext: names[n], place: ExtensionPlace::Texture, at: "/textures/${i}",
-                           out: ref out);
+            extensionIssue(json: json, ext: names[n], place: ExtensionPlace::Texture, members: names.length(),
+                           at: "/textures/${i}", out: ref out);
             if (names[n].name() == "EXT_texture_webp" && validatorLoads(json: json, name: names[n].name())) {
                 extensionIssues(json: json, names: json.textureAt(at: i).extensionSourceNameList(k: 1),
                                 at: "/textures/${i}/extensions/EXT_texture_webp", out: ref out);
@@ -3793,7 +3811,8 @@ fn void sceneReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out
 fn void rootExtensionIssues(const ref GltfJson json, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
     DynamicArray<GltfExtensionName> names = json.extensionNameList();
     for (isize k = 0; k < names.length(); k = k + 1) {
-        extensionIssue(json: json, ext: names[k], place: ExtensionPlace::Root, at: "", out: ref out);
+        extensionIssue(json: json, ext: names[k], place: ExtensionPlace::Root, members: names.length(), at: "",
+                       out: ref out);
         if (names[k].name() == "KHR_lights_punctual" && validatorLoads(json: json, name: names[k].name())) {
             lightIssues(json: json, lights: lights, notes: notes, out: ref out);
             if (lights) {
@@ -4148,7 +4167,8 @@ fn void coordIssues(const ref GltfJson json, const ref Optional<GltfTextureInfoJ
         case Some(value: t): {
             DynamicArray<GltfExtensionName> names = t.extensionNameList();
             for (isize n = 0; n < names.length(); n = n + 1) {
-                extensionIssue(json: json, ext: names[n], place: ExtensionPlace::TextureInfo, at: at, out: ref out);
+                extensionIssue(json: json, ext: names[n], place: ExtensionPlace::TextureInfo, members: names.length(),
+                               at: at, out: ref out);
                 if (names[n].name() == "KHR_texture_transform" && usedListed(json: json, name: names[n].name())) {
                     match (t.transformCoord()) {
                         case Some(value: c): {
@@ -4237,7 +4257,8 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
             };
             DynamicArray<GltfExtensionName> names = material.extensionNameList();
             for (isize n = 0; n < names.length(); n = n + 1) {
-                extensionIssue(json: json, ext: names[n], place: ExtensionPlace::Material, at: at, out: ref out);
+                extensionIssue(json: json, ext: names[n], place: ExtensionPlace::Material, members: names.length(),
+                               at: at, out: ref out);
                 int64 e = materialExtensionNumber(name: names[n].name());
                 bool listed = usedListed(json: json, name: names[n].name());
                 for (isize k = 0; k < materialExtensionMapCount(); k = k + 1) {

@@ -1400,6 +1400,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     map's `KHR_texture_transform` and a channel target's `KHR_animation_pointer`, so `KHR_mesh_quantization` everywhere
     and every extension inside another. Nothing inside it is read for any rule here, as the validator reads nothing
     after naming it;
+  - **a material's extension that stands alone beside another,** `MULTIPLE_EXTENSIONS` at it, a Warning, after
+    `TYPE_MISMATCH` and before what is inside it, which is still read (kyoten's rendering.md § Decided, 2026-12-19, the
+    owner's entry on the three rules beside `UNDECLARED_EXTENSION`): a `KHR_materials_unlit` or
+    `KHR_materials_pbrSpecularGlossiness` `extensionsUsed` lists, on a material whose `extensions` has another member,
+    listed or not, of any value, a name the file gives twice one member, as the validator's source at 40a561d marks
+    those two descriptors `standalone`;
   - **an accessor's,** used or not, in the validator's order: a `byteOffset` without a `bufferView`,
     `UNSATISFIED_DEPENDENCY` at it; its `min`, then its `max`, a FLOAT accessor's empty, `EMPTY_ENTITY`, else of another
     count than its type's, `ARRAY_LENGTH_NOT_IN_LIST`, and an integer accessor's of another count,

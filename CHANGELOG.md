@@ -5,6 +5,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Changed: a node whose every extension is `UNEXPECTED_EXTENSION_OBJECT` is `NODE_EMPTY`** (kyoten's rendering.md
+  § Decided, 2026-12-19, the owner's entry on the three rules beside `UNDECLARED_EXTENSION`), as glTF-Validator keeps
+  no extension it names so, so a node holding only those holds nothing to it.
 - **Added: a material's extension that stands alone beside another** (kyoten's rendering.md § Decided, 2026-12-19, the
   owner's entry on the three rules beside `UNDECLARED_EXTENSION`): `MULTIPLE_EXTENSIONS`, a Warning, at a listed
   `KHR_materials_unlit` or `KHR_materials_pbrSpecularGlossiness` on a material with another extension, as

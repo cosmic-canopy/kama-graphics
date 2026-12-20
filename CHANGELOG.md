@@ -5,6 +5,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: an image's type outside the ones the file allows** (kyoten's rendering.md § Decided, 2026-12-20, the
+  owner's entries on the image rules, on KTX2 and on AVIF): `VALUE_NOT_IN_LIST`, a Warning, at an image's `mimeType`,
+  as glTF-Validator names it: `image/jpeg` and `image/png`, `image/webp` where the validator loads `EXT_texture_webp`,
+  and `image/ktx2` where the file lists `KHR_texture_basisu`, which the validator does not read. An image's `mimeType`
+  is now read, so one that is not a string is refused at it.
 - **Changed: a node whose every extension is `UNEXPECTED_EXTENSION_OBJECT` is `NODE_EMPTY`** (kyoten's rendering.md
   § Decided, 2026-12-19, the owner's entry on the three rules beside `UNDECLARED_EXTENSION`), as glTF-Validator keeps
   no extension it names so, so a node holding only those holds nothing to it.

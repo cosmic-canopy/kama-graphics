@@ -1327,15 +1327,15 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
   once, at its JSON pointer, or a .glb's framing at its byte, as glTF-Validator would report it (its `main` at 40a561d;
   kyoten's rendering.md § Decided, 2026-12-16), so an author finds the same issue in the validator's report. So far a
-  .glb's framing, the file's own, an object's undeclared extensions, the buffer, buffer view, accessor, camera, mesh,
-  material, node and light rules, in the validator's order (its `lib/src/base/gltf.dart`'s `fromMap`): a .glb's framing
-  first; then what it finds as it reads the file, the file's own, then the accessors', the animations', the buffers',
-  the views', the cameras', the images', the materials', each primitive's own and its mesh's, the nodes', the samplers',
-  the scenes', the skins', the textures' and the root's own extensions', the lights' among them, a kind `loadCameras()`
-  or `loadLights()` turned off not listed, and the root's `EXT_structural_metadata`'s, which the validator does not
-  read; then what it finds as it links the file, the sparse accessors', then each primitive's, the meshes in the file's
-  order, then the animations'; then what it finds once the file is linked; then a .glb's BIN chunk's; then the data of
-  the accessors the meshes and the skins read; and last each skinned primitive's influences:
+  .glb's framing, the file's own, an object's undeclared extensions, the buffer, buffer view, accessor, camera, image,
+  mesh, material, node and light rules, in the validator's order (its `lib/src/base/gltf.dart`'s `fromMap`): a .glb's
+  framing first; then what it finds as it reads the file, the file's own, then the accessors', the animations', the
+  buffers', the views', the cameras', the images', the materials', each primitive's own and its mesh's, the nodes', the
+  samplers', the scenes', the skins', the textures' and the root's own extensions', the lights' among them, a kind
+  `loadCameras()` or `loadLights()` turned off not listed, and the root's `EXT_structural_metadata`'s, which the
+  validator does not read; then what it finds as it links the file, the sparse accessors', then each primitive's, the
+  meshes in the file's order, then the animations'; then what it finds once the file is linked; then a .glb's BIN
+  chunk's; then the data of the accessors the meshes and the skins read; and last each skinned primitive's influences:
   - **a .glb's framing,** each at the byte of the chunk header it is found in, in the order the validator's GLB reader
     comes to it: a chunk's length not a multiple of 4, `GLB_CHUNK_LENGTH_UNALIGNED`; a BIN chunk after a chunk of
     another type, not second, `GLB_UNEXPECTED_BIN_CHUNK`; an empty BIN chunk, `GLB_EMPTY_BIN_CHUNK`, a note; a chunk of
@@ -1427,6 +1427,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **a camera's,** in the validator's order: both projections, `ONE_OF_MISMATCH` at the camera, read as its `type`;
     then of the projection its `type` names alone, as the validator parses that one, a `yfov` of π or more,
     `CAMERA_YFOV_GEQUAL_PI` at its `perspective`, and a negative `xmag`, then `ymag`, `CAMERA_XMAG_YMAG_NEGATIVE` at it;
+  - **an image's,** in the validator's order: a `mimeType` of a type the file does not allow, `VALUE_NOT_IN_LIST` at it,
+    as given, its case kept: `image/jpeg` and `image/png`, `image/webp` where the validator loads `EXT_texture_webp`,
+    and `image/ktx2` where `extensionsUsed` lists `KHR_texture_basisu`, which the validator does not read, its #177, as
+    the extension's specification allows it (kyoten's rendering.md § Decided, 2026-12-20, the owner's entries on KTX2
+    and on AVIF); `image/avif` is none, `EXT_texture_avif` not ratified. A `mimeType` that is not a string is refused
+    at it;
   - **a material's,** in the validator's order: a `baseColorFactor` number outside 0 to 1, its base color map's
     `texCoord` below 0, a `metallicFactor` or `roughnessFactor` outside 0 to 1, its metallic-roughness, normal,
     occlusion and emissive maps' `texCoord` below 0, an `emissiveFactor` number outside 0 to 1, and an `alphaCutoff`

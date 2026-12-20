@@ -421,7 +421,8 @@ type enum GLTFRule {
     AccessorJointsUsedZeroWeight,                  // a skinned vertex's joint other than 0 with a weight of 0
     MaterialAlphaCutoffInvalidMode,                // an alphaCutoff where alphaMode is not MASK
     BufferViewTooBigByteStride,                    // a view's byteStride past its byteLength
-    ValueNotInList,                                // a view's target glTF does not define
+    ValueNotInList,                                // a view's target glTF does not define, an image's type the file
+                                                   // does not allow
     BufferViewInvalidByteStride,                   // a byteStride on a view of indices or of a sparse accessor's
     UnsatisfiedDependency,                         // an accessor's byteOffset without a bufferView
     EmptyEntity,                                   // a FLOAT accessor's min or max empty
@@ -694,6 +695,7 @@ type resource GLTFIssue {
     friend dataCoordIssues[holding];
     friend viewIssues[holding];
     friend accessorReadIssues[holding];
+    friend imageReadIssues[holding];
     friend accessorLinkIssues[holding];
     friend meshReadIssues[holding];
     friend boundIssues[holding];
@@ -3771,12 +3773,48 @@ fn void animationReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue>
 }
 
 // What the file's images break as glTF-Validator reads them (40a561d, `lib/src/base/image.dart`'s `fromMap`), each
-// added to `out` in the file's order: each one's extensions, as `extensionIssues` names them. An image's other rules
-// are refused as it is read, or read with the step that draws texture maps.
+// added to `out` in the file's order: a mimeType of a type the file does not allow, as `imageTypeAllowed` says,
+// VALUE_NOT_IN_LIST, as given (`:46`, through `getString`'s list); then its extensions, as `extensionIssues` names
+// them. An image's other rules are refused as it is read, or read with the step that draws texture maps.
 fn void imageReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+    bool webp = validatorLoads(json: json, name: "EXT_texture_webp");
+    bool ktx2 = usedListed(json: json, name: "KHR_texture_basisu");
     for (isize i = 0; i < json.imageCount(); i = i + 1) {
-        extensionIssues(json: json, names: json.imageAt(at: i).extensionNameList(), at: "/images/${i}", out: ref out);
+        string at = "/images/${i}";
+        Optional<string> given = json.imageAt(at: i).declaredType();   // bound first: kama's KY-89
+        match (given) {
+            case Some(value: media): {
+                if (!imageTypeAllowed(media: media, webp: webp, ktx2: ktx2)) {
+                    string shown = media.isEmpty() ? "empty" : copy media;
+                    string allowed = imageTypesWords(webp: webp, ktx2: ktx2);
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInList, pointer: at + "/mimeType",
+                                                    what: "it is ${shown}, where glTF allows ${allowed}"));
+                }
+            }
+            case None: { }
+        };
+        extensionIssues(json: json, names: json.imageAt(at: i).extensionNameList(), at: at, out: ref out);
     }
+}
+
+// Whether an image may declare the type `media`: image/jpeg or image/png, glTF's own; image/webp where `webp`, the file
+// loading EXT_texture_webp, as glTF-Validator adds it (40a561d,
+// `lib/src/ext/EXT_texture_webp/ext_texture_webp.dart:32`); and image/ktx2 where `ktx2`, the file listing
+// KHR_texture_basisu, which the validator does not read, its issue #177, as the extension's specification allows it
+// (`KHR_texture_basisu/README.md:32`; kyoten's rendering.md § Decided, 2026-12-20, the owner's entry on KTX2).
+// image/avif is none: EXT_texture_avif is not ratified (the owner's entry on AVIF, the same day).
+fn bool imageTypeAllowed(const ref string media, bool webp, bool ktx2) {
+    return media == "image/jpeg" || media == "image/png" || (webp && media == "image/webp")
+        || (ktx2 && media == "image/ktx2");
+}
+
+// The types `imageTypeAllowed` allows, in words.
+fn string imageTypesWords(bool webp, bool ktx2) {
+    string core = "image/jpeg and image/png";
+    if (webp && ktx2) { return core + ", image/webp under EXT_texture_webp and image/ktx2 under KHR_texture_basisu"; }
+    if (webp) { return core + ", and image/webp under EXT_texture_webp"; }
+    if (ktx2) { return core + ", and image/ktx2 under KHR_texture_basisu"; }
+    return core;
 }
 
 // What the file's samplers break as glTF-Validator reads them (40a561d, `lib/src/base/sampler.dart`'s `fromMap`), each

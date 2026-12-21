@@ -1605,8 +1605,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     the validator skips; and the features are `ImageInfo`'s, where the validator names them from a PNG's iCCP, gAMA,
     cHRM and pHYs and a WebP's VP8X flags alone, so a JPEG's ICC profile, a PNG's cICP and an APNG's frames count, each
     one glTF's specification has said an image should not carry since its PR #2663, which the validator has not
-    followed, its #21 (the owner's entry on what the rule reads, 2026-12-21), and a WebP is animated by more than one
-    frame, where the validator reads its flag;
+    followed, its #21 (the owner's entry on what the rule reads, 2026-12-21); a cHRM within 0.001 of sRGB's primaries
+    is sRGB's, as `ImageInfo` names them, where the validator holds it to their exact values; and a WebP is animated by
+    more than one frame, where the validator reads its flag;
   - **the data of each accessor a primitive or a skin reads,** after every other kind's, each accessor's once however
     many primitives or skins read it, in the order the validator checks the data after it links the file
     (`lib/src/data_access/validate_accessors.dart`), the order it gives each accessor its first checker: each FLOAT

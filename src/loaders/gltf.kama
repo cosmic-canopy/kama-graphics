@@ -55,6 +55,8 @@ import {
     graphics::loaders::gltf::validMorphName, graphics::loaders::gltf::hasMorphFormats, graphics::loaders::gltf::morphFormatAllowed,
     graphics::loaders::gltf::morphAllowedWords, graphics::loaders::gltf::targetsLinked, graphics::loaders::gltf::targetsRead,
     graphics::loaders::gltf::emptyTargetHeld,
+    image::header::readHeader as readImageHeader, image::header::formatOf, image::ImageInfo, image::ImageError,
+    image::ImageErrorKind, image::ImageFormat, image::DecodeOptions, image::ColorSpace, image::Primaries, image::Transfer,
     Resolver,
 };
 export {
@@ -471,7 +473,16 @@ type enum GLTFRule {
     AccessorIndexTriangleDegenerate,               // a TRIANGLES primitive's triangles with two indices the same
     NodeEmpty,                                     // a node that is no joint and holds nothing
     NodeSkinnedMeshNonRoot,                        // a node with a skin and a parent
-    UnusedObject                                   // an object nothing in the file names
+    UnusedObject,                                  // an object nothing in the file names
+    IoError,                                       // an image's file the resolver could not read
+    ImageUnrecognizedFormat,                       // an image's bytes of no format the file reads
+    ImageUnexpectedEos,                            // an image's bytes that end before its header does
+    ImageDataInvalid,                              // an image's header that does not read
+    ImageNonEnabledMimeType,                       // an image of a type whose extension the file does not list
+    ImageMimeTypeInvalid,                          // an image's mimeType other than its bytes' type
+    ImageNpotDimensions,                           // an image's side not a power of two, a note
+    ImageFeaturesUnsupported                       // an image's colour other than sRGB or linear, non-square pixels
+                                                   // or frames, which a texture does not use
 }
 
 // How much an issue weighs, glTF-Validator's four levels (40a561d, `lib/src/errors.dart`'s `Severity`; kyoten's
@@ -578,6 +589,14 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case NodeEmpty: GLTFSeverity::Information;
         case NodeSkinnedMeshNonRoot: GLTFSeverity::Information;
         case UnusedObject: GLTFSeverity::Information;
+        case IoError: GLTFSeverity::Error;
+        case ImageUnrecognizedFormat: GLTFSeverity::Warning;
+        case ImageUnexpectedEos: GLTFSeverity::Error;
+        case ImageDataInvalid: GLTFSeverity::Error;
+        case ImageNonEnabledMimeType: GLTFSeverity::Error;
+        case ImageMimeTypeInvalid: GLTFSeverity::Error;
+        case ImageNpotDimensions: GLTFSeverity::Information;
+        case ImageFeaturesUnsupported: GLTFSeverity::Warning;
     };
 }
 
@@ -683,6 +702,14 @@ fn string codeOf(GLTFRule rule) {
         case NodeEmpty: "NODE_EMPTY";
         case NodeSkinnedMeshNonRoot: "NODE_SKINNED_MESH_NON_ROOT";
         case UnusedObject: "UNUSED_OBJECT";
+        case IoError: "IO_ERROR";
+        case ImageUnrecognizedFormat: "IMAGE_UNRECOGNIZED_FORMAT";
+        case ImageUnexpectedEos: "IMAGE_UNEXPECTED_EOS";
+        case ImageDataInvalid: "IMAGE_DATA_INVALID";
+        case ImageNonEnabledMimeType: "IMAGE_NON_ENABLED_MIME_TYPE";
+        case ImageMimeTypeInvalid: "IMAGE_MIME_TYPE_INVALID";
+        case ImageNpotDimensions: "IMAGE_NPOT_DIMENSIONS";
+        case ImageFeaturesUnsupported: "IMAGE_FEATURES_UNSUPPORTED";
     };
 }
 
@@ -705,6 +732,7 @@ type resource GLTFIssue {
     friend viewIssues[holding];
     friend accessorReadIssues[holding];
     friend imageReadIssues[holding];
+    friend imageFacts[holding];
     friend accessorLinkIssues[holding];
     friend imageLinkIssues[holding];
     friend sourceTypeIssue[holding];
@@ -1558,6 +1586,11 @@ fn string mediaTypeOf(const ref string uri) {
     };
 }
 
+// What a buffer's or an image's uri names, as `uriIssues` reads it, glTF-Validator's `UriData.parse` and `getUri` (40a561d,
+// `lib/src/base/image.dart:69-74`): its own data, a data uri that parses; a file, any other uri that parses, with a
+// scheme or not; or nothing, a uri that does not parse.
+type enum UriKind { Data, File, Unparsed }
+
 // What a uri, `uri` at `at`, of a buffer or an image, `holder` naming which, breaks, added to `out` as glTF-Validator
 // finds it (40a561d, `lib/src/base/buffer.dart:48-80` and `lib/src/base/image.dart:63-80`, with `getUri` in
 // `lib/src/utils.dart:171-183`), in its order: in a .glb (`glb`), a uri at all, URI_GLB, a note, only where `notes`
@@ -1565,10 +1598,9 @@ fn string mediaTypeOf(const ref string uri) {
 // INVALID_URI, else in a .glb DATA_URI_GLB; and any other uri whose scheme is not one, INVALID_URI, or that is not a
 // relative reference, NON_RELATIVE_URI, named for the first it has of a scheme, an authority, an absolute path, a query
 // and a fragment, as Dart's `Uri.parse` reads it. Dart's other refusals of a uri, an authority's port or IP literal,
-// are not checked here, nor a data uri's own data. Whether it is a data uri that parses, which its holder holds to the
-// media types it allows.
-fn bool uriIssues(const ref string uri, const ref string at, const ref string holder, bool glb, bool notes,
-                  ref DynamicArray<GLTFIssue> out) {
+// are not checked here, nor a data uri's own data. What it names, as `UriKind` says.
+fn UriKind uriIssues(const ref string uri, const ref string at, const ref string holder, bool glb, bool notes,
+                     ref DynamicArray<GLTFIssue> out) {
     if (glb && notes) {
         out.add(item: GLTFIssue.holding(rule: GLTFRule::UriGlb, pointer: copy at,
             what: "a .glb's ${holder} names its data by a uri, where a .glb usually holds it in its BIN chunk"));
@@ -1579,13 +1611,13 @@ fn bool uriIssues(const ref string uri, const ref string at, const ref string ho
                                                      : "it has no ',', where a data uri's media type and its parameters end at one";
         if (!fault.isEmpty()) {
             out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidUri, pointer: copy at, what: copy fault));
-            return false;
+            return UriKind::Unparsed;
         }
         if (glb) {
             out.add(item: GLTFIssue.holding(rule: GLTFRule::DataUriGlb, pointer: copy at,
                 what: "a .glb's ${holder} holds its data in a data uri, as text, where its BIN chunk would hold it as bytes"));
         }
-        return true;
+        return UriKind::Data;
     }
     isize n = uri.length();
     isize colon = -1;
@@ -1600,12 +1632,15 @@ fn bool uriIssues(const ref string uri, const ref string at, const ref string ho
     }
     string scheme = colon > 0 ? uri.substring(start: 0, end: colon) : "";
     string why = "";
+    UriKind kind = UriKind::File;
     if (colon == 0) {
         out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidUri, pointer: copy at,
             what: "it is ${uri}, whose scheme is empty, where a scheme is a letter, then letters, digits, '+', '-' or '.'"));
+        kind = UriKind::Unparsed;
     } else if (colon > 0 && !schemeNamed(uri: uri, end: colon)) {
         out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidUri, pointer: copy at,
             what: "it is ${uri}, whose scheme, ${scheme}, is not one, where a scheme is a letter, then letters, digits, '+', '-' or '.'"));
+        kind = UriKind::Unparsed;
     } else {
         if (colon > 0) { why = "has a scheme"; }
         else if (uri.startsWith(prefix: "//")) { why = "has an authority"; }
@@ -1617,7 +1652,7 @@ fn bool uriIssues(const ref string uri, const ref string at, const ref string ho
                 what: "it is ${uri}, which ${why}, where glTF's uris are relative to the file"));
         }
     }
-    return false;
+    return kind;
 }
 
 // What each buffer's uri breaks, added to `out` as glTF-Validator's `Buffer.fromMap` finds it (40a561d,
@@ -1630,7 +1665,7 @@ fn void bufferIssues(const ref GltfJson json, bool glb, bool notes, ref DynamicA
         match (given) {
             case Some(value: uri): {
                 string at = "/buffers/${b}/uri";
-                if (uriIssues(uri: uri, at: at, holder: "buffer", glb: glb, notes: notes, out: ref out)) {
+                if (uriIssues(uri: uri, at: at, holder: "buffer", glb: glb, notes: notes, out: ref out) == UriKind::Data) {
                     string media = mediaTypeOf(uri: uri);
                     string lower = copy media;
                     lower = lower.toLower();
@@ -2730,7 +2765,7 @@ type resource GLTFParser {
     DynamicArray<DynamicArray<uint8>> buffers;
     DynamicArray<isize> lengths;
 
-    friend built[holding, buildMeshes, document, heldRefusal];
+    friend built[holding, buildMeshes, document, heldRefusal, imageIssues];
 
     ctor holding(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths) {
         this.json = give json;
@@ -2740,6 +2775,61 @@ type resource GLTFParser {
 
     // The document the parser holds, for the scenes built from it.
     const fn const ref GltfJson document() { return this.json; }
+
+    // What the file's images break once read, as glTF-Validator's resources loader reads them, its `_loadImages`
+    // (40a561d, `lib/src/data_access/resources_loader.dart:159-260`), each added to `out` in the file's order: an image
+    // keeping none of its extensions, as `keepsExtension` says (`:175`), is read by `imageFacts` from the first it has
+    // of its file, its data uri's data where that is what the uri declares, as `dataUnfit` says, and its view's bytes in
+    // its buffer (`:176-193`, `lib/src/base/image.dart:118-127`); a file `held` could not have is IO_ERROR at its uri
+    // (`:197-201`). The type each image's bytes give, "" where none are read, for its textures' sources.
+    const fn DynamicArray<string> imageIssues(const ref DynamicArray<ImageBytes> held, bool notes,
+                                              ref DynamicArray<GLTFIssue> out) {
+        DynamicArray<string> types = DynamicArray.empty();
+        bool webp = validatorLoads(json: this.json, name: "EXT_texture_webp");
+        bool ktx2 = usedListed(json: this.json, name: "KHR_texture_basisu");
+        for (isize i = 0; i < this.json.imageCount(); i = i + 1) {
+            string at = "/images/${i}";
+            string type = "";
+            Optional<string> declared = this.json.imageAt(at: i).declaredType();   // bound first: kama's KY-89
+            Optional<string> uri = this.json.imageAt(at: i).uriText();
+            Optional<int64> view = this.json.imageAt(at: i).viewIndex();
+            bool kept = keepsExtension(json: this.json, names: this.json.imageAt(at: i).extensionNameList(),
+                                       place: ExtensionPlace::Other);
+            ImageOrigin origin = held[i].origin();
+            bool fits = false;
+            if (origin == ImageOrigin::Data) {
+                string given = match (uri) { case Some(value: u): copy u; case None: ""; };
+                string unfit = dataUnfit(uri: given, held: held[i]);
+                fits = unfit.isEmpty();
+            }
+            if (kept) {
+            } else if (origin == ImageOrigin::File || fits) {
+                type = imageFacts(bytes: held[i].bytes().view(), at: at, member: "uri", declared: declared, webp: webp,
+                                  ktx2: ktx2, notes: notes, out: ref out);
+            } else if (origin == ImageOrigin::Unread) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::IoError, pointer: at + "/uri", what: held[i].why()));
+            } else {
+                match (view) {
+                    case Some(value: v): {
+                        if (v >= 0 && v < cast<int64>(this.json.viewCount())) {
+                            int64 b = this.json.viewAt(at: cast<isize>(v)).bufferIndex();
+                            int64 start = this.json.viewAt(at: cast<isize>(v)).offset();
+                            int64 n = this.json.viewAt(at: cast<isize>(v)).length();
+                            if (b >= 0 && b < cast<int64>(this.buffers.length()) && start >= 0 && n >= 0
+                                && start <= cast<int64>(this.buffers[cast<isize>(b)].length()) - n) {
+                                type = imageFacts(bytes: this.buffers[cast<isize>(b)].slice(from: cast<isize>(start), count: cast<isize>(n)),
+                                                  at: at, member: "bufferView", declared: declared, webp: webp, ktx2: ktx2,
+                                                  notes: notes, out: ref out);
+                            }
+                        }
+                    }
+                    case None: { }
+                };
+            }
+            types.add(item: give type);
+        }
+        return types;
+    }
 
     // A copy of buffer `bufferIndex`'s bytes, its `byteLength` of them, as three.js's `loadBuffer` gives its buffer. The
     // loader reads its buffers in place; this is for a program that looks at one.
@@ -3804,10 +3894,11 @@ fn void animationReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue>
 // added to `out` in the file's order: a mimeType of a type the file does not allow, as `imageTypeAllowed` says,
 // VALUE_NOT_IN_LIST, as given (`:46`, through `getString`'s list); a bufferView with no mimeType,
 // UNSATISFIED_DEPENDENCY at it (`:51`); both a bufferView and a uri, or neither, ONE_OF_MISMATCH at the image (`:57`);
-// its uri, as `uriIssues` holds it in a .glb (`glb`) or not, its notes where `notes` (`:63-80`); then its extensions,
-// as `extensionIssues` names them. An image's other rules are refused as it is read, or read with the step that draws
-// texture maps.
-fn void imageReadIssues(const ref GltfJson json, bool glb, bool notes, ref DynamicArray<GLTFIssue> out) {
+// its uri, as `uriIssues` holds it in a .glb (`glb`) or not, its notes where `notes` (`:63-80`), and of a data uri that
+// parses, data `held` holds that is not what it declares, as `dataUnfit` says, INVALID_URI at it (`:83-90`); then its
+// extensions, as `extensionIssues` names them. Its bytes are read once the file is linked, `GLTFParser.imageIssues`.
+fn void imageReadIssues(const ref GltfJson json, const ref DynamicArray<ImageBytes> held, bool glb, bool notes,
+                        ref DynamicArray<GLTFIssue> out) {
     bool webp = validatorLoads(json: json, name: "EXT_texture_webp");
     bool ktx2 = usedListed(json: json, name: "KHR_texture_basisu");
     for (isize i = 0; i < json.imageCount(); i = i + 1) {
@@ -3844,13 +3935,214 @@ fn void imageReadIssues(const ref GltfJson json, bool glb, bool notes, ref Dynam
         }
         match (uri) {
             case Some(value: u): {
-                // a data uri's media type against its content is held with the header read (`:83-90`)
-                uriIssues(uri: u, at: at + "/uri", holder: "image", glb: glb, notes: notes, out: ref out);
+                UriKind kind = uriIssues(uri: u, at: at + "/uri", holder: "image", glb: glb, notes: notes, out: ref out);
+                if (kind == UriKind::Data) {
+                    string unfit = dataUnfit(uri: u, held: held[i]);
+                    if (!unfit.isEmpty()) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidUri, pointer: at + "/uri", what: copy unfit));
+                    }
+                }
             }
             case None: { }
         };
         extensionIssues(json: json, names: json.imageAt(at: i).extensionNameList(), at: at, out: ref out);
     }
+}
+
+// Why the image data `held`, of the data uri `uri` that parses, is not what the uri declares, as glTF-Validator's
+// `Image.fromMap` holds it (40a561d, `lib/src/base/image.dart:83-90`): data that does not decode, which Dart's
+// `UriData.parse` refuses; or a media type, its case aside and text/plain where it gives none, other than the type of
+// the format whose whole signature the data starts with, as @kama/image's `formatOf` names it, none where it starts
+// with none. "" where the data is what the uri declares, so it is read.
+fn string dataUnfit(const ref string uri, const ref ImageBytes held) {
+    if (held.origin() != ImageOrigin::Data) { return held.why(); }
+    Optional<ImageFormat> format = formatOf(bytes: held.bytes().view());
+    string content = match (format) { case Some(value: f): f.mimeType(); case None: ""; };
+    string media = mediaTypeOf(uri: uri);
+    string lower = copy media;
+    lower = lower.toLower();
+    string declared = media.isEmpty() ? "text/plain" : copy lower;
+    if (declared == content) { return ""; }
+    string theirs = content.isEmpty() ? ", which starts with no image format's signature" : ", " + content;
+    if (media.isEmpty()) { return "it gives no media type, read as text/plain, which is not its content's" + theirs; }
+    return "its media type, ${media}, is not its content's" + theirs;
+}
+
+// Where an image's bytes come from before its image phase reads them, as `imageBytesOf` holds them.
+type enum ImageOrigin {
+    None,       // none of its own: its view's, if it has one, read in the phase
+    Data,       // a data uri that parses, its data decoded
+    BadData,    // a data uri that parses whose data does not decode, which Dart's `UriData.parse` refuses
+    File,       // the file its uri names, read through the resolver
+    Unread      // the file its uri names, which the resolver could not read, or whose uri does not decode
+}
+
+// An image's bytes from the file's parse to its image phase, a data uri's or its file's, or why they could not be had.
+type resource ImageBytes {
+    ImageOrigin from = ImageOrigin::None;
+    DynamicArray<uint8> held;
+    string reason = "";
+
+    public ctor nothing() { this.held = DynamicArray.empty(); }
+    public ctor of(ImageOrigin from, DynamicArray<uint8> bytes) {
+        this.from = from;
+        this.held = give bytes;
+    }
+    public ctor failed(ImageOrigin from, string why) {
+        this.from = from;
+        this.held = DynamicArray.empty();
+        this.reason = give why;
+    }
+    public const fn ImageOrigin origin() { return this.from; }
+    public const fn const ref DynamicArray<uint8> bytes() { return this.held; }
+    public const fn string why() { return copy this.reason; }
+}
+
+// Each image's bytes as glTF-Validator holds them before its resources loader reads them, in the file's order: a data
+// uri that parses, its data decoded, as its `Image.fromMap` decodes it whatever extensions the image keeps (40a561d,
+// `lib/src/base/image.dart:69-93`); and where the image keeps none, as `keepsExtension` says, the file any other uri
+// that parses names, read through `resolver` as `fileBytesOf` reads it (`lib/src/data_access/resources_loader.dart:
+// 174-201`); none for an image with neither, its view's bytes read in its image phase.
+fn DynamicArray<ImageBytes> imageBytesOf(const ref GltfJson json, Resolver resolver) {
+    DynamicArray<ImageBytes> out = DynamicArray.empty();
+    for (isize i = 0; i < json.imageCount(); i = i + 1) {
+        Optional<string> given = json.imageAt(at: i).uriText();   // bound first: kama's KY-89
+        ImageBytes got = ImageBytes.nothing();
+        match (given) {
+            case Some(value: uri): {
+                DynamicArray<GLTFIssue> unheard = DynamicArray.empty();
+                UriKind kind = uriIssues(uri: uri, at: "", holder: "image", glb: false, notes: false, out: ref unheard);
+                bool kept = keepsExtension(json: json, names: json.imageAt(at: i).extensionNameList(), place: ExtensionPlace::Other);
+                if (kind == UriKind::Data) {
+                    Result<DynamicArray<uint8>, Reason> decoded = dataOf(uri: uri);
+                    got = match (give decoded) {
+                        case Ok(value: d): ImageBytes.of(from: ImageOrigin::Data, bytes: give d);
+                        case Err(error: why): ImageBytes.failed(from: ImageOrigin::BadData, why: why.message());
+                    };
+                } else if (kind == UriKind::File && !kept) {
+                    got = fileBytesOf(uri: uri, resolver: resolver);
+                }
+            }
+            case None: { }
+        };
+        out.add(item: give got);
+    }
+    return out;
+}
+
+// The file the uri `uri` names, read through `resolver` as a buffer's file is, its uri percent-decoded by `pathOf`; or
+// why it could not be, IO_ERROR's words.
+fn ImageBytes fileBytesOf(const ref string uri, Resolver resolver) {
+    Result<string, Reason> path = pathOf(uri: uri);
+    string file = match (give path) {
+        case Ok(value: p): give p;
+        case Err(error: why): { return ImageBytes.failed(from: ImageOrigin::Unread, why: why.message()); }
+    };
+    Result<DynamicArray<uint8>, IoError> read = resolver.read(uri: file);
+    return match (give read) {
+        case Ok(value: d): ImageBytes.of(from: ImageOrigin::File, bytes: give d);
+        case Err(error: e): ImageBytes.failed(from: ImageOrigin::Unread, why: "the resolver could not read '${file}': " + e.message());
+    };
+}
+
+// What an image's bytes `bytes` break once read, as glTF-Validator's `_loadImages` reads one (40a561d,
+// `lib/src/data_access/resources_loader.dart:203-247`), each added to `out` at the image `at`, in its order: bytes of
+// no format whose whole signature @kama/image's `formatOf` names, or a KTX2 where the file does not list
+// KHR_texture_basisu (`ktx2`), which the validator has no reader of (`image_decoder.dart:89-104`; kyoten's rendering.md
+// § Decided, 2026-12-20), IMAGE_UNRECOGNIZED_FORMAT; a header @kama/image's header read finds cut, IMAGE_UNEXPECTED_EOS,
+// or refuses otherwise, IMAGE_DATA_INVALID; then a type the file does not enable, as `imageTypeAllowed` says with
+// `webp` and `ktx2`, IMAGE_NON_ENABLED_MIME_TYPE; a type other than the one `declared`, IMAGE_MIME_TYPE_INVALID at its
+// `member`, the uri or the bufferView it was read by; where `notes`, a side not a power of two, IMAGE_NPOT_DIMENSIONS;
+// and what `featuresOf` names, IMAGE_FEATURES_UNSUPPORTED. The header read is held to @kama/image's limits but the
+// bytes a decode would allocate, since it allocates no pixels, so an image of any size is read. The type its bytes
+// give, "" where they are not read.
+fn string imageFacts(ConstView<uint8> bytes, const ref string at, const ref string member, const ref Optional<string> declared,
+                     bool webp, bool ktx2, bool notes, ref DynamicArray<GLTFIssue> out) {
+    Optional<ImageFormat> format = formatOf(bytes: bytes);
+    ImageFormat f = match (format) {
+        case Some(value: x): x;
+        case None: {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::ImageUnrecognizedFormat, pointer: copy at,
+                what: "its bytes start with no signature of PNG, JPEG, WebP or KTX2"));
+            return "";
+        }
+    };
+    if (f == ImageFormat::Ktx2 && !ktx2) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::ImageUnrecognizedFormat, pointer: copy at,
+            what: "it is KTX2, which the file reads only under KHR_texture_basisu, and extensionsUsed does not list it"));
+        return "";
+    }
+    DecodeOptions options = DecodeOptions.defaults();
+    options.limits.maxBytes = 9223372036854775807;
+    Result<ImageInfo, ImageError> read = readImageHeader(bytes: bytes, options: options);
+    ImageInfo info = match (read) {
+        case Ok(value: x): x;
+        case Err(error: e): {
+            string why = e.message();
+            if (e.kind() == ImageErrorKind::Truncated) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::ImageUnexpectedEos, pointer: copy at,
+                                                what: "it ends before its header does: " + why));
+            } else {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::ImageDataInvalid, pointer: copy at,
+                                                what: "its header does not read: " + why));
+            }
+            return "";
+        }
+    };
+    string type = info.format().mimeType();
+    if (!imageTypeAllowed(media: type, webp: webp, ktx2: ktx2)) {   // a WebP: a KTX2 not allowed is unrecognized above
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::ImageNonEnabledMimeType, pointer: copy at,
+            what: "it is ${type}, which the file reads only under EXT_texture_webp, and extensionsUsed does not list it"));
+    }
+    match (declared) {
+        case Some(value: d): {
+            if (d != type) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::ImageMimeTypeInvalid, pointer: at + "/" + member,
+                                                what: "its bytes are ${type}, and it declares ${d}"));
+            }
+        }
+        case None: { }
+    };
+    isize w = info.width();
+    isize h = info.height();
+    if (notes && (!powerOfTwo(v: w) || !powerOfTwo(v: h))) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::ImageNpotDimensions, pointer: copy at,
+                                        what: "it is ${w} by ${h} pixels, a side not a power of two"));
+    }
+    string features = featuresOf(info: info);
+    if (!features.isEmpty()) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::ImageFeaturesUnsupported, pointer: copy at,
+                                        what: "it has " + features + ", which a glTF texture does not use"));
+    }
+    return type;
+}
+
+// Whether `v` is a power of two, as glTF-Validator's `isPot` (40a561d, `lib/src/utils.dart`).
+fn bool powerOfTwo(isize v) { return v != 0 && (v & (v - 1)) == 0; }
+
+// What image `info` has that a glTF texture does not use, glTF-Validator's IMAGE_FEATURES_UNSUPPORTED (40a561d,
+// `lib/src/data_access/image_decoder.dart:46-49`, `resources_loader.dart:241-245`), in words, "" where it has none:
+// colour other than sRGB or linear, @kama/image's colour space of primaries other than unspecified or BT.709's, or a
+// transfer other than unspecified, sRGB's, linear or a gamma of 45455, an ICC profile's among them; non-square pixels;
+// and more than one frame. The validator reads them from a PNG's colour chunks and pHYs and a WebP's ICC and animation
+// flags alone; these are @kama/image's facts of every format it reads (kyoten's rendering.md § Decided, 2026-12-21, the
+// owner's entry on the rule).
+fn string featuresOf(const ref ImageInfo info) {
+    ColorSpace space = info.colorSpace();
+    bool primaries = space.primaries != Primaries::Unspecified && space.primaries != Primaries::Bt709;
+    bool transfer = space.transfer != Transfer::Unspecified && space.transfer != Transfer::Srgb
+        && space.transfer != Transfer::Linear && !(space.transfer == Transfer::Gamma && space.gamma == 45455);
+    DynamicArray<string> has = DynamicArray.empty();
+    if (primaries || transfer) { has.add(item: "colour other than sRGB or linear"); }
+    if (!info.squarePixels()) { has.add(item: "non-square pixels"); }
+    isize frames = info.frames();
+    if (frames > 1) { has.add(item: "${frames} frames"); }
+    string out = "";
+    for (isize i = 0; i < has.length(); i = i + 1) {
+        string between = i == 0 ? "" : i == has.length() - 1 ? " and " : ", ";
+        out = out + between + has[i];
+    }
+    return out;
 }
 
 // Whether an image may declare the type `media`: image/jpeg or image/png, glTF's own; image/webp where `webp`, the file
@@ -4023,14 +4315,14 @@ fn void imageLinkIssues(const ref GltfJson json, ref Uses uses, ref DynamicArray
 // source is not image/ktx2, which the validator does not read (its #177), the loader's departure (kyoten's rendering.md
 // § Decided, 2026-12-20, the owner's entry on the image rules); each TEXTURE_INVALID_IMAGE_MIME_TYPE at the source. An
 // EXT_texture_avif's source is not held, as the validator loads no EXT_texture_avif. The type held is the one the image
-// declares, as the validator holds it first; the one its bytes give where it declares none comes with @kama/image's
-// header read.
-fn void textureTypeIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+// declares, else the one its bytes give, `types`, as `GLTFParser.imageIssues` read them (`_source?.mimeType ??
+// _source?.info?.mimeType`, `texture.dart:78`).
+fn void textureTypeIssues(const ref GltfJson json, const ref DynamicArray<string> types, ref DynamicArray<GLTFIssue> out) {
     for (isize i = 0; i < json.textureCount(); i = i + 1) {
         Optional<int64> source = json.textureAt(at: i).sourceIndex();   // bound first: kama's KY-89
         match (source) {
             case Some(value: s): {
-                sourceTypeIssue(json: json, s: s, k: -1, at: "/textures/${i}/source", out: ref out);
+                sourceTypeIssue(json: json, types: types, s: s, k: -1, at: "/textures/${i}/source", out: ref out);
             }
             case None: { }
         };
@@ -4046,7 +4338,7 @@ fn void textureTypeIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> o
             match (given) {
                 case Some(value: s): {
                     string name = textureSourceExtension(k: k);
-                    sourceTypeIssue(json: json, s: s, k: k, at: "/textures/${i}/extensions/${name}/source",
+                    sourceTypeIssue(json: json, types: types, s: s, k: k, at: "/textures/${i}/extensions/${name}/source",
                                     out: ref out);
                 }
                 case None: { }
@@ -4057,26 +4349,28 @@ fn void textureTypeIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> o
 
 // TEXTURE_INVALID_IMAGE_MIME_TYPE at `at` where image `s`, a texture's source, declares a type other than the one its
 // texture takes: image `k` of `GltfTextureJson.extensionSource`'s, 1 EXT_texture_webp's image/webp and 2
-// KHR_texture_basisu's image/ktx2, or where `k` is -1, the texture's own, image/jpeg or image/png. An image that
-// declares no type is not held.
-fn void sourceTypeIssue(const ref GltfJson json, int64 s, isize k, const ref string at,
-                        ref DynamicArray<GLTFIssue> out) {
+// KHR_texture_basisu's image/ktx2, or where `k` is -1, the texture's own, image/jpeg or image/png; an image that
+// declares none, held to the type its bytes give, `types`' entry, none where they were not read.
+fn void sourceTypeIssue(const ref GltfJson json, const ref DynamicArray<string> types, int64 s, isize k,
+                        const ref string at, ref DynamicArray<GLTFIssue> out) {
     Optional<string> declared = json.imageAt(at: cast<isize>(s)).declaredType();   // bound first: kama's KY-89
-    match (declared) {
-        case Some(value: media): {
-            bool fits = k == 1 ? media == "image/webp" : k == 2 ? media == "image/ktx2"
-                      : media == "image/jpeg" || media == "image/png";
-            if (!fits) {
-                string shown = media.isEmpty() ? "an empty type" : copy media;
-                string held = k == 1 ? "EXT_texture_webp's source is image/webp"
-                            : k == 2 ? "KHR_texture_basisu's source is image/ktx2"
-                            : "a texture's source is image/jpeg or image/png";
-                out.add(item: GLTFIssue.holding(rule: GLTFRule::TextureInvalidImageMimeType, pointer: copy at,
-                                                what: "its image, ${s}, declares ${shown}, where ${held}"));
-            }
-        }
-        case None: { }
+    bool given = declared.isSome();
+    string media = match (declared) {
+        case Some(value: m): copy m;
+        case None: copy types[cast<isize>(s)];
     };
+    if (!given && media.isEmpty()) { return; }
+    bool fits = k == 1 ? media == "image/webp" : k == 2 ? media == "image/ktx2"
+              : media == "image/jpeg" || media == "image/png";
+    if (!fits) {
+        string shown = media.isEmpty() ? "an empty type" : copy media;
+        string held = k == 1 ? "EXT_texture_webp's source is image/webp"
+                    : k == 2 ? "KHR_texture_basisu's source is image/ktx2"
+                    : "a texture's source is image/jpeg or image/png";
+        string what = given ? "its image, ${s}, declares ${shown}, where ${held}"
+                            : "its image, ${s}, is ${shown} by its bytes, where ${held}";
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::TextureInvalidImageMimeType, pointer: copy at, what: give what));
+    }
 }
 
 // Whether an accessor's `min` and `max` are both kept as glTF-Validator keeps them, each its type's count of numbers,
@@ -5194,8 +5488,8 @@ type resource GLTF {
 
 // The file as a `GLTF`, once its nodes and scenes are held to glTF's rules: a refusal is `Invalid` at its pointer.
 unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths,
-                                        bool cameras, bool lights, bool notes, DynamicArray<GlbBreach> framing, bool glb,
-                                        isize binLength) {
+                                        DynamicArray<ImageBytes> images, bool cameras, bool lights, bool notes,
+                                        DynamicArray<GlbBreach> framing, bool glb, isize binLength) {
     Result<DynamicArray<isize>, Refusal> held = parentsOf(json: json);
     DynamicArray<isize> parents = match (give held) {
         case Ok(value: p): give p;
@@ -5250,8 +5544,8 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     // skins', its textures' and its own extensions', its lights' among them, and EXT_structural_metadata's, which the
     // validator does not read; then what it finds as it links them, the accessors', the meshes', the nodes', the skins'
     // and the animations' unused samplers; then once the file is linked, each node's, empty or skinned, and its unused
-    // objects; then a .glb's BIN chunk's; then the data of the accessors the meshes and the skins read; and last each
-    // skinned primitive's influences
+    // objects; then a .glb's BIN chunk's; then the images, read; then the data of the accessors the meshes and the skins
+    // read; then each skinned primitive's influences; and last the textures' sources
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
     framingIssues(found: framing, notes: notes, out: ref issues);
     fileIssues(json: json, notes: notes, out: ref issues);
@@ -5260,7 +5554,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     bufferIssues(json: json, glb: glb, notes: notes, out: ref issues);
     viewIssues(json: json, out: ref issues);
     cameraIssues(json: json, cameras: cameras, out: ref issues);
-    imageReadIssues(json: json, glb: glb, notes: notes, out: ref issues);
+    imageReadIssues(json: json, held: images, glb: glb, notes: notes, out: ref issues);
     GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
     Optional<GLTFError> unheld = parser.heldRefusal();
     match (give unheld) {
@@ -5296,13 +5590,14 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     linkedNodeIssues(json: parser.document(), parents: parents, notes: notes, out: ref issues);
     unusedIssues(json: parser.document(), cameras: cameras, lights: lights, notes: notes, out: ref issues);
     chunkPadding(json: parser.document(), binLength: binLength, out: ref issues);
+    DynamicArray<string> types = parser.imageIssues(held: images, notes: notes, out: ref issues);
     data.listed(out: ref issues);
     Optional<GLTFError> uninfluenced = influenceIssues(json: parser.document(), parser: parser, out: ref issues);
     match (give uninfluenced) {
         case Some(value: e): { return Result::Err(error: give e); }
         case None: { }
     };
-    textureTypeIssues(json: parser.document(), out: ref issues);
+    textureTypeIssues(json: parser.document(), types: types, out: ref issues);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,
                                        notDrawn: give undrawn, issues: give issues));
@@ -5561,9 +5856,11 @@ type resource GLTFLoader {
             buffers.add(item: give data);
             lengths.add(item: cast<isize>(declared));
         }
+        // its images' bytes, its data uris' and its files'; a file the resolver cannot read is an issue, not a refusal
+        DynamicArray<ImageBytes> images = imageBytesOf(json: json, resolver: resolver);
         Result<GLTF, GLTFError> made = built(json: give json, buffers: give buffers, lengths: give lengths,
-                                             cameras: this.withCameras, lights: this.withLights, notes: this.noting,
-                                             framing: give framing, glb: glb, binLength: lay.binLength);
+                                             images: give images, cameras: this.withCameras, lights: this.withLights,
+                                             notes: this.noting, framing: give framing, glb: glb, binLength: lay.binLength);
         if (this.printing) {
             match (made) {
                 case Ok(value: g): {

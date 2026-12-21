@@ -1125,7 +1125,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **`extensionsRequired`:** each must be one the loader reads, `KHR_lights_punctual` so far;
   - **its buffers,** each from the BIN chunk, a data URI (base64, or its text with each `%XX` decoded) or a file
     through the resolver,
-    and each at least its `byteLength`.
+    and each at least its `byteLength`;
+  - **its images' files,** each image's that keeps no extension glTF-Validator keeps, through the resolver, for the
+    rules its bytes break (`issues()`, below). A file the resolver cannot give is named there, and refuses nothing.
 - **`GLTF` is what `parse` gives:** `asset()`, the asset's `version()`, `generator()`, `copyright()` and `minVersion()`
   as three.js's `gltf.asset`, "" where the file gives none; and `parser()`, the `GLTFParser` that read it.
   `loadBuffer(bufferIndex:)` gives a copy of a buffer's `byteLength` bytes, as three.js's gives its buffer.
@@ -1437,8 +1439,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     (the owner's entry on an image's other rules that read no image, the same day); then its `uri`, as a buffer's is
     held below but for its media type: in a .glb `URI_GLB`, a note, then a data uri that does not parse, one with no
     `,` among them, `INVALID_URI`, else in a .glb `DATA_URI_GLB`, and any other uri `INVALID_URI` or
-    `NON_RELATIVE_URI`, a data uri's own data, its media type against its content among it, read with the header read.
-    A `mimeType` or a `uri` that is not a string is refused at it;
+    `NON_RELATIVE_URI`; then of a data uri that parses, data that does not decode, or a media type, its case aside and
+    `text/plain` where it gives none, other than the type of the format whose whole signature its data starts with, as
+    `@kama/image`'s `formatOf` names it, `INVALID_URI` at it, its data then not read (the owner's entry on the image
+    rules that read an image, 2026-12-21). A `mimeType` or a `uri` that is not a string is refused at it;
   - **a material's,** in the validator's order: a `baseColorFactor` number outside 0 to 1, its base color map's
     `texCoord` below 0, a `metallicFactor` or `roughnessFactor` outside 0 to 1, its metallic-roughness, normal,
     occlusion and emissive maps' `texCoord` below 0, an `emissiveFactor` number outside 0 to 1, and an `alphaCutoff`
@@ -1569,6 +1573,28 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's
     `byteLength` padded to 4, `BUFFER_GLB_CHUNK_TOO_BIG` at the buffer, as the validator finds it as it loads the
     file's resources.
+  - **then each image's bytes,** as the validator's resources loader reads them
+    (`lib/src/data_access/resources_loader.dart:159-260`; kyoten's rendering.md § Decided, 2026-12-21, the owner's
+    entries on the image rules that read an image), in the file's order, of an image that keeps no extension the
+    validator keeps: the file its uri names, read through the resolver at `parse`, else its data uri's data where it is
+    what the uri declares, else its view's bytes in its buffer, a view past its buffer not read. A file the resolver
+    cannot give, or whose uri does not decode, is `IO_ERROR` at its `uri`, which fails no load. The bytes are read by
+    `@kama/image`, `formatOf` and then `readHeader`, which allocates no pixels: bytes that start with no whole signature
+    of PNG, JPEG, WebP or KTX2, or a KTX2 where `extensionsUsed` does not list `KHR_texture_basisu`,
+    `IMAGE_UNRECOGNIZED_FORMAT`, a Warning; a header cut short, `IMAGE_UNEXPECTED_EOS`, or refused otherwise,
+    `IMAGE_DATA_INVALID`, each with the header read's words; then a WebP where the validator does not load
+    `EXT_texture_webp`, `IMAGE_NON_ENABLED_MIME_TYPE`; a `mimeType` other than the type its bytes give,
+    `IMAGE_MIME_TYPE_INVALID` at its `uri` or its `bufferView`, the one its bytes were read by; a side not a power of
+    two, `IMAGE_NPOT_DIMENSIONS`, a note; and colour other than sRGB or linear, non-square pixels or more than one
+    frame, as `@kama/image`'s `ImageInfo` gives them, `IMAGE_FEATURES_UNSUPPORTED`, a Warning. The loader departs from
+    the validator where their readers differ: a KTX2 under `KHR_texture_basisu` is read, which the validator reads as
+    no format; a format is named by its whole signature, where the validator names none in fewer than 14 bytes, so
+    shorter bytes are cut short here and no format there, a data uri's `INVALID_URI`; a PNG chunk's CRC is held, which
+    the validator skips; and the features are `ImageInfo`'s, where the validator names them from a PNG's iCCP, gAMA,
+    cHRM and pHYs and a WebP's VP8X flags alone, so a JPEG's ICC profile, a PNG's cICP and an APNG's frames count, each
+    one glTF's specification has said an image should not carry since its PR #2663, which the validator has not
+    followed, its #21 (the owner's entry on what the rule reads, 2026-12-21), and a WebP is animated by more than one
+    frame, where the validator reads its flag;
   - **the data of each accessor a primitive or a skin reads,** after every other kind's, each accessor's once however
     many primitives or skins read it, in the order the validator checks the data after it links the file
     (`lib/src/data_access/validate_accessors.dart`), the order it gives each accessor its first checker: each FLOAT
@@ -1610,8 +1636,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `extensionsUsed` lists whose source is not `image/ktx2`, at its `source`, the validator reading no
     `KHR_texture_basisu` (its #177); each `TEXTURE_INVALID_IMAGE_MIME_TYPE` (kyoten's rendering.md § Decided,
     2026-12-20, the owner's entry on the image rules). An `EXT_texture_avif`'s source is not held, as the validator
-    loads none. The type held is the one the image declares, as the validator holds it first; an image that declares
-    none is not held until `@kama/image` reads its header.
+    loads none. The type held is the one the image declares, as the validator holds it first, else the one its bytes
+    give where they were read; an image whose type neither gives is not held.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the

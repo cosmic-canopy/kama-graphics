@@ -45,6 +45,8 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
   modes and bounds are parts of their own.
 - **Questions for when it comes up:**
   - the native image decoder, given that it reads untrusted files, and its license;
+  - an image's bytes, which `parse` reads for the rules that read an image and then drops (kyoten's rendering.md
+    § Decided, 2026-12-21): kept for its decode, or read again by it;
   - Basis Universal's transcoder and meshoptimizer's decoder as vendored C;
   - a flat scene past 699,050 records: they are bound whole, WebGPU's default `maxStorageBufferBindingSize`, 128 MiB,
     holds 699,050 of them, past which the bind group is refused, and the renderer asks for the default limits (found

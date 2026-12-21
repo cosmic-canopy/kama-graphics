@@ -5,13 +5,27 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: the rules that read an image** (kyoten's rendering.md § Decided, 2026-12-21, the owner's entries on the
+  image rules that read an image), as glTF-Validator's resources loader reads each image once the file is linked, after
+  `BUFFER_GLB_CHUNK_TOO_BIG` and before the accessors' data: an image keeping no extension the validator keeps is read
+  from its file, its data uri or its view, by `@kama/image`'s `formatOf` and `readHeader`. A file the resolver cannot
+  give, `IO_ERROR`; bytes of no format, or a KTX2 where the file does not list `KHR_texture_basisu`,
+  `IMAGE_UNRECOGNIZED_FORMAT`, a Warning; a header cut short, `IMAGE_UNEXPECTED_EOS`, or refused,
+  `IMAGE_DATA_INVALID`; a WebP the file does not enable, `IMAGE_NON_ENABLED_MIME_TYPE`; a `mimeType` other than its
+  bytes', `IMAGE_MIME_TYPE_INVALID`; a side not a power of two, `IMAGE_NPOT_DIMENSIONS`, a note; and colour other than
+  sRGB or linear, non-square pixels or animation, `IMAGE_FEATURES_UNSUPPORTED`, a Warning, as `ImageInfo` reads them,
+  so a JPEG's ICC profile, a PNG's cICP and an APNG count, where the validator names none of them (glTF's PR #2663, the
+  validator's #21). A data uri whose media type is not its content's is `INVALID_URI` at it, as the validator names it.
+- **Changed: `GLTFLoader.parse` asks its resolver for each image's file,** an image's that keeps no extension the
+  validator keeps, for the rules above. A file it cannot give is `IO_ERROR`, an Error in `issues()`, and fails no load.
+- **Changed: `@kama/image` `^0.1.1`,** whose `formatOf` names an image's format by its signature (its IMG-14).
 - **Added: a texture's source of a type the texture does not take** (kyoten's rendering.md § Decided, 2026-12-20, the
   owner's entries on the image rules, on KTX2 and on AVIF): `TEXTURE_INVALID_IMAGE_MIME_TYPE`, an Error, last, after
   each skinned primitive's influences, as glTF-Validator holds a texture's source once the file's images are read:
   first each texture's own source not `image/jpeg` or `image/png`, then texture by texture, in the order the file gives
   them, an `EXT_texture_webp`'s source not `image/webp` where the validator loads it, and a `KHR_texture_basisu`'s not
   `image/ktx2` where the file lists it, which the validator does not read, each at the `source`. The type held is the
-  one the image declares; one that declares none is held when `@kama/image` reads its header.
+  one the image declares, else the one its bytes give where they are read (the rules that read an image, above).
 - **Added: an image's view with a byteStride, and an image's view used otherwise** (kyoten's rendering.md § Decided,
   2026-12-20, the owner's entries on the image rules and on an image's other rules that read no image), as the file is
   linked, after the sparse accessors' and before each primitive's, as glTF-Validator links an image:

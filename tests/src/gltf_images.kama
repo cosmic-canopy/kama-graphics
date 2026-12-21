@@ -1,0 +1,481 @@
+// GFX-2's second part: glTF-Validator's six rules that read an image (40a561d,
+// `lib/src/data_access/resources_loader.dart:159-260`), with a data uri's declared media type held to its content
+// (`lib/src/base/image.dart:83-90`) and a texture's source of no declared type held to its bytes' type
+// (`lib/src/base/texture.dart:78`, `ext_texture_webp.dart:77`). An image's bytes are a file read through the resolver,
+// a data uri's own or its view's, as the validator fetches them, and only where it keeps none of the image's
+// extensions; @kama/image's header read reads them once the file is linked, after its unused objects and before the
+// accessors' data (kyoten's rendering.md § Decided, 2026-12-20 and 2026-12-21). Each document is listed alike by
+// glTF-Validator's npm build, the loader's departures each said where its case is.
+
+import {
+    std::collections::DynamicArray,
+    std::encoding::base64::decode as base64Decode, std::encoding::base64::encode as base64Encode,
+    std::encoding::base64::DecodeError as Base64Error,
+    std::io::IoError, std::io::IoErrorKind,
+    image::header::readHeader, image::ImageInfo, image::ImageError, image::DecodeOptions,
+    graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError,
+    graphics::loaders::GLTFRule, graphics::loaders::GLTFSeverity,
+    Verdicts, textBytes, FakeFiles,
+};
+export { gltfImageDataCases };
+
+// "" when `got` is `want`, else both.
+fn string same(const ref string got, const ref string want) {
+    return got == want ? "" : "it is " + got + ", not " + want + "; ";
+}
+
+// The bytes the base64 `text` gives, none where it gives none, which a case's own image always gives.
+fn DynamicArray<uint8> bytesOf(const ref string text) {
+    Result<DynamicArray<uint8>, Base64Error> r = base64Decode(text: text);
+    return match (give r) {
+        case Ok(value: b): give b;
+        case Err(error: _): DynamicArray.empty();
+    };
+}
+
+// A data uri of the media type `media` holding the base64 `text`.
+fn string dataUri(const ref string media, const ref string text) { return "data:" + media + ";base64," + text; }
+
+// What @kama/image's header read says of the base64 `text`'s bytes: its refusal's words, "" where it reads them.
+fn string refusalOf(const ref string text) {
+    DynamicArray<uint8> bytes = bytesOf(text: text);
+    DecodeOptions options = DecodeOptions.defaults();
+    Result<ImageInfo, ImageError> r = readHeader(bytes: bytes.view(), options: options);
+    return match (r) {
+        case Ok(value: _): "";
+        case Err(error: e): e.message();
+    };
+}
+
+// The words a resolver's refusal of a file it does not hold gives, FakeFiles' own.
+fn string notFound() {
+    IoError e = IoError.make(kind: IoErrorKind::NotFound);
+    return e.message();
+}
+
+// The glTF document `json` read with `files` as its resolver, its notes checked where `notes`.
+fn Result<GLTF, GLTFError> readWith(const ref string json, ref FakeFiles files, bool notes) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    loader.checkNotesMut() = notes;
+    DynamicArray<uint8> bytes = textBytes(s: json);
+    return loader.parse(bytes: bytes.view(), resolver: files);
+}
+
+// Each of the document `json`'s issues as `<pointer> <code>`, " | " between them, read with `files`, or why it was
+// refused.
+fn string imagesListedWith(const ref string json, ref FakeFiles files, bool notes) {
+    Result<GLTF, GLTFError> r = readWith(json: json, files: ref files, notes: notes);
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.issues().length(); i = i + 1) {
+                string at = g.issues()[i].pointer();
+                string code = g.issues()[i].code();
+                out = out + (i == 0 ? "" : " | ") + at + " " + code;
+            }
+            := give out;
+        }
+    };
+}
+
+// As `imagesListedWith`, with no file to read and its notes unchecked.
+fn string imagesListed(const ref string json) {
+    FakeFiles none = FakeFiles.make();
+    return imagesListedWith(json: json, files: ref none, notes: false);
+}
+
+// As `imagesListedWith`, with no file to read and its notes checked.
+fn string imagesNoted(const ref string json) {
+    FakeFiles none = FakeFiles.make();
+    return imagesListedWith(json: json, files: ref none, notes: true);
+}
+
+// The document `json`'s issues of one rule, read with `files` and its notes checked, each `<pointer>: <what>`, a line
+// each.
+fn string imagesRuledWith(const ref string json, ref FakeFiles files, GLTFRule rule) {
+    Result<GLTF, GLTFError> r = readWith(json: json, files: ref files, notes: true);
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.issues().length(); i = i + 1) {
+                if (g.issues()[i].rule() == rule) {
+                    string at = g.issues()[i].pointer();
+                    string what = g.issues()[i].what();
+                    out = out + at + ": " + what + "\n";
+                }
+            }
+            := give out;
+        }
+    };
+}
+
+// As `imagesRuledWith`, with no file to read.
+fn string imagesRuled(const ref string json, GLTFRule rule) {
+    FakeFiles none = FakeFiles.make();
+    return imagesRuledWith(json: json, files: ref none, rule: rule);
+}
+
+fn string levelName(GLTFSeverity s) {
+    return match (s) {
+        case Error: "Error";
+        case Warning: "Warning";
+        case Information: "Information";
+        case Hint: "Hint";
+    };
+}
+
+// Each of the document `json`'s issues, read with `files` and its notes checked, as `<code> <severity>`, " | " between
+// them.
+fn string imagesLevelsWith(const ref string json, ref FakeFiles files) {
+    Result<GLTF, GLTFError> r = readWith(json: json, files: ref files, notes: true);
+    return match (r) {
+        case Err(error: e): "it was refused: " + e.message();
+        case Ok(value: g): {
+            string out = "";
+            for (isize i = 0; i < g.issues().length(); i = i + 1) {
+                string code = g.issues()[i].code();
+                string level = levelName(s: g.issues()[i].severity());
+                out = out + (i == 0 ? "" : " | ") + code + " " + level;
+            }
+            := give out;
+        }
+    };
+}
+
+// The images `images`, a document's last member, after the asset and `rest`.
+fn string imagesDoc(const ref string rest, const ref string images) {
+    return "{\"asset\": {\"version\": \"2.0\"}, " + rest + "\"images\": [" + images + "]}";
+}
+
+// An image of the data uri of `media` and the base64 `text`, and `more` members after it.
+fn string dataImage(const ref string media, const ref string text, const ref string more) {
+    string uri = dataUri(media: media, text: text);
+    return "{\"uri\": \"" + uri + "\"" + more + "}";
+}
+
+unsafe fn void gltfImageDataCases(ref Verdicts found) {
+    gltfDataUriTypeCases(found: ref found);
+    gltfImageFactCases(found: ref found);
+    gltfImageSizeCases(found: ref found);
+    gltfImageViewCases(found: ref found);
+    gltfImageFileCases(found: ref found);
+    gltfImagePhaseCases(found: ref found);
+    gltfImageSourceCases(found: ref found);
+    gltfImageLevelCases(found: ref found);
+}
+
+// A data uri's declared media type held to its content as the validator's `Image.fromMap` holds it
+// (`lib/src/base/image.dart:83-90`), as its image is read, with its uri's other issues and before its extensions: its
+// media type, its case aside and text/plain where it gives none, other than the type of the format whose whole
+// signature its data starts with, none where it starts with none, is INVALID_URI at its uri, and its data is not read;
+// so is data that does not decode, which Dart's `UriData.parse` refuses. A KTX2's type is its own, so where the file
+// does not list KHR_texture_basisu its image is read and unrecognized, as the validator has it. Each document is
+// listed alike by glTF-Validator's npm build, but the last: its 9 bytes hold a PNG's whole signature, which
+// @kama/image's `formatOf` names, so the image is read and found cut, where the validator recognizes no format in
+// fewer than 14 bytes (`image_decoder.dart:121-126`).
+fn void gltfDataUriTypeCases(ref Verdicts found) {
+    string types = imagesDoc(rest: "", images: dataImage(media: "image/png", text: png1(), more: "") + ", "
+        + dataImage(media: "image/jpeg", text: pngPhys(), more: "") + ", "
+        + dataImage(media: "IMAGE/PNG", text: png1(), more: "") + ", "
+        + "{\"uri\": \"data:;base64," + pngPhys() + "\"}, "
+        + dataImage(media: "image/gif", text: gif(), more: "") + ", "
+        + dataImage(media: "image/ktx2", text: ktx2(), more: "") + ", "
+        + "{\"uri\": \"data:image/png;base64,!!!!\"}, "
+        + dataImage(media: "image/jpeg", text: jpeg1(), more: ", \"mimeType\": \"image/png\""));
+    string I = "/uri INVALID_URI | /images/";
+    found.add(name: "glTF issues: an image's data uri whose media type is not its content's is named at it, INVALID_URI, its case aside, none read as text/plain, and data that does not decode too, and its data is not read",
+              why: same(got: imagesListed(json: types),
+                        want: "/images/1" + I + "3" + I + "4" + I + "6/uri INVALID_URI | /images/5 IMAGE_UNRECOGNIZED_FORMAT | /images/7/uri IMAGE_MIME_TYPE_INVALID"));
+
+    string order = imagesDoc(rest: "", images: dataImage(media: "image/jpeg", text: png1(), more: ", \"extensions\": {\"EXT_x\": {}}"));
+    found.add(name: "glTF issues: an image's data uri of another media type than its content's is named as its uri is, before its extensions",
+              why: same(got: imagesListed(json: order), want: "/images/0/uri INVALID_URI | /images/0/extensions/EXT_x UNDECLARED_EXTENSION"));
+
+    Result<DynamicArray<uint8>, Base64Error> bad = base64Decode(text: "!!!!");
+    string badWhy = match (give bad) {
+        case Ok(value: _): "it decodes";
+        case Err(error: e): e.message();
+    };
+    found.add(name: "glTF issues: INVALID_URI at an image's data uri says its media type and its content's, or why its data does not decode",
+              why: same(got: imagesRuled(json: types, rule: GLTFRule::InvalidUri),
+                        want: "/images/1/uri: its media type, image/jpeg, is not its content's, image/png\n"
+                            + "/images/3/uri: it gives no media type, read as text/plain, which is not its content's, image/png\n"
+                            + "/images/4/uri: its media type, image/gif, is not its content's, which starts with no image format's signature\n"
+                            + "/images/6/uri: its data URI is not base64: " + badWhy + "\n"));
+
+    // the loader's departure: a whole signature in fewer than 14 bytes
+    string cut = imagesDoc(rest: "", images: dataImage(media: "image/png", text: pngNineBytes(), more: ""));
+    found.add(name: "glTF issues: an image's data uri of a PNG's whole signature in 9 bytes is a PNG's, read and found cut, IMAGE_UNEXPECTED_EOS",
+              why: same(got: imagesListed(json: cut), want: "/images/0 IMAGE_UNEXPECTED_EOS"));
+}
+
+// An image's facts once read, as the validator's `_loadImages` names them (`resources_loader.dart:205-247`), each at
+// the image: a header @kama/image's header read finds cut, IMAGE_UNEXPECTED_EOS, or refuses otherwise,
+// IMAGE_DATA_INVALID, each with its words; a WebP where the file does not list EXT_texture_webp,
+// IMAGE_NON_ENABLED_MIME_TYPE; and colour other than sRGB or linear, non-square pixels or more than one frame,
+// IMAGE_FEATURES_UNSUPPORTED. Each document is listed alike by glTF-Validator's npm build, but the third: an APNG's
+// frames, a PNG's cICP and a JPEG's ICC profile are @kama/image's facts, which the validator does not read
+// (`image_decoder.dart`), the owner's choice of ImageInfo's facts (kyoten's rendering.md § Decided, 2026-12-21).
+fn void gltfImageFactCases(ref Verdicts found) {
+    string facts = imagesDoc(rest: "", images: dataImage(media: "image/png", text: png1(), more: "") + ", "
+        + dataImage(media: "image/png", text: pngCut(), more: "") + ", "
+        + dataImage(media: "image/png", text: pngShortIhdr(), more: "") + ", "
+        + dataImage(media: "image/jpeg", text: jpegShortSegment(), more: "") + ", "
+        + dataImage(media: "image/webp", text: webp1(), more: "") + ", "
+        + dataImage(media: "image/png", text: pngGamma(), more: "") + ", "
+        + dataImage(media: "image/png", text: pngGammaSrgb(), more: "") + ", "
+        + dataImage(media: "image/png", text: pngPhys(), more: "") + ", "
+        + dataImage(media: "image/jpeg", text: jpeg1(), more: "") + ", "
+        + dataImage(media: "image/png", text: apngAll(), more: ""));
+    string F = " IMAGE_FEATURES_UNSUPPORTED";
+    found.add(name: "glTF issues: an image cut is named, IMAGE_UNEXPECTED_EOS, one whose header does not read, IMAGE_DATA_INVALID, a WebP the file does not enable, IMAGE_NON_ENABLED_MIME_TYPE, and one with colour other than sRGB or linear or non-square pixels, IMAGE_FEATURES_UNSUPPORTED, each at the image",
+              why: same(got: imagesListed(json: facts),
+                        want: "/images/1 IMAGE_UNEXPECTED_EOS | /images/2 IMAGE_DATA_INVALID | /images/3 IMAGE_DATA_INVALID | /images/4 IMAGE_NON_ENABLED_MIME_TYPE | /images/5"
+                            + F + " | /images/7" + F + " | /images/9" + F));
+
+    string webp = imagesDoc(rest: "\"extensionsUsed\": [\"EXT_texture_webp\"], ",
+        images: dataImage(media: "image/webp", text: webp1(), more: "") + ", "
+            + dataImage(media: "image/webp", text: webpIcc(), more: "") + ", "
+            + dataImage(media: "image/webp", text: webpAnim(), more: ""));
+    found.add(name: "glTF issues: a WebP is read where the file lists EXT_texture_webp, its ICC profile and its frames each IMAGE_FEATURES_UNSUPPORTED",
+              why: same(got: imagesListed(json: webp), want: "/images/1" + F + " | /images/2" + F));
+
+    // the owner's choice of ImageInfo's facts: an APNG's frames, a PNG's cICP and a JPEG's ICC profile
+    string more = imagesDoc(rest: "", images: dataImage(media: "image/png", text: apng(), more: "") + ", "
+        + dataImage(media: "image/png", text: pngCicp(), more: "") + ", "
+        + dataImage(media: "image/jpeg", text: jpegIcc(), more: ""));
+    found.add(name: "glTF issues: an APNG's frames, a PNG's cICP other than sRGB's and a JPEG's ICC profile are each IMAGE_FEATURES_UNSUPPORTED, as @kama/image reads them",
+              why: same(got: imagesListed(json: more), want: "/images/0" + F + " | /images/1" + F + " | /images/2" + F));
+
+    // their words
+    string pngCutWhy = refusalOf(text: pngCut());
+    string ihdrWhy = refusalOf(text: pngShortIhdr());
+    string jpegWhy = refusalOf(text: jpegShortSegment());
+    string U = ", which a glTF texture does not use\n";
+    found.add(name: "glTF issues: an image's IMAGE_UNEXPECTED_EOS and IMAGE_DATA_INVALID give @kama/image's words, IMAGE_NON_ENABLED_MIME_TYPE the extension, and IMAGE_FEATURES_UNSUPPORTED what it has",
+              why: same(got: imagesRuled(json: facts, rule: GLTFRule::ImageUnexpectedEos),
+                        want: "/images/1: it ends before its header does: " + pngCutWhy + "\n")
+                 + same(got: imagesRuled(json: facts, rule: GLTFRule::ImageDataInvalid),
+                        want: "/images/2: its header does not read: " + ihdrWhy + "\n/images/3: its header does not read: " + jpegWhy + "\n")
+                 + same(got: imagesRuled(json: facts, rule: GLTFRule::ImageNonEnabledMimeType),
+                        want: "/images/4: it is image/webp, which the file reads only under EXT_texture_webp, and extensionsUsed does not list it\n")
+                 + same(got: imagesRuled(json: facts, rule: GLTFRule::ImageFeaturesUnsupported),
+                        want: "/images/5: it has colour other than sRGB or linear" + U + "/images/7: it has non-square pixels" + U
+                            + "/images/9: it has colour other than sRGB or linear, non-square pixels and 2 frames" + U)
+                 + same(got: imagesRuled(json: webp, rule: GLTFRule::ImageFeaturesUnsupported),
+                        want: "/images/1: it has colour other than sRGB or linear" + U + "/images/2: it has 2 frames" + U));
+}
+
+// An image's size once read, IMAGE_NPOT_DIMENSIONS at the image where either side is not a power of two, a note
+// (`resources_loader.dart:236-239`), so named only where the notes are checked; an image that keeps an extension the
+// validator does not load is not read (`:175`). The first document is listed alike by glTF-Validator's npm build; the
+// second is the loader's departure, a KTX2 read for its size where the file lists KHR_texture_basisu, which the
+// validator does not read (its #177; kyoten's rendering.md § Decided, 2026-12-20), its type its bytes' as any
+// image's.
+fn void gltfImageSizeCases(ref Verdicts found) {
+    string sizes = imagesDoc(rest: "", images: dataImage(media: "image/png", text: png1(), more: "") + ", "
+        + dataImage(media: "image/png", text: png32(), more: "") + ", "
+        + dataImage(media: "image/png", text: png32(), more: ", \"extensions\": {\"EXT_x\": {}}"));
+    string X = "/images/2/extensions/EXT_x UNDECLARED_EXTENSION";
+    found.add(name: "glTF issues: an image a side of which is not a power of two is named, IMAGE_NPOT_DIMENSIONS, a note, after its unused objects, and an image keeping an extension the validator does not load is not read",
+              why: same(got: imagesNoted(json: sizes),
+                        want: X + " | /images/0 UNUSED_OBJECT | /images/1 UNUSED_OBJECT | /images/2 UNUSED_OBJECT | /images/1 IMAGE_NPOT_DIMENSIONS")
+                 + same(got: imagesListed(json: sizes), want: X)
+                 + same(got: imagesRuled(json: sizes, rule: GLTFRule::ImageNpotDimensions),
+                        want: "/images/1: it is 3 by 2 pixels, a side not a power of two\n"));
+
+    // the loader's departure: KTX2 under KHR_texture_basisu
+    string basisu = imagesDoc(rest: "\"extensionsUsed\": [\"KHR_texture_basisu\"], ",
+        images: dataImage(media: "image/ktx2", text: ktx2(), more: "") + ", "
+            + dataImage(media: "image/ktx2", text: ktx2Npot(), more: "") + ", "
+            + dataImage(media: "image/ktx2", text: ktx2(), more: ", \"mimeType\": \"image/png\""));
+    found.add(name: "glTF issues: a KTX2 is read where the file lists KHR_texture_basisu, IMAGE_NPOT_DIMENSIONS where a side is not a power of two, and its type is its bytes'",
+              why: same(got: imagesNoted(json: basisu),
+                        want: "/images/0 UNUSED_OBJECT | /images/1 UNUSED_OBJECT | /images/2 UNUSED_OBJECT | /images/1 IMAGE_NPOT_DIMENSIONS | /images/2/uri IMAGE_MIME_TYPE_INVALID")
+                 + same(got: imagesRuled(json: basisu, rule: GLTFRule::ImageNpotDimensions),
+                        want: "/images/1: it is 3 by 3 pixels, a side not a power of two\n"));
+}
+
+// An image's bytes in a view, read from its buffer at the view's offset (`image.dart:118-127`): a format of no
+// signature, IMAGE_UNRECOGNIZED_FORMAT, and a KTX2 where the file does not list KHR_texture_basisu, as the validator
+// reads none (`image_decoder.dart:89-104`), each a Warning at the image; a type other than its mimeType,
+// IMAGE_MIME_TYPE_INVALID at its bufferView. An image with a data uri and a view reads its data uri's bytes, and its
+// view's where its data uri was dropped (`resources_loader.dart:174-194`). The document is listed alike by
+// glTF-Validator's npm build.
+unsafe fn void gltfImageViewCases(ref Verdicts found) {
+    DynamicArray<string> pieces = DynamicArray.empty();
+    pieces.add(item: png1());
+    pieces.add(item: png1());
+    pieces.add(item: gif());
+    pieces.add(item: ktx2());
+    pieces.add(item: webp1());
+    DynamicArray<uint8> blob = DynamicArray.empty();
+    string views = "";
+    for (isize i = 0; i < pieces.length(); i = i + 1) {
+        while (blob.length() % 4 != 0) { blob.add(item: 0); }
+        DynamicArray<uint8> piece = bytesOf(text: pieces[i]);
+        isize offset = blob.length();
+        isize n = piece.length();
+        views = views + (i == 0 ? "" : ", ") + "{\"buffer\": 0, \"byteOffset\": ${offset}, \"byteLength\": ${n}}";
+        blob.addAll(items: piece.view());
+    }
+    string encoded = base64Encode(bytes: blob.view());
+    isize total = blob.length();
+    string rest = "\"buffers\": [{\"byteLength\": ${total}, \"uri\": \"data:application/octet-stream;base64," + encoded + "\"}], "
+        + "\"bufferViews\": [" + views + "], ";
+    string viewed = imagesDoc(rest: rest, images: "{\"bufferView\": 0, \"mimeType\": \"image/png\"}, {\"bufferView\": 1, \"mimeType\": \"image/jpeg\"}, "
+        + "{\"bufferView\": 2, \"mimeType\": \"image/png\"}, {\"bufferView\": 3, \"mimeType\": \"image/ktx2\"}, {\"bufferView\": 4, \"mimeType\": \"image/webp\"}, "
+        + "{\"bufferView\": 2, \"mimeType\": \"image/png\", \"uri\": \"" + dataUri(media: "image/jpeg", text: png1()) + "\"}, "
+        + "{\"bufferView\": 2, \"mimeType\": \"image/png\", \"uri\": \"" + dataUri(media: "image/png", text: png1()) + "\"}");
+    found.add(name: "glTF issues: an image's view is read, its type other than its mimeType named at its bufferView, IMAGE_MIME_TYPE_INVALID, one of no format and a KTX2 the file does not enable unrecognized, IMAGE_UNRECOGNIZED_FORMAT, and a data uri dropped reads its view",
+              why: same(got: imagesListed(json: viewed),
+                        want: "/images/3/mimeType VALUE_NOT_IN_LIST | /images/4/mimeType VALUE_NOT_IN_LIST | /images/5 ONE_OF_MISMATCH | /images/5/uri INVALID_URI | /images/6 ONE_OF_MISMATCH | "
+                            + "/images/1/bufferView IMAGE_MIME_TYPE_INVALID | /images/2 IMAGE_UNRECOGNIZED_FORMAT | /images/3 IMAGE_UNRECOGNIZED_FORMAT | /images/4 IMAGE_NON_ENABLED_MIME_TYPE | /images/5 IMAGE_UNRECOGNIZED_FORMAT"));
+    found.add(name: "glTF issues: IMAGE_MIME_TYPE_INVALID says the type its bytes give and the one it declares, and IMAGE_UNRECOGNIZED_FORMAT why the format is not read",
+              why: same(got: imagesRuled(json: viewed, rule: GLTFRule::ImageMimeTypeInvalid),
+                        want: "/images/1/bufferView: its bytes are image/png, and it declares image/jpeg\n")
+                 + same(got: imagesRuled(json: viewed, rule: GLTFRule::ImageUnrecognizedFormat),
+                        want: "/images/2: its bytes start with no signature of PNG, JPEG, WebP or KTX2\n"
+                            + "/images/3: it is KTX2, which the file reads only under KHR_texture_basisu, and extensionsUsed does not list it\n"
+                            + "/images/5: its bytes start with no signature of PNG, JPEG, WebP or KTX2\n"));
+}
+
+// An image's file, read through the resolver with its uri percent-decoded as a buffer's is, where the uri is not a
+// data uri and parses, a uri with a scheme among them (`resources_loader.dart:174-181`, `utils.dart:171-183`); a file
+// it cannot read, IO_ERROR at its uri, an Error, and the file is not refused, as the validator reads it on
+// (`:197-201`); an image keeping an extension the validator does not load is not read, and one keeping none is, an
+// extension it loads and has no reader of there among them. The document is listed alike by glTF-Validator's npm
+// build, its files beside it.
+fn void gltfImageFileCases(ref Verdicts found) {
+    FakeFiles files = FakeFiles.make();
+    files.hold(name: "a.png", bytes: bytesOf(text: png1()));
+    files.hold(name: "b.png", bytes: bytesOf(text: jpeg1()));
+    files.hold(name: "c.gif", bytes: bytesOf(text: gif()));
+    string filed = imagesDoc(rest: "\"extensionsUsed\": [\"KHR_materials_unlit\"], ",
+        images: "{\"uri\": \"a.png\", \"mimeType\": \"image/png\"}, {\"uri\": \"b.png\", \"mimeType\": \"image/png\"}, {\"uri\": \"missing.png\"}, "
+            + "{\"uri\": \"c.gif\"}, {\"uri\": \"a%zz.png\"}, {\"uri\": \"http://example.com/a.png\"}, "
+            + "{\"uri\": \"missing.png\", \"extensions\": {\"EXT_x\": {}}}, {\"uri\": \"missing.png\", \"extensions\": {\"KHR_materials_unlit\": {}}}");
+    string got = imagesListedWith(json: filed, files: ref files, notes: false);
+    string asked = files.askedFor();
+    found.add(name: "glTF issues: an image's file is read through the resolver, one it cannot read named at its uri, IO_ERROR, and the file read on, and an image keeping an extension the validator does not load is not read",
+              why: same(got: got,
+                        want: "/images/5/uri NON_RELATIVE_URI | /images/6/extensions/EXT_x UNDECLARED_EXTENSION | /images/7/extensions/KHR_materials_unlit UNEXPECTED_EXTENSION_OBJECT | "
+                            + "/images/1/uri IMAGE_MIME_TYPE_INVALID | /images/2/uri IO_ERROR | /images/3 IMAGE_UNRECOGNIZED_FORMAT | /images/4/uri IO_ERROR | /images/5/uri IO_ERROR | /images/7/uri IO_ERROR")
+                 + same(got: asked, want: "a.png|b.png|missing.png|c.gif|http://example.com/a.png|missing.png"));
+
+    FakeFiles none = FakeFiles.make();
+    string missing = imagesDoc(rest: "", images: "{\"uri\": \"missing.png\"}, {\"uri\": \"sub%20dir/a%20b.png\"}");
+    string escaped = imagesDoc(rest: "", images: "{\"uri\": \"a%zz.png\"}");
+    string nf = notFound();
+    string escapedWhy = imagesRuledWith(json: escaped, files: ref none, rule: GLTFRule::IoError);
+    found.add(name: "glTF issues: IO_ERROR at an image's uri names the file the resolver could not read and why, or why its uri does not decode",
+              why: same(got: imagesRuledWith(json: missing, files: ref none, rule: GLTFRule::IoError),
+                        want: "/images/0/uri: the resolver could not read 'missing.png': " + nf + "\n/images/1/uri: the resolver could not read 'sub dir/a b.png': " + nf + "\n")
+                 + (escapedWhy.startsWith(prefix: "/images/0/uri: its uri's percent-escapes do not decode: ") ? "" : "it says " + escapedWhy));
+}
+
+// Where the image phase comes, as the validator's resources loader runs it (`resources_loader.dart:52-80`): after the
+// file is linked and its unused objects named, with a .glb's BIN chunk's, and before the accessors' data, the
+// textures' sources last; within an image, in the validator's order. The document is listed alike by glTF-Validator's
+// npm build.
+fn void gltfImagePhaseCases(ref Verdicts found) {
+    string order = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 12, \"uri\": \"data:application/octet-stream;base64,AAAAAAAAAAAAAAAA\"}], "
+        + "\"bufferViews\": [{\"buffer\": 0, \"byteLength\": 12}], "
+        + "\"accessors\": [{\"bufferView\": 0, \"componentType\": 5126, \"count\": 1, \"type\": \"VEC3\", \"min\": [1, 0, 0], \"max\": [1, 0, 0]}], "
+        + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": 0}}]}], \"nodes\": [{\"mesh\": 0}], \"scenes\": [{\"nodes\": [0]}], \"scene\": 0, "
+        + "\"images\": [{\"uri\": \"missing.png\"}, " + dataImage(media: "image/png", text: png32(), more: ", \"mimeType\": \"image/gif\"") + "], "
+        + "\"textures\": [{\"source\": 1}], \"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}}]}";
+    found.add(name: "glTF issues: an image's rules are named after the file's unused objects and before its accessors' data and its textures' sources",
+              why: same(got: imagesNoted(json: order),
+                        want: "/images/1/mimeType VALUE_NOT_IN_LIST | /meshes/0/primitives/0/attributes/POSITION BUFFER_VIEW_TARGET_MISSING | /meshes/0/primitives/0 MESH_PRIMITIVE_INCOMPATIBLE_MODE | "
+                            + "/images/0 UNUSED_OBJECT | /materials/0 UNUSED_OBJECT | /images/0/uri IO_ERROR | /images/1/uri IMAGE_MIME_TYPE_INVALID | /images/1 IMAGE_NPOT_DIMENSIONS | "
+                            + "/accessors/0/min/0 ACCESSOR_MIN_MISMATCH | /accessors/0/min/0 ACCESSOR_ELEMENT_OUT_OF_MIN_BOUND | /accessors/0/max/0 ACCESSOR_MAX_MISMATCH | /textures/0/source TEXTURE_INVALID_IMAGE_MIME_TYPE"));
+}
+
+// A texture's source that declares no type, held to the type its bytes give as the validator holds it
+// (`_source?.mimeType ?? _source?.info?.mimeType`, `texture.dart:78` and `ext_texture_webp.dart:77`),
+// TEXTURE_INVALID_IMAGE_MIME_TYPE at the source; one not read is not held. The first document is listed alike by
+// glTF-Validator's npm build; the second is the loader's departure, KHR_texture_basisu's source held to image/ktx2 by
+// its bytes as by its declared type (kyoten's rendering.md § Decided, 2026-12-20).
+fn void gltfImageSourceCases(ref Verdicts found) {
+    string sourced = imagesDoc(rest: "\"extensionsUsed\": [\"EXT_texture_webp\"], \"textures\": [{\"source\": 0}, {\"extensions\": {\"EXT_texture_webp\": {\"source\": 1}}}, {\"source\": 2}, {\"source\": 3}, {\"extensions\": {\"EXT_texture_webp\": {\"source\": 0}}}], ",
+        images: dataImage(media: "image/webp", text: webp1(), more: "") + ", " + dataImage(media: "image/png", text: png1(), more: "") + ", {\"uri\": \"missing.png\"}, "
+            + dataImage(media: "image/jpeg", text: jpeg1(), more: ""));
+    string T = "TEXTURE_INVALID_IMAGE_MIME_TYPE";
+    found.add(name: "glTF issues: a texture's source that declares no type is held to its bytes' type, TEXTURE_INVALID_IMAGE_MIME_TYPE, and one not read is not",
+              why: same(got: imagesListed(json: sourced),
+                        want: "/images/2/uri IO_ERROR | /textures/0/source " + T + " | /textures/1/extensions/EXT_texture_webp/source " + T)
+                 + same(got: imagesRuled(json: sourced, rule: GLTFRule::TextureInvalidImageMimeType),
+                        want: "/textures/0/source: its image, 0, is image/webp by its bytes, where a texture's source is image/jpeg or image/png\n"
+                            + "/textures/1/extensions/EXT_texture_webp/source: its image, 1, is image/png by its bytes, where EXT_texture_webp's source is image/webp\n"));
+
+    // the loader's departure: KHR_texture_basisu
+    string basisu = imagesDoc(rest: "\"extensionsUsed\": [\"KHR_texture_basisu\"], \"textures\": [{\"source\": 0}, {\"extensions\": {\"KHR_texture_basisu\": {\"source\": 1}}}, {\"extensions\": {\"KHR_texture_basisu\": {\"source\": 0}}}], ",
+        images: dataImage(media: "image/ktx2", text: ktx2(), more: "") + ", " + dataImage(media: "image/png", text: png1(), more: ""));
+    found.add(name: "glTF issues: a texture's KTX2 source that declares no type is image/ktx2 by its bytes, and KHR_texture_basisu's source of a PNG's bytes is named",
+              why: same(got: imagesListed(json: basisu), want: "/textures/0/source " + T + " | /textures/1/extensions/KHR_texture_basisu/source " + T));
+}
+
+// Each image rule's severity, as the validator's `DataError` and `IoError` give it (`lib/src/errors.dart:147-176`,
+// `:219`): IO_ERROR, IMAGE_UNEXPECTED_EOS, IMAGE_DATA_INVALID, IMAGE_NON_ENABLED_MIME_TYPE and IMAGE_MIME_TYPE_INVALID
+// Errors, IMAGE_UNRECOGNIZED_FORMAT and IMAGE_FEATURES_UNSUPPORTED Warnings, and IMAGE_NPOT_DIMENSIONS Information.
+fn void gltfImageLevelCases(ref Verdicts found) {
+    FakeFiles files = FakeFiles.make();
+    files.hold(name: "a.png", bytes: bytesOf(text: png1()));
+    files.hold(name: "c.gif", bytes: bytesOf(text: gif()));
+    string all = imagesDoc(rest: "", images: "{\"uri\": \"missing.png\"}, {\"uri\": \"c.gif\"}, " + dataImage(media: "image/png", text: pngCut(), more: "") + ", "
+        + dataImage(media: "image/png", text: pngShortIhdr(), more: "") + ", " + dataImage(media: "image/webp", text: webp1(), more: "") + ", "
+        + "{\"uri\": \"a.png\", \"mimeType\": \"image/jpeg\"}, " + dataImage(media: "image/png", text: png32(), more: "") + ", "
+        + dataImage(media: "image/png", text: pngPhys(), more: ""));
+    string unused = "";
+    for (isize i = 0; i < 8; i = i + 1) { unused = unused + "UNUSED_OBJECT Information | "; }
+    found.add(name: "glTF issues: an image's rules are Errors, but IMAGE_UNRECOGNIZED_FORMAT and IMAGE_FEATURES_UNSUPPORTED, Warnings, and IMAGE_NPOT_DIMENSIONS, a note",
+              why: same(got: imagesLevelsWith(json: all, files: ref files),
+                        want: unused + "IO_ERROR Error | IMAGE_UNRECOGNIZED_FORMAT Warning | IMAGE_UNEXPECTED_EOS Error | IMAGE_DATA_INVALID Error | "
+                            + "IMAGE_NON_ENABLED_MIME_TYPE Error | IMAGE_MIME_TYPE_INVALID Error | IMAGE_NPOT_DIMENSIONS Information | IMAGE_FEATURES_UNSUPPORTED Warning"));
+}
+
+// The cases' images, each as base64, written by `make.py` (the Linux box's `.scratch/kg-tools/cases/2026-12-21/`).
+// a 1×1 RGBA PNG, 68 bytes, the issue cases' own
+fn string png1() { return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII="; }
+// a 3×2 RGBA PNG, 73 bytes
+fn string png32() { return "iVBORw0KGgoAAAANSUhEUgAAAAMAAAACCAYAAACddGYaAAAAEElEQVR4nGNgYGD4j4QRHABE1QX7fwpwkQAAAABJRU5ErkJggg=="; }
+// a 1×1 PNG whose gAMA is 50000, a gamma other than sRGB's, 86 bytes
+fn string pngGamma() { return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAABGdBTUEAAMNQAJm1NAAAAA1JREFUeJxjYGBg+A8AAQQBAF/lw0sAAAAASUVORK5CYII="; }
+// a 1×1 PNG whose gAMA is 45455, sRGB's, 86 bytes
+fn string pngGammaSrgb() { return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAABGdBTUEAALGPC/xhBQAAAA1JREFUeJxjYGBg+A8AAQQBAF/lw0sAAAAASUVORK5CYII="; }
+// a 1×1 PNG whose pHYs is 2 by 1, its pixels not square, 91 bytes
+fn string pngPhys() { return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACXBIWXMAAAACAAAAAQDJsbZ4AAAADUlEQVR4nGNgYGD4DwABBAEAX+XDSwAAAABJRU5ErkJggg=="; }
+// an APNG of two 1×1 frames, 195 bytes
+fn string apng() { return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAACGFjVEwAAAACAAAAAPONk3AAAAAaZmNUTAAAAAAAAAABAAAAAQAAAAAAAAAAAAEAAQAAVirfMQAAAA1JREFUeJxjYGBg+A8AAQQBAF/lw0sAAAAaZmNUTAAAAAEAAAABAAAAAQAAAAAAAAAAAAEAAQAAzVk15QAAABFmZEFUAAAAAnicY2BgYPgPAAEEAQBM6W0yAAAAAElFTkSuQmCC"; }
+// an APNG of two 1×1 frames, its gAMA 50000 and its pHYs 2 by 1, 232 bytes
+fn string apngAll() { return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAABGdBTUEAAMNQAJm1NAAAAAlwSFlzAAAAAgAAAAEAybG2eAAAAAhhY1RMAAAAAgAAAADzjZNwAAAAGmZjVEwAAAAAAAAAAQAAAAEAAAAAAAAAAAABAAEAAFYq3zEAAAANSURBVHicY2BgYPgPAAEEAQBf5cNLAAAAGmZjVEwAAAABAAAAAQAAAAEAAAAAAAAAAAABAAEAAM1ZNeUAAAARZmRBVAAAAAJ4nGNgYGD4DwABBAEATOltMgAAAABJRU5ErkJggg=="; }
+// a 1×1 PNG whose cICP is BT.2020 and PQ, 86 bytes
+fn string pngCicp() { return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAABGNJQ1AJEAABTSMj/gAAAA1JREFUeJxjYGBg+A8AAQQBAF/lw0sAAAAASUVORK5CYII="; }
+// a PNG whose IHDR is 12 bytes, which both readers refuse, 69 bytes
+fn string pngShortIhdr() { return "iVBORw0KGgoAAAAMSUhEUgAAAAEAAAABCAYAAMAtl/UAAAANSURBVHicY2BgYPgPAAEEAQBf5cNLAAAAAElFTkSuQmCC"; }
+// a 1×1 PNG's first 20 bytes, 20 bytes
+fn string pngCut() { return "iVBORw0KGgoAAAANSUhEUgAAAAE="; }
+// a 1×1 PNG's first 9 bytes, its whole signature and one byte, 9 bytes
+fn string pngNineBytes() { return "iVBORw0KGgoA"; }
+// a 1×1 baseline JPEG, 287 bytes
+fn string jpeg1() { return "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCCABqo/9k="; }
+// a 1×1 baseline JPEG with an ICC profile in an APP2, 322 bytes
+fn string jpegIcc() { return "/9j/4AAQSkZJRgABAQAAAQABAAD/4gAhSUNDX1BST0ZJTEUAAQFrYW1hIHRlc3QgcHJvZmlsZf/bAEMACAYGBwYFCAcHBwkJCAoMFA0MCwsMGRITDxQdGh8eHRocHCAkLicgIiwjHBwoNyksMDE0NDQfJzk9ODI8LjM0Mv/bAEMBCQkJDAsMGA0NGDIhHCEyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMv/AABEIAAEAAQMBIgACEQEDEQH/xAAVAAEBAAAAAAAAAAAAAAAAAAAABv/EABQQAQAAAAAAAAAAAAAAAAAAAAD/xAAVAQEBAAAAAAAAAAAAAAAAAAAFB//EABQRAQAAAAAAAAAAAAAAAAAAAAD/2gAMAwEAAhEDEQA/AIIAGqj/2Q=="; }
+// a JPEG whose first segment is 1 byte long, which both readers refuse, 22 bytes
+fn string jpegShortSegment() { return "/9j/4AABAAAAAAAAAAAAAAAAAAAAAA=="; }
+// a 1×1 lossy WebP, 68 bytes
+fn string webp1() { return "UklGRjwAAABXRUJQVlA4IDAAAADQAQCdASoBAAEAAUAmJaACdLoB+AADsAD+9hNf/izkYjs83/4E78Cd+BO/8AAAAAA="; }
+// a 1×1 lossy WebP with an ICC profile, 112 bytes
+fn string webpIcc() { return "UklGRmgAAABXRUJQVlA4WAoAAAAgAAAAAAAAAAAASUNDUBEAAABrYW1hIHRlc3QgcHJvZmlsZQBWUDggMAAAANABAJ0BKgEAAQABQCYloAJ0ugH4AAOwAP72E1/+LORiOzzf/gTvwJ34E7/wAAAAAA=="; }
+// an animated WebP of two 1×1 frames, 206 bytes
+fn string webpAnim() { return "UklGRsYAAABXRUJQVlA4WAoAAAACAAAAAAAAAAAAQU5JTQYAAAAAAAAAAABBTk1GSAAAAAAAAAAAAAAAAAAAAGQAAAJWUDggMAAAADABAJ0BKgEAAQABQCYloAADcAD+9hNf//i0P7ef8GtzX//8Cd//wJ3//Anf+AAAAEFOTUZKAAAAAAAAAAAAAAAAAAAAZAAAAFZQOCAyAAAANAEAnQEqAQABAAAAJiWgAANwAP7aJv//16P//PR//56P8/3//7p6//283//bzf7CgAA="; }
+// a 4×4 R8 KTX2, @kama/image's fixture r8.ktx2, 232 bytes
+fn string ktx2() { return "q0tUWCAyMLsNChoKCQAAAAEAAAAEAAAABAAAAAAAAAAAAAAAAQAAAAEAAAAAAAAAaAAAACwAAACUAAAARAAAAAAAAAAAAAAAAAAAAAAAAADYAAAAAAAAABAAAAAAAAAAEAAAAAAAAAAsAAAAAAAAAAIAKAABAQEAAAAAAAEAAAAAAAAAAAAHAAAAAAAAAAAA/wAAAEAAAABLVFh3cml0ZXIAa3R4IGNyZWF0ZSB2NS4wLl9fZGVmYXVsdF9fIC8gbGlia3R4IHY1LjAuX19kZWZhdWx0X18AEUZ7sOUaT4S57iNYjcL3LA=="; }
+// a 3×3 R8 KTX2, 225 bytes
+fn string ktx2Npot() { return "q0tUWCAyMLsNChoKCQAAAAEAAAADAAAAAwAAAAAAAAAAAAAAAQAAAAEAAAAAAAAAaAAAACwAAACUAAAARAAAAAAAAAAAAAAAAAAAAAAAAADYAAAAAAAAAAkAAAAAAAAACQAAAAAAAAAsAAAAAAAAAAIAKAABAQEAAAAAAAEAAAAAAAAAAAAHAAAAAAAAAAAA/wAAAEAAAABLVFh3cml0ZXIAa3R4IGNyZWF0ZSB2NS4wLl9fZGVmYXVsdF9fIC8gbGlia3R4IHY1LjAuX19kZWZhdWx0X18AAAAAAAAAAAAA"; }
+// a GIF's first 22 bytes, 22 bytes
+fn string gif() { return "R0lGODlhAQABAAAAADsAAAAAAAAAAA=="; }

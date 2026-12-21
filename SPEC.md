@@ -1484,6 +1484,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `target` or a sparse accessor's, `BUFFER_VIEW_TARGET_OVERRIDE`, then on a view with a `byteStride`,
     `IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE` (kyoten's rendering.md § Decided, 2026-12-20, the owner's entries on the image
     rules and on an image's other rules that read no image);
+  - **then each primitive's `KHR_materials_variants` mappings',** before the rest of that primitive's issues, as the
+    validator links a primitive's extensions before the primitive (`lib/src/base/mesh.dart:86-97`), where
+    `extensionsUsed` lists the extension and the file's `extensions` gives it (kyoten's rendering.md § Decided,
+    2026-12-21, the owner's entry on a mapping's sets): each mapping in its order, its material's maps read as the
+    primitive's own material's are below, one past the primitive's TEXCOORD sets `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at
+    the mapping's `material`, else that set read;
   - **then each primitive's attributes',** in the file's order, each attribute's in this order:
     - its accessor used as indices too, `ACCESSOR_USAGE_OVERRIDE`, then its view used for indices, a sparse
       accessor's or an image too, `BUFFER_VIEW_TARGET_OVERRIDE`, or its view's first use with no `target`,
@@ -1523,8 +1529,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     in the file's order, one past the primitive's sets `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at the property's `texCoord`
     under `/extensions/EXT_structural_metadata/propertyTextures/i/properties/`, or at the property where it gives none,
     naming the primitive that lacks it; then a `TANGENT` no map of its material needs, or of a primitive with no
-    material, `UNUSED_MESH_TANGENT` at it, a note; then each set nothing above reads, every set of a primitive with no
-    material and no such texture, `UNUSED_OBJECT` at `/meshes/m/primitives/p/attributes/TEXCOORD_n`, a note;
+    material, `UNUSED_MESH_TANGENT` at it, a note; then each set nothing above reads, nor its mappings' materials,
+    every set of a primitive with no material, no mapping and no such texture, `UNUSED_OBJECT` at
+    `/meshes/m/primitives/p/attributes/TEXCOORD_n`, a note;
   - **then its morph targets',** where its `targets` are read whole, each target's attributes in the file's order, at
     `/meshes/m/primitives/p/targets/t/NAME`, each as an attribute's above: its accessor's use and its view's; an
     attribute its primitive does not have, `MESH_PRIMITIVE_MORPH_TARGET_NO_BASE_ACCESSOR`, else an accessor of another
@@ -1543,7 +1550,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `SKIN_IBM_INVALID_FORMAT`; and a count below its joints', `INVALID_IBM_ACCESSOR_COUNT`; then a `skeleton` that is no
     common root of its joints, `SKIN_SKELETON_INVALID`;
   - **then an animation's,** as the file is linked, a note: a sampler no channel of that animation names,
-    `UNUSED_OBJECT` at `/animations/i/samplers/k`.
+    `UNUSED_OBJECT` at `/animations/i/samplers/k`;
+  - **then each channel target's `KHR_animation_pointer`** that `extensionsUsed` lists, after every animation's, in the
+    file's order, a note, `INCOMPLETE_EXTENSION_SUPPORT` at it, as the validator links it as an animation's extension
+    (`lib/src/ext/KHR_animation_pointer/khr_animation_pointer.dart:46`): the loader checks none of the extension's own
+    rules, its pointer, its target's node and path among them (kyoten's rendering.md § Decided, 2026-12-21, the owner's
+    entry on the note).
   - **then what it finds once the file is linked:** each node's, at the node, in the file's order: one that is no skin's
     joint and has no children, mesh, camera, member of its `extensions` the validator keeps or `extras` but null,
     `NODE_EMPTY`, a note, a name or a transform holding nothing, and an extension named `UNEXPECTED_EXTENSION_OBJECT`

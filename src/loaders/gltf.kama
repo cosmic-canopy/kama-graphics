@@ -481,8 +481,9 @@ type enum GLTFRule {
     ImageNonEnabledMimeType,                       // an image of a type whose extension the file does not list
     ImageMimeTypeInvalid,                          // an image's mimeType other than its bytes' type
     ImageNpotDimensions,                           // an image's side not a power of two, a note
-    ImageFeaturesUnsupported                       // an image's colour other than sRGB or linear, non-square pixels
+    ImageFeaturesUnsupported,                      // an image's colour other than sRGB or linear, non-square pixels
                                                    // or frames, which a texture does not use
+    IncompleteExtensionSupport                     // an extension of which the loader checks part alone, a note
 }
 
 // How much an issue weighs, glTF-Validator's four levels (40a561d, `lib/src/errors.dart`'s `Severity`; kyoten's
@@ -597,6 +598,7 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case ImageMimeTypeInvalid: GLTFSeverity::Error;
         case ImageNpotDimensions: GLTFSeverity::Information;
         case ImageFeaturesUnsupported: GLTFSeverity::Warning;
+        case IncompleteExtensionSupport: GLTFSeverity::Information;
     };
 }
 
@@ -710,6 +712,7 @@ fn string codeOf(GLTFRule rule) {
         case ImageMimeTypeInvalid: "IMAGE_MIME_TYPE_INVALID";
         case ImageNpotDimensions: "IMAGE_NPOT_DIMENSIONS";
         case ImageFeaturesUnsupported: "IMAGE_FEATURES_UNSUPPORTED";
+        case IncompleteExtensionSupport: "INCOMPLETE_EXTENSION_SUPPORT";
     };
 }
 
@@ -733,6 +736,8 @@ type resource GLTFIssue {
     friend accessorReadIssues[holding];
     friend imageReadIssues[holding];
     friend imageFacts[holding];
+    friend variantCoordIssues[holding];
+    friend pointerNoteIssues[holding];
     friend accessorLinkIssues[holding];
     friend imageLinkIssues[holding];
     friend sourceTypeIssue[holding];
@@ -2054,6 +2059,65 @@ fn bool departs(const ref Optional<DynamicArray<float64>> given, isize one, isiz
     };
 }
 
+// Each KHR_materials_variants mapping's material of primitive `j` of mesh `m` reading a TEXCOORD set past its `sets`,
+// MESH_PRIMITIVE_TOO_FEW_TEXCOORDS at the mapping's material, added to `out` as glTF-Validator links a mapping (40a561d,
+// `lib/src/ext/KHR_materials_variants/KHR_materials_variants.dart:186-240`; kyoten's rendering.md § Decided, 2026-12-21,
+// the owner's "Hold them now"): where the validator loads the extension and the file's `extensions` gives it, each
+// mapping in its order, its material's maps as `texCoordsOf` reads them, each other set it reads added to `read`. A
+// negative set, named where the material is read, reads none.
+fn void variantCoordIssues(const ref GltfJson json, isize m, isize j, int64 sets, ref DynamicArray<int64> read,
+                           ref DynamicArray<GLTFIssue> out) {
+    if (!validatorLoads(json: json, name: "KHR_materials_variants") || !json.variantsGiven()) { return; }
+    match (json.meshAt(at: m).primitiveList()[j].extensionsOf()) {
+        case Some(value: e): {
+            match (e.variantsOf()) {
+                case Some(value: v): {
+                    for (isize k = 0; k < v.mappingList().length(); k = k + 1) {
+                        isize x = cast<isize>(v.mappingList()[k].materialIndex());
+                        DynamicArray<string> bindings = DynamicArray.empty();
+                        DynamicArray<int64> coords = DynamicArray.empty();
+                        texCoordsOf(json: json, material: json.materialAt(at: x), index: x, bindings: ref bindings, sets: ref coords);
+                        for (isize b = 0; b < bindings.length(); b = b + 1) {
+                            int64 c = coords[b];
+                            if (c >= sets) {
+                                string binding = copy bindings[b];
+                                out.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveTooFewTexcoords,
+                                    pointer: "/meshes/${m}/primitives/${j}/extensions/KHR_materials_variants/mappings/${k}/material",
+                                    what: "its texture map at ${binding} reads TEXCOORD_${c}, which the primitive does not have"));
+                            } else if (c >= 0) {
+                                read.add(item: c);
+                            }
+                        }
+                    }
+                }
+                case None: { }
+            };
+        }
+        case None: { }
+    };
+}
+
+// Each channel target's KHR_animation_pointer the validator loads, INCOMPLETE_EXTENSION_SUPPORT, a note, added to `out`
+// only where `notes` asks for them, as glTF-Validator links one (40a561d,
+// `lib/src/ext/KHR_animation_pointer/khr_animation_pointer.dart:46`; kyoten's rendering.md § Decided, 2026-12-21, the
+// owner's "Name it now"): as an animation's extension (`lib/src/base/animation.dart:343`), after every animation
+// (`lib/src/base/gltf.dart:224-242`), each in the file's order. The loader checks none of the extension's own rules.
+fn void pointerNoteIssues(const ref GltfJson json, bool notes, ref DynamicArray<GLTFIssue> out) {
+    if (!notes || !validatorLoads(json: json, name: "KHR_animation_pointer")) { return; }
+    for (isize i = 0; i < json.animationCount(); i = i + 1) {
+        for (isize c = 0; c < json.animationAt(at: i).channelList().length(); c = c + 1) {
+            DynamicArray<GltfExtensionName> names = json.animationAt(at: i).channelList()[c].targetOf().extensionNameList();
+            for (isize n = 0; n < names.length(); n = n + 1) {
+                if (names[n].name() == "KHR_animation_pointer") {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::IncompleteExtensionSupport,
+                        pointer: "/animations/${i}/channels/${c}/target/extensions/KHR_animation_pointer",
+                        what: "the loader checks nothing of it yet, its pointer, its target's node and path among it, so the file may break their rules unnamed"));
+                }
+            }
+        }
+    }
+}
+
 // Each animation's sampler no channel of that animation names, added to `out` as glTF-Validator finds it as it links the
 // animations (40a561d, `lib/src/base/animation.dart:286`), UNUSED_OBJECT, a note, only where `notes` asks for them: a
 // channel names a sampler of its own animation by its index, which the loader holds to the animation's samplers.
@@ -3196,7 +3260,9 @@ type resource GLTFParser {
     }
 
     // What primitive `j` of mesh `m` breaks as glTF-Validator links it (40a561d, `lib/src/base/mesh.dart`'s `link`),
-    // its own JSON's found as it is read (`meshReadIssues`): each attribute's, at its pointer, in the file's order: its
+    // its own JSON's found as it is read (`meshReadIssues`): first its KHR_materials_variants mappings', as
+    // `variantCoordIssues` finds them, the validator linking a primitive's extensions before it (`:86-97`); then each
+    // attribute's, at its pointer, in the file's order: its
     // accessor's use and its view's, a POSITION's bounds, its accessor's format, its data's alignment, a view with no
     // byteStride that another accessor shares, as `strideIssues` finds them; and
     // what `breaches`, its geometry's, found in its data, handed to `data` at the attribute, named with the data, its
@@ -3213,6 +3279,9 @@ type resource GLTFParser {
         DynamicArray<int64> counts = DynamicArray.empty();
         DynamicArray<int64> highest = DynamicArray.empty();
         setsOf(primitive: this.json.meshAt(at: m).primitiveList()[j], counts: ref counts, highest: ref highest);
+        int64 sets = highest[3] + 1 == counts[3] ? counts[3] : 0;
+        DynamicArray<int64> mapped = DynamicArray.empty();   // the sets its KHR_materials_variants mappings' materials read
+        variantCoordIssues(json: this.json, m: m, j: j, sets: sets, read: ref mapped, out: ref issues);
         foreach (string name in this.json.meshAt(at: m).primitiveList()[j].attributeMap()) {
             string at = "/meshes/${m}/primitives/${j}/attributes/" + keyed(key: name);
             isize a = match (this.json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
@@ -3339,10 +3408,11 @@ type resource GLTFParser {
         };
         // its material's maps' TEXCOORD sets, as the validator's link (40a561d, `lib/src/base/mesh.dart:537-561`):
         // each past its sets, those numbered from 0 with no gap, named at its material, else that set marked read, a
-        // negative one, named where the material is read, reading none; then each set nothing marked
-        int64 sets = highest[3] + 1 == counts[3] ? counts[3] : 0;
+        // negative one, named where the material is read, reading none; then each set nothing marked, its
+        // KHR_materials_variants mappings' materials' marked first
         DynamicArray<bool> read = DynamicArray.empty();
         for (int64 n = 0; n < sets; n = n + 1) { read.add(item: false); }
+        for (isize k = 0; k < mapped.length(); k = k + 1) { read[cast<isize>(mapped[k])] = true; }
         match (this.json.meshAt(at: m).primitiveList()[j].materialIndex()) {
             case Some(value: x): {
                 DynamicArray<string> bindings = DynamicArray.empty();
@@ -5587,6 +5657,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case None: { }
     };
     unusedSamplerIssues(json: parser.document(), notes: notes, out: ref issues);
+    pointerNoteIssues(json: parser.document(), notes: notes, out: ref issues);
     linkedNodeIssues(json: parser.document(), parents: parents, notes: notes, out: ref issues);
     unusedIssues(json: parser.document(), cameras: cameras, lights: lights, notes: notes, out: ref issues);
     chunkPadding(json: parser.document(), binLength: binLength, out: ref issues);

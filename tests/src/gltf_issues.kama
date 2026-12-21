@@ -262,6 +262,7 @@ fn string ruleName(GLTFRule r) {
         case ImageMimeTypeInvalid: "ImageMimeTypeInvalid";
         case ImageNpotDimensions: "ImageNpotDimensions";
         case ImageFeaturesUnsupported: "ImageFeaturesUnsupported";
+        case IncompleteExtensionSupport: "IncompleteExtensionSupport";
     };
 }
 
@@ -596,9 +597,11 @@ unsafe fn void gltfIssueCases(ref Verdicts found) {
     gltfContainerIssueCases(found: ref found);
     gltfNoteIssueCases(found: ref found);
     gltfTexCoordIssueCases(found: ref found);
+    gltfVariantTexCoordCases(found: ref found);
     gltfTangentIssueCases(found: ref found);
     gltfMorphTargetIssueCases(found: ref found);
     gltfSkinIssueCases(found: ref found);
+    gltfPointerNoteCases(found: ref found);
     gltfPhaseIssueCases(found: ref found);
     gltfImageIssueCases(found: ref found);
 }
@@ -3832,6 +3835,105 @@ fn void identityOnto(ref DynamicArray<float32> into) {
     for (isize k = 0; k < 16; k = k + 1) { into.add(item: k % 5 == 0 ? 1.0 : 0.0); }
 }
 
+
+// A KHR_materials_variants mapping's material held to its primitive's TEXCOORD sets, as glTF-Validator (40a561d) links
+// a mapping (`lib/src/ext/KHR_materials_variants/KHR_materials_variants.dart:186-240`; kyoten's rendering.md § Decided,
+// 2026-12-21, the owner's "Hold them now"): where the file lists the extension and its `extensions` gives it, each
+// mapping's material's maps, read as the primitive's own material's are, one past the primitive's sets
+// MESH_PRIMITIVE_TOO_FEW_TEXCOORDS at the mapping's `material`, else that set read, so no UNUSED_OBJECT at it; each
+// primitive's mappings in their order before the rest of the primitive's issues, as the validator links a primitive's
+// extensions before the primitive (`lib/src/base/mesh.dart:86-97`). Each document is listed alike by glTF-Validator's
+// npm build, the third aside, where the validator also names its empty `variants` and its missing root extension,
+// which the loader does not yet.
+fn void gltfVariantTexCoordCases(ref Verdicts found) {
+    string start = "{" + "\"asset\":{\"version\":\"2.0\"}, ";
+    string used = "\"extensionsUsed\":[\"KHR_materials_variants\"], ";
+    string root = "\"extensions\":{\"KHR_materials_variants\":{\"variants\":[{\"name\":\"a\"},{\"name\":\"b\"}]}}, ";
+    string rest = "\"images\":[{\"uri\":\"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nGP4DwQACfsD/fteaysAAAAASUVORK5CYII=\"}], "
+        + "\"textures\":[{\"source\":0}], "
+        + "\"accessors\":[{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[0,0,0]},{\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"},{\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}], "
+        + "\"materials\":[{\"pbrMetallicRoughness\":{\"baseColorTexture\":{\"index\":0}}},{\"occlusionTexture\":{\"index\":0,\"texCoord\":1}},{\"normalTexture\":{\"index\":0,\"texCoord\":2},\"emissiveTexture\":{\"index\":0,\"texCoord\":3}}], "
+        + "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1,\"TEXCOORD_1\":2},\"material\":0,\"extensions\":{\"KHR_materials_variants\":{\"mappings\":[{\"variants\":[0],\"material\":1},{\"variants\":[1],\"material\":2}]}}},{\"attributes\":{\"POSITION\":0},\"material\":0,\"extensions\":{\"KHR_materials_variants\":{\"mappings\":[{\"variants\":[0,1],\"material\":1}]}}}]}], "
+        + "\"nodes\":[{\"mesh\":0}], "
+        + "\"scenes\":[{\"nodes\":[0]}], "
+        + "\"scene\":0}";
+    string variants = start + used + root + rest;
+    string V = "/meshes/0/primitives/0/extensions/KHR_materials_variants/mappings/";
+    string W = "/meshes/0/primitives/1/extensions/KHR_materials_variants/mappings/";
+    string T = " MESH_PRIMITIVE_TOO_FEW_TEXCOORDS";
+    string lacks = ", which the primitive does not have\n";
+    found.add(name: "glTF issues: a KHR_materials_variants mapping's material reading a TEXCOORD set its primitive does not have is named at the mapping's material, MESH_PRIMITIVE_TOO_FEW_TEXCOORDS, each primitive's mappings before its own issues, and a set a mapping's material reads is used",
+              why: expect(got: textNotedOf(json: variants),
+                          want: V + "1/material" + T + " | " + V + "1/material" + T + " | " + W + "0/material" + T
+                              + " | /meshes/0/primitives/1/material" + T)
+                 + expect(got: textRuledOf(json: variants, rule: GLTFRule::MeshPrimitiveTooFewTexcoords),
+                          want: V + "1/material: its texture map at /materials/2/normalTexture reads TEXCOORD_2" + lacks
+                              + V + "1/material: its texture map at /materials/2/emissiveTexture reads TEXCOORD_3" + lacks
+                              + W + "0/material: its texture map at /materials/1/occlusionTexture reads TEXCOORD_1" + lacks
+                              + "/meshes/0/primitives/1/material: its texture map at /materials/0/pbrMetallicRoughness/baseColorTexture reads TEXCOORD_0" + lacks));
+
+    // where the file does not list the extension, the validator loads none of it: its mappings are not held, and a set
+    // only a mapping's material reads is unused
+    string unlisted = start + root + rest;
+    found.add(name: "glTF issues: a KHR_materials_variants mapping the file does not list is not held to its primitive's TEXCOORD sets, and a set only its material reads is unused",
+              why: expect(got: textNotedOf(json: unlisted),
+                          want: "/meshes/0/primitives/0/extensions/KHR_materials_variants UNDECLARED_EXTENSION | /meshes/0/primitives/1/extensions/KHR_materials_variants UNDECLARED_EXTENSION | "
+                              + "/extensions/KHR_materials_variants UNDECLARED_EXTENSION | /meshes/0/primitives/0/attributes/TEXCOORD_1 UNUSED_OBJECT | "
+                              + "/meshes/0/primitives/1/material" + T + " | /materials/1 UNUSED_OBJECT | /materials/2 UNUSED_OBJECT"));
+
+    // where the file's extensions do not give KHR_materials_variants, the validator holds no mapping to its sets
+    string rootless = start + used
+        + "\"accessors\":[{\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[0,0,0]},{\"componentType\":5126,\"count\":3,\"type\":\"VEC2\"}], "
+        + "\"images\":[{\"uri\":\"a.png\",\"extensions\":{\"EXT_x\":{}}}], "
+        + "\"textures\":[{\"source\":0}], "
+        + "\"materials\":[{},{\"normalTexture\":{\"index\":0,\"texCoord\":2}}], "
+        + "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0,\"TEXCOORD_0\":1},\"material\":0,\"extensions\":{\"KHR_materials_variants\":{\"mappings\":[{\"variants\":[],\"material\":1}]}}}]}], "
+        + "\"nodes\":[{\"mesh\":0}], "
+        + "\"scenes\":[{\"nodes\":[0]}], "
+        + "\"scene\":0}";
+    found.add(name: "glTF issues: a KHR_materials_variants mapping is not held to its primitive's TEXCOORD sets where the file's extensions do not give KHR_materials_variants",
+              why: expect(got: textNotedRuledOf(json: rootless, rule: GLTFRule::MeshPrimitiveTooFewTexcoords), want: ""));
+}
+
+// INCOMPLETE_EXTENSION_SUPPORT, a note at each channel target's KHR_animation_pointer the validator loads, as it links
+// one (40a561d, `lib/src/ext/KHR_animation_pointer/khr_animation_pointer.dart:46`; kyoten's rendering.md § Decided,
+// 2026-12-21, the owner's "Name it now"): the validator links it as an animation's extension
+// (`lib/src/base/animation.dart:343`), after every animation and before what it finds once the file is linked
+// (`lib/src/base/gltf.dart:224-242`), each in the file's order; the loader checks none of the extension's own rules. The
+// first document is listed alike by glTF-Validator's npm build; of the second the loader does not yet name a target's
+// `path` of `pointer` where the validator does not load the extension.
+fn void gltfPointerNoteCases(ref Verdicts found) {
+    string start = "{" + "\"asset\":{\"version\":\"2.0\"}, ";
+    string rest = "\"buffers\":[{\"byteLength\":68,\"uri\":\"data:application/octet-stream;base64,AAAAAAAAAAAAAAAAAACAPwAAAAAAAAAAAAAAAAAAgD8AAAAAAAAAAAAAgD8AAAAAAAAAAAAAAAAAAIA/AAAAAAAAAAA=\"}], "
+        + "\"bufferViews\":[{\"buffer\":0,\"byteLength\":36,\"target\":34962},{\"buffer\":0,\"byteOffset\":36,\"byteLength\":8},{\"buffer\":0,\"byteOffset\":44,\"byteLength\":24}], "
+        + "\"accessors\":[{\"bufferView\":0,\"componentType\":5126,\"count\":3,\"type\":\"VEC3\",\"min\":[0,0,0],\"max\":[1,1,0]},{\"bufferView\":1,\"componentType\":5126,\"count\":2,\"type\":\"SCALAR\",\"min\":[0],\"max\":[1]},{\"bufferView\":2,\"componentType\":5126,\"count\":2,\"type\":\"VEC3\"}], "
+        + "\"meshes\":[{\"primitives\":[{\"attributes\":{\"POSITION\":0}}]}], "
+        + "\"nodes\":[{\"mesh\":0},{}], "
+        + "\"scenes\":[{\"nodes\":[0,1]}], "
+        + "\"scene\":0, "
+        + "\"animations\":[{\"channels\":[{\"sampler\":0,\"target\":{\"node\":0,\"path\":\"translation\"}},{\"sampler\":0,\"target\":{\"path\":\"pointer\",\"extensions\":{\"KHR_animation_pointer\":{\"pointer\":\"/nodes/0/translation\"}}}}],\"samplers\":[{\"input\":1,\"output\":2},{\"input\":1,\"output\":2}]},{\"channels\":[{\"sampler\":0,\"target\":{\"path\":\"pointer\",\"extensions\":{\"KHR_animation_pointer\":{\"pointer\":\"/nodes/0/scale\"}}}}],\"samplers\":[{\"input\":1,\"output\":2}]}]}";
+    string pointer = start + "\"extensionsUsed\":[\"KHR_animation_pointer\"], " + rest;
+    string A = "/animations/0/channels/1/target/extensions/KHR_animation_pointer";
+    string B = "/animations/1/channels/0/target/extensions/KHR_animation_pointer";
+    string I = " INCOMPLETE_EXTENSION_SUPPORT";
+    string what = "the loader checks nothing of it yet, its pointer, its target's node and path among it, so the file may break their rules unnamed";
+    found.add(name: "glTF issues: a channel target's KHR_animation_pointer the file lists is a note, INCOMPLETE_EXTENSION_SUPPORT, after every animation's issues and before the nodes' once the file is linked, each in the file's order, and the line printed for it",
+              why: expect(got: textNotedOf(json: pointer),
+                          want: "/animations/0/samplers/1 UNUSED_OBJECT | " + A + I + " | " + B + I + " | /nodes/1 NODE_EMPTY")
+                 + expect(got: textIssuesOf(json: pointer), want: "")
+                 + expect(got: textNotedRuledOf(json: pointer, rule: GLTFRule::IncompleteExtensionSupport),
+                          want: A + ": " + what + "\n" + B + ": " + what + "\n")
+                 + expect(got: servedLinesOf(file: textBytes(s: pointer)),
+                          want: "glTF: /animations/0/samplers/1, no channel of its animation names it, so it may be unused (glTF-Validator: UNUSED_OBJECT, Information)\n"
+                              + "glTF: " + A + ", " + what + " (glTF-Validator: INCOMPLETE_EXTENSION_SUPPORT, Information)\n"
+                              + "glTF: " + B + ", " + what + " (glTF-Validator: INCOMPLETE_EXTENSION_SUPPORT, Information)\n"
+                              + "glTF: /nodes/1, it is no skin's joint and has no children, mesh, camera, extensions or extras (glTF-Validator: NODE_EMPTY, Information)\n"));
+
+    // where the file does not list it, the validator loads none of it, and names no note
+    string unlisted = start + rest;
+    found.add(name: "glTF issues: a channel target's KHR_animation_pointer the file does not list is no INCOMPLETE_EXTENSION_SUPPORT",
+              why: expect(got: textNotedRuledOf(json: unlisted, rule: GLTFRule::IncompleteExtensionSupport), want: ""));
+}
 
 // The order of the issues across kinds, glTF-Validator's (40a561d, `lib/src/base/gltf.dart`'s `fromMap`): every
 // object's issues found as it is read, in the order the validator reads the kinds, the accessors, buffers, views,

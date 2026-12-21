@@ -5,6 +5,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a `KHR_materials_variants` mapping's material held to its primitive's TEXCOORD sets** (kyoten's
+  rendering.md § Decided, 2026-12-21, the owner's entry on a mapping's sets): `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at a
+  mapping's `material` whose maps read a set past the primitive's, each primitive's mappings before the rest of its
+  issues, where the file lists the extension and gives it, as glTF-Validator links them; a set a mapping's material
+  reads is no longer named `UNUSED_OBJECT`.
+- **Added: `INCOMPLETE_EXTENSION_SUPPORT`,** a note at each channel target's `KHR_animation_pointer` the file lists,
+  after every animation's issues, as glTF-Validator names it (kyoten's rendering.md § Decided, 2026-12-21, the owner's
+  entry on the note): the loader checks none of the extension's own rules yet.
 - **Added: the rules that read an image** (kyoten's rendering.md § Decided, 2026-12-21, the owner's entries on the
   image rules that read an image), as glTF-Validator's resources loader reads each image once the file is linked, after
   `BUFFER_GLB_CHUNK_TOO_BIG` and before the accessors' data: an image keeping no extension the validator keeps is read

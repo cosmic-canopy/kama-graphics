@@ -425,10 +425,11 @@ type enum GLTFRule {
     MaterialAlphaCutoffInvalidMode,                // an alphaCutoff where alphaMode is not MASK
     BufferViewTooBigByteStride,                    // a view's byteStride past its byteLength
     ValueNotInList,                                // a view's target glTF does not define, an image's type the file
-                                                   // does not allow
+                                                   // does not allow, a channel target's path outside glTF's list
     BufferViewInvalidByteStride,                   // a byteStride on a view of indices or of a sparse accessor's
     UnsatisfiedDependency,                         // an accessor's byteOffset without a bufferView, an image's
-                                                   // bufferView without a mimeType
+                                                   // bufferView without a mimeType, a KHR_materials_variants mapping
+                                                   // in a file whose extensions give no variants
     EmptyEntity,                                   // a FLOAT accessor's min or max empty
     ArrayLengthNotInList,                          // an accessor's min or max of another count than its type's
     InvalidGlValue,                                // an integer accessor's bound outside its component's range
@@ -737,6 +738,7 @@ type resource GLTFIssue {
     friend imageReadIssues[holding];
     friend imageFacts[holding];
     friend variantCoordIssues[holding];
+    friend animationReadIssues[holding];
     friend pointerNoteIssues[holding];
     friend accessorLinkIssues[holding];
     friend imageLinkIssues[holding];
@@ -3939,10 +3941,15 @@ fn void accessorReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> 
 
 // What the file's animations break as glTF-Validator reads them (40a561d, `lib/src/base/animation.dart`'s `fromMap`),
 // each added to `out` in the file's order, as `extensionIssues` names them: each channel's target's extensions, which
-// the validator reads first, at its KHR_animation_pointer the names within it, where the validator loads it, then its
-// channel's; each sampler's; then the animation's own. Its channels' and samplers'
-// other rules are refused as they are read, or read with the step that plays clips.
+// the validator reads first, at its KHR_animation_pointer the names within it, where the validator loads it; then its
+// path outside translation, rotation, scale and weights, VALUE_NOT_IN_LIST at it, pointer in the list where the
+// validator loads KHR_animation_pointer (`:348`, `lib/src/ext/KHR_animation_pointer/khr_animation_pointer.dart:75`;
+// kyoten's rendering.md § Decided, 2026-12-21, the owner's "Read path now"); then its channel's; each sampler's; then
+// the animation's own. Its channels' and samplers' other rules are refused as they are read, or read with the step that
+// plays clips.
 fn void animationReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+    bool pointed = validatorLoads(json: json, name: "KHR_animation_pointer");
+    string allowed = pointed ? "translation, rotation, scale, weights and pointer" : "translation, rotation, scale and weights";
     for (isize i = 0; i < json.animationCount(); i = i + 1) {
         string at = "/animations/${i}";
         borrow json.animationAt(at: i) as animation {
@@ -3956,6 +3963,13 @@ fn void animationReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue>
                             extensionIssues(json: json, names: channel.targetOf().pointerNameList(),
                                             at: at + "/channels/${c}/target/extensions/KHR_animation_pointer", out: ref out);
                         }
+                    }
+                    string path = copy channel.targetOf().pathName();
+                    if (path != "translation" && path != "rotation" && path != "scale" && path != "weights"
+                        && !(pointed && path == "pointer")) {
+                        string shown = path.isEmpty() ? "empty" : copy path;
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInList, pointer: at + "/channels/${c}/target/path",
+                                                        what: "it is ${shown}, where glTF allows ${allowed}"));
                     }
                     extensionIssues(json: json, names: channel.extensionNameList(), at: at + "/channels/${c}", out: ref out);
                 }

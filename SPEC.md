@@ -1293,19 +1293,19 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   `KHR_draco_mesh_compression` `bufferView`, then its `KHR_materials_variants` mappings' `variants` and `material`, each
   mapping's variants before its material, after the primitive's own members, where the file's `extensions` gives
   `KHR_materials_variants`, a mapping in a file that gives none linked to nothing, as the validator links it (kyoten's
-  rendering.md § Decided, 2026-12-21, the owner's "Follow validator"), then its `EXT_mesh_features` feature ID
-  textures' `texture` `index`, each feature ID in the file's order; a node's `EXT_mesh_gpu_instancing`
-  attributes' accessors, after its `mesh`; a buffer view's `EXT_meshopt_compression` `buffer`, held where its view
-  is, after the view's own members; and the root's `EXT_structural_metadata`, held after every texture map, texture and
-  image: its property tables' properties' `values`, `arrayOffsets` and `stringOffsets`, each a buffer view, then its
-  property textures' properties' `index`, each a texture, each table, texture and property in the file's order, a
-  property's name in the pointer written as a JSON pointer writes it. A primitive's `EXT_structural_metadata`
-  `propertyTextures` and `propertyAttributes`, and a feature ID's `propertyTable`, name the extension's own lists, no
-  object the loader holds, and one past them reads nothing. A member glTF requires of these left out, a skin's
-  `joints`, an animation's `channels` or `samplers`, a channel's `sampler` or `target`, a sampler's `input` or `output`,
-  a texture map's `index`, an `EXT_mesh_features`' `featureIds` and its feature ID texture's `index`, and an
-  `EXT_structural_metadata` table property's `values` and property texture property's `index`, is `Json` at that
-  member. Each is read for these alone until the step that draws it reads it whole, and `notDrawn()` names it.
+  rendering.md § Decided, 2026-12-21, the owner's "Follow validator"), then its `EXT_mesh_features` feature ID textures'
+  `texture` `index`, each feature ID in the file's order; a node's `EXT_mesh_gpu_instancing` attributes' accessors,
+  after its `mesh`; a buffer view's `EXT_meshopt_compression` `buffer`, held where its view is, after the view's own
+  members; and the root's `EXT_structural_metadata`, held after every texture map, texture and image: its property
+  tables' properties' `values`, `arrayOffsets` and `stringOffsets`, each a buffer view, then its property textures'
+  properties' `index`, each a texture, each table, texture and property in the file's order, a property's name in the
+  pointer written as a JSON pointer writes it. A primitive's `EXT_structural_metadata` `propertyTextures` and
+  `propertyAttributes`, and a feature ID's `propertyTable`, name the extension's own lists, no object the loader holds,
+  and one past them reads nothing. A member glTF requires of these left out, a skin's `joints`, an animation's
+  `channels` or `samplers`, a channel's `sampler` or `target`, a target's `path`, a sampler's `input` or `output`, a
+  texture map's `index`, an `EXT_mesh_features`' `featureIds` and its feature ID texture's `index`, and an
+  `EXT_structural_metadata` table property's `values` and property texture property's `index`, is `Json` at that member.
+  Each is read for these alone until the step that draws it reads it whole, and `notDrawn()` names it.
 - **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, or named
   by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
   rendering.md § Decided, 2026-12-14 and 2026-12-17): its orthographic cameras, its `POINTS`, `LINES`, `LINE_LOOP` and
@@ -1417,6 +1417,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `ARRAY_LENGTH_NOT_IN_LIST`, else each number not an integer, `ARRAY_TYPE_MISMATCH`, or outside its component type's
     range, `INVALID_GL_VALUE`, each at it, a bound so broken read as none, as the validator drops it, so a POSITION's is
     missing; a matrix's `byteOffset` off 4 bytes, `ACCESSOR_MATRIX_ALIGNMENT` at it;
+  - **an animation's,** in the file's order: each channel target's `path` outside translation, rotation, scale and
+    weights, `VALUE_NOT_IN_LIST` at it, a Warning, `pointer` in the list where the validator loads
+    `KHR_animation_pointer` (`lib/src/base/animation.dart:348`, `khr_animation_pointer.dart:75`; kyoten's rendering.md
+    § Decided, 2026-12-21, the owner's "Read path now"), after the target's extensions and before its channel's, as
+    the validator's `fromMap` reads them;
   - **a buffer's,** at its `uri`, in the validator's order: in a .glb, a uri at all, `URI_GLB`, a note; then a data uri
     that Dart's `UriData` does not parse, a media type with no `/` or more than one, or a parameter with no `=` but a
     last `base64`, `INVALID_URI`; else, in a .glb, `DATA_URI_GLB`, and a media type, its escapes decoded and

@@ -5,6 +5,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `KHR_MATERIALS_ANISOTROPY_ANISOTROPY_TEXTURE_TEXCOORD`,
+  `KHR_MATERIALS_CLEARCOAT_CLEARCOAT_NORMAL_TEXTURE_TEXCOORD`, `KHR_MATERIALS_DISPERSION_NO_VOLUME`,
+  `KHR_MATERIALS_EMISSIVE_STRENGTH_ZERO_FACTOR` and `KHR_MATERIALS_VOLUME_DOUBLE_SIDED`,** Warnings, as glTF-Validator
+  names them linking a material's extensions (kyoten's rendering.md § Decided, 2026-12-22, the owner's "All 28 now"
+  and "Name it with them").
 - **Added: `KHR_MATERIALS_IRIDESCENCE_THICKNESS_TEXTURE_UNUSED` and
   `KHR_MATERIALS_IRIDESCENCE_THICKNESS_RANGE_WITHOUT_TEXTURE`,** notes, as glTF-Validator names them reading a
   material's `KHR_materials_iridescence`: a thickness texture where the thickness minimum and maximum are equal, and a

@@ -433,6 +433,11 @@ type enum GLTFRule {
     AccessorJointsUsedZeroWeight,                  // a skinned vertex's joint other than 0 with a weight of 0
     MaterialAlphaCutoffInvalidMode,                // an alphaCutoff where alphaMode is not MASK
     KhrMaterialsVolumeNoTransmission,              // a material's volume without its transmission
+    KhrMaterialsVolumeDoubleSided,                 // a material's volume with a thickness, the material double-sided
+    KhrMaterialsAnisotropyAnisotropyTextureTexcoord, // an anisotropy map of another TEXCOORD set than the normal map's
+    KhrMaterialsClearcoatClearcoatNormalTextureTexcoord, // a clearcoat normal map of another set than the normal map's
+    KhrMaterialsDispersionNoVolume,                // a material's dispersion without its volume
+    KhrMaterialsEmissiveStrengthZeroFactor,        // a material's emissive strength where its emission is zero
     KhrMaterialsIridescenceThicknessTextureUnused, // an iridescence thickness texture of no effect, a note
     KhrMaterialsIridescenceThicknessRangeWithoutTexture, // an iridescence thickness minimum of no effect, a note
     BufferViewTooBigByteStride,                    // a view's byteStride past its byteLength
@@ -564,6 +569,11 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case AccessorJointsUsedZeroWeight: GLTFSeverity::Warning;
         case MaterialAlphaCutoffInvalidMode: GLTFSeverity::Warning;
         case KhrMaterialsVolumeNoTransmission: GLTFSeverity::Warning;
+        case KhrMaterialsVolumeDoubleSided: GLTFSeverity::Warning;
+        case KhrMaterialsAnisotropyAnisotropyTextureTexcoord: GLTFSeverity::Warning;
+        case KhrMaterialsClearcoatClearcoatNormalTextureTexcoord: GLTFSeverity::Warning;
+        case KhrMaterialsDispersionNoVolume: GLTFSeverity::Warning;
+        case KhrMaterialsEmissiveStrengthZeroFactor: GLTFSeverity::Warning;
         case KhrMaterialsIridescenceThicknessTextureUnused: GLTFSeverity::Information;
         case KhrMaterialsIridescenceThicknessRangeWithoutTexture: GLTFSeverity::Information;
         case BufferViewTooBigByteStride: GLTFSeverity::Error;
@@ -684,6 +694,11 @@ fn string codeOf(GLTFRule rule) {
         case AccessorJointsUsedZeroWeight: "ACCESSOR_JOINTS_USED_ZERO_WEIGHT";
         case MaterialAlphaCutoffInvalidMode: "MATERIAL_ALPHA_CUTOFF_INVALID_MODE";
         case KhrMaterialsVolumeNoTransmission: "KHR_MATERIALS_VOLUME_NO_TRANSMISSION";
+        case KhrMaterialsVolumeDoubleSided: "KHR_MATERIALS_VOLUME_DOUBLE_SIDED";
+        case KhrMaterialsAnisotropyAnisotropyTextureTexcoord: "KHR_MATERIALS_ANISOTROPY_ANISOTROPY_TEXTURE_TEXCOORD";
+        case KhrMaterialsClearcoatClearcoatNormalTextureTexcoord: "KHR_MATERIALS_CLEARCOAT_CLEARCOAT_NORMAL_TEXTURE_TEXCOORD";
+        case KhrMaterialsDispersionNoVolume: "KHR_MATERIALS_DISPERSION_NO_VOLUME";
+        case KhrMaterialsEmissiveStrengthZeroFactor: "KHR_MATERIALS_EMISSIVE_STRENGTH_ZERO_FACTOR";
         case KhrMaterialsIridescenceThicknessTextureUnused: "KHR_MATERIALS_IRIDESCENCE_THICKNESS_TEXTURE_UNUSED";
         case KhrMaterialsIridescenceThicknessRangeWithoutTexture: "KHR_MATERIALS_IRIDESCENCE_THICKNESS_RANGE_WITHOUT_TEXTURE";
         case BufferViewTooBigByteStride: "BUFFER_VIEW_TOO_BIG_BYTE_STRIDE";
@@ -774,6 +789,8 @@ type resource GLTFIssue {
     friend materialLinkIssues[holding];
     friend factorRangeIssues[holding];
     friend iridescenceNotes[holding];
+    friend normalSetIssue[holding];
+    friend emissiveStrengthIssue[holding];
     friend unusedWeightsIssues[holding];
     friend pointerNoteIssues[holding];
     friend accessorLinkIssues[holding];
@@ -4586,28 +4603,127 @@ fn void imageLinkIssues(const ref GltfJson json, ref Uses uses, ref DynamicArray
     }
 }
 
-// What the file's materials' extensions break as glTF-Validator links them (40a561d, `lib/src/base/gltf.dart:224-256`),
-// after the textures and the materials and before the meshes, each added to `out` in the file's order: a
-// KHR_materials_volume the validator loads on a material with no KHR_materials_transmission,
-// KHR_MATERIALS_VOLUME_NO_TRANSMISSION at it (`lib/src/ext/KHR_materials_volume/khr_materials_volume.dart:86`;
-// kyoten's rendering.md § Decided, 2026-12-22, the owner's "Name it now"), none where the material has an extension the
-// validator does not load, which its `getExtensions` keeps as a map, an object or not (`lib/src/utils.dart:545-551`,
-// `getMap`'s `:204`), so it cannot tell whether that one lets light through. One it loads and has no material reader
-// for, UNEXPECTED_EXTENSION_OBJECT, it does not keep, so that hides nothing.
-fn void materialLinkIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
-    if (!validatorLoads(json: json, name: "KHR_materials_volume")) { return; }
-    for (isize i = 0; i < json.materialCount(); i = i + 1) {
-        DynamicArray<GltfExtensionName> names = json.materialAt(at: i).extensionNameList();
-        bool volume = false;
-        bool through = false;
-        for (isize n = 0; n < names.length(); n = n + 1) {
-            string name = copy names[n].name();
-            if (name == "KHR_materials_volume") { volume = true; }
-            else if (name == "KHR_materials_transmission" || !validatorLoads(json: json, name: name)) { through = true; }
+// The TEXCOORD set `c`, a texture map's, as glTF-Validator's `getUint` reads a texCoord (40a561d, `lib/src/utils.dart`,
+// `TextureInfo.fromMap`'s `def: 0`): -1 where it is below 0, which it names out of range.
+fn int64 setRead(int64 c) { return c < 0 ? -1 : c; }
+
+// `rule` at `at`, where texture map `info` and the material's normal map `normal` both are and read another TEXCOORD
+// set, each as `setRead` holds it, as glTF-Validator links an anisotropy map and a clearcoat normal map (40a561d,
+// `lib/src/ext/KHR_materials_anisotropy/khr_materials_anisotropy.dart:60-76`,
+// `lib/src/ext/KHR_materials_clearcoat/khr_materials_clearcoat.dart:97-112`), its own set and the normal map's in the
+// words as the file gives them.
+fn void normalSetIssue(const ref Optional<GltfTextureInfoJson> info, const ref Optional<GltfTextureInfoJson> normal, GLTFRule rule,
+                       const ref string at, ref DynamicArray<GLTFIssue> out) {
+    match (info) {
+        case Some(value: t): {
+            match (normal) {
+                case Some(value: m): {
+                    int64 c = t.coord();
+                    int64 n = m.coord();
+                    if (setRead(c: c) != setRead(c: n)) {
+                        out.add(item: GLTFIssue.holding(rule: rule, pointer: copy at,
+                                                        what: "it reads TEXCOORD set ${c} and the material's normalTexture set ${n}, which should be the same"));
+                    }
+                }
+                case None: { }
+            };
         }
-        if (volume && !through) {
-            out.add(item: GLTFIssue.holding(rule: GLTFRule::KhrMaterialsVolumeNoTransmission, pointer: "/materials/${i}/extensions/KHR_materials_volume",
-                                            what: "the material has no KHR_materials_transmission, which a volume needs to let light through its surface"));
+        case None: { }
+    };
+}
+
+// KHR_MATERIALS_EMISSIVE_STRENGTH_ZERO_FACTOR at `at`, where `material`'s KHR_materials_emissive_strength gives a
+// strength other than 1, in its range, and its emissiveFactor is left out, read as zero, or zero, as glTF-Validator
+// links the extension (40a561d,
+// `lib/src/ext/KHR_materials_emissive_strength/khr_materials_emissive_strength.dart:44-60`): none where the strength is
+// outside its range, which it reads as NaN, nor where a number of the factor is, which it reads as no factor.
+fn void emissiveStrengthIssue(const ref GltfMaterialJson material, const ref string at, ref DynamicArray<GLTFIssue> out) {
+    Optional<float64> strength = factorRead(material: material, f: factorNumbered(path: "KHR_materials_emissive_strength/emissiveStrength"), def: 1.0);
+    match (strength) {
+        case Some(value: v): {
+            if (v != 1.0) {
+                match (material.emissive()) {
+                    case Some(value: e): {
+                        if (e.length() == 3 && e[0] == 0.0 && e[1] == 0.0 && e[2] == 0.0) {
+                            out.add(item: GLTFIssue.holding(rule: GLTFRule::KhrMaterialsEmissiveStrengthZeroFactor, pointer: copy at,
+                                                            what: "it is ${v} and the material's emissiveFactor is zero, so it has no effect"));
+                        }
+                    }
+                    case None: {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::KhrMaterialsEmissiveStrengthZeroFactor, pointer: copy at,
+                                                        what: "it is ${v} and the material gives no emissiveFactor, read as zero, so it has no effect"));
+                    }
+                };
+            }
+        }
+        case None: { }
+    };
+}
+
+// What the file's materials' extensions break as glTF-Validator links them (40a561d, `lib/src/base/gltf.dart:224-256`),
+// after the textures and the materials and before the meshes, each added to `out`, the materials in the file's order
+// and each one's extensions in the order it gives them, as the validator reads and so links them, each where it loads
+// the extension, as `validatorLoads` says (kyoten's rendering.md § Decided, 2026-12-22, the owner's "Name it now", "All
+// 28 now" and "Name it with them"):
+// - a KHR_materials_anisotropy's anisotropyTexture, and a KHR_materials_clearcoat's clearcoatNormalTexture, of another
+//   TEXCOORD set than the material's normalTexture, KHR_MATERIALS_ANISOTROPY_ANISOTROPY_TEXTURE_TEXCOORD or
+//   KHR_MATERIALS_CLEARCOAT_CLEARCOAT_NORMAL_TEXTURE_TEXCOORD at it, as `normalSetIssue` names it;
+// - a KHR_materials_dispersion on a material with no KHR_materials_volume, KHR_MATERIALS_DISPERSION_NO_VOLUME at it,
+//   none where the material gives one the validator does not load, which its `getExtensions` keeps under its name
+//   (`lib/src/ext/KHR_materials_dispersion/khr_materials_dispersion.dart:50`, `lib/src/utils.dart:545-551`);
+// - a KHR_materials_emissive_strength of no effect, as `emissiveStrengthIssue` names it;
+// - a KHR_materials_volume on a material with no KHR_materials_transmission, KHR_MATERIALS_VOLUME_NO_TRANSMISSION at
+//   it (`lib/src/ext/KHR_materials_volume/khr_materials_volume.dart:86`), none where the material has an extension the
+//   validator does not load, which its `getExtensions` keeps as a map, an object or not (`getMap`'s `:204`), so it
+//   cannot tell whether that one lets light through; one it loads and has no material reader for,
+//   UNEXPECTED_EXTENSION_OBJECT, it does not keep, so that hides nothing. Then its thicknessFactor above 0 on a
+//   double-sided material, KHR_MATERIALS_VOLUME_DOUBLE_SIDED at it (`:91`), none where the factor is outside its range,
+//   which the validator reads as NaN.
+fn void materialLinkIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+    for (isize i = 0; i < json.materialCount(); i = i + 1) {
+        string at = "/materials/${i}/extensions/";
+        borrow json.materialAt(at: i) as material {
+            DynamicArray<GltfExtensionName> names = material.extensionNameList();
+            bool volume = false;
+            bool through = false;
+            for (isize n = 0; n < names.length(); n = n + 1) {
+                string name = copy names[n].name();
+                if (name == "KHR_materials_volume") { volume = true; }
+                else if (name == "KHR_materials_transmission" || !validatorLoads(json: json, name: name)) { through = true; }
+            }
+            for (isize n = 0; n < names.length(); n = n + 1) {
+                string name = copy names[n].name();
+                if (!validatorLoads(json: json, name: name)) { continue; }
+                if (name == "KHR_materials_anisotropy") {
+                    normalSetIssue(info: material.extensionMap(k: mapNumbered(path: "KHR_materials_anisotropy/anisotropyTexture")), normal: material.normalMap(),
+                                   rule: GLTFRule::KhrMaterialsAnisotropyAnisotropyTextureTexcoord, at: at + "KHR_materials_anisotropy/anisotropyTexture", out: ref out);
+                } else if (name == "KHR_materials_clearcoat") {
+                    normalSetIssue(info: material.extensionMap(k: mapNumbered(path: "KHR_materials_clearcoat/clearcoatNormalTexture")), normal: material.normalMap(),
+                                   rule: GLTFRule::KhrMaterialsClearcoatClearcoatNormalTextureTexcoord, at: at + "KHR_materials_clearcoat/clearcoatNormalTexture", out: ref out);
+                } else if (name == "KHR_materials_dispersion") {
+                    if (!volume) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::KhrMaterialsDispersionNoVolume, pointer: at + "KHR_materials_dispersion",
+                                                        what: "the material has no KHR_materials_volume, which a dispersion needs"));
+                    }
+                } else if (name == "KHR_materials_emissive_strength") {
+                    emissiveStrengthIssue(material: material, at: at + "KHR_materials_emissive_strength", out: ref out);
+                } else if (name == "KHR_materials_volume") {
+                    if (!through) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::KhrMaterialsVolumeNoTransmission, pointer: at + "KHR_materials_volume",
+                                                        what: "the material has no KHR_materials_transmission, which a volume needs to let light through its surface"));
+                    }
+                    Optional<float64> thickness = factorRead(material: material, f: factorNumbered(path: "KHR_materials_volume/thicknessFactor"), def: 0.0);
+                    match (thickness) {
+                        case Some(value: v): {
+                            if (v > 0.0 && material.isDoubleSided()) {
+                                out.add(item: GLTFIssue.holding(rule: GLTFRule::KhrMaterialsVolumeDoubleSided, pointer: at + "KHR_materials_volume",
+                                                                what: "its thicknessFactor is ${v} and the material is double-sided, which a volume should not be"));
+                            }
+                        }
+                        case None: { }
+                    };
+                }
+            }
         }
     }
 }

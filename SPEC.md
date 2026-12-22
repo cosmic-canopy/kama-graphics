@@ -1547,11 +1547,20 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `target` or a sparse accessor's, `BUFFER_VIEW_TARGET_OVERRIDE`, then on a view with a `byteStride`,
     `IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE` (kyoten's rendering.md § Decided, 2026-12-20, the owner's entries on the image
     rules and on an image's other rules that read no image);
-  - **then each material's extensions',** as the validator links them, in the file's order: a `KHR_materials_volume`
-    on a material with no `KHR_materials_transmission`, `KHR_MATERIALS_VOLUME_NO_TRANSMISSION` at it, a Warning, none
-    where the material has an extension the validator does not load, which it keeps unread, an object or not, so it
-    cannot tell whether that one lets light through (`lib/src/ext/KHR_materials_volume/khr_materials_volume.dart:86`;
-    kyoten's rendering.md § Decided, 2026-12-22, the owner's "Name it now");
+  - **then each material's extensions',** as the validator links them, each a Warning, the materials in the file's
+    order and each one's extensions in the order it gives them, each where the validator loads it (kyoten's
+    rendering.md § Decided, 2026-12-22, the owner's "Name it now", "All 28 now" and "Name it with them"): a
+    `KHR_materials_anisotropy`'s `anisotropyTexture`, and a `KHR_materials_clearcoat`'s `clearcoatNormalTexture`, of
+    another `texCoord` than the material's `normalTexture`, each below 0 read as -1, as the validator reads it,
+    `KHR_MATERIALS_ANISOTROPY_ANISOTROPY_TEXTURE_TEXCOORD` or `KHR_MATERIALS_CLEARCOAT_CLEARCOAT_NORMAL_TEXTURE_TEXCOORD`
+    at it; a `KHR_materials_dispersion` on a material with no `KHR_materials_volume`, listed or not,
+    `KHR_MATERIALS_DISPERSION_NO_VOLUME`; a `KHR_materials_emissive_strength`'s `emissiveStrength` other than 1 where
+    the material's `emissiveFactor` is zero or left out, `KHR_MATERIALS_EMISSIVE_STRENGTH_ZERO_FACTOR`; and a
+    `KHR_materials_volume` on a material with no `KHR_materials_transmission`, `KHR_MATERIALS_VOLUME_NO_TRANSMISSION`,
+    none where the material has an extension the validator does not load, which it keeps unread, an object or not, so
+    it cannot tell whether that one lets light through (`lib/src/ext/KHR_materials_volume/khr_materials_volume.dart:86`),
+    then its `thicknessFactor` above 0 on a double-sided material, `KHR_MATERIALS_VOLUME_DOUBLE_SIDED`; none where a
+    factor it reads is outside its range;
   - **then each primitive's `KHR_materials_variants` mappings',** before the rest of that primitive's issues, as the
     validator links a primitive's extensions before the primitive (`lib/src/base/mesh.dart:86-97`), where
     `extensionsUsed` lists the extension and the file's `extensions` gives it (kyoten's rendering.md § Decided,

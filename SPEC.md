@@ -1077,8 +1077,8 @@ digits, which a float64 holds exactly. Measured over every float32 (kyoten's `.s
 - a function's parameter read outside its function;
 - a vertex attribute or a varying read inside a function;
 - two different functions of one name;
-- a function that would hide a WGSL built-in the shader calls, and one named `color`, which the vertex stage's colour
-  input would hide;
+- a function that would hide a WGSL built-in the shader calls, a node's or the compiler's own, `max`, `select` and
+  `textureSample`, whatever the nodes call, and one named `color` or `uv`, which the vertex stage's inputs would hide;
 - a function, parameter or setting name that is not a WGSL name (a letter, then letters, digits and `_`), is a WGSL
   keyword, or is a name the compiler writes;
 - a setting read that the material never declared, or read as another type, and a setting declared twice;

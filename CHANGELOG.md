@@ -18,6 +18,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   layout and the pipeline layout over it made for each number of textures a material binds.
 - **Added: a geometry's `uv`,** in its `VertexLayout` (`uv`, two values a vertex), bound at location 3 where a material
   reads `uv()`, TSL's, which over a geometry with none reads zeros and says so.
+- **Fixed: a shader function named `max`, `select` or `textureSample` is refused,** each a built-in the compiler
+  calls whatever a material's nodes call, which it hid, so only the device's compile refused the WGSL.
 - **Changed: a sample of a texture the material does not declare is refused in the words "is no texture the material
   declares",** where it said the renderer binds only the DFG table.
 - **Changed: the cube's web code is 215,034 B,** 7,855 B more, every draw reaching the texture path

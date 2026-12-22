@@ -1,6 +1,6 @@
 // The material compiler: a material's typed nodes in, its WGSL out (kyoten's rendering.md § Decided, GFX-1's part 3).
 // It writes what the renderer gives every material (group 0: the frame and the object records), the material's settings
-// as one uniform block (group 1), each typed function a stage reaches once, its callees first, a `let` for a node a
+// as one uniform block (group 1) and its textures after it, each typed function a stage reaches once, its callees first, a `let` for a node a
 // function or a stage uses more than once, the varyings, and the two entry points, `vs` and `fs`. Beside it, in the same
 // pass, the material's general form (`generalWgsl()`): the same module culling in the shader, so one pipeline draws a
 // mirrored object and others while their own pipelines compile (kyoten's rendering.md § Decided, GFX-1's part 5).
@@ -21,17 +21,22 @@
 //
 // A material is compiled for the vertex layout of the geometry it draws (kyoten's rendering.md § Decided, area 3, item
 // 3; 2026-12-14, the owner's entry on vertex colours), which the renderer hands the builder beside the material's state,
-// as three.js r187 keys a compile on the geometry's attributes. The vertex stage takes the position, and the normal and
-// the colour only where a node reads one and the geometry has it, each at its own location (0, 1 and 2). An attribute
+// as three.js r187 keys a compile on the geometry's attributes. The vertex stage takes the position, and the normal, the
+// colour and the uv only where a node reads one and the geometry has it, each at its own location (0, 1, 2 and 3). An attribute
 // read that the geometry does not have is written as a constant, as r187's: white for the colour, and (0, 1, 0) for the
-// normal, which is said in `warnings()`, where r187 warns. A builder made with no renderer compiles for a geometry with
-// a position and a normal, and no colour.
+// normal, and zeros for the uv, which is said in `warnings()`, where r187 warns. A builder made with no renderer
+// compiles for a geometry with a position and a normal, and no colour and no uv.
+//
+// A material's textures are declared with its settings (`MaterialSettings.addTexture`), each by a name its nodes sample
+// it by (`texture`), and written in the order declared after the settings' block: the `i`th at group 1's
+// binding 1 + 2i, its sampler, the texture's name and `_sampler`, at 2 + 2i, every one declared whether a node samples
+// it or not, so the renderer's group of them is the module's (kyoten's rendering.md § Decided, 2026-12-22).
 
 import {
     std::collections::DynamicArray, std::collections::Map, std::memory::Shared, std::memory::swap,
     std::fmt::ParseError, std::fmt::Parseable,
     Expr, ExprKind, ShaderFunction, FloatNode, Vec3Node, Vec4Node, Mat4Node, Color, Side, MaterialState, VertexLayout,
-    vec3, vec4, constant, positionLocal, modelWorldMatrix, cameraViewProjectionMatrix,
+    Texture, vec3, vec4, constant, positionLocal, modelWorldMatrix, cameraViewProjectionMatrix,
 };
 export { MaterialSettings, NodeBuilder, wgslNumber };
 
@@ -58,18 +63,23 @@ fn string wgslNumber(float32 v) {
 
 // What a material's shader reads of its settings: one uniform block, each setting a member with its value now, laid
 // out by WGSL's rules for the uniform address space (an f32 on 4 bytes, a vec3f on 16, the block's size a multiple of
-// 16). Declared by the material (`Material.settings`), read by its nodes through `NodeBuilder.uniformFloat` and
-// `uniformVec3`.
+// 16), and its textures, each with its sampler. Declared by the material (`Material.settings`), read by its nodes through
+// `NodeBuilder.uniformFloat` and `uniformVec3`, and its textures through `texture`. Which textures a material declares is part of its graph: one
+// added or taken away moves its `graphVersion()`, since its WGSL declares them; another texture in a place it declared
+// moves its `version()` alone.
 type resource MaterialSettings {
     DynamicArray<string> names;
     DynamicArray<string> types;
     DynamicArray<uint32> offsets;
     DynamicArray<uint8> written;
     uint32 end = 0;
+    DynamicArray<string> textureNames;
+    DynamicArray<Shared<Texture>> textureList;
 
     public ctor make() {
         this.names = DynamicArray.empty(); this.types = DynamicArray.empty(); this.offsets = DynamicArray.empty();
         this.written = DynamicArray.empty();
+        this.textureNames = DynamicArray.empty(); this.textureList = DynamicArray.empty();
     }
 
     fn void put(float32 value) {
@@ -104,7 +114,17 @@ type resource MaterialSettings {
         this.addVec3(name: give name, x: value.linearR(), y: value.linearG(), z: value.linearB());
     }
 
+    // A texture its nodes sample by `name`, as `texture` says to: its image, and how it is sampled.
+    public fn void addTexture(string name, Shared<Texture> texture) {
+        this.textureNames.add(item: give name);
+        this.textureList.add(item: give texture);
+    }
+
     public const fn isize count() { return this.names.length(); }
+    // Its textures, in the order declared.
+    public const fn isize textureCount() { return this.textureNames.length(); }
+    public const fn string textureNameAt(isize i) { return copy this.textureNames[i]; }
+    public const fn Shared<Texture> textureAt(isize i) { return copy this.textureList[i]; }
     public const fn string nameAt(isize i) { return copy this.names[i]; }
     public const fn string typeAt(isize i) { return copy this.types[i]; }
     public const fn uint32 offsetAt(isize i) { return this.offsets[i]; }
@@ -666,6 +686,9 @@ fn bool compilerName(const ref string name) {
         || name == "DirectionalLight" || name == "directionalLights" || name == "shaded" || name == "facing" || name == "fsCull"
         || name == "objectShift" || name == "objectWorld" || name == "objectPrevious" || name == "faceDirection";
 }
+// The built-ins the compiler itself calls, whatever a material's nodes call: `max` keeps every output at 0 or above,
+// `select` reads the face drawn and `textureSample` samples a texture. A name of the module's own may not hide one.
+fn bool compilerCalls(const ref string name) { return name == "max" || name == "select" || name == "textureSample"; }
 fn bool isLetName(const ref string name) {
     if (name.length() < 2 || name[0] != 110) { return false; }   // 'n'
     for (isize i = 1; i < name.length(); i = i + 1) { if (name[i] < 48 || name[i] > 57) { return false; } }
@@ -765,9 +788,10 @@ type resource NodeBuilder {
     Side drawn = Side::Front;          // the material's side: which faces it draws
     bool flatShaded = false;           // the material's `flatShading`
     bool facingRead = false;           // the fragment stage reads which face it draws (`faceDirection`)
-    VertexLayout laidOut = VertexLayout.of(normal: true, color: false);   // what the geometry drawn has beside its positions
+    VertexLayout laidOut = VertexLayout.of(normal: true, color: false, uv: false);   // what the geometry drawn has beside its positions
     bool normalRead = false;           // the vertex stage takes the geometry's normal...
     bool colorRead = false;            // ...and its colour
+    bool uvRead = false;               // ...and its uv
     DynamicArray<string> warned;       // what the compile wrote a constant for and says so, each once
 
     public ctor make(MaterialSettings settings) {
@@ -801,17 +825,18 @@ type resource NodeBuilder {
     }
 
     // Whether the geometry this compile is for has the attribute `name`, as TSL's `builder.hasGeometryAttribute`, of
-    // those the renderer binds: `position`, always; `normal` and `color`, by the geometry's layout. A material asks
+    // those the renderer binds: `position`, always; `normal`, `color` and `uv`, by the geometry's layout. A material asks
     // before it reads one, as three.js's materials ask before they multiply by the vertex colour.
     public const fn bool hasGeometryAttribute(const ref string name) {
         if (name == "position") { return true; }
         if (name == "normal") { return this.laidOut.normal; }
         if (name == "color") { return this.laidOut.color; }
+        if (name == "uv") { return this.laidOut.uv; }
         return false;
     }
     // Which of the geometry's attributes the vertex stage takes beside the position, once `wgsl()` has run: what the
     // renderer binds for a pipeline of it.
-    public const fn VertexLayout reads() { return VertexLayout.of(normal: this.normalRead, color: this.colorRead); }
+    public const fn VertexLayout reads() { return VertexLayout.of(normal: this.normalRead, color: this.colorRead, uv: this.uvRead); }
 
     // ---- what a material's nodes read and set ----
 
@@ -1258,12 +1283,17 @@ type resource NodeBuilder {
                 this.warning(words: "a material reads the vertex attribute `normal`, which a geometry it draws does not have: it reads (0, 1, 0) in its place");
                 out = "vec3f(0.0, 1.0, 0.0)"; return;
             }
+            if (text == "uv") {
+                this.warning(words: "a material reads the vertex attribute `uv`, which a geometry it draws does not have: it reads zeros in its place");
+                out = "vec2f()"; return;
+            }
             this.warning(words: "a material reads the vertex attribute `" + text + "`, which the renderer binds of no geometry: it reads zeros in its place");
             out = e.wgslType() + "()"; return;
         }
         if (stageOf(where: where) == Scope::Fragment) { isize at = this.varyingOf(e: copy e); out = "v.v${at}"; return; }
         if (text == "normal") { this.normalRead = true; }
         if (text == "color") { this.colorRead = true; }
+        if (text == "uv") { this.uvRead = true; }
         out = give text;
     }
     fn void lightText(ref string out, Shared<Expr> e, Scope where) {
@@ -1310,11 +1340,18 @@ type resource NodeBuilder {
             this.problem(words: "the texture `" + text + "` is sampled in the vertex stage, where WGSL's textureSample cannot run: sample it in the fragment stage");
         }
         if (text == "dfgTable") { this.dfgRead = true; }
-        else { this.problem(words: "`" + text + "` is no texture the renderer binds: it binds the DFG table, `dfgTable`"); }
+        else if (!this.declaresTexture(name: text)) {
+            this.problem(words: "`" + text + "` is no texture the material declares: declare it in its settings with addTexture");
+        }
         if (e.argCount() != 1 || e.argAt(i: 0).wgslType() != "vec2f") {
             this.problem(words: "the sample of `" + text + "` takes one coordinate, a vec2f");
             out = "vec4f()"; return true;
         }
+        return false;
+    }
+    // Whether the material declares a texture named `name`.
+    const fn bool declaresTexture(const ref string name) {
+        for (isize i = 0; i < this.declared.textureCount(); i = i + 1) { if (this.declared.textureNameAt(i: i) == name) { return true; } }
         return false;
     }
     // A derivative is refused in the vertex stage, and written as zeros of its type there.
@@ -1412,8 +1449,9 @@ type resource NodeBuilder {
         if (held.isNone()) { this.problem(words: "the shader function `" + name + "` has no body"); return give held; }
         string named = nameProblem(name: name, what: "the shader function");
         if (!named.isEmpty()) { this.problem(words: copy named); }
-        // the vertex stage's colour input, which a function of its name would be hidden by; a setting may take the name
-        if (name == "color") { this.problem(words: "the shader function `color` is a name the compiler writes"); }
+        // the vertex stage's colour and uv inputs, which a function of its name would be hidden by; a setting may take
+        // the name
+        if (name == "color" || name == "uv") { this.problem(words: "the shader function `" + name + "` is a name the compiler writes"); }
         return give held;
     }
     // `f` written, of type `returns`, its body's lets `letsWritten` and its value `result`. A second function of the
@@ -1519,6 +1557,31 @@ type resource NodeBuilder {
                 if (this.declared.nameAt(i: k) == s) { this.problem(words: "the setting `" + s + "` is declared twice"); }
             }
         }
+        // a texture and its sampler take two names of the module's own, which nothing else of it may take
+        for (isize i = 0; i < this.declared.textureCount(); i = i + 1) {
+            string t = this.declared.textureNameAt(i: i);
+            string bad = nameProblem(name: t, what: "the texture");
+            if (!bad.isEmpty()) { this.problem(words: copy bad); }
+            string sampler = t + "_sampler";
+            string badSampler = nameProblem(name: sampler, what: "the texture's sampler");
+            if (bad.isEmpty() && !badSampler.isEmpty()) { this.problem(words: copy badSampler); }
+            for (isize k = 0; k < i; k = k + 1) {
+                string other = this.declared.textureNameAt(i: k);
+                if (other == t) { this.problem(words: "the texture `" + t + "` is declared twice"); }
+                else if (other + "_sampler" == t || other == sampler) {
+                    this.problem(words: "the texture `" + t + "` takes a name another texture's sampler takes");
+                }
+            }
+            for (isize k = 0; k < this.functionNames.length(); k = k + 1) {
+                if (this.functionNames[k] == t || this.functionNames[k] == sampler) {
+                    string clash = copy this.functionNames[k];
+                    this.problem(words: "the shader function `" + clash + "` takes a name the texture `" + t + "` takes");
+                }
+            }
+            if (this.builtins.contains(key: t) || compilerCalls(name: t)) {
+                this.problem(words: "the texture `" + t + "` would hide WGSL's built-in `" + t + "`, which this shader calls");
+            }
+        }
 
         // the module's head: what the renderer gives every material, the settings and the functions, in order
         Formatter head = Formatter.make();
@@ -1532,15 +1595,23 @@ type resource NodeBuilder {
             }
             head.writeStr(s: "};\n@group(1) @binding(0) var<uniform> material: Material;\n");
         }
+        for (isize i = 0; i < this.declared.textureCount(); i = i + 1) {
+            string t = this.declared.textureNameAt(i: i);
+            isize at = 1 + 2 * i;
+            isize then = at + 1;
+            string bound = "@group(1) @binding(${at}) var " + t + ": texture_2d<f32>;\n@group(1) @binding(${then}) var " + t + "_sampler: sampler;\n";
+            head.writeStr(s: bound);
+        }
         for (isize i = 0; i < this.functionTexts.length(); i = i + 1) { head.writeStr(s: this.functionTexts[i]); }
         string written = head.finish();
         // the clip position @invariant: the depth prepass runs this vertex stage with no fragment stage, and the main pass
         // tests Equal against what it wrote, so both must compute it bit for bit (kyoten's rendering.md § Decided, part 4)
-        // the vertex stage's inputs: the position, and the normal and the colour where the stage reads one, each at its
-        // own location whatever the others
+        // the vertex stage's inputs: the position, and the normal, the colour and the uv where the stage reads one, each
+        // at its own location whatever the others
         string inputs = "@location(0) position: vec3f";
         if (this.normalRead) { inputs = inputs + ", @location(1) normal: vec3f"; }
         if (this.colorRead) { inputs = inputs + ", @location(2) color: vec4f"; }
+        if (this.uvRead) { inputs = inputs + ", @location(3) uv: vec2f"; }
         string vertex = "@vertex fn vs(@builtin(instance_index) object: u32, " + inputs + ") -> Varyings {\n"
             + "  var v: Varyings;\n" + vertLets + vertLoop + vertRest + "  v.clip = " + vertOut + ";\n" + varyingWrites;
         // every output kept at 0 or above, as three.js r187's (`vec4( outgoingLight, diffuseColor.a ).max( 0 )`, "force

@@ -65,6 +65,7 @@ import {
     MeshStandardMaterial, Side, View, ViewClear, ViewDrawn, ViewRect, Cell, Background,
     dfgTable, ToneMapping, outputWgsl, readsTable, blenderAgxTable, blenderAgxSize, Antialiasing, samplesOf, resolveWgsl,
     Quality, scatterWgsl, scatterGroups, ScatterGroups, SCATTER_ROW,
+    Texture as MapTexture, Wrapping, MagnificationTextureFilter,
 };
 export {
     Renderer, RendererOptions, RenderInfo, PixelRead, PixelStatus, GraphicsErrorKind, GraphicsErrorReport, RendererErrors,
@@ -107,6 +108,11 @@ fn VertexState meshVertex(ShaderModule shader, VertexLayout reads) {
         VertexBufferLayout colors = VertexBufferLayout.make(arrayStride: 16);
         colors.attribute(format: VertexFormat::Float32x4, offset: 0, shaderLocation: 2);
         vertex.buffer(layout: give colors);
+    }
+    if (reads.uv) {
+        VertexBufferLayout uvs = VertexBufferLayout.make(arrayStride: 8);
+        uvs.attribute(format: VertexFormat::Float32x2, offset: 0, shaderLocation: 3);
+        vertex.buffer(layout: give uvs);
     }
     return vertex;
 }
@@ -182,11 +188,11 @@ fn RenderPipelineDescriptor generalDepthDescriptor(PipelineLayout layout, Shader
 // One pass's draws, the depth prepass's or the shaded pass's: each mesh `render` gathered, with its pipeline, which
 // `chosen` names so a run of draws with one pipeline binds it once (a general form's named below -1), its material's
 // group, its geometry's buffers, and its record by its instance index. Its positions are bound at slot 0, then its
-// normals and its colours where its pipeline reads them, each at the next slot, as `meshVertex` lays them out.
+// normals, its colours and its uvs where its pipeline reads them, each at the next slot, as `meshVertex` lays them out.
 unsafe fn void drawEach(ref RenderPass pass, const ref DynamicArray<RenderPipeline> pipelines, const ref DynamicArray<isize> chosen,
                         const ref DynamicArray<BindGroup> looks, const ref DynamicArray<Buffer> positions,
                         const ref DynamicArray<Optional<Buffer>> normals, const ref DynamicArray<Optional<Buffer>> colors,
-                        const ref DynamicArray<Buffer> indices,
+                        const ref DynamicArray<Optional<Buffer>> uvs, const ref DynamicArray<Buffer> indices,
                         const ref DynamicArray<IndexFormat> formats, const ref DynamicArray<uint32> counts,
                         const ref DynamicArray<uint32> slots) {
     isize bound = -1;
@@ -200,6 +206,10 @@ unsafe fn void drawEach(ref RenderPass pass, const ref DynamicArray<RenderPipeli
             case None: { }
         };
         match (colors[i]) {
+            case Some(value: b): { pass.setVertexBuffer(slot: next, binding: BufferBinding.whole(buffer: copy b)); next = next + 1; }
+            case None: { }
+        };
+        match (uvs[i]) {
             case Some(value: b): { pass.setVertexBuffer(slot: next, binding: BufferBinding.whole(buffer: copy b)); }
             case None: { }
         };
@@ -590,6 +600,7 @@ type resource FlatDrawn {
     DynamicArray<Buffer> positionsOf;
     DynamicArray<Optional<Buffer>> normalsOf;   // each draw's normals, where its pipeline reads them...
     DynamicArray<Optional<Buffer>> colorsOf;    // ...and its colours
+    DynamicArray<Optional<Buffer>> uvsOf;       // ...and its uvs
     DynamicArray<Buffer> indicesOf;
     DynamicArray<IndexFormat> formats;
     DynamicArray<uint32> counts;
@@ -600,7 +611,7 @@ type resource FlatDrawn {
     int32 byStandIn = 0;
 
     friend Renderer[make, records, lights, ambient, directional, uploaded, scattered, lightsUp, backdrop, chosen, shadedWith, depthWith, looks, positionsOf,
-                    normalsOf, colorsOf, indicesOf, formats, counts, drawn, triangles, skipped, byGeneral, byStandIn];
+                    normalsOf, colorsOf, uvsOf, indicesOf, formats, counts, drawn, triangles, skipped, byGeneral, byStandIn];
 
     ctor make(Buffer records, Buffer lights, F32Vec3 ambient, uint32 directional, int32 uploaded, int32 scattered, int32 lightsUp,
               Background backdrop) {
@@ -619,6 +630,7 @@ type resource FlatDrawn {
         this.positionsOf = DynamicArray.empty();
         this.normalsOf = DynamicArray.empty();
         this.colorsOf = DynamicArray.empty();
+        this.uvsOf = DynamicArray.empty();
         this.indicesOf = DynamicArray.empty();
         this.formats = DynamicArray.empty();
         this.counts = DynamicArray.empty();
@@ -817,8 +829,10 @@ type resource RendererGpu {
     Device device;
     Queue queue;
     BindGroupLayout frameLayout;      // group 0: the frame, the object records, the DFG table and its sampler, the lights
-    BindGroupLayout materialLayout;   // group 1: a material's settings
-    PipelineLayout layout;
+    DynamicArray<BindGroupLayout> materialLayouts;   // group 1: a material's settings, and its textures, by how many
+    DynamicArray<PipelineLayout> layouts;            // ...and a mesh's pipeline layout over each
+    DynamicArray<uint32> samplerKeys;  // the materials' textures' samplers, by their settings (`samplerKey`)
+    DynamicArray<Sampler> samplers;
     DynamicArray<Buffer> frames;      // each view's frame block, the first view of a render's first: its camera, its lights
     TextureView dfgView;              // three.js r187's DFG table, 16 x 16 RG16F, made once (src/dfg.kama)
     Sampler dfgSampling;              // linear, clamped to the edge, as r187's
@@ -827,12 +841,14 @@ type resource RendererGpu {
     DynamicArray<Side> sides;         // ...and the faces their material draws
     DynamicArray<uint32> drawnAt;     // ...and the samples a texel they draw at, so a method changed back compiles nothing
     DynamicArray<VertexLayout> reads; // ...and what their vertex stage takes of a geometry, which its WGSL says
+    DynamicArray<isize> textureCounts;   // ...and the textures their material's group binds, which its WGSL declares
     DynamicArray<Shared<PipelineSlot>> pipelines;
     DynamicArray<Shared<PipelineSlot>> prepasses;   // ...and each one's depth-only twin, for the depth prepass
     DynamicArray<isize> generalOf;    // ...and the entry of its material's general form, below
     DynamicArray<string> generalSources;   // the general forms' pipelines, by the WGSL they run, mirrored meshes or not
     DynamicArray<uint32> generalAt;        // ...and the samples a texel they draw at
     DynamicArray<VertexLayout> generalReads;   // ...and what their vertex stage takes of a geometry
+    DynamicArray<isize> generalTextures;       // ...and the textures their material's group binds
     DynamicArray<Shared<PipelineSlot>> generalShaded;
     DynamicArray<Shared<PipelineSlot>> generalDepth;
     DynamicArray<bool> generalStandIn;     // ...and whether a stand-in draws by it, which has no pipelines of its own made
@@ -862,8 +878,8 @@ type resource RendererGpu {
     DynamicArray<PooledSet> pool;     // the textures of views over part of a target
     uint64 renders = 0;               // the renders drawn, which a pooled set's last use is counted in
 
-    friend Renderer[make, device, queue, frameLayout, materialLayout, layout, frames, dfgView, dfgSampling, sources, flipped, sides,
-                    drawnAt, reads, pipelines, prepasses, generalOf, generalSources, generalAt, generalReads, generalShaded, generalDepth,
+    friend Renderer[make, device, queue, frameLayout, materialLayouts, layouts, layoutsUpTo, samplerFor, frames, dfgView, dfgSampling,
+                    sources, flipped, sides, drawnAt, reads, textureCounts, pipelines, prepasses, generalOf, generalSources, generalAt, generalReads, generalTextures, generalShaded, generalDepth,
                     generalStandIn, outputLayout, outputPipelineLayout, tableLayout, tablePipelineLayout, agxTableView,
                     outputCurves, outputFormats, outputBlended, outputs, resolveLayout, resolvePipelineLayout, resolving,
                     windowTarget, blitLayout, blitPipelineLayout, blitFormats, blits, scatterLayout, scatterPipelineLayout,
@@ -887,17 +903,11 @@ type resource RendererGpu {
         g0.entry(binding: 4, visibility: ShaderStage::Vertex | ShaderStage::Fragment, layout: BindingLayout::Buffer(layout: lights));
         g0.label(text: "the frame, the object records, the DFG table and the lights");
         this.frameLayout = device.createBindGroupLayout(descriptor: give g0);
-        BindGroupLayoutDescriptor g1 = BindGroupLayoutDescriptor.make();
-        // both stages, since a material's vertex stage may read its settings as well as its fragment stage
-        g1.entry(binding: 0, visibility: ShaderStage::Vertex | ShaderStage::Fragment,
-                 layout: BindingLayout::Buffer(layout: BufferBindingLayout.make()));
-        g1.label(text: "a material's settings");
-        this.materialLayout = device.createBindGroupLayout(descriptor: give g1);
-        PipelineLayoutDescriptor groups = PipelineLayoutDescriptor.make();
-        groups.group(layout: copy this.frameLayout);
-        groups.group(layout: copy this.materialLayout);
-        groups.label(text: "a mesh's groups");
-        this.layout = device.createPipelineLayout(descriptor: give groups);
+        // group 1's layouts, one for each number of textures a material binds, made the first time one is drawn
+        this.materialLayouts = DynamicArray.empty();
+        this.layouts = DynamicArray.empty();
+        this.samplerKeys = DynamicArray.empty();
+        this.samplers = DynamicArray.empty();
         this.frames = DynamicArray.empty();
         // the DFG table, r187's 512 half floats as they are, 64 bytes a row
         TextureDescriptor table = TextureDescriptor.make(width: 16, height: 16, format: TextureFormat::RG16Float,
@@ -924,12 +934,14 @@ type resource RendererGpu {
         this.sides = DynamicArray.empty();
         this.drawnAt = DynamicArray.empty();
         this.reads = DynamicArray.empty();
+        this.textureCounts = DynamicArray.empty();
         this.pipelines = DynamicArray.empty();
         this.prepasses = DynamicArray.empty();
         this.generalOf = DynamicArray.empty();
         this.generalSources = DynamicArray.empty();
         this.generalAt = DynamicArray.empty();
         this.generalReads = DynamicArray.empty();
+        this.generalTextures = DynamicArray.empty();
         this.generalShaded = DynamicArray.empty();
         this.generalDepth = DynamicArray.empty();
         this.generalStandIn = DynamicArray.empty();
@@ -1007,6 +1019,64 @@ type resource RendererGpu {
         this.device = give device;
         this.queue = give queue;
     }
+
+    // Group 1's layouts and the pipeline layouts over them for a material of up to `textures` textures, each made the
+    // first time: the settings at binding 0, read by both stages, since a material's vertex stage may read them as its
+    // fragment stage does; then each texture at 1 + 2i and its sampler at 2 + 2i, which only a fragment stage samples.
+    unsafe fn void layoutsUpTo(isize textures) {
+        while (this.materialLayouts.length() <= textures) {
+            isize n = this.materialLayouts.length();
+            BindGroupLayoutDescriptor g1 = BindGroupLayoutDescriptor.make();
+            g1.entry(binding: 0, visibility: ShaderStage::Vertex | ShaderStage::Fragment,
+                     layout: BindingLayout::Buffer(layout: BufferBindingLayout.make()));
+            for (isize i = 0; i < n; i = i + 1) {
+                g1.entry(binding: cast<uint32>(1 + 2 * i), visibility: ShaderStage::Fragment,
+                         layout: BindingLayout::Texture(layout: TextureBindingLayout.make()));
+                g1.entry(binding: cast<uint32>(2 + 2 * i), visibility: ShaderStage::Fragment,
+                         layout: BindingLayout::Sampler(layout: SamplerBindingLayout.make()));
+            }
+            g1.label(text: n == 0 ? "a material's settings" : "a material's settings and textures");
+            BindGroupLayout made = this.device.createBindGroupLayout(descriptor: give g1);
+            PipelineLayoutDescriptor groups = PipelineLayoutDescriptor.make();
+            groups.group(layout: copy this.frameLayout);
+            groups.group(layout: copy made);
+            groups.label(text: "a mesh's groups");
+            this.layouts.add(item: this.device.createPipelineLayout(descriptor: give groups));
+            this.materialLayouts.add(item: give made);
+        }
+    }
+
+    // The sampler `texture`'s settings make, made the first time and shared by every texture of the same, as three.js
+    // r187's WebGPU backend keys its samplers (`WebGPUTextureUtils`): its wrapping, its filters, the mip levels' filter
+    // read from its `minFilter`, and its anisotropy where all three are linear, which WebGPU requires.
+    unsafe fn Sampler samplerFor(const ref MapTexture texture) {
+        bool allLinear = texture.magFilter() == MagnificationTextureFilter::Linear && texture.minFilter().linear()
+            && texture.minFilter().betweenLevelsLinear();
+        uint16 aniso = allLinear && texture.anisotropy() > 1 ? texture.anisotropy() : 1;
+        uint32 key = wrapCode(w: texture.wrapS()) | (wrapCode(w: texture.wrapT()) << 2)
+            | (texture.magFilter() == MagnificationTextureFilter::Linear ? 16 : 0) | (texture.minFilter().linear() ? 32 : 0)
+            | (texture.minFilter().betweenLevelsLinear() ? 64 : 0) | (cast<uint32>(aniso) << 8);
+        for (isize i = 0; i < this.samplerKeys.length(); i = i + 1) {
+            if (this.samplerKeys[i] == key) { return copy this.samplers[i]; }
+        }
+        SamplerDescriptor described = SamplerDescriptor.make();
+        described.addressModes(u: addressOf(w: texture.wrapS()), v: addressOf(w: texture.wrapT()), w: AddressMode::ClampToEdge);
+        described.filters(mag: texture.magFilter() == MagnificationTextureFilter::Linear ? FilterMode::Linear : FilterMode::Nearest,
+                          min: texture.minFilter().linear() ? FilterMode::Linear : FilterMode::Nearest,
+                          mipmap: texture.minFilter().betweenLevelsLinear() ? MipmapFilterMode::Linear : MipmapFilterMode::Nearest);
+        described.maxAnisotropy(count: aniso);
+        described.label(text: "a texture's sampler");
+        Sampler made = this.device.createSampler(descriptor: give described);
+        this.samplerKeys.add(item: key);
+        this.samplers.add(item: copy made);
+        return made;
+    }
+}
+
+// A wrapping's two bits in a sampler's key, and its WebGPU address mode.
+fn uint32 wrapCode(Wrapping w) { return match (w) { case Repeat: 0; case ClampToEdge: 1; case MirroredRepeat: 2; }; }
+fn AddressMode addressOf(Wrapping w) {
+    return match (w) { case Repeat: AddressMode::Repeat; case ClampToEdge: AddressMode::ClampToEdge; case MirroredRepeat: AddressMode::MirrorRepeat; };
 }
 
 // What a window read waits on, shared by the read and its renderer, which holds it weakly (kyoten's rendering.md §
@@ -2089,7 +2159,8 @@ type resource Renderer {
             string source = material.gpuMut().source(form: form);
             string general = material.gpuMut().generalSource(form: form);
             e = this.pipelineFor(gpu: ref gpu, source: source, general: general, reads: material.gpuMut().reads(form: form),
-                                 side: material.state().side, mirrored: mirrored, count: count);
+                                 side: material.state().side, mirrored: mirrored, count: count,
+                                 textures: material.gpuMut().textures(form: form));
         }
         gpu.kept[k].keep(slot: slot, version: version, graph: graph, count: count, layout: laid, entry: e);
         return e;
@@ -2098,13 +2169,14 @@ type resource Renderer {
     // The pipelines that run `source`, a material's WGSL, whose vertex stage `reads` what it does of a geometry, drawing
     // `side`, for a mirrored mesh or not, at `count` samples a texel: their entry, added the first time with a slot for
     // the shaded one and one for its depth-only twin, none asked for yet, and the entry of its general form, `general`.
-    // Two layouts a material compiles to the same WGSL for share one entry.
+    // Two layouts a material compiles to the same WGSL for share one entry. Its material's group binds `textures`
+    // textures, which its WGSL declares.
     unsafe fn isize pipelineFor(ref RendererGpu gpu, const ref string source, const ref string general, VertexLayout reads, Side side,
-                                bool mirrored, uint32 count) {
+                                bool mirrored, uint32 count, isize textures) {
         for (isize i = 0; i < gpu.sources.length(); i = i + 1) {
             if (gpu.sources[i] == source && gpu.sides[i] == side && gpu.flipped[i] == mirrored && gpu.drawnAt[i] == count) { return i; }
         }
-        gpu.generalOf.add(item: this.generalFor(gpu: ref gpu, source: general, reads: reads, count: count));
+        gpu.generalOf.add(item: this.generalFor(gpu: ref gpu, source: general, reads: reads, count: count, textures: textures));
         Shared<PipelineSlot> shaded = new PipelineSlot.make(what: "a material's pipeline was refused by the device, so nothing draws with it: ",
                                                             kind: GraphicsErrorKind::Material);
         Shared<PipelineSlot> depth = new PipelineSlot.make(what: "a material's depth-only pipeline was refused by the device, so nothing draws with it: ",
@@ -2114,14 +2186,16 @@ type resource Renderer {
         gpu.sides.add(item: side);
         gpu.drawnAt.add(item: count);
         gpu.reads.add(item: reads);
+        gpu.textureCounts.add(item: textures);
         gpu.pipelines.add(item: give shaded);
         gpu.prepasses.add(item: give depth);
         return gpu.pipelines.length() - 1;
     }
 
     // The pipelines that run a material's general form, `source`, whose vertex stage `reads` what it does of a geometry,
-    // at `count` samples a texel, mirrored meshes or not: their entry, added the first time, none asked for yet.
-    unsafe fn isize generalFor(ref RendererGpu gpu, const ref string source, VertexLayout reads, uint32 count) {
+    // at `count` samples a texel, mirrored meshes or not, its material's group binding `textures` textures: their entry,
+    // added the first time, none asked for yet.
+    unsafe fn isize generalFor(ref RendererGpu gpu, const ref string source, VertexLayout reads, uint32 count, isize textures) {
         for (isize i = 0; i < gpu.generalSources.length(); i = i + 1) {
             if (gpu.generalSources[i] == source && gpu.generalAt[i] == count) { return i; }
         }
@@ -2132,6 +2206,7 @@ type resource Renderer {
         gpu.generalSources.add(item: copy source);
         gpu.generalAt.add(item: count);
         gpu.generalReads.add(item: reads);
+        gpu.generalTextures.add(item: textures);
         gpu.generalShaded.add(item: give shaded);
         gpu.generalDepth.add(item: give depth);
         gpu.generalStandIn.add(item: false);
@@ -2151,7 +2226,8 @@ type resource Renderer {
         }
         if (form < 0 || look.gpuMut().refused(form: form)) { return -1; }
         string general = look.gpuMut().generalSource(form: form);
-        isize g = this.generalFor(gpu: ref gpu, source: general, reads: look.gpuMut().reads(form: form), count: count);
+        isize g = this.generalFor(gpu: ref gpu, source: general, reads: look.gpuMut().reads(form: form), count: count,
+                                  textures: look.gpuMut().textures(form: form));
         gpu.generalStandIn[g] = true;
         return g;
     }
@@ -2166,12 +2242,14 @@ type resource Renderer {
         ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: copy gpu.generalSources[g]);
         described.label(text: "a material's general form");
         ShaderModule shader = gpu.device.createShaderModule(descriptor: give described);
+        isize textures = gpu.generalTextures[g];
+        gpu.layoutsUpTo(textures: textures);
         if (shaded.wanted()) {
-            shaded.ask(device: ref gpu.device, descriptor: generalShadedDescriptor(layout: copy gpu.layout, shader: copy shader,
+            shaded.ask(device: ref gpu.device, descriptor: generalShadedDescriptor(layout: copy gpu.layouts[textures], shader: copy shader,
                                                                                    reads: gpu.generalReads[g], count: gpu.generalAt[g]));
         }
         if (depth.wanted()) {
-            depth.ask(device: ref gpu.device, descriptor: generalDepthDescriptor(layout: copy gpu.layout, shader: copy shader,
+            depth.ask(device: ref gpu.device, descriptor: generalDepthDescriptor(layout: copy gpu.layouts[textures], shader: copy shader,
                                                                                  reads: gpu.generalReads[g], count: gpu.generalAt[g]));
         }
     }
@@ -2188,15 +2266,17 @@ type resource Renderer {
         ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: copy gpu.sources[i]);
         described.label(text: "a material's shader");
         ShaderModule shader = gpu.device.createShaderModule(descriptor: give described);
+        isize textures = gpu.textureCounts[i];
+        gpu.layoutsUpTo(textures: textures);
         int32 made = 0;
         if (shadedNeeded) {
-            RenderPipelineDescriptor d = shadedDescriptor(layout: copy gpu.layout, shader: copy shader, reads: gpu.reads[i], side: gpu.sides[i],
+            RenderPipelineDescriptor d = shadedDescriptor(layout: copy gpu.layouts[textures], shader: copy shader, reads: gpu.reads[i], side: gpu.sides[i],
                                                           mirrored: gpu.flipped[i], count: gpu.drawnAt[i]);
             if (now) { shaded.makeNow(device: ref gpu.device, descriptor: give d); made = made + 1; }
             else { shaded.ask(device: ref gpu.device, descriptor: give d); }
         }
         if (depthNeeded) {
-            RenderPipelineDescriptor d = depthDescriptor(layout: copy gpu.layout, shader: copy shader, reads: gpu.reads[i], side: gpu.sides[i],
+            RenderPipelineDescriptor d = depthDescriptor(layout: copy gpu.layouts[textures], shader: copy shader, reads: gpu.reads[i], side: gpu.sides[i],
                                                          mirrored: gpu.flipped[i], count: gpu.drawnAt[i]);
             if (now) { depth.makeNow(device: ref gpu.device, descriptor: give d); made = made + 1; }
             else { depth.ask(device: ref gpu.device, descriptor: give d); }
@@ -2211,6 +2291,7 @@ type resource Renderer {
         uint32 graph = material.graphVersion();
         MaterialSettings declared = MaterialSettings.make();
         material.settings(into: ref declared);
+        isize textures = declared.textureCount();
         NodeBuilder builder = NodeBuilder.drawing(settings: give declared, state: material.state(), layout: layout);
         material.shade(builder: ref builder);
         string wgsl = builder.wgsl();
@@ -2227,7 +2308,7 @@ type resource Renderer {
         DynamicArray<string> warned = builder.warnings();
         for (isize i = 0; i < warned.length(); i = i + 1) { this.refuse(kind: GraphicsErrorKind::Material, message: copy warned[i]); }
         material.gpuMut().store(graph: graph, layout: layout.key(), wgsl: give wgsl, general: give general, reads: builder.reads(),
-                                refused: problems.length() > 0);
+                                textures: textures, refused: problems.length() > 0);
     }
 
     // `render`'s drawing on the GPU's half: the scene walked, its world matrices made and its records and lights written
@@ -2557,7 +2638,7 @@ type resource Renderer {
             RenderPass dp = give encoder.beginRenderPass(descriptor: give depthPass);
             dp.setBindGroup(index: 0, group: frameGroup);
             drawEach(pass: ref dp, pipelines: made[m].depthWith, chosen: made[m].chosen, looks: made[m].looks,
-                     positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, indices: made[m].indicesOf,
+                     positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, uvs: made[m].uvsOf, indices: made[m].indicesOf,
                      formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn);
             encoder = give dp.end();
             // the shaded pass, into the multisampled scene: cleared as the view's clear says, exposed, or under
@@ -2588,7 +2669,7 @@ type resource Renderer {
             RenderPass rp = give encoder.beginRenderPass(descriptor: give pass);
             rp.setBindGroup(index: 0, group: frameGroup);
             drawEach(pass: ref rp, pipelines: made[m].shadedWith, chosen: made[m].chosen, looks: made[m].looks,
-                     positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, indices: made[m].indicesOf,
+                     positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, uvs: made[m].uvsOf, indices: made[m].indicesOf,
                      formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn);
             encoder = give rp.end();
             // the tone-mapped resolve (part 4's question 1, the ladder's best rung): one full-screen triangle writing the
@@ -2784,6 +2865,49 @@ type resource Renderer {
         return copy gpu.origins[i];
     }
 
+    // `material`'s group 1 on the device: its settings, written again when its version moved, and its `textures`
+    // textures, each its source's texture on the device, uploaded the first time and once its image changed, with its
+    // sampler, the group made again when one of them changed. None when one of its images is not uploaded, which is
+    // reported once, or when its settings declare another number of textures than its WGSL, which is reported once a
+    // version, since a texture added or taken away moves its `graphVersion()`.
+    unsafe fn Optional<BindGroup> materialGroup(ref RendererGpu gpu, Shared<Material> material, isize textures) {
+        uint32 version = material.version();
+        isize at = material.gpuMut().currentOn(device: gpu.device, version: version);
+        if (at >= 0) { return Optional::Some(value: material.gpuMut().groupAt(i: at)); }
+        DynamicArray<uint8> settings = DynamicArray.empty();
+        if (material.gpuMut().staleOn(device: gpu.device, version: version)) {
+            MaterialSettings declared = MaterialSettings.make();
+            material.settings(into: ref declared);
+            settings = declared.bytes();
+            material.gpuMut().hold(settings: declared);
+        }
+        isize held = material.gpuMut().heldCount();
+        if (held != textures) {
+            if (material.gpuMut().tellOnce(version: version)) {
+                this.refuse(kind: GraphicsErrorKind::Material,
+                            message: "a material's settings declare ${held} textures and its WGSL ${textures}, so nothing draws with it: one added or taken away moves its graphVersion()");
+            }
+            return Optional::None;
+        }
+        DynamicArray<TextureView> views = DynamicArray.empty();
+        DynamicArray<Sampler> samplers = DynamicArray.empty();
+        DynamicArray<uint64> stamps = DynamicArray.empty();
+        for (isize k = 0; k < held; k = k + 1) {
+            Shared<MapTexture> t = material.gpuMut().heldAt(k: k);
+            string refused = "";
+            Optional<TextureView> view = t.viewOn(device: ref gpu.device, queue: ref gpu.queue, refused: ref refused);
+            if (!refused.isEmpty()) { this.refuse(kind: GraphicsErrorKind::Material, message: copy refused); }
+            match (give view) { case Some(value: v): { views.add(item: give v); } case None: { return Optional::None; } };
+            samplers.add(item: gpu.samplerFor(texture: t.deref()));
+            stamps.add(item: t.stamp());
+        }
+        gpu.layoutsUpTo(textures: textures);
+        return Optional::Some(value: material.gpuMut().groupOn(device: ref gpu.device, queue: ref gpu.queue,
+                                                              layout: gpu.materialLayouts[textures], settings: settings,
+                                                              version: version, views: views, samplers: samplers,
+                                                              stamps: give stamps));
+    }
+
     // What this render makes of `flat`, the first time a view drawing it is reached: its records and lights uploaded, where
     // they changed, and each instance's draw gathered once, its material compiled the first time, its pipelines ready or
     // asked for, its settings and buffers written when they changed. Every view of it then draws the same list.
@@ -2830,9 +2954,12 @@ type resource Renderer {
             isize e = this.drawEntry(gpu: ref gpu, k: k, slot: slot, version: flat.drawVersionAt(slot: slot),
                                      mirrored: flat.mirroredAt(slot: slot), material: copy material, layout: layout, count: perTexel);
             if (e < 0) { continue; }
+            // its group: its settings, and its textures, each uploaded the first time and once it changed; a material one of
+            // whose images is not uploaded draws nothing, as a refused one
+            Optional<BindGroup> own = this.materialGroup(gpu: ref gpu, material: copy material, textures: gpu.textureCounts[e]);
+            BindGroup look = match (give own) { case Some(value: g): give g; case None: { continue; } };
             WhileCompiling drawWay = match (flat.wayAt(slot: slot)) { case Some(value: w): w; case None: this.way; };
             waited = waited + this.provide(gpu: ref gpu, i: e, now: drawWay == WhileCompiling::Wait);
-            Shared<Material> drawnWith = copy material;
             // what the pipeline it is drawn by takes of its geometry: its own, which is its general form's too, their
             // vertex stage the same; or the stand-in's
             VertexLayout bound = gpu.reads[e];
@@ -2872,35 +2999,39 @@ type resource Renderer {
                         this.provideGeneral(gpu: ref gpu, g: s);
                         Shared<PipelineSlot> shadedStandIn = copy gpu.generalShaded[s];
                         Shared<PipelineSlot> depthStandIn = copy gpu.generalDepth[s];
+                        Optional<BindGroup> standInLook = Optional::None;
                         if (shadedStandIn.ready() && depthStandIn.ready()) {
-                            drawable = true;
-                            d.chosen.add(item: -2 - s);
-                            d.shadedWith.add(item: shadedStandIn.pipeline());
-                            d.depthWith.add(item: depthStandIn.pipeline());
-                            bound = gpu.generalReads[s];
-                            drawnWith = this.standIn();
-                            d.byStandIn = d.byStandIn + 1;
+                            standInLook = this.materialGroup(gpu: ref gpu, material: this.standIn(), textures: gpu.generalTextures[s]);
                         }
+                        match (give standInLook) {
+                            case Some(value: g): {
+                                look = give g;
+                                drawable = true;
+                                d.chosen.add(item: -2 - s);
+                                d.shadedWith.add(item: shadedStandIn.pipeline());
+                                d.depthWith.add(item: depthStandIn.pipeline());
+                                bound = gpu.generalReads[s];
+                                d.byStandIn = d.byStandIn + 1;
+                            }
+                            case None: { }
+                        };
                     }
                 }
                 if (!drawable) { d.skipped = d.skipped + 1; continue; }
             }
-            DynamicArray<uint8> settings = DynamicArray.empty();
-            if (drawnWith.gpuMut().staleOn(device: gpu.device, version: drawnWith.version())) {
-                MaterialSettings declared = MaterialSettings.make();
-                drawnWith.settings(into: ref declared);
-                settings = declared.bytes();
-            }
-            d.looks.add(item: drawnWith.gpuMut().groupOn(device: ref gpu.device, queue: ref gpu.queue, layout: gpu.materialLayout,
-                                                         settings: settings, version: drawnWith.version()));
+            d.looks.add(item: give look);
             d.positionsOf.add(item: geometry.buffersMut().positionsOn(device: ref gpu.device, queue: ref gpu.queue));
-            // its normals and its colours only where its pipeline reads them: a compiled form reads none its geometry lacks
+            // its normals, its colours and its uvs only where its pipeline reads them: a compiled form reads none its
+            // geometry lacks
             Optional<Buffer> normals = Optional::None;
             if (bound.normal) { normals = geometry.buffersMut().normalsOn(device: ref gpu.device, queue: ref gpu.queue); }
             d.normalsOf.add(item: give normals);
             Optional<Buffer> colors = Optional::None;
             if (bound.color) { colors = geometry.buffersMut().colorsOn(device: ref gpu.device, queue: ref gpu.queue); }
             d.colorsOf.add(item: give colors);
+            Optional<Buffer> uvs = Optional::None;
+            if (bound.uv) { uvs = geometry.buffersMut().uvsOn(device: ref gpu.device, queue: ref gpu.queue); }
+            d.uvsOf.add(item: give uvs);
             d.indicesOf.add(item: geometry.buffersMut().indicesOn(device: ref gpu.device, queue: ref gpu.queue));
             d.formats.add(item: geometry.buffers().indexFormat());
             isize count = geometry.buffers().drawCount();

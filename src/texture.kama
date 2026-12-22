@@ -1,0 +1,277 @@
+// A texture: an image a material samples, and how it is sampled, as three.js r187's `Texture` (kyoten's rendering.md
+// § Decided, 2026-12-22, the texture path's first four questions). Its settings are on it, under three.js's names and with
+// its defaults; its image is its `TextureSource`, which textures may share, so one image sampled two ways is one GPU
+// texture and two samplers. A renderer uploads a source the first time it draws with it, on its own device, as it makes
+// a target's textures, and again once its image changed.
+
+import {
+    std::collections::DynamicArray,
+    gpu::Device, gpu::Queue, gpu::Texture as GpuTexture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureDescriptor,
+    gpu::TextureFormat, gpu::TextureUsage, gpu::TexelCopyTextureInfo, gpu::TexelCopyBufferLayout, gpu::Extent3D,
+    image::Image, image::PixelFormat,
+    Renderer, MaterialGpu,
+};
+export { Texture, TextureSource, ColorSpace, Wrapping, MagnificationTextureFilter, MinificationTextureFilter };
+
+// How a texture's values are read, as three.js's colour spaces: `None`, as they are, three.js's `NoColorSpace` and a
+// texture's default; `SRGB`, encoded by sRGB's curve and read back linear, `SRGBColorSpace`, a colour map's; and
+// `LinearSRGB`, linear already, `LinearSRGBColorSpace`.
+type enum ColorSpace { None, SRGB, LinearSRGB }
+
+// How a coordinate past an edge is read, as three.js's wrappings: `Repeat`, `ClampToEdge`, the default, and
+// `MirroredRepeat`.
+type enum Wrapping { Repeat, ClampToEdge, MirroredRepeat }
+
+// How a texel is read where the texture is drawn larger than it is, as three.js's `MagnificationTextureFilter`: the
+// nearest texel, or `Linear`, the default, the four nearest blended.
+type enum MagnificationTextureFilter { Nearest, Linear }
+
+// ...and where it is drawn smaller, as three.js's `MinificationTextureFilter`: the nearest texel or the four nearest
+// blended, at the level of detail it is drawn at, its nearest mip level or the two nearest blended;
+// `LinearMipmapLinear`, the default, blends both.
+type enum MinificationTextureFilter {
+    Nearest, NearestMipmapNearest, NearestMipmapLinear, Linear, LinearMipmapNearest, LinearMipmapLinear;
+
+    // The filter within a level, as three.js r187's WebGPU backend reads it (`_convertFilterMode`).
+    public const fn bool linear() {
+        return match (this) {
+            case Linear: true; case LinearMipmapNearest: true; case LinearMipmapLinear: true; case _: false;
+        };
+    }
+    // Whether it reads mip levels, so a texture filtered so has them made (`GLTFLoader.js:3383`).
+    public const fn bool mipmapped() {
+        return match (this) { case Nearest: false; case Linear: false; case _: true; };
+    }
+    // Whether it blends two levels (`_convertMipmapFilterMode`).
+    public const fn bool betweenLevelsLinear() {
+        return match (this) { case NearestMipmapLinear: true; case LinearMipmapLinear: true; case _: false; };
+    }
+}
+
+// A source's textures on each device that drew it: one for each way it is laid out, its rows flipped or not and read
+// as sRGB or not, each with the version of the source it holds, and none where its image was not uploaded.
+type resource TextureSourceGpu {
+    DynamicArray<UnsafePtr> devices;
+    DynamicArray<uint32> keys;
+    DynamicArray<uint32> versions;
+    DynamicArray<Optional<GpuTexture>> textures;
+    DynamicArray<Optional<TextureView>> views;
+
+    friend TextureSource[devices, keys, versions, textures, views];
+
+    public unsafe ctor make() {
+        this.devices = DynamicArray.empty();
+        this.keys = DynamicArray.empty();
+        this.versions = DynamicArray.empty();
+        this.textures = DynamicArray.empty();
+        this.views = DynamicArray.empty();
+    }
+}
+
+// The image a texture samples, as three.js's `Source`: shared by every texture made from it, so they upload it once.
+type resource TextureSource {
+    Image pixels;
+    uint32 changes = 0;
+    TextureSourceGpu gpu;
+
+    friend Texture[viewOn];
+
+    public ctor make(Image image) {
+        this.pixels = give image;
+        this.gpu = TextureSourceGpu.make();
+    }
+
+    // Its image, as three.js's `source.data`.
+    public const fn const ref Image image() { return this.pixels; }
+    // ...to change: a renderer uploads it again before its next draw, as three.js's `source.needsUpdate = true`.
+    public fn ref Image imageMut() { this.changes = this.changes + 1; return this.pixels; }
+    public const fn isize width() { return this.pixels.width(); }
+    public const fn isize height() { return this.pixels.height(); }
+    // How many times its image changed, as three.js's `source.version`.
+    public const fn uint32 version() { return this.changes; }
+
+    // Its texture on `device` laid out as `key` says (bit 0, its rows flipped; bit 1, read as sRGB), made the first time
+    // and again once its image changed, and its view; None where its image is in a format this renderer does not upload
+    // yet, one of 16 bits or of floats, which `refused` then says the first time.
+    unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, uint32 key, ref string refused) {
+        UnsafePtr at = device.raw();
+        isize found = -1;
+        for (isize i = 0; i < this.gpu.devices.length(); i = i + 1) {
+            if (this.gpu.devices[i] == at && this.gpu.keys[i] == key) { found = i; }
+        }
+        if (found >= 0 && this.gpu.versions[found] == this.changes) { return copy this.gpu.views[found]; }
+        bool flipped = (key & 1) != 0;
+        bool srgb = (key & 2) != 0;
+        PixelFormat held = this.pixels.format();
+        Optional<Uploaded> up = uploaded(device: ref device, queue: ref queue, from: this.pixels, flipped: flipped, srgb: srgb);
+        Optional<GpuTexture> made = Optional::None;
+        Optional<TextureView> view = Optional::None;
+        match (give up) {
+            case Some(value: u): { made = Optional::Some(value: u.texture()); view = Optional::Some(value: u.view()); }
+            case None: { refused = "a texture's image is " + formatWords(format: held) + ", which the renderer does not upload yet, so nothing draws with it"; }
+        };
+        if (found >= 0) {
+            this.gpu.textures[found] = give made;
+            this.gpu.views[found] = copy view;
+            this.gpu.versions[found] = this.changes;
+            return view;
+        }
+        this.gpu.devices.add(item: at);
+        this.gpu.keys.add(item: key);
+        this.gpu.versions.add(item: this.changes);
+        this.gpu.textures.add(item: give made);
+        this.gpu.views.add(item: copy view);
+        return view;
+    }
+}
+
+// What an image's format holds, as a refusal says it.
+fn string formatWords(PixelFormat format) {
+    return match (format) {
+        case Rgba16Float: "of 16-bit floats";
+        case Rgba32Float: "of 32-bit floats";
+        case _: format.sampleBytes() == 2 ? "of 16-bit samples" : "of bytes";
+    };
+}
+
+// A source's texture on a device and its view.
+type resource Uploaded {
+    GpuTexture made;
+    TextureView seen;
+
+    friend uploaded[of];
+    friend TextureSource::viewOn[texture, view];
+
+    ctor of(GpuTexture texture, TextureView view) {
+        this.made = give texture;
+        this.seen = give view;
+    }
+    fn GpuTexture texture() { return copy this.made; }
+    fn TextureView view() { return copy this.seen; }
+}
+
+// `from` made a texture on `device`, its rows flipped with `flipped`, read as sRGB with `srgb` (`rgba8unorm-srgb`, as
+// three.js r187's `getFormat` chooses for an sRGB texture of bytes), in one pass over its bytes. An image of one or two
+// channels, grey or grey and alpha, is laid out as four, as a browser decodes one for three.js, since WebGPU has no
+// swizzle on every device to read one channel as grey. None for an image of 16 bits or of floats, which this renderer
+// does not upload yet.
+unsafe fn Optional<Uploaded> uploaded(ref Device device, ref Queue queue, const ref Image from, bool flipped, bool srgb) {
+    if (from.format().sampleBytes() != 1) { return Optional::None; }
+    isize channels = from.format().channels();
+    isize width = from.width();
+    isize height = from.height();
+    uint32 w = cast<uint32>(width);
+    uint32 h = cast<uint32>(height);
+    TextureDescriptor described = TextureDescriptor.make(width: w, height: h,
+                                                         format: srgb ? TextureFormat::RGBA8UnormSrgb : TextureFormat::RGBA8Unorm,
+                                                         usage: TextureUsage::TextureBinding | TextureUsage::CopyDst);
+    described.label(text: "a texture's image");
+    GpuTexture made = device.createTexture(descriptor: give described);
+    TexelCopyBufferLayout rows = TexelCopyBufferLayout.make();
+    rows.bytesPerRow(bytes: w * 4);
+    Extent3D size = Extent3D.of(width: w, height: h, depthOrArrayLayers: 1);
+    borrow from.bytes() as bytes {
+        if (!flipped && channels == 4) {
+            queue.writeTexture(destination: TexelCopyTextureInfo.make(texture: copy made), data: bytes, layout: rows, size: size);
+        } else {
+            // three.js's `flipY`: the image's last row first, so its top is at a `uv` of v = 1
+            DynamicArray<uint8> laid = DynamicArray.withCapacity(capacity: width * height * 4);
+            for (isize i = 0; i < height; i = i + 1) {
+                isize y = flipped ? height - 1 - i : i;
+                for (isize x = 0; x < width; x = x + 1) {
+                    isize at = (y * width + x) * channels;
+                    if (channels == 4) {
+                        laid.add(item: bytes[at]); laid.add(item: bytes[at + 1]); laid.add(item: bytes[at + 2]); laid.add(item: bytes[at + 3]);
+                    } else {
+                        uint8 grey = bytes[at];
+                        laid.add(item: grey); laid.add(item: grey); laid.add(item: grey);
+                        laid.add(item: channels == 2 ? bytes[at + 1] : 255);
+                    }
+                }
+            }
+            queue.writeTexture(destination: TexelCopyTextureInfo.make(texture: copy made), data: laid.view(), layout: rows,
+                               size: size);
+        }
+    }
+    TextureView view = made.createView(descriptor: TextureViewDescriptor.make());
+    return Optional::Some(value: Uploaded.of(texture: give made, view: give view));
+}
+
+// An image and how a material samples it, as three.js r187's `Texture`, with its defaults (`Texture.js:48`): clamped
+// to its edges, blended linearly within and between mip levels, an anisotropy of 1, no colour space, its rows flipped
+// and its mip levels made. A texture is an asset, shared: a program makes it with `new`, every material holding its
+// `Shared` samples it, and changing a setting changes them all, as in three.js.
+type resource Texture {
+    Shared<TextureSource> src;
+    Wrapping s = Wrapping::ClampToEdge;
+    Wrapping t = Wrapping::ClampToEdge;
+    MagnificationTextureFilter magnify = MagnificationTextureFilter::Linear;
+    MinificationTextureFilter minify = MinificationTextureFilter::LinearMipmapLinear;
+    uint16 aniso = 1;
+    ColorSpace space = ColorSpace::None;
+    bool flip = true;
+    bool mips = true;
+    string called = "";
+    uint32 changes = 0;
+
+    friend Renderer::materialGroup[viewOn, stamp];
+    friend MaterialGpu::currentOn[stamp];
+
+    // A texture of its own source holding `image`, as three.js's `new Texture( image )`.
+    public ctor make(Image image) {
+        Shared<TextureSource> own = new TextureSource.make(image: give image);
+        this.src = give own;
+    }
+    // A texture of `source`, which other textures may hold too.
+    public ctor sharing(Shared<TextureSource> source) { this.src = give source; }
+
+    public const fn Shared<TextureSource> source() { return copy this.src; }
+    // Its name, as three.js's `name`, "" by default.
+    public const fn string name() { return copy this.called; }
+    public fn ref string nameMut() { return this.called; }
+    // How a coordinate past its left or right edge is read, `Wrapping::ClampToEdge` by default.
+    public const fn Wrapping wrapS() { return this.s; }
+    public fn ref Wrapping wrapSMut() { this.changes = this.changes + 1; return this.s; }
+    // ...past its top or bottom.
+    public const fn Wrapping wrapT() { return this.t; }
+    public fn ref Wrapping wrapTMut() { this.changes = this.changes + 1; return this.t; }
+    // How it is read drawn larger than it is, `Linear` by default.
+    public const fn MagnificationTextureFilter magFilter() { return this.magnify; }
+    public fn ref MagnificationTextureFilter magFilterMut() { this.changes = this.changes + 1; return this.magnify; }
+    // ...and smaller, `LinearMipmapLinear` by default.
+    public const fn MinificationTextureFilter minFilter() { return this.minify; }
+    public fn ref MinificationTextureFilter minFilterMut() { this.changes = this.changes + 1; return this.minify; }
+    // At most how many samples it takes across a slanted footprint, 1 by default; WebGPU takes more than 1 only where
+    // both filters blend linearly within and between levels, and at most 16.
+    public const fn uint16 anisotropy() { return this.aniso; }
+    public fn ref uint16 anisotropyMut() { this.changes = this.changes + 1; return this.aniso; }
+    // How its values are read, `ColorSpace::None` by default, as they are.
+    public const fn ColorSpace colorSpace() { return this.space; }
+    public fn ref ColorSpace colorSpaceMut() { this.changes = this.changes + 1; return this.space; }
+    // Whether its image's rows are flipped as it is uploaded, so the image's top is at v = 1, as three.js's `flipY`,
+    // true by default; glTF's loader turns it off, since glTF's v = 0 is an image's top.
+    public const fn bool flipY() { return this.flip; }
+    public fn ref bool flipYMut() { this.changes = this.changes + 1; return this.flip; }
+    // Whether its mip levels are made where its `minFilter` reads them, as three.js's `generateMipmaps`, true by
+    // default.
+    public const fn bool generateMipmaps() { return this.mips; }
+    public fn ref bool generateMipmapsMut() { this.changes = this.changes + 1; return this.mips; }
+    // How many times a setting changed, so a renderer binds it again only then.
+    public const fn uint32 version() { return this.changes; }
+
+    // Its settings' version and its source's, in one number, which moves whenever either does.
+    const fn uint64 stamp() { return (cast<uint64>(this.src.version()) << 32) | cast<uint64>(this.changes); }
+    // The way its source is laid out on a device: bit 0, its rows flipped; bit 1, read as sRGB.
+    const fn uint32 layoutKey() {
+        uint32 k = 0;
+        if (this.flip) { k = k | 1; }
+        if (this.space == ColorSpace::SRGB) { k = k | 2; }
+        return k;
+    }
+    // Its source's texture on `device`, as it lays it out, uploaded the first time and once its image changed; None
+    // where its image is in a format the renderer does not upload yet.
+    unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, ref string refused) {
+        uint32 key = this.layoutKey();
+        return this.src.viewOn(device: ref device, queue: ref queue, key: key, refused: ref refused);
+    }
+}

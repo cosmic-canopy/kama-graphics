@@ -9,9 +9,9 @@
 import {
     std::collections::DynamicArray,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::BufferBinding,
-    gpu::BindGroup, gpu::BindGroupDescriptor, gpu::BindGroupLayout, gpu::BindingResource,
+    gpu::BindGroup, gpu::BindGroupDescriptor, gpu::BindGroupLayout, gpu::BindingResource, gpu::TextureView, gpu::Sampler,
     Color, Renderer, MaterialSettings, NodeBuilder, Vec3Node, Vec4Node, FloatNode, vec4, constant, normalWorld, lit,
-    vertexColor, VertexLayout, PhysicalLightingModel,
+    vertexColor, VertexLayout, PhysicalLightingModel, Texture, texture, uv,
 };
 export { Material, MaterialGpu, MaterialState, MeshBasicMaterial, MeshStandardMaterial, Side };
 
@@ -55,47 +55,58 @@ type contract Material for resource {
 }
 
 // A material's nodes compiled for one vertex layout: its WGSL and its general form's (NodeBuilder's `generalWgsl()`),
-// which of the geometry's attributes its vertex stage takes, and whether its compile refused it.
+// which of the geometry's attributes its vertex stage takes, how many textures its group binds, and whether its compile
+// refused it.
 type resource CompiledForm {
     uint32 layout;      // the layout it was compiled for, by its key
     string wgsl;
     string general;
     VertexLayout reads;
+    isize textures;
     bool refused;
 
-    friend MaterialGpu[make, layout, wgsl, general, reads, refused];
+    friend MaterialGpu[make, layout, wgsl, general, reads, textures, refused];
 
-    ctor make(uint32 layout, string wgsl, string general, VertexLayout reads, bool refused) {
+    ctor make(uint32 layout, string wgsl, string general, VertexLayout reads, isize textures, bool refused) {
         this.layout = layout;
         this.wgsl = give wgsl;
         this.general = give general;
         this.reads = reads;
+        this.textures = textures;
         this.refused = refused;
     }
 }
 
 // What a renderer keeps of a material: its nodes compiled for each vertex layout it drew (`CompiledForm`), from the
-// graph its `graphVersion()` named then, all let go when the graph moves; and its settings on each device that drew it,
-// a uniform buffer and its bind group, written again when the material's version moved. Only a renderer reaches it.
+// graph its `graphVersion()` named then, all let go when the graph moves; the textures its settings declared when they
+// were last read; and its settings on each device that drew it, a uniform buffer and its bind group, written again when
+// the material's version moved, the group made again when one of its textures or their images changed, each texture's
+// stamp kept. Only a renderer reaches it.
 type resource MaterialGpu {
     DynamicArray<UnsafePtr> devices;
     DynamicArray<Buffer> uniforms;
     DynamicArray<BindGroup> groups;
     DynamicArray<uint32> versions;
+    DynamicArray<DynamicArray<uint64>> stamps;   // each device's group's textures, as they were when it was made
     DynamicArray<CompiledForm> forms;
+    DynamicArray<Shared<Texture>> held;
     uint32 compiledGraph = 0;
+    bool told = false;          // that its settings and its WGSL bind other numbers of textures, said at...
+    uint32 toldAt = 0;          // ...its version then
 
-    friend Renderer::gatherFlat[groupOn, staleOn];
+    friend Renderer::materialGroup[currentOn, groupAt, staleOn, hold, heldCount, heldAt, tellOnce, groupOn];
     friend Renderer::compileNodes[store];
-    friend Renderer::drawEntry[formAt, source, generalSource, reads, refused];
-    friend Renderer::standInEntry[formAt, generalSource, reads, refused];
+    friend Renderer::drawEntry[formAt, source, generalSource, reads, textures, refused];
+    friend Renderer::standInEntry[formAt, generalSource, reads, textures, refused];
 
     public unsafe ctor make() {
         this.devices = DynamicArray.empty();
         this.uniforms = DynamicArray.empty();
         this.groups = DynamicArray.empty();
         this.versions = DynamicArray.empty();
+        this.stamps = DynamicArray.empty();
         this.forms = DynamicArray.empty();
+        this.held = DynamicArray.empty();
     }
 
     // Its form compiled from the graph numbered `graph` for the layout whose key is `layout`; -1 when there is none, so
@@ -106,15 +117,46 @@ type resource MaterialGpu {
         return -1;
     }
     // A form compiled from the graph numbered `graph`, kept; those of another graph are let go first.
-    fn void store(uint32 graph, uint32 layout, string wgsl, string general, VertexLayout reads, bool refused) {
+    fn void store(uint32 graph, uint32 layout, string wgsl, string general, VertexLayout reads, isize textures, bool refused) {
         if (this.compiledGraph != graph) { this.forms = DynamicArray.empty(); }
         this.compiledGraph = graph;
-        this.forms.add(item: CompiledForm.make(layout: layout, wgsl: give wgsl, general: give general, reads: reads, refused: refused));
+        this.forms.add(item: CompiledForm.make(layout: layout, wgsl: give wgsl, general: give general, reads: reads,
+                                               textures: textures, refused: refused));
     }
     const fn string source(isize form) { return copy this.forms[form].wgsl; }
     const fn string generalSource(isize form) { return copy this.forms[form].general; }
     const fn VertexLayout reads(isize form) { return this.forms[form].reads; }
+    const fn isize textures(isize form) { return this.forms[form].textures; }
     const fn bool refused(isize form) { return this.forms[form].refused; }
+
+    // The textures `settings` declares, kept until its settings are read again.
+    fn void hold(const ref MaterialSettings settings) {
+        this.held = DynamicArray.empty();
+        for (isize i = 0; i < settings.textureCount(); i = i + 1) { this.held.add(item: settings.textureAt(i: i)); }
+    }
+    const fn isize heldCount() { return this.held.length(); }
+    const fn Shared<Texture> heldAt(isize k) { return copy this.held[k]; }
+    // Whether a misuse found at `version` is to be said: the first time, and again once the version moved.
+    fn bool tellOnce(uint32 version) {
+        if (this.told && this.toldAt == version) { return false; }
+        this.told = true;
+        this.toldAt = version;
+        return true;
+    }
+
+    // Its entry on `device` when that holds its settings at `version` and its textures as they are now; -1 when its
+    // group is to be written or made again.
+    unsafe const fn isize currentOn(const ref Device device, uint32 version) {
+        UnsafePtr at = device.raw();
+        for (isize i = 0; i < this.devices.length(); i = i + 1) {
+            if (this.devices[i] != at) { continue; }
+            if (this.versions[i] != version || this.stamps[i].length() != this.held.length()) { return -1; }
+            for (isize k = 0; k < this.held.length(); k = k + 1) { if (this.stamps[i][k] != this.held[k].stamp()) { return -1; } }
+            return i;
+        }
+        return -1;
+    }
+    const fn BindGroup groupAt(isize i) { return copy this.groups[i]; }
 
     // Whether `device` has no settings of this material's `version` yet, so they are to be written.
     unsafe const fn bool staleOn(const ref Device device, uint32 version) {
@@ -125,10 +167,12 @@ type resource MaterialGpu {
         return true;
     }
 
-    // The bind group of `settings` on `device`, made with `layout` the first time, and its buffer written whenever
-    // `version` is not the one last written.
+    // The bind group of `settings` and of its textures, each `views`' with `samplers`' at the same place, on `device`,
+    // made with `layout` the first time; its buffer written whenever `version` is not the one last written, and the
+    // group made again where it binds textures, or bound some before. `stamps` are its textures as they are now.
     unsafe fn BindGroup groupOn(ref Device device, ref Queue queue, const ref BindGroupLayout layout,
-                                const ref DynamicArray<uint8> settings, uint32 version) {
+                                const ref DynamicArray<uint8> settings, uint32 version, const ref DynamicArray<TextureView> views,
+                                const ref DynamicArray<Sampler> samplers, DynamicArray<uint64> stamps) {
         UnsafePtr at = device.raw();
         for (isize i = 0; i < this.devices.length(); i = i + 1) {
             if (this.devices[i] == at) {
@@ -136,6 +180,10 @@ type resource MaterialGpu {
                     queue.writeBuffer(buffer: this.uniforms[i], offset: 0, data: settings.view());
                     this.versions[i] = version;
                 }
+                if (views.length() > 0 || this.stamps[i].length() > 0) {
+                    this.groups[i] = bound(device: ref device, layout: layout, uniform: this.uniforms[i], views: views, samplers: samplers);
+                }
+                this.stamps[i] = give stamps;
                 return copy this.groups[i];
             }
         }
@@ -144,21 +192,34 @@ type resource MaterialGpu {
         described.label(text: "a material's settings");
         Buffer uniform = device.createBuffer(descriptor: give described);
         queue.writeBuffer(buffer: uniform, offset: 0, data: settings.view());
-        BindGroupDescriptor bound = BindGroupDescriptor.make(layout: copy layout);
-        bound.entry(binding: 0, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy uniform)));
-        bound.label(text: "a material's group");
-        BindGroup group = device.createBindGroup(descriptor: give bound);
+        BindGroup group = bound(device: ref device, layout: layout, uniform: uniform, views: views, samplers: samplers);
         this.devices.add(item: at);
         this.uniforms.add(item: give uniform);
         this.groups.add(item: copy group);
         this.versions.add(item: version);
+        this.stamps.add(item: give stamps);
         return group;
     }
+}
+
+// A material's group: its settings' buffer at binding 0, then each of its textures at 1 + 2i and its sampler at 2 + 2i,
+// as the node compiler declares them.
+unsafe fn BindGroup bound(ref Device device, const ref BindGroupLayout layout, const ref Buffer uniform,
+                          const ref DynamicArray<TextureView> views, const ref DynamicArray<Sampler> samplers) {
+    BindGroupDescriptor described = BindGroupDescriptor.make(layout: copy layout);
+    described.entry(binding: 0, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy uniform)));
+    for (isize k = 0; k < views.length(); k = k + 1) {
+        described.entry(binding: cast<uint32>(1 + 2 * k), resource: BindingResource::Texture(view: copy views[k]));
+        described.entry(binding: cast<uint32>(2 + 2 * k), resource: BindingResource::Sampler(sampler: copy samplers[k]));
+    }
+    described.label(text: views.length() > 0 ? "a material's group and its textures" : "a material's group");
+    return device.createBindGroup(descriptor: give described);
 }
 
 // Unlit: every fragment its colour, as three.js's `MeshBasicMaterial`, white by default.
 type resource MeshBasicMaterial implements Material {
     Color tint = Color.fromHex(hex: 0xffffff);
+    Optional<Shared<Texture>> colorMap = Optional::None;
     MaterialState drawn = MaterialState.defaults();
     uint32 changes = 0;
     uint32 graphs = 0;
@@ -171,6 +232,15 @@ type resource MeshBasicMaterial implements Material {
     // Its colour, written in sRGB and held linear, as every colour is.
     public const fn Color color() { return this.tint; }
     public fn ref Color colorMut() { this.changes = this.changes + 1; return this.tint; }
+    // Its colour map, as three.js's `map`: sampled at the geometry's `uv`, its colour times `color`, None by default. A
+    // colour map's `colorSpace` is `ColorSpace::SRGB`, so it is read linear, as three.js's loaders set it. A change
+    // compiles it again, which for another texture in the place of one is the same WGSL and the same pipeline.
+    public const fn Optional<Shared<Texture>> map() { return copy this.colorMap; }
+    public fn ref Optional<Shared<Texture>> mapMut() {
+        this.changes = this.changes + 1;
+        this.graphs = this.graphs + 1;
+        return this.colorMap;
+    }
 
     // Which faces it draws, `Side::Front` by default; a change compiles it again.
     public const fn Side side() { return this.drawn.side; }
@@ -185,13 +255,30 @@ type resource MeshBasicMaterial implements Material {
     public const fn uint32 version() { return this.changes; }
     // Its nodes change with its state alone.
     public const fn uint32 graphVersion() { return this.graphs; }
-    // Its one setting, its colour, linear.
-    public const fn void settings(ref MaterialSettings into) { into.addColor(name: "color", value: this.tint); }
-    // As three.js's: the colour, times the vertex's where it takes vertex colours, opaque, on every mesh's vertex stage.
+    // Its one setting, its colour, linear, and its map where it has one.
+    public const fn void settings(ref MaterialSettings into) {
+        into.addColor(name: "color", value: this.tint);
+        declareMap(into: ref into, map: this.colorMap);
+    }
+    // As three.js's: the colour times its map's, times the vertex's where it takes vertex colours, opaque, on every
+    // mesh's vertex stage.
     public fn void shade(ref NodeBuilder builder) {
-        Vec3Node colour = tinted(builder: ref builder, colour: builder.uniformVec3(name: "color"), state: this.drawn);
+        Vec3Node own = mapped(colour: builder.uniformVec3(name: "color"), map: this.colorMap);
+        Vec3Node colour = tinted(builder: ref builder, colour: own, state: this.drawn);
         builder.fragmentColor(node: vec4(xyz: colour, w: constant(value: 1.0)));
     }
+}
+
+// A material's colour map declared in `into` as `map`, where it has one.
+fn void declareMap(ref MaterialSettings into, const ref Optional<Shared<Texture>> map) {
+    match (map) { case Some(value: t): { into.addTexture(name: "map", texture: copy t); } case None: { } };
+}
+// `colour` times its colour map's at the geometry's `uv`, where it has one, as three.js r187's `MaterialNode` (`COLOR`:
+// `colorNode.mul( this.getTexture( 'map' ) )`); else `colour` as it is.
+fn Vec3Node mapped(Vec3Node colour, const ref Optional<Shared<Texture>> map) {
+    if (map.isNone()) { return colour; }
+    Vec4Node texel = texture(name: "map", at: uv());
+    return colour * texel.xyz();
 }
 
 // `colour` times the vertex's colour, where `state` takes vertex colours and the geometry compiled for has one, as
@@ -221,6 +308,7 @@ fn Vec3Node emitted(ref NodeBuilder builder, Optional<Vec3Node> own) {
 // its emissive alone, as three.js's does.
 type resource MeshStandardMaterial implements Material {
     Color tint = Color.fromHex(hex: 0xffffff);
+    Optional<Shared<Texture>> colorMap = Optional::None;
     float32 rough = 1.0;
     float32 metal = 0.0;
     Color glow = Color.fromHex(hex: 0x000000);
@@ -240,6 +328,16 @@ type resource MeshStandardMaterial implements Material {
     // Its diffuse colour, written in sRGB and held linear, as every colour is.
     public const fn Color color() { return this.tint; }
     public fn ref Color colorMut() { this.changes = this.changes + 1; return this.tint; }
+    // Its colour map, as three.js's `map`: sampled at the geometry's `uv`, its colour times `color`, None by default; a
+    // `colorNode` takes the place of both. A colour map's `colorSpace` is `ColorSpace::SRGB`, so it is read linear, as
+    // three.js's loaders set it. A change compiles it again, which for another texture in the place of one is the same
+    // WGSL and the same pipeline.
+    public const fn Optional<Shared<Texture>> map() { return copy this.colorMap; }
+    public fn ref Optional<Shared<Texture>> mapMut() {
+        this.changes = this.changes + 1;
+        this.graphs = this.graphs + 1;
+        return this.colorMap;
+    }
     // How rough its surface is, from 0, a mirror, to 1, fully rough.
     public const fn float32 roughness() { return this.rough; }
     public fn ref float32 roughnessMut() { this.changes = this.changes + 1; return this.rough; }
@@ -256,7 +354,8 @@ type resource MeshStandardMaterial implements Material {
     // `emissiveNode`; `None` gives the values back.
     public const fn Optional<Vec3Node> emissiveNode() { return copy this.glowNode; }
     public fn ref Optional<Vec3Node> emissiveNodeMut() { this.graphs = this.graphs + 1; return this.glowNode; }
-    // A node of the program's giving its diffuse colour, linear, in place of `color`, as three.js's `colorNode`.
+    // A node of the program's giving its diffuse colour, linear, in place of `color` and its `map`, as three.js's
+    // `colorNode`.
     public const fn Optional<Vec3Node> colorNode() { return copy this.tintNode; }
     public fn ref Optional<Vec3Node> colorNodeMut() { this.graphs = this.graphs + 1; return this.tintNode; }
     // A node of the program's giving its roughness in place of `roughness`, as three.js's `roughnessNode`.
@@ -282,19 +381,23 @@ type resource MeshStandardMaterial implements Material {
 
     public const fn uint32 version() { return this.changes; }
     public const fn uint32 graphVersion() { return this.graphs; }
-    // Its five values, linear, in three.js's order: 48 bytes by WGSL's uniform rules.
+    // Its five values, linear, in three.js's order: 48 bytes by WGSL's uniform rules; and its map where it has one.
     public const fn void settings(ref MaterialSettings into) {
         into.addColor(name: "color", value: this.tint);
         into.addFloat(name: "roughness", value: this.rough);
         into.addFloat(name: "metalness", value: this.metal);
         into.addColor(name: "emissive", value: this.glow);
         into.addFloat(name: "emissiveIntensity", value: this.glowIntensity);
+        if (this.tintNode.isNone()) { declareMap(into: ref into, map: this.colorMap); }
     }
     // As three.js r187's `MeshStandardNodeMaterial`: its colour, roughness and metalness, each its slot's node or its
-    // setting, the colour times the vertex's where it takes vertex colours, lit by the physical model at the surface's
-    // normal in world space, plus its emissive, opaque.
+    // setting, the colour times its map's, the two of them a `colorNode`'s place, times the vertex's where it takes
+    // vertex colours, lit by the physical model at the surface's normal in world space, plus its emissive, opaque.
     public fn void shade(ref NodeBuilder builder) {
-        Vec3Node own = match (this.tintNode) { case Some(value: n): copy n; case None: builder.uniformVec3(name: "color"); };
+        Vec3Node own = match (this.tintNode) {
+            case Some(value: n): copy n;
+            case None: mapped(colour: builder.uniformVec3(name: "color"), map: this.colorMap);
+        };
         Vec3Node colour = tinted(builder: ref builder, colour: own, state: this.drawn);
         FloatNode roughness = match (this.roughNode) { case Some(value: n): copy n; case None: builder.uniformFloat(name: "roughness"); };
         FloatNode metalness = match (this.metalNode) { case Some(value: n): copy n; case None: builder.uniformFloat(name: "metalness"); };

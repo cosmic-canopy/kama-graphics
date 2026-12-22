@@ -5,6 +5,24 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `Texture`, three.js r187's, and a material's colour map, `map`** (kyoten's rendering.md § Decided, 2026-12-22,
+  the texture path's first four questions): a `Texture` of an `@kama/image` `Image`, its settings three.js's with its
+  defaults (`wrapS`, `wrapT`, `magFilter`, `minFilter`, `anisotropy`, `colorSpace`, `flipY`, `generateMipmaps`,
+  `name`), its image a `TextureSource` textures may share; uploaded the first time a renderer draws with it and again
+  once its image changed, as `rgba8unorm-srgb` in `ColorSpace::SRGB` and `rgba8unorm` otherwise, an image of one or two
+  channels laid out as grey, and sampled by a sampler made from its settings. `MeshBasicMaterial` and
+  `MeshStandardMaterial` have `map()`/`mapMut()`, its colour times theirs, a `colorNode` taking the place of both. An
+  image of 16 bits or of floats is not uploaded yet, and is reported.
+- **Added: a material's textures in its group 1,** declared with its settings (`MaterialSettings.addTexture`), each at
+  binding 1 + 2i and its sampler at 2 + 2i, and sampled by a program's own nodes through `texture(name:, at:)`; group 1's
+  layout and the pipeline layout over it made for each number of textures a material binds.
+- **Added: a geometry's `uv`,** in its `VertexLayout` (`uv`, two values a vertex), bound at location 3 where a material
+  reads `uv()`, TSL's, which over a geometry with none reads zeros and says so.
+- **Changed: a sample of a texture the material does not declare is refused in the words "is no texture the material
+  declares",** where it said the renderer binds only the DFG table.
+- **Changed: the cube's web code is 215,034 B,** 7,855 B more, every draw reaching the texture path
+  (`examples/cube/web-size.json`).
+
 - **Added: `KHR_MATERIALS_ANISOTROPY_ANISOTROPY_TEXTURE_TEXCOORD`,
   `KHR_MATERIALS_CLEARCOAT_CLEARCOAT_NORMAL_TEXTURE_TEXCOORD`, `KHR_MATERIALS_DISPERSION_NO_VOLUME`,
   `KHR_MATERIALS_EMISSIVE_STRENGTH_ZERO_FACTOR` and `KHR_MATERIALS_VOLUME_DOUBLE_SIDED`,** Warnings, as glTF-Validator

@@ -2295,6 +2295,30 @@ Firefox's WebGPU does.
   flag turned on after a render, still drawn through its index, and smooth again with it off; a mirrored copy with no
   normals drawn by its material's general form; and two mirrored quads drawn by the stand-in, one whose normals lean
   aside, lit by the sky alone, and one with no normals, lit by the sun too, each by the stand-in of its own layout).
+- **Khronos' sample models, `glTF corpus:`** (`tests/src/gltf_corpus.kama`; kyoten's rendering.md § Decided,
+  2026-12-21). Twenty-five models of glTF-Sample-Assets, one for each feature the loader reads, are kept in every form
+  Khronos gives, 57 files in `tests/assets/gltf/<model>/<form>/`, with each model's licence and its credits in that
+  folder's `README.md`. Each file is read through `load(path:)` with its notes checked and is held to its record,
+  `<model>/<form>.txt`:
+  - its issues, each a line `issue <pointer> <code> <severity>` (`byte <offset>` for a .glb's framing), or its
+    refusal, `refused <message>`;
+  - the counts glTF-Validator's npm build gives the file, computed from the loaded `GLTF` as `validation_result.dart`
+    counts them: draw calls, vertices, triangles, the most TEXCOORD sets, influences, attributes and materials. The
+    animations are recorded and wait for the clips (FEATURES: clips). A refused model's record is its refusal alone.
+  - A file that differs from its record, or has none, fails and is printed as one line,
+    `corpus-record <file> <base64>`, its issues as a record holds them. The tests never write a record.
+  - `tools/update-corpus.sh`, run on purpose, writes those lines through `tools/update-corpus.mjs`. That holds each
+    file's issues to glTF-Validator's npm build (`GLTF_VALIDATOR` names the package, 2.0.0-dev.3.10) and refuses the
+    record of any that differ, but for four departures, each named as it is written:
+    - `UNSUPPORTED_EXTENSION`, which each side names for what it does not read;
+    - a refusal at an extension the file requires and the loader does not read (KHR_draco_mesh_compression and
+      KHR_materials_unlit here);
+    - `NODE_SKINNED_MESH_PARENT_TRANSFORMS`, and `NODE_SKINNED_MESH_NON_ROOT` as a note, which the npm build predates
+      (the validator's 2be17ea);
+    - the `UNUSED_OBJECT` the npm build names at the accessors of `EXT_mesh_gpu_instancing`, which its source at
+      40a561d reads.
+  - The gate holds every model file there to being a passing case of each leg, and every record to a form's folder.
+  - The other 92 models of glTF-Sample-Assets are run by hand at a readying, as the mutations are.
 - **GFX-21's first part, an engine's instances in a flat scene, on each leg's GPU** (`tests/src/flat.kama`), in a
   scene's own flat scene beside its tree, a unit box seen from 4 away at 50 degrees across 64 x 48. A program's own
   material shows how far its object moved since the previous frame, the world matrix's origin less

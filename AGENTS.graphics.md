@@ -231,6 +231,7 @@ part.
 
     tools/test.sh             # the gate, before every commit: every leg present, each frame held to its golden
     tools/update-goldens.sh   # run on purpose: writes the goldens the legs print, for review in the diff
+    tools/update-corpus.sh    # run on purpose: writes the sample models' records, held to glTF-Validator
     tools/check-roadmap.sh    # ROADMAP.md stays the short ordered list, each row's reasoning where it links
     tools/check-features.sh   # FEATURES.md stays complete: statuses, examples, tests and budgets
 

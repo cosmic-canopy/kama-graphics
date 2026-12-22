@@ -164,6 +164,32 @@ goldensHeld() {
     fi
 }
 
+# Every sample model file in tests/assets/gltf/, each form of each model, is a case of the run, and passed
+# (tests/src/gltf_corpus.kama; kyoten's rendering.md § Decided, 2026-12-21), so a model vendored and never read, or a
+# case gone, fails; and every record there, <model>/<form>.txt, is beside its form's folder, so none outlives its model.
+corpusHeld() {
+    local log="$1" leg="$2" file record missing=0 stale=0 count=0
+    while IFS= read -r file; do
+        count=$((count + 1))
+        if ! grep -qxF "ok   glTF corpus: ${file#tests/assets/}" "$log"; then
+            echo "FAIL ($leg) ${file#tests/assets/} is no passing case of the run (tests/src/gltf_corpus.kama)"
+            missing=$((missing + 1))
+        fi
+    done < <(find tests/assets/gltf -type f \( -name '*.gltf' -o -name '*.glb' \) | LC_ALL=C sort)
+    while IFS= read -r record; do
+        if [ ! -d "${record%.txt}" ]; then
+            echo "FAIL ($leg) $record is the record of no form: ${record%.txt}/ is not there"
+            stale=$((stale + 1))
+        fi
+    done < <(find tests/assets/gltf -mindepth 2 -maxdepth 2 -type f -name '*.txt' | LC_ALL=C sort)
+    if [ "$count" -gt 0 ] && [ "$missing" = 0 ] && [ "$stale" = 0 ]; then
+        echo "ok   every sample model file in tests/assets/gltf/, $count, a passing case, and every record a form's ($leg)"
+    else
+        [ "$count" -gt 0 ] || echo "FAIL ($leg) tests/assets/gltf/ holds no model file"
+        failed=1
+    fi
+}
+
 # A misuse the library refuses is printed by default (kyoten's rendering.md § Decided, GFX-1's part 2, question 4), which
 # only the run's output can show: the tests' renderer that prints refuses one render, the one told not to print refuses
 # 70 and must print none, the tree refuses five adds (tests/src/boxes.kama and parts.kama), a renderer refuses one
@@ -547,6 +573,7 @@ for mode in debug release; do
     if buildNative "$mode"; then
         must "the tests program, native, $mode" runNative "$mode" "$gpu" "tests/out/run-$mode.log"
         goldensHeld "tests/out/run-$mode.log" "$gpu" "native, $mode"
+        corpusHeld "tests/out/run-$mode.log" "native, $mode"
         refusalsPrinted "tests/out/run-$mode.log" "native, $mode"
         builtAs "tests/out/run-$mode.log" "$mode" "native, $mode"
     else
@@ -880,6 +907,7 @@ elif [ "$webBuilt" = 1 ]; then
                 echo "-- kama run, $browser, $mode${flags:+ ${flags% }}${gpu:+, --golden $gpu}"
                 must "kama run, $name, $mode" runKama "$browser" "$gpu" "tests/out/run-web-$n-$mode.log" "$mode"
                 goldensHeld "tests/out/run-web-$n-$mode.log" "$gpu" "$name, $mode"
+                corpusHeld "tests/out/run-web-$n-$mode.log" "$name, $mode"
                 refusalsPrinted "tests/out/run-web-$n-$mode.log" "$name, $mode"
                 builtAs "tests/out/run-web-$n-$mode.log" "$mode" "kama run, $name, $mode"
                 cg="$(cubeGolden "$gpu")"

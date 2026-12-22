@@ -15,8 +15,8 @@ import {
     std::encoding::base64::encode as base64Encode,
     graphics::BufferGeometry,
     graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFMode,
-    graphics::loaders::GLTFSeverity,
-    Verdicts,
+    graphics::loaders::GLTFSeverity, graphics::loaders::NoFiles,
+    Verdicts, glb,
 };
 export { gltfCorpusCases };
 
@@ -179,6 +179,14 @@ fn int64 setsOf(const ref DynamicArray<string> names, const ref string zero, con
     return most + 1 == count ? count : 0;
 }
 
+// The influences a primitive of the attributes `names` gives, as glTF-Validator counts them: four for each JOINTS set,
+// none where the WEIGHTS sets are not as many.
+fn int64 influencesOf(const ref DynamicArray<string> names) {
+    int64 joints = setsOf(names: names, zero: "skinIndex", lower: "joints");
+    int64 weights = setsOf(names: names, zero: "skinWeight", lower: "weights");
+    return joints == weights ? joints * 4 : 0;
+}
+
 // "" when `g`'s counts are the record `record`'s, as glTF-Validator counts a file (40a561d,
 // `lib/src/validation_result.dart`'s `_getGltfInfoMap` and `lib/src/base/mesh.dart`): each mesh's primitives its draw
 // calls; each primitive's vertices, its attributes' count; its triangles, a third of its index's count or of its
@@ -206,9 +214,8 @@ fn string countsDiffer(const ref GLTF g, const ref string record) {
             if (trianglesDrawn) { triangles = triangles + cast<int64>(drawn / 3); }
             int64 sets = setsOf(names: names, zero: "uv", lower: "texcoord");
             if (sets > uvs) { uvs = sets; }
-            int64 joints = setsOf(names: names, zero: "skinIndex", lower: "joints");
-            int64 weights = setsOf(names: names, zero: "skinWeight", lower: "weights");
-            if (joints == weights && joints * 4 > influences) { influences = joints * 4; }
+            int64 weighed = influencesOf(names: names);
+            if (weighed > influences) { influences = weighed; }
             if (cast<int64>(names.length()) > attributes) { attributes = cast<int64>(names.length()); }
         }
     }
@@ -229,7 +236,21 @@ fn string countDiffers(const ref string record, const ref string key, int64 got)
     return got == want ? "" : "its ${key} are ${got}, where glTF-Validator counts ${want}; ";
 }
 
-// Each model file, read through `load`, held to its record.
+// Why `r`, a model file as the loader reads it, is not its record `record`, named `recordName`: "" where it is.
+fn string recordWhy(const ref Result<GLTF, GLTFError> r, const ref string record, const ref string recordName) {
+    string why = "";
+    string got = issueLines(r: r);
+    string want = recordedIssues(record: record);
+    if (got != want) { why = "its issues are not its record's, " + recordName + "; "; }
+    match (r) {
+        case Ok(value: g): { why = why + countsDiffer(g: g, record: record); }
+        case Err(error: _): { }
+    };
+    return why;
+}
+
+// Each model file, read through `load`, held to its record; then the record's comparison held to records written
+// otherwise, and its counts to attributes and lines written for it.
 unsafe fn void gltfCorpusCases(ref Verdicts found) {
     GLTFLoader loader = GLTFLoader.make();
     loader.printNoticesMut() = false;
@@ -243,14 +264,7 @@ unsafe fn void gltfCorpusCases(ref Verdicts found) {
         string why = "";
         match (read) {
             case Err(error: e): { why = "it has no record, " + recordName + ": " + e.message() + "; "; }
-            case Ok(value: record): {
-                string want = recordedIssues(record: record);
-                if (got != want) { why = "its issues are not its record's, " + recordName + "; "; }
-                match (r) {
-                    case Ok(value: g): { why = why + countsDiffer(g: g, record: record); }
-                    case Err(error: _): { }
-                };
-            }
+            case Ok(value: record): { why = recordWhy(r: r, record: record, recordName: recordName); }
         };
         if (!why.isEmpty()) {
             string text = copy got;
@@ -258,4 +272,62 @@ unsafe fn void gltfCorpusCases(ref Verdicts found) {
         }
         found.add(name: "glTF corpus: " + file, why: give why);
     }
+    corpusRecordCases(loader: ref loader, found: ref found);
+}
+
+// "" where `got` is `want`, else both, for a case's why.
+fn string expect(const ref string got, const ref string want) {
+    return got == want ? "" : "got '" + got + "', where '" + want + "'; ";
+}
+
+// The comparison itself, which no model that matches its record can show: a record that counts otherwise, or names an
+// issue or a refusal the loader does not give, fails, saying so; a count is digits alone; the sets and influences are
+// counted as the validator counts them; and a .glb's framing issue is recorded at its byte.
+unsafe fn void corpusRecordCases(ref GLTFLoader loader, ref Verdicts found) {
+    Result<GLTF, GLTFError> box = loader.load(path: "gltf/Box/glTF/Box.gltf");
+    Result<GLTF, GLTFError> unlit = loader.load(path: "gltf/UnlitTest/glTF/UnlitTest.gltf");
+    string boxRecord = match (readAssetText(name: "gltf/Box/glTF.txt")) { case Ok(value: t): give t; case Err(error: _): ""; };
+    string unlitRecord = match (readAssetText(name: "gltf/UnlitTest/glTF.txt")) { case Ok(value: t): give t; case Err(error: _): ""; };
+    string asIs = recordWhy(r: box, record: boxRecord, recordName: "Box");
+    string counted = recordWhy(r: box, record: boxRecord.replace(old: "triangles 12\n", with: "triangles 13\n"), recordName: "Box");
+    string named = recordWhy(r: box, record: boxRecord + "issue /nodes/0 NODE_EMPTY Information\n", recordName: "Box");
+    string refusal = recordWhy(r: unlit, record: unlitRecord.replace(old: "KHR_materials_unlit, which", with: "KHR_materials_sheen, which"),
+                               recordName: "UnlitTest");
+    found.add(name: "glTF corpus records: a record that counts otherwise, or names an issue or a refusal the loader does not give, fails, saying which",
+              why: expect(got: asIs, want: "")
+                 + expect(got: counted, want: "its triangles are 12, where glTF-Validator counts 13; ")
+                 + expect(got: named, want: "its issues are not its record's, Box; ")
+                 + expect(got: refusal, want: "its issues are not its record's, UnlitTest; "));
+
+    int64 seven = recordedCount(record: "vertices 24\ndraw calls 7\n", key: "draw calls");
+    int64 lettered = recordedCount(record: "draw calls 1x\n", key: "draw calls");
+    int64 absent = recordedCount(record: "vertices 24\n", key: "draw calls");
+    found.add(name: "glTF corpus records: a count is its line's digits, and a line of anything else or none is no count",
+              why: expect(got: "${seven} ${lettered} ${absent}", want: "7 -1 -1"));
+
+    DynamicArray<string> two = DynamicArray.empty();
+    two.add(item: "position"); two.add(item: "uv"); two.add(item: "uv1");
+    DynamicArray<string> gap = DynamicArray.empty();
+    gap.add(item: "uv"); gap.add(item: "uv2");
+    DynamicArray<string> five = DynamicArray.empty();
+    five.add(item: "uv"); five.add(item: "uv1"); five.add(item: "uv2"); five.add(item: "uv3"); five.add(item: "texcoord_4");
+    DynamicArray<string> paired = DynamicArray.empty();
+    paired.add(item: "skinIndex"); paired.add(item: "skinWeight"); paired.add(item: "joints_1"); paired.add(item: "weights_1");
+    DynamicArray<string> unpaired = DynamicArray.empty();
+    unpaired.add(item: "skinIndex"); unpaired.add(item: "skinWeight"); unpaired.add(item: "joints_1");
+    int64 twoSets = setsOf(names: two, zero: "uv", lower: "texcoord");
+    int64 gapSets = setsOf(names: gap, zero: "uv", lower: "texcoord");
+    int64 fiveSets = setsOf(names: five, zero: "uv", lower: "texcoord");
+    int64 pairedFour = influencesOf(names: paired);
+    int64 unpairedNone = influencesOf(names: unpaired);
+    found.add(name: "glTF corpus records: TEXCOORD sets counted as glTF-Validator's checkContinuity counts them, none where they have a gap, and four influences a JOINTS set where the WEIGHTS sets are as many, else none",
+              why: expect(got: "${twoSets} ${gapSets} ${fiveSets} ${pairedFour} ${unpairedNone}", want: "2 0 5 8 0"));
+
+    DynamicArray<uint8> bare = glb(json: "{\"asset\":{\"version\":\"2.0\"}}", bin: DynamicArray.empty());
+    isize end = bare.length();
+    bare.add(item: 0ui8); bare.add(item: 0ui8); bare.add(item: 0ui8); bare.add(item: 0ui8);
+    NoFiles none = NoFiles.make();
+    Result<GLTF, GLTFError> extra = loader.parse(bytes: bare.view(), resolver: none);
+    found.add(name: "glTF corpus records: a .glb's framing issue is recorded at its byte",
+              why: expect(got: issueLines(r: extra), want: "issue byte ${end} GLB_EXTRA_DATA Warning\n"));
 }

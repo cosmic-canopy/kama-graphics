@@ -1,0 +1,144 @@
+// A texture's mip levels, made on the GPU (kyoten's rendering.md § Decided, 2026-12-22, the texture path's third
+// question), as three.js r187's `WebGPUTexturePassUtils.generateMipmaps`: once its first level is uploaded, a render pass
+// a level, one triangle over the level sampling the one above it linearly at each of its texels' centres, drawn through
+// the texture's own format, so an sRGB texture's levels are made in linear light; the passes in an encoder of their own,
+// submitted after the upload and before any render samples them. A module of its own, internal, so the texture path and
+// the renderer share it and no program imports it.
+
+import {
+    std::collections::DynamicArray,
+    gpu::Device, gpu::Queue, gpu::Texture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureFormat,
+    gpu::BindGroupLayout, gpu::BindGroupLayoutDescriptor, gpu::BindingLayout, gpu::TextureBindingLayout,
+    gpu::SamplerBindingLayout, gpu::BindGroupDescriptor, gpu::BindGroup, gpu::BindingResource, gpu::PipelineLayout,
+    gpu::PipelineLayoutDescriptor, gpu::ShaderStage, gpu::Sampler, gpu::SamplerDescriptor, gpu::FilterMode,
+    gpu::MipmapFilterMode, gpu::ShaderModule, gpu::ShaderModuleDescriptor, gpu::RenderPipeline,
+    gpu::RenderPipelineDescriptor, gpu::Layout, gpu::VertexState, gpu::FragmentState, gpu::ColorTargetState,
+    gpu::CommandEncoder, gpu::CommandBuffer, gpu::RenderPass, gpu::RenderPassDescriptor, gpu::ColorAttachment,
+    gpu::Color as GpuColor,
+};
+export { MipMaker, mipLevels };
+
+// How many levels a texture of `width` x `height` has, down to 1 x 1, as three.js's `getMipLevels`:
+// floor(log2(max(width, height))) + 1.
+fn uint32 mipLevels(uint32 width, uint32 height) {
+    uint32 longest = width > height ? width : height;
+    uint32 n = 1;
+    while (longest > 1) {
+        longest = longest >> 1;
+        n = n + 1;
+    }
+    return n;
+}
+
+// The pass's shader: a triangle over the level, its `uv` the level above's at each texel's centre, v = 0 its first row.
+fn string levelWgsl() {
+    return "@group(0) @binding(0) var above: texture_2d<f32>;\n"
+        + "@group(0) @binding(1) var linearly: sampler;\n"
+        + "struct Placed { @builtin(position) at: vec4f, @location(0) uv: vec2f };\n"
+        + "@vertex fn vs(@builtin(vertex_index) i: u32) -> Placed {\n"
+        + "  var corner = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));\n"
+        + "  var p: Placed;\n"
+        + "  p.at = vec4f(corner[i], 0.0, 1.0);\n"
+        + "  p.uv = corner[i] * vec2f(0.5, -0.5) + vec2f(0.5);\n"
+        + "  return p;\n"
+        + "}\n"
+        + "@fragment fn fs(@location(0) uv: vec2f) -> @location(0) vec4f {\n"
+        + "  return textureSample(above, linearly, uv);\n"
+        + "}\n";
+}
+
+// What every pass shares on a device: its group's layout, the level above and a linear sampler, and its shader.
+type resource MipSetup {
+    BindGroupLayout layout;
+    PipelineLayout groups;
+    Sampler linearly;
+    ShaderModule shader;
+
+    friend MipMaker[make, layout, groups, linearly, shader];
+
+    unsafe ctor make(ref Device device) {
+        BindGroupLayoutDescriptor read = BindGroupLayoutDescriptor.make();
+        read.entry(binding: 0, visibility: ShaderStage::Fragment, layout: BindingLayout::Texture(layout: TextureBindingLayout.make()));
+        read.entry(binding: 1, visibility: ShaderStage::Fragment, layout: BindingLayout::Sampler(layout: SamplerBindingLayout.make()));
+        read.label(text: "a mip level's level above");
+        this.layout = device.createBindGroupLayout(descriptor: give read);
+        PipelineLayoutDescriptor laid = PipelineLayoutDescriptor.make();
+        laid.group(layout: copy this.layout);
+        laid.label(text: "a mip level's pass");
+        this.groups = device.createPipelineLayout(descriptor: give laid);
+        // linear within the level above, which is one level, so its mipmap filter is never read
+        SamplerDescriptor sampling = SamplerDescriptor.make();
+        sampling.filters(mag: FilterMode::Linear, min: FilterMode::Linear, mipmap: MipmapFilterMode::Nearest);
+        sampling.label(text: "a mip level's sampler");
+        this.linearly = device.createSampler(descriptor: give sampling);
+        ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: levelWgsl());
+        described.label(text: "a mip level's pass");
+        this.shader = device.createShaderModule(descriptor: give described);
+    }
+}
+
+// The mip passes on one device, held by its renderer: what they share, made the first time a texture makes its
+// levels, and a pipeline for each format a texture made them in.
+type resource MipMaker {
+    Optional<MipSetup> setup = Optional::None;
+    DynamicArray<TextureFormat> formats;
+    DynamicArray<RenderPipeline> pipelines;
+
+    public ctor make() {
+        this.formats = DynamicArray.empty();
+        this.pipelines = DynamicArray.empty();
+    }
+
+    // `texture`'s levels after its first, `levels` in all, each made from the one above it through `format`, the
+    // texture's own; nothing for a texture of one level.
+    public unsafe fn void levelsOf(ref Device device, ref Queue queue, ref Texture texture, TextureFormat format, uint32 levels) {
+        if (levels < 2) { return; }
+        bool made = match (this.setup) { case Some(value: _): true; case None: false; };
+        if (!made) { this.setup = Optional::Some(value: MipSetup.make(device: ref device)); }
+        RenderPipeline pipeline = this.pipelineFor(device: ref device, format: format);
+        BindGroupLayout layout = match (this.setup) { case Some(value: s): copy s.layout; case None: { return; } };
+        Sampler linearly = match (this.setup) { case Some(value: s): copy s.linearly; case None: { return; } };
+        CommandEncoder encoder = device.createCommandEncoder();
+        for (uint32 level = 1; level < levels; level = level + 1) {
+            TextureViewDescriptor aboveOne = TextureViewDescriptor.make();
+            aboveOne.mips(first: level - 1, count: 1);
+            BindGroupDescriptor bound = BindGroupDescriptor.make(layout: copy layout);
+            bound.entry(binding: 0, resource: BindingResource::Texture(view: texture.createView(descriptor: give aboveOne)));
+            bound.entry(binding: 1, resource: BindingResource::Sampler(sampler: copy linearly));
+            bound.label(text: "a mip level's level above");
+            BindGroup group = device.createBindGroup(descriptor: give bound);
+            TextureViewDescriptor thisOne = TextureViewDescriptor.make();
+            thisOne.mips(first: level, count: 1);
+            RenderPassDescriptor described = RenderPassDescriptor.make();
+            described.color(attachment: ColorAttachment.clearing(view: texture.createView(descriptor: give thisOne),
+                                                                 color: GpuColor.of(r: 0.0, g: 0.0, b: 0.0, a: 0.0)));
+            described.label(text: "a mip level");
+            RenderPass pass = give encoder.beginRenderPass(descriptor: give described);
+            pass.setPipeline(pipeline: pipeline);
+            pass.setBindGroup(index: 0, group: group);
+            pass.draw(vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0);
+            encoder = give pass.end();
+        }
+        CommandBuffer commands = give encoder.finish();
+        queue.submit(commands: give commands);
+    }
+
+    // The pass's pipeline drawing into `format`, made the first time.
+    unsafe fn RenderPipeline pipelineFor(ref Device device, TextureFormat format) {
+        for (isize i = 0; i < this.formats.length(); i = i + 1) {
+            if (this.formats[i] == format) { return copy this.pipelines[i]; }
+        }
+        PipelineLayout groups = match (this.setup) { case Some(value: s): copy s.groups; case None: { panic(msg: "made first"); } };
+        ShaderModule shader = match (this.setup) { case Some(value: s): copy s.shader; case None: { panic(msg: "made first"); } };
+        FragmentState fragment = FragmentState.make(module: copy shader, entryPoint: "fs");
+        fragment.target(state: ColorTargetState.make(format: format));
+        RenderPipelineDescriptor described = RenderPipelineDescriptor.make(layout: Layout::Explicit(layout: give groups),
+                                                                           vertex: VertexState.make(module: give shader, entryPoint: "vs"));
+        described.fragment(state: give fragment);
+        described.label(text: "a mip level's pass");
+        RenderPipeline made = device.createRenderPipeline(descriptor: give described);
+        this.formats.add(item: format);
+        this.pipelines.add(item: copy made);
+        return made;
+    }
+}

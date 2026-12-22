@@ -13,6 +13,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   channels laid out as grey, and sampled by a sampler made from its settings. `MeshBasicMaterial` and
   `MeshStandardMaterial` have `map()`/`mapMut()`, its colour times theirs, a `colorNode` taking the place of both. An
   image of 16 bits or of floats is not uploaded yet, and is reported.
+- **Added: a texture's mip levels, made on the GPU** (kyoten's rendering.md § Decided, 2026-12-22, the texture path's
+  third question) where `generateMipmaps()` holds and its `minFilter` reads them, as three.js r187's: a render pass a
+  level, each a linear sample of the level above through the texture's own format, so an sRGB texture's are made in
+  linear light.
 - **Added: a material's textures in its group 1,** declared with its settings (`MaterialSettings.addTexture`), each at
   binding 1 + 2i and its sampler at 2 + 2i, and sampled by a program's own nodes through `texture(name:, at:)`; group 1's
   layout and the pipeline layout over it made for each number of textures a material binds.
@@ -22,8 +26,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   calls whatever a material's nodes call, which it hid, so only the device's compile refused the WGSL.
 - **Changed: a sample of a texture the material does not declare is refused in the words "is no texture the material
   declares",** where it said the renderer binds only the DFG table.
-- **Changed: the cube's web code is 215,034 B,** 7,855 B more, every draw reaching the texture path
-  (`examples/cube/web-size.json`).
+- **Changed: the cube's web code is 217,999 B,** 10,820 B more, every draw reaching the texture path and its mip levels'
+  passes (`examples/cube/web-size.json`).
 
 - **Added: `KHR_MATERIALS_ANISOTROPY_ANISOTROPY_TEXTURE_TEXCOORD`,
   `KHR_MATERIALS_CLEARCOAT_CLEARCOAT_NORMAL_TEXTURE_TEXCOORD`, `KHR_MATERIALS_DISPERSION_NO_VOLUME`,

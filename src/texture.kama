@@ -2,13 +2,15 @@
 // § Decided, 2026-12-22, the texture path's first four questions). Its settings are on it, under three.js's names and with
 // its defaults; its image is its `TextureSource`, which textures may share, so one image sampled two ways is one GPU
 // texture and two samplers. A renderer uploads a source the first time it draws with it, on its own device, as it makes
-// a target's textures, and again once its image changed.
+// a target's textures, and again once its image changed, and makes its mip levels on the GPU where its texture reads
+// them.
 
 import {
     std::collections::DynamicArray,
     gpu::Device, gpu::Queue, gpu::Texture as GpuTexture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureDescriptor,
     gpu::TextureFormat, gpu::TextureUsage, gpu::TexelCopyTextureInfo, gpu::TexelCopyBufferLayout, gpu::Extent3D,
     image::Image, image::PixelFormat,
+    graphics::mipmaps::MipMaker, graphics::mipmaps::mipLevels,
     Renderer, MaterialGpu,
 };
 export { Texture, TextureSource, ColorSpace, Wrapping, MagnificationTextureFilter, MinificationTextureFilter };
@@ -48,8 +50,9 @@ type enum MinificationTextureFilter {
     }
 }
 
-// A source's textures on each device that drew it: one for each way it is laid out, its rows flipped or not and read
-// as sRGB or not, each with the version of the source it holds, and none where its image was not uploaded.
+// A source's textures on each device that drew it: one for each way it is laid out, its rows flipped or not, read as
+// sRGB or not and with mip levels or not, each with the version of the source it holds, and none where its image was
+// not uploaded.
 type resource TextureSourceGpu {
     DynamicArray<UnsafePtr> devices;
     DynamicArray<uint32> keys;
@@ -90,10 +93,11 @@ type resource TextureSource {
     // How many times its image changed, as three.js's `source.version`.
     public const fn uint32 version() { return this.changes; }
 
-    // Its texture on `device` laid out as `key` says (bit 0, its rows flipped; bit 1, read as sRGB), made the first time
-    // and again once its image changed, and its view; None where its image is in a format this renderer does not upload
-    // yet, one of 16 bits or of floats, which `refused` then says the first time.
-    unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, uint32 key, ref string refused) {
+    // Its texture on `device` laid out as `key` says (bit 0, its rows flipped; bit 1, read as sRGB; bit 2, with its mip
+    // levels, which `mips` makes), made the first time and again once its image changed, and its view; None where its
+    // image is in a format this renderer does not upload yet, one of 16 bits or of floats, which `refused` then says the
+    // first time.
+    unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, ref MipMaker mips, uint32 key, ref string refused) {
         UnsafePtr at = device.raw();
         isize found = -1;
         for (isize i = 0; i < this.gpu.devices.length(); i = i + 1) {
@@ -102,8 +106,10 @@ type resource TextureSource {
         if (found >= 0 && this.gpu.versions[found] == this.changes) { return copy this.gpu.views[found]; }
         bool flipped = (key & 1) != 0;
         bool srgb = (key & 2) != 0;
+        bool mipmapped = (key & 4) != 0;
         PixelFormat held = this.pixels.format();
-        Optional<Uploaded> up = uploaded(device: ref device, queue: ref queue, from: this.pixels, flipped: flipped, srgb: srgb);
+        Optional<Uploaded> up = uploaded(device: ref device, queue: ref queue, mips: ref mips, from: this.pixels, flipped: flipped,
+                                         srgb: srgb, mipmapped: mipmapped);
         Optional<GpuTexture> made = Optional::None;
         Optional<TextureView> view = Optional::None;
         match (give up) {
@@ -151,20 +157,25 @@ type resource Uploaded {
 }
 
 // `from` made a texture on `device`, its rows flipped with `flipped`, read as sRGB with `srgb` (`rgba8unorm-srgb`, as
-// three.js r187's `getFormat` chooses for an sRGB texture of bytes), in one pass over its bytes. An image of one or two
-// channels, grey or grey and alpha, is laid out as four, as a browser decodes one for three.js, since WebGPU has no
-// swizzle on every device to read one channel as grey. None for an image of 16 bits or of floats, which this renderer
-// does not upload yet.
-unsafe fn Optional<Uploaded> uploaded(ref Device device, ref Queue queue, const ref Image from, bool flipped, bool srgb) {
+// three.js r187's `getFormat` chooses for an sRGB texture of bytes), in one pass over its bytes; with `mipmapped`, its
+// levels down to 1 x 1, made by `mips` from the first. An image of one or two channels, grey or grey and alpha, is laid
+// out as four, as a browser decodes one for three.js, since WebGPU has no swizzle on every device to read one channel as
+// grey. None for an image of 16 bits or of floats, which this renderer does not upload yet.
+unsafe fn Optional<Uploaded> uploaded(ref Device device, ref Queue queue, ref MipMaker mips, const ref Image from, bool flipped,
+                                      bool srgb, bool mipmapped) {
     if (from.format().sampleBytes() != 1) { return Optional::None; }
     isize channels = from.format().channels();
     isize width = from.width();
     isize height = from.height();
     uint32 w = cast<uint32>(width);
     uint32 h = cast<uint32>(height);
-    TextureDescriptor described = TextureDescriptor.make(width: w, height: h,
-                                                         format: srgb ? TextureFormat::RGBA8UnormSrgb : TextureFormat::RGBA8Unorm,
-                                                         usage: TextureUsage::TextureBinding | TextureUsage::CopyDst);
+    TextureFormat format = srgb ? TextureFormat::RGBA8UnormSrgb : TextureFormat::RGBA8Unorm;
+    uint32 levels = mipmapped ? mipLevels(width: w, height: h) : 1;
+    // a level after the first is drawn into
+    TextureDescriptor described = TextureDescriptor.make(width: w, height: h, format: format,
+                                                         usage: levels > 1 ? TextureUsage::TextureBinding | TextureUsage::CopyDst | TextureUsage::RenderAttachment
+                                                                           : TextureUsage::TextureBinding | TextureUsage::CopyDst);
+    described.mipLevelCount(count: levels);
     described.label(text: "a texture's image");
     GpuTexture made = device.createTexture(descriptor: give described);
     TexelCopyBufferLayout rows = TexelCopyBufferLayout.make();
@@ -193,6 +204,7 @@ unsafe fn Optional<Uploaded> uploaded(ref Device device, ref Queue queue, const 
                                size: size);
         }
     }
+    mips.levelsOf(device: ref device, queue: ref queue, texture: ref made, format: format, levels: levels);
     TextureView view = made.createView(descriptor: TextureViewDescriptor.make());
     return Optional::Some(value: Uploaded.of(texture: give made, view: give view));
 }
@@ -261,17 +273,19 @@ type resource Texture {
 
     // Its settings' version and its source's, in one number, which moves whenever either does.
     const fn uint64 stamp() { return (cast<uint64>(this.src.version()) << 32) | cast<uint64>(this.changes); }
-    // The way its source is laid out on a device: bit 0, its rows flipped; bit 1, read as sRGB.
+    // The way its source is laid out on a device: bit 0, its rows flipped; bit 1, read as sRGB; bit 2, with mip levels,
+    // made where `generateMipmaps` holds and its `minFilter` reads them.
     const fn uint32 layoutKey() {
         uint32 k = 0;
         if (this.flip) { k = k | 1; }
         if (this.space == ColorSpace::SRGB) { k = k | 2; }
+        if (this.mips && this.minify.mipmapped()) { k = k | 4; }
         return k;
     }
-    // Its source's texture on `device`, as it lays it out, uploaded the first time and once its image changed; None
-    // where its image is in a format the renderer does not upload yet.
-    unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, ref string refused) {
+    // Its source's texture on `device`, as it lays it out, uploaded the first time and once its image changed, its levels
+    // made by `mips`; None where its image is in a format the renderer does not upload yet.
+    unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, ref MipMaker mips, ref string refused) {
         uint32 key = this.layoutKey();
-        return this.src.viewOn(device: ref device, queue: ref queue, key: key, refused: ref refused);
+        return this.src.viewOn(device: ref device, queue: ref queue, mips: ref mips, key: key, refused: ref refused);
     }
 }

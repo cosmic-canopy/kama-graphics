@@ -1485,9 +1485,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `KHR_materials_sheen`'s `sheenColorFactor`, `KHR_materials_specular`'s `specularColorFactor` and
     `KHR_materials_volume`'s `attenuationColor`. A set below 0 is held to none. A transform's `offset` and `scale` and
     those five factors are read for being empty alone until what they change is drawn.
-  - **a mesh's,** first: its `weights`, then its `primitives`, empty, `EMPTY_ENTITY` at each, its weights read for that
-    alone until the morph targets are drawn. A mesh with no primitives is not linked, as the validator reads the list as
-    none, so a node of it names neither of the nodes' link rules below;
+  - **a mesh's,** first: its `weights`, then its `primitives`, empty, `EMPTY_ENTITY` at each, its weights read for the
+    rules alone until the morph targets are drawn. A mesh with no primitives is not linked, as the validator reads the
+    list as none, so a node of it names none of the nodes' link rules below;
   - **a primitive's own,** in the validator's order: each attribute name glTF does not define, as its attributes are
     read, `MESH_PRIMITIVE_INVALID_ATTRIBUTE` at it: a semantic not glTF's, upper case, an index with a leading zero or
     none, or a second `_`, where a name starting `_` is the application's own; then, at its `attributes`, none,
@@ -1502,10 +1502,14 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     count of morph targets other than its mesh's first primitive's, a list read as none counting none,
     `MESH_PRIMITIVES_UNEQUAL_TARGETS_COUNT` at its `targets` where it has some, else at the primitive. A set below 0 is
     held to none;
-  - **a node's,** its `children`, then its `weights`, empty, `EMPTY_ENTITY` at each, its weights read for that alone
-    until the morph targets are drawn; a `skin` on a node with no `mesh`, `UNSATISFIED_DEPENDENCY` at it; then a note: a
-    `matrix` that is the identity, `NODE_MATRIX_DEFAULT` at it, compared in float32, as the validator holds a matrix. A
-    node's other rules are refused as it is read (below).
+  - **then a mesh's `weights`,** after its primitives', not as many as its first primitive's morph targets, counted as
+    above, `MESH_INVALID_WEIGHTS_COUNT` at them, none where it has no primitives (kyoten's rendering.md § Decided,
+    2026-12-22, the owner's "Name them now"). Weights given empty count as none here and below, as the validator reads
+    them;
+  - **a node's,** its `children`, then its `weights`, empty, `EMPTY_ENTITY` at each, its weights read for the rules
+    alone until the morph targets are drawn; a `skin`, then `weights`, on a node with no `mesh`,
+    `UNSATISFIED_DEPENDENCY` at each; then a note: a `matrix` that is the identity, `NODE_MATRIX_DEFAULT` at it,
+    compared in float32, as the validator holds a matrix. A node's other rules are refused as it is read (below).
   - **a scene's,** its `nodes` empty, `EMPTY_ENTITY` at it, before its extensions;
   - **a skin's,** its `joints` empty, `EMPTY_ENTITY` at it, else each joint the list names before, `DUPLICATE_ELEMENTS`
     at it;
@@ -1586,10 +1590,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     accessor of a format glTF does not allow for a morph target, `MESH_PRIMITIVE_ATTRIBUTES_ACCESSOR_INVALID_FORMAT`, a
     `VEC3` of `FLOAT` for a `POSITION`, `NORMAL` or `TANGENT`, and `FLOAT` or any normalized integer, signed or not, for
     a set, with no rule for `UNSIGNED_INT`; and its data's alignment and its view's `byteStride`, as an attribute's;
-  - **then each node's,** as the nodes are linked, at the node: a `skin` beside a mesh no primitive of which has a
-    JOINTS set, a broken or unpaired set counting none, `NODE_SKIN_WITH_NON_SKINNED_MESH`, and a mesh one primitive of
-    which has one on a node with no `skin`, `NODE_SKINNED_MESH_WITHOUT_SKIN`, a Warning, neither of a mesh with no
-    primitives;
+  - **then each node's,** as the nodes are linked, none of a mesh with no primitives: its `weights` not as many as its
+    mesh's first primitive's morph targets, counted as above, `NODE_WEIGHTS_INVALID` at them; then, at the node, a
+    `skin` beside a mesh no primitive of which has a JOINTS set, a broken or unpaired set counting none,
+    `NODE_SKIN_WITH_NON_SKINNED_MESH`, and a mesh one primitive of which has one on a node with no `skin`,
+    `NODE_SKINNED_MESH_WITHOUT_SKIN`, a Warning;
   - **then each skin's,** as the skins are linked: its joints with no common root, a node each of them is or descends
     from, walked as the validator walks them, which starts again from a joint where the joints before it leave none,
     `SKIN_NO_COMMON_ROOT` at its `joints`; then at its `inverseBindMatrices`, their accessor used before for another
@@ -1631,6 +1636,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     names no node, as the validator reads it. An object named by one that is itself unused is named all the same, the
     validator's one step. The cameras or the lights are not listed where `loadCameras()` or `loadLights()` turns them
     off.
+  - **then each mesh's `weights`** that no node using the mesh reads, of a mesh a node uses, `UNUSED_MESH_WEIGHTS` at
+    them, a note, in the file's order: a node reads them where it gives no `weights` of its own and the mesh has
+    primitives, as the validator marks them;
   - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's
     `byteLength` padded to 4, `BUFFER_GLB_CHUNK_TOO_BIG` at the buffer, as the validator finds it as it loads the
     file's resources.

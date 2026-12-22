@@ -5,6 +5,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: the rules that read a node's and a mesh's `weights`** (kyoten's rendering.md § Decided, 2026-12-22, the
+  owner's "Name them now"), each as glTF-Validator names it, in its order: a node's `weights` without a `mesh`,
+  `UNSATISFIED_DEPENDENCY` at them, after its `skin`'s; a mesh's not as many as its first primitive's morph targets,
+  `MESH_INVALID_WEIGHTS_COUNT`, after its primitives; a node's not as many as its mesh's first primitive's,
+  `NODE_WEIGHTS_INVALID`, as the nodes are linked; and a used mesh's that no node using it reads,
+  `UNUSED_MESH_WEIGHTS`, a note, after every `UNUSED_OBJECT`. The weights are read for these rules alone until the
+  morph targets are drawn.
 - **Added: a `KHR_materials_variants` mapping's material held to its primitive's TEXCOORD sets** (kyoten's
   rendering.md § Decided, 2026-12-21, the owner's entry on a mapping's sets): `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at a
   mapping's `material` whose maps read a set past the primitive's, each primitive's mappings before the rest of its

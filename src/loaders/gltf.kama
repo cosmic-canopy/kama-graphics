@@ -24,6 +24,7 @@ import {
     graphics::loaders::gltf::GltfJson, graphics::loaders::gltf::GltfAssetJson, graphics::loaders::gltf::GltfBufferJson,
     graphics::loaders::gltf::GltfBufferViewJson, graphics::loaders::gltf::GltfAccessorJson,
     graphics::loaders::gltf::GltfSparseJson, graphics::loaders::gltf::GltfPrimitiveJson,
+    graphics::loaders::gltf::GltfMeshJson,
     graphics::loaders::gltf::GltfNodeJson, graphics::loaders::gltf::GltfSceneJson,
     graphics::loaders::gltf::GltfAnimationJson, graphics::loaders::gltf::threeName, graphics::loaders::gltf::keyed, graphics::loaders::gltf::primitiveKey,
     graphics::loaders::gltf::meshesRefusal, graphics::loaders::gltf::materialOf,
@@ -408,6 +409,10 @@ type enum GLTFRule {
     MeshPrimitiveMorphTargetNoBaseAccessor,        // a morph target's attribute its primitive does not have
     MeshPrimitiveMorphTargetInvalidAttributeCount, // a morph target's attribute of another count than its primitive's
     MeshPrimitivesUnequalTargetsCount,             // a primitive's count of morph targets other than its mesh's first's
+    MeshInvalidWeightsCount,                       // a mesh's weights not as many as its first primitive's morph
+                                                   // targets
+    NodeWeightsInvalid,                            // a node's weights not as many as its mesh's first primitive's morph
+                                                   // targets
     NodeSkinWithNonSkinnedMesh,                    // a node's skin beside a mesh with no JOINTS set
     NodeSkinnedMeshWithoutSkin,                    // a mesh with a JOINTS set on a node with no skin
     SkinNoCommonRoot,                              // a skin's joints with no common root
@@ -431,7 +436,8 @@ type enum GLTFRule {
     BufferViewInvalidByteStride,                   // a byteStride on a view of indices or of a sparse accessor's
     UnsatisfiedDependency,                         // an accessor's byteOffset without a bufferView, an image's
                                                    // bufferView without a mimeType, a KHR_materials_variants mapping
-                                                   // in a file whose extensions give no variants
+                                                   // in a file whose extensions give no variants, a node's skin or
+                                                   // weights without a mesh
     EmptyEntity,                                   // a list or object glTF asks one or more of given empty, at
                                                    // each place glTF-Validator reads one, a root list among them
     ArrayLengthNotInList,                          // an accessor's min or max of another count than its type's
@@ -478,6 +484,7 @@ type enum GLTFRule {
     NodeEmpty,                                     // a node that is no joint and holds nothing
     NodeSkinnedMeshNonRoot,                        // a node with a skin and a parent
     UnusedObject,                                  // an object nothing in the file names
+    UnusedMeshWeights,                             // a used mesh's weights no node using it reads, a note
     IoError,                                       // an image's file the resolver could not read
     ImageUnrecognizedFormat,                       // an image's bytes of no format the file reads
     ImageUnexpectedEos,                            // an image's bytes that end before its header does
@@ -531,6 +538,8 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case MeshPrimitiveMorphTargetNoBaseAccessor: GLTFSeverity::Error;
         case MeshPrimitiveMorphTargetInvalidAttributeCount: GLTFSeverity::Error;
         case MeshPrimitivesUnequalTargetsCount: GLTFSeverity::Error;
+        case MeshInvalidWeightsCount: GLTFSeverity::Error;
+        case NodeWeightsInvalid: GLTFSeverity::Error;
         case NodeSkinWithNonSkinnedMesh: GLTFSeverity::Error;
         case NodeSkinnedMeshWithoutSkin: GLTFSeverity::Warning;
         case SkinNoCommonRoot: GLTFSeverity::Error;
@@ -594,6 +603,7 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case NodeEmpty: GLTFSeverity::Information;
         case NodeSkinnedMeshNonRoot: GLTFSeverity::Information;
         case UnusedObject: GLTFSeverity::Information;
+        case UnusedMeshWeights: GLTFSeverity::Information;
         case IoError: GLTFSeverity::Error;
         case ImageUnrecognizedFormat: GLTFSeverity::Warning;
         case ImageUnexpectedEos: GLTFSeverity::Error;
@@ -645,6 +655,8 @@ fn string codeOf(GLTFRule rule) {
         case MeshPrimitiveMorphTargetNoBaseAccessor: "MESH_PRIMITIVE_MORPH_TARGET_NO_BASE_ACCESSOR";
         case MeshPrimitiveMorphTargetInvalidAttributeCount: "MESH_PRIMITIVE_MORPH_TARGET_INVALID_ATTRIBUTE_COUNT";
         case MeshPrimitivesUnequalTargetsCount: "MESH_PRIMITIVES_UNEQUAL_TARGETS_COUNT";
+        case MeshInvalidWeightsCount: "MESH_INVALID_WEIGHTS_COUNT";
+        case NodeWeightsInvalid: "NODE_WEIGHTS_INVALID";
         case NodeSkinWithNonSkinnedMesh: "NODE_SKIN_WITH_NON_SKINNED_MESH";
         case NodeSkinnedMeshWithoutSkin: "NODE_SKINNED_MESH_WITHOUT_SKIN";
         case SkinNoCommonRoot: "SKIN_NO_COMMON_ROOT";
@@ -708,6 +720,7 @@ fn string codeOf(GLTFRule rule) {
         case NodeEmpty: "NODE_EMPTY";
         case NodeSkinnedMeshNonRoot: "NODE_SKINNED_MESH_NON_ROOT";
         case UnusedObject: "UNUSED_OBJECT";
+        case UnusedMeshWeights: "UNUSED_MESH_WEIGHTS";
         case IoError: "IO_ERROR";
         case ImageUnrecognizedFormat: "IMAGE_UNRECOGNIZED_FORMAT";
         case ImageUnexpectedEos: "IMAGE_UNEXPECTED_EOS";
@@ -745,6 +758,8 @@ type resource GLTFIssue {
     friend emptyListIssue[holding];
     friend emptyMemberIssue[holding];
     friend leftOutIssue[holding];
+    friend weightsCountIssue[holding];
+    friend unusedWeightsIssues[holding];
     friend pointerNoteIssues[holding];
     friend accessorLinkIssues[holding];
     friend imageLinkIssues[holding];
@@ -1719,12 +1734,12 @@ fn void chunkPadding(const ref GltfJson json, isize binLength, ref DynamicArray<
 
 // What each node breaks, added to `out` as glTF-Validator's `Node.fromMap` finds it (40a561d,
 // `lib/src/base/node.dart:105-130`): its children, then its weights, given empty, at each, as `emptyMemberIssue` names
-// them; a skin on a node with no mesh, UNSATISFIED_DEPENDENCY at its skin; then a `matrix` that is the identity, as
-// float32 holds it, which vector_math's `Matrix4` stores it in, NODE_MATRIX_DEFAULT, a note, only where `notes` asks
-// for them; then its extensions, as `extensionIssues` names them, at each one the validator loads the names within it,
-// as its `fromMap` reads them last: its KHR_lights_punctual's, where `lights` says the file's lights are built, and its
-// KHR_node_hoverability's, KHR_node_selectability's and KHR_node_visibility's. A node's other rules are refused as it
-// is read.
+// them; a skin, then weights given, on a node with no mesh, UNSATISFIED_DEPENDENCY at each; then a `matrix` that is the
+// identity, as float32 holds it, which vector_math's `Matrix4` stores it in, NODE_MATRIX_DEFAULT, a note, only where
+// `notes` asks for them; then its extensions, as `extensionIssues` names them, at each one the validator loads the
+// names within it, as its `fromMap` reads them last: its KHR_lights_punctual's, where `lights` says the file's lights
+// are built, and its KHR_node_hoverability's, KHR_node_selectability's and KHR_node_visibility's. A node's other rules
+// are refused as it is read.
 fn void nodeIssues(const ref GltfJson json, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
     emptyListIssue(json: json, list: "nodes", item: "node", out: ref out);
     for (isize i = 0; i < json.nodeCount(); i = i + 1) {
@@ -1733,6 +1748,10 @@ fn void nodeIssues(const ref GltfJson json, bool lights, bool notes, ref Dynamic
         if (json.nodeAt(at: i).skinIndex().isSome() && json.nodeAt(at: i).meshIndex().isNone()) {
             out.add(item: GLTFIssue.holding(rule: GLTFRule::UnsatisfiedDependency, pointer: "/nodes/${i}/skin",
                                             what: "it needs the node's mesh, and the node has none"));
+        }
+        if (numbersGiven(list: json.nodeAt(at: i).weightsOf()) && json.nodeAt(at: i).meshIndex().isNone()) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::UnsatisfiedDependency, pointer: "/nodes/${i}/weights",
+                                            what: "they need the node's mesh, and the node has none"));
         }
         if (notes) {
             match (json.nodeAt(at: i).matrixOf()) {
@@ -1762,16 +1781,19 @@ fn void nodeIssues(const ref GltfJson json, bool lights, bool notes, ref Dynamic
     }
 }
 
-// Each node's skin and its mesh's JOINTS sets, added to `out` as glTF-Validator links the nodes (40a561d,
-// `lib/src/base/node.dart:205-215`), after the meshes and before the skins: a skin beside a mesh no primitive of which
-// has a JOINTS set, as `jointSets` counts them, NODE_SKIN_WITH_NON_SKINNED_MESH, and a mesh one primitive of which has
-// one on a node with no skin, NODE_SKINNED_MESH_WITHOUT_SKIN, each at the node. A node with no mesh names neither, nor
-// one whose mesh has no primitives, which the validator reads as none and does not link (`:193`).
+// Each node's weights, its skin and its mesh's JOINTS sets, added to `out` as glTF-Validator links the nodes (40a561d,
+// `lib/src/base/node.dart:194-215`), after the meshes and before the skins: its weights given and not as many as its
+// mesh's first primitive's morph targets, as `weightsCountIssue` names them; then a skin beside a mesh no primitive of
+// which has a JOINTS set, as `jointSets` counts them, NODE_SKIN_WITH_NON_SKINNED_MESH, and a mesh one primitive of
+// which has one on a node with no skin, NODE_SKINNED_MESH_WITHOUT_SKIN, each at the node. A node with no mesh names
+// neither, nor one whose mesh has no primitives, which the validator reads as none and does not link (`:193`).
 fn void nodeLinkIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     for (isize i = 0; i < json.nodeCount(); i = i + 1) {
         match (json.nodeAt(at: i).meshIndex()) {
             case Some(value: m): {
                 if (json.meshAt(at: cast<isize>(m)).primitiveList().length() == 0) { continue; }
+                weightsCountIssue(weights: json.nodeAt(at: i).weightsOf(), mesh: json.meshAt(at: cast<isize>(m)),
+                                  rule: GLTFRule::NodeWeightsInvalid, at: "/nodes/${i}/weights", whose: "its mesh ${m}'s", out: ref out);
                 bool skinned = false;
                 for (isize j = 0; j < json.meshAt(at: cast<isize>(m)).primitiveList().length(); j = j + 1) {
                     if (jointSets(primitive: json.meshAt(at: cast<isize>(m)).primitiveList()[j]) > 0) { skinned = true; }
@@ -2403,6 +2425,36 @@ fn void unusedIssues(const ref GltfJson json, bool cameras, bool lights, bool no
     if (mapped && !json.variantsBeforeLights()) { unusedIn(named: variants, at: "/extensions/KHR_materials_variants/variants", out: ref out); }
 }
 
+// UNUSED_MESH_WEIGHTS, a note, where `notes` asks for them, at each mesh's weights no node using it reads, added to
+// `out` in the file's order, as glTF-Validator names it after every UNUSED_OBJECT (40a561d,
+// `lib/src/base/gltf.dart:390`): a mesh with weights that a node uses, none of whose nodes reads them, as a node does
+// where it gives no weights of its own and its mesh has primitives (`node.dart:201`). Weights given empty count as
+// none, as `numbersGiven` says.
+fn void unusedWeightsIssues(const ref GltfJson json, bool notes, ref DynamicArray<GLTFIssue> out) {
+    if (!notes) { return; }
+    DynamicArray<bool> used = unnamed(n: json.meshCount());
+    DynamicArray<bool> read = unnamed(n: json.meshCount());
+    for (isize i = 0; i < json.nodeCount(); i = i + 1) {
+        match (json.nodeAt(at: i).meshIndex()) {
+            case Some(value: m): {
+                markNamed(named: ref used, at: m);
+                if (json.meshAt(at: cast<isize>(m)).primitiveList().length() > 0 && !numbersGiven(list: json.nodeAt(at: i).weightsOf())) {
+                    markNamed(named: ref read, at: m);
+                }
+            }
+            case None: { }
+        };
+    }
+    for (isize m = 0; m < json.meshCount(); m = m + 1) {
+        if (numbersGiven(list: json.meshAt(at: m).weightsOf()) && used[m] && !read[m]) {
+            string why = json.meshAt(at: m).primitiveList().length() == 0
+                         ? "the mesh has no primitives, so no node using it reads them"
+                         : "every node using the mesh gives weights of its own, so none reads these";
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::UnusedMeshWeights, pointer: "/meshes/${m}/weights", what: give why));
+        }
+    }
+}
+
 // Value `k` of `values` as its accessor holds it, as glTF-Validator's element checkers read it: a FLOAT's number, and
 // an integer as it is, a normalized one too.
 fn float64 heldAt(const ref AttributeArray values, isize k) {
@@ -2586,7 +2638,8 @@ fn void setsOf(const ref GltfPrimitiveJson primitive, ref DynamicArray<int64> co
 // extensions, as `extensionIssues` names them; then each of its EXT_mesh_features feature ID textures' sets below 0,
 // which the validator does not read, as `dataCoordIssues` names them; then a count of its morph targets other than its
 // mesh's first primitive's, as `targetsRead` counts them, at its targets where it has some, else at the primitive
-// (`mesh.dart:51-62`); and after its primitives, each mesh's extensions.
+// (`mesh.dart:51-62`); and after its primitives, each mesh's weights given and not as many as its first primitive's
+// morph targets, as `weightsCountIssue` names them (`mesh.dart:69`), then its extensions.
 fn void meshReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     emptyListIssue(json: json, list: "meshes", item: "mesh", out: ref out);
     for (isize m = 0; m < json.meshCount(); m = m + 1) {
@@ -2683,6 +2736,8 @@ fn void meshReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                                                 what: "its morph targets number ${given} and the mesh's first primitive's ${first}, where glTF gives each primitive of a mesh as many${empty}"));
             }
         }
+        weightsCountIssue(weights: json.meshAt(at: m).weightsOf(), mesh: json.meshAt(at: m), rule: GLTFRule::MeshInvalidWeightsCount,
+                          at: "/meshes/${m}/weights", whose: "the mesh's", out: ref out);
         extensionIssues(json: json, names: json.meshAt(at: m).extensionNameList(), at: "/meshes/${m}", out: ref out);
     }
 }
@@ -3957,6 +4012,30 @@ fn void leftOutIssue(bool left, const ref string at, const ref string list, ref 
 // Whether the file gives `list` with no numbers in it: false where it gives none.
 fn bool givenEmpty(const ref Optional<DynamicArray<float64>> list) {
     return match (list) { case Some(value: l): l.length() == 0; case None: false; };
+}
+
+// Whether the file gives `list` with numbers in it, as glTF-Validator's `getFloatList` gives a list: not where it gives
+// none, nor where it gives one empty, which it names EMPTY_ENTITY and reads as none (40a561d,
+// `lib/src/utils.dart:367`).
+fn bool numbersGiven(const ref Optional<DynamicArray<float64>> list) {
+    return match (list) { case Some(value: l): l.length() > 0; case None: false; };
+}
+
+// `rule` at `at` where `weights` are given and are not as many as `mesh`'s first primitive's morph targets, as
+// `targetsRead` counts them, added to `out`, `whose` naming the mesh in its words: glTF-Validator holds a mesh's
+// weights to that count as it reads the mesh, MESH_INVALID_WEIGHTS_COUNT, and a node's as it links the node,
+// NODE_WEIGHTS_INVALID (40a561d, `lib/src/base/mesh.dart:69`, `node.dart:194`). A mesh with no primitives names none,
+// as the validator reads its primitives as none and holds nothing to them.
+fn void weightsCountIssue(const ref Optional<DynamicArray<float64>> weights, const ref GltfMeshJson mesh, GLTFRule rule,
+                          const ref string at, const ref string whose, ref DynamicArray<GLTFIssue> out) {
+    if (!numbersGiven(list: weights) || mesh.primitiveList().length() == 0) { return; }
+    isize given = match (weights) { case Some(value: l): l.length(); case None: 0; };
+    isize targets = targetsRead(primitive: mesh.primitiveList()[0]);
+    if (given != targets) {
+        string empty = emptyTargetHeld(primitive: mesh.primitiveList()[0]) ? ", a list holding an empty target numbering none" : "";
+        out.add(item: GLTFIssue.holding(rule: rule, pointer: copy at,
+                                        what: "its weights number ${given} and ${whose} first primitive's morph targets ${targets}${empty}, where glTF gives them as many"));
+    }
 }
 
 // What the file's accessors break of glTF's rules as glTF-Validator reads them (40a561d, `lib/src/base/accessor.dart`'s
@@ -5792,6 +5871,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     pointerNoteIssues(json: parser.document(), notes: notes, out: ref issues);
     linkedNodeIssues(json: parser.document(), parents: parents, notes: notes, out: ref issues);
     unusedIssues(json: parser.document(), cameras: cameras, lights: lights, notes: notes, out: ref issues);
+    unusedWeightsIssues(json: parser.document(), notes: notes, out: ref issues);
     chunkPadding(json: parser.document(), binLength: binLength, out: ref issues);
     DynamicArray<string> types = parser.imageIssues(held: images, notes: notes, out: ref issues);
     data.listed(out: ref issues);

@@ -1835,9 +1835,9 @@ Firefox's WebGPU does.
     the frame the test; the words are the harness's.
   - The adapter is asked for with `forceFallbackAdapter` and held to what it can say: its kind is CPU, and SwiftShader's
     architecture names it.
-  - Every frame is held byte for byte to `tests/goldens/<test>/<gpu>.png`, read through `std::asset` and decoded with
-    `@kama/image`. A frame that differs, or has none, fails and is printed as one line, `golden-png <test> <gpu>
-    <base64>`, the frame as a PNG at `archival()`.
+  - Every frame is held byte for byte to `tests/assets/goldens/<test>/<gpu>.png`, read through `std::asset` and decoded
+    with `@kama/image`. A frame that differs, or has none, fails and is printed as one line,
+    `golden-png <test> <gpu> <base64>`, the frame as a PNG at `archival()`.
   - `tools/update-goldens.sh`, run on purpose, writes those lines, the tests' and `examples/cube`'s, each among its own
     legs. It refuses, writing nothing, when the legs of one GPU disagree.
   - The gate holds every leg that names a GPU to declaring and matching every golden there is for it. It holds every

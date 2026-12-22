@@ -308,8 +308,8 @@ on every run, and compared byte for byte.
   and release. **Mutations: 4 of 4 caught** (kyoten's `.scratch/s32/graphics-mutations/`): the release page built in
   debug, `kama run`'s release runs in debug, Closure turned off in the tests' manifest, and the program saying `debug`
   in a release build.
-- **A golden is `tests/goldens/<test>/<gpu>.png`,** read through std::asset, preloaded beside the page on the web, and
-  left out of the published package.
+- **A golden is `tests/assets/goldens/<test>/<gpu>.png`,** read through std::asset, preloaded beside the page on the
+  web, and left out of the published package.
 - **`examples/cube`'s golden is one per architecture** (decided by kyoten's owner on 2026-12-08, its sixty-seventh
   session, question 4: "4 A"). On macOS's arm64 runner, SwiftShader drew one texel of the lit cube a step from the
   golden written on x86-64, (446, 332) as 102 49 15 where the golden says 102 49 14, while every test's golden matched:

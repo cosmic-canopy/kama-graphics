@@ -37,10 +37,11 @@ by any of them.
   first needed it; a row nothing has built moves to the first example that needs it. `asked` is a feature no planned
   example needs yet; it gets a roadmap row when a program asks for it.
 - **Test:** what holds the feature, by the name in its cell. A feature that draws something of its own has a golden
-  image, `tests/goldens/<test>/`, or one a method, `tests/goldens/<test>-<method>/`, rendered on a software GPU in CI
-  and checked perceptually on the reference machines; a method only some GPUs have gets goldens per GPU vendor. An
-  example's own goldens hold the feature that example is, `examples/<test>/goldens/`. A feature that draws nothing of
-  its own (what it changes is what is compiled, kept or chosen) is held by named cases, each printed as `<test>: …`.
+  image, `tests/assets/goldens/<test>/`, or one a method, `tests/assets/goldens/<test>-<method>/`, rendered on a
+  software GPU in CI and checked perceptually on the reference machines; a method only some GPUs have gets goldens per
+  GPU vendor. An example's own goldens hold the feature that example is, `examples/<test>/goldens/`. A feature that
+  draws nothing of its own (what it changes is what is compiled, kept or chosen) is held by named cases, each printed as
+  `<test>: …`.
 - **Budget:** `—` until the first measurement sets it: the web code the feature adds (KB of 1,000 bytes, brotli) and
   its GPU time on each reference machine at that machine's default preset (GPU time waits on `@kama/gpu`'s timestamp
   queries, GPU-6).

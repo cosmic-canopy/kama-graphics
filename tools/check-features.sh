@@ -9,10 +9,10 @@
 #   3. Its status is `planned`, `partial` or `built`; a `partial` row marks a built method ✓, and a `planned` one none.
 #   4. Its example is a declared one, or `asked`; and every declared example is some row's.
 #   5. Its test is a kebab-case name, unique, and once a method is built, something holds it by that name (GFX-1's part
-#      6, step 4; kyoten's rendering.md § Decided, 2026-11-20): its golden, `tests/goldens/<test>/`, or a golden per
-#      method, `tests/goldens/<test>-<method>/` where `<test>-<method>` is no other row's test; an example's own goldens,
-#      `examples/<test>/goldens/`; or, for a feature that draws nothing of its own, named cases, each printed as
-#      `<test>: …` or `<test>, …`. A word that merely appears somewhere in `tests/` holds nothing.
+#      6, step 4; kyoten's rendering.md § Decided, 2026-11-20): its golden, `tests/assets/goldens/<test>/`, or a golden
+#      per method, `tests/assets/goldens/<test>-<method>/` where `<test>-<method>` is no other row's test; an example's
+#      own goldens, `examples/<test>/goldens/`; or, for a feature that draws nothing of its own, named cases, each
+#      printed as `<test>: …` or `<test>, …`. A word that merely appears somewhere in `tests/` holds nothing.
 #   6. Its budget is `—` while planned, and once a method is built either the measurement it shares, `<n.n> KB, the
 #      <example>'s`, equal to that example's web-size record (examples/<example>/web-size.json, its latest entry for
 #      some emcc, in KB of 1,000 bytes to one decimal), or `with <example>`, naming its own example, while a live row
@@ -90,8 +90,8 @@ problems=$(printf '%s\n' "$problems" | grep -v '^BUILT\|^TEST\|^LIVE' | grep .)
 
 # Whether something holds test `$1` by its name (invariant 5).
 heldBy() {
-    [ -n "$(ls "$ROOT/tests/goldens/$1/"*.png 2>/dev/null)" ] && return 0
-    for d in "$ROOT/tests/goldens/$1"-*/; do
+    [ -n "$(ls "$ROOT/tests/assets/goldens/$1/"*.png 2>/dev/null)" ] && return 0
+    for d in "$ROOT/tests/assets/goldens/$1"-*/; do
         [ -d "$d" ] || continue
         m=$(basename "$d")
         case "$tests" in *" $m "*) continue ;; esac
@@ -115,7 +115,7 @@ tab=$(printf '\t')
 while IFS="$tab" read -r kind line f t eg b; do
     [ "$kind" = BUILT ] || continue
     heldBy "$t" || problems="$problems
-line $line: test \"$t\" is claimed built, and nothing holds it by that name: no golden tests/goldens/$t/ or $t-<method>/, no examples/$t/goldens/, no case named \"$t: …\""
+line $line: test \"$t\" is claimed built, and nothing holds it by that name: no golden tests/assets/goldens/$t/ or $t-<method>/, no examples/$t/goldens/, no case named \"$t: …\""
     case "$b" in
         "with "*)
             ex=${b#with }

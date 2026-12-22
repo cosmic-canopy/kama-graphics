@@ -3,8 +3,8 @@
 # Decided, GFX-1's part 1, question 3). Neither ever writes a golden: a frame that differs from its golden, or has none,
 # is printed as one line, `golden-png <test> <gpu> <base64 PNG>`, because a page in a browser cannot write a file. This
 # runs every leg that names a software GPU (tools/legs.sh), as tools/test.sh does, collects those lines, and writes each
-# frame: the tests' to tests/goldens/<test>/<gpu>.png, and examples/cube's to examples/cube/goldens/<gpu>.png, its
-# golden named for the machine's architecture off x86-64 (`swiftshader-arm64.png`, tools/legs.sh' cubeGolden). Then
+# frame: the tests' to tests/assets/goldens/<test>/<gpu>.png, and examples/cube's to examples/cube/goldens/<gpu>.png,
+# its golden named for the machine's architecture off x86-64 (`swiftshader-arm64.png`, tools/legs.sh' cubeGolden). Then
 # review the change in its diff, look at each image, and run tools/test.sh, which must pass, before committing.
 #
 #   tools/update-goldens.sh
@@ -82,9 +82,10 @@ fi
 
 echo
 awk '!seen[$2 " " $3]++ { print $2, $3, $4 }' "$work/tests/lines" | while read -r test gpu text; do
-    mkdir -p "tests/goldens/$test"
-    printf '%s' "$text" | base64 -d > "tests/goldens/$test/$gpu.png"
-    echo "wrote tests/goldens/$test/$gpu.png ($(wc -c < "tests/goldens/$test/$gpu.png" | tr -d ' ') bytes)"
+    golden="tests/assets/goldens/$test/$gpu.png"
+    mkdir -p "tests/assets/goldens/$test"
+    printf '%s' "$text" | base64 -d > "$golden"
+    echo "wrote $golden ($(wc -c < "$golden" | tr -d ' ') bytes)"
 done
 # The cube prints its frames as test `cube`; anything else on its legs is not the cube's.
 awk '!seen[$2 " " $3]++ { print $2, $3, $4 }' "$work/cube/lines" | while read -r test gpu text; do
@@ -93,6 +94,6 @@ awk '!seen[$2 " " $3]++ { print $2, $3, $4 }' "$work/cube/lines" | while read -r
     echo "wrote examples/cube/goldens/$gpu.png ($(wc -c < "examples/cube/goldens/$gpu.png" | tr -d ' ') bytes)"
 done
 echo
-git status --short -- tests/goldens examples/cube/goldens
+git status --short -- tests/assets/goldens examples/cube/goldens
 echo
-echo "update-goldens: review the change (git diff --stat -- tests/goldens examples/cube/goldens, and look at each image), then run tools/test.sh"
+echo "update-goldens: review the change (git diff --stat -- tests/assets/goldens examples/cube/goldens, and look at each image), then run tools/test.sh"

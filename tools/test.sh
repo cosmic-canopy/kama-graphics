@@ -13,10 +13,9 @@
 # CI's runners differ (kyoten's web-and-native.md § Decided, 2026-12-08, question 14). Each part is skipped, and says so,
 # without what it needs. Every failure is a FAIL line.
 #
-# The goldens (tests/goldens/<test>/<gpu>.png, and the cube's examples/cube/goldens/<gpu>.png) are never written here. A
-# frame that differs from its golden, or has none,
-# fails its leg and is printed as a `golden-png` line; tools/update-goldens.sh, run on purpose, writes those, and the
-# change is reviewed in its diff.
+# The goldens (tests/assets/goldens/<test>/<gpu>.png, and the cube's examples/cube/goldens/<gpu>.png) are never written
+# here. A frame that differs from its golden, or has none, fails its leg and is printed as a `golden-png` line;
+# tools/update-goldens.sh, run on purpose, writes those, and the change is reviewed in its diff.
 set -euo pipefail
 . "$(dirname "$0")/legs.sh"
 
@@ -132,9 +131,9 @@ if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then wasm
 onWin32=0
 case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) onWin32=1 ;; esac
 
-# A leg that names a software GPU compares every golden tests/goldens/ has for it, and each matches: the run's last word
-# on its goldens must count exactly that many declared and matched, so a run that skipped one, or a golden no case
-# compares any more, fails. A leg that names none must say it compared none.
+# A leg that names a software GPU compares every golden tests/assets/goldens/ has for it, and each matches: the run's
+# last word on its goldens must count exactly that many declared and matched, so a run that skipped one, or a golden no
+# case compares any more, fails. A leg that names none must say it compared none.
 goldensHeld() {
     local log="$1" gpu="$2" leg="$3" want printed said
     # Every leg, whether it names a GPU or not, runs its GPU cases to the end: one whose device never opened fails here.
@@ -155,11 +154,12 @@ goldensHeld() {
         fi
         return
     fi
-    want="$(find tests/goldens -mindepth 2 -maxdepth 2 -name "$gpu.png" | wc -l | tr -d ' ')"
+    want="$(find tests/assets/goldens -mindepth 2 -maxdepth 2 -name "$gpu.png" | wc -l | tr -d ' ')"
     if [ "$printed" = 0 ] && [ "$want" -gt 0 ] && [ "$said" = "goldens: $want declared, $want matched, on $gpu" ]; then
-        echo "ok   every golden tests/goldens/ has for $gpu, $want, compared and matched ($leg)"
+        echo "ok   every golden tests/assets/goldens/ has for $gpu, $want, compared and matched ($leg)"
     else
-        echo "FAIL ($leg) --golden $gpu: $said; tests/goldens/ has $want for $gpu, and $printed frame(s) were printed"
+        echo "FAIL ($leg) --golden $gpu: $said; tests/assets/goldens/ has $want for $gpu," \
+             "and $printed frame(s) were printed"
         failed=1
     fi
 }

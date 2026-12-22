@@ -1441,10 +1441,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **an animation's,** in the file's order: its `channels` empty, `EMPTY_ENTITY` at it; each channel target's `path`
     outside translation, rotation, scale and weights, `VALUE_NOT_IN_LIST` at it, a Warning, `pointer` in the list where
     the validator loads `KHR_animation_pointer` (`lib/src/base/animation.dart:348`, `khr_animation_pointer.dart:75`;
-    kyoten's rendering.md § Decided, 2026-12-21, the owner's "Read path now"), after the target's extensions and
-    before its channel's, as the validator's `fromMap` reads them; then its `samplers` empty, `EMPTY_ENTITY` at it. An
-    animation with no channels or no samplers is not linked, as the validator links none (`:70`): it names no unused
-    sampler, and its samplers name no accessor;
+    kyoten's rendering.md § Decided, 2026-12-21, the owner's "Read path now"), after the target's extensions and before
+    its channel's, as the validator's `fromMap` reads them; then its `samplers` empty, `EMPTY_ENTITY` at it; each
+    sampler's `interpolation` outside LINEAR, STEP and CUBICSPLINE, LINEAR where it gives none, `VALUE_NOT_IN_LIST` at
+    it, a Warning, before the sampler's extensions (`:387`; kyoten's rendering.md § Decided, 2026-12-22, the owner's
+    "Read it now"), one that is not a string refused. An animation with no channels or no samplers is not linked, as the
+    validator links none (`:70`): it names no unused sampler, and its samplers name no accessor;
   - **a buffer's,** at its `uri`, in the validator's order: in a .glb, a uri at all, `URI_GLB`, a note; then a data uri
     that Dart's `UriData` does not parse, a media type with no `/` or more than one, or a parameter with no `=` but a
     last `base64`, `INVALID_URI`; else, in a .glb, `DATA_URI_GLB`, and a media type, its escapes decoded and

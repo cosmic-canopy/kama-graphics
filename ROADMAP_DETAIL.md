@@ -43,11 +43,13 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
   rules of glTF's a drawn file breaks are named beside it, each with glTF-Validator's code and severity (kyoten's
   rendering.md § Decided, 2026-12-16 and 2026-12-17). Textures, images and the material maps are the second part; alpha
   modes and bounds are parts of their own.
+- **Its second part, textures and images** (kyoten's rendering.md § Decided, 2026-12-22, its four entries): the
+  texture path first, on PNG, which `@kama/image` decodes on every leg: a `Texture`, its sampler, upload, mipmaps,
+  colour space and a material's maps; then JPEG, natively `@kama/image`'s own decoder held to libjpeg-turbo at the
+  browsers' settings (its IMG-4), and KTX2 through Basis Universal's own transcoder, vendored there (its IMG-5). Each
+  image's bytes are kept on the `GLTF` until its decode reads them.
 - **Questions for when it comes up:**
-  - the native image decoder, given that it reads untrusted files, and its license;
-  - an image's bytes, which `parse` reads for the rules that read an image and then drops (kyoten's rendering.md
-    § Decided, 2026-12-21): kept for its decode, or read again by it;
-  - Basis Universal's transcoder and meshoptimizer's decoder as vendored C;
+  - meshoptimizer's decoder as vendored C;
   - a flat scene past 699,050 records: they are bound whole, WebGPU's default `maxStorageBufferBindingSize`, 128 MiB,
     holds 699,050 of them, past which the bind group is refused, and the renderer asks for the default limits (found
     building the scatter, kyoten's sixty-second session): the adapter's own limit asked for, or the records split

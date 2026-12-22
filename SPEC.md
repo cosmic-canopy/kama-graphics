@@ -1492,7 +1492,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     three); each 0 to 1 but `KHR_materials_dispersion`'s, `KHR_materials_emissive_strength`'s,
     `KHR_materials_iridescence`' two thicknesses, `specularColorFactor` and `thicknessFactor`, 0 or more,
     `iridescenceIor`, 1 or more, `ior`, 1 or more or 0, and `attenuationDistance`, above 0 (kyoten's rendering.md §
-    Decided, 2026-12-22, the owner's "All 28 now"). A set below 0 is held to none. A transform's `offset` and `scale` are
+    Decided, 2026-12-22, the owner's "All 28 now"); and after `KHR_materials_iridescence`'s thickness texture, before
+    its extensions, two notes: the texture where its thickness minimum and maximum are equal, each its default, 100 and
+    400, where left out, `KHR_MATERIALS_IRIDESCENCE_THICKNESS_TEXTURE_UNUSED` at it, and without one, a minimum given in
+    its range, `KHR_MATERIALS_IRIDESCENCE_THICKNESS_RANGE_WITHOUT_TEXTURE` at it, neither where one is outside its
+    range. A set below 0 is held to none. A transform's `offset` and `scale` are
     read for being empty alone until what they change is drawn, and the factors for their ranges alone; a factor that
     is not a number is refused at it.
   - **a mesh's,** first: its `weights`, then its `primitives`, empty, `EMPTY_ENTITY` at each, its weights read for the

@@ -5,6 +5,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `KHR_MATERIALS_IRIDESCENCE_THICKNESS_TEXTURE_UNUSED` and
+  `KHR_MATERIALS_IRIDESCENCE_THICKNESS_RANGE_WITHOUT_TEXTURE`,** notes, as glTF-Validator names them reading a
+  material's `KHR_materials_iridescence`: a thickness texture where the thickness minimum and maximum are equal, and a
+  minimum without one (kyoten's rendering.md § Decided, 2026-12-22, the owner's "All 28 now").
 - **Added: `KHR_MATERIALS_VOLUME_NO_TRANSMISSION`,** a Warning at a material's `KHR_materials_volume` with no
   `KHR_materials_transmission`, as glTF-Validator names it as it links the materials' extensions, none where the
   material has an extension the validator does not load (kyoten's rendering.md § Decided, 2026-12-22, the owner's "Name

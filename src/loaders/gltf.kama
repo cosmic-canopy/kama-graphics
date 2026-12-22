@@ -433,6 +433,8 @@ type enum GLTFRule {
     AccessorJointsUsedZeroWeight,                  // a skinned vertex's joint other than 0 with a weight of 0
     MaterialAlphaCutoffInvalidMode,                // an alphaCutoff where alphaMode is not MASK
     KhrMaterialsVolumeNoTransmission,              // a material's volume without its transmission
+    KhrMaterialsIridescenceThicknessTextureUnused, // an iridescence thickness texture of no effect, a note
+    KhrMaterialsIridescenceThicknessRangeWithoutTexture, // an iridescence thickness minimum of no effect, a note
     BufferViewTooBigByteStride,                    // a view's byteStride past its byteLength
     ValueNotInList,                                // a view's target glTF does not define, an image's type the file
                                                    // does not allow, a channel target's path or an animation
@@ -562,6 +564,8 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case AccessorJointsUsedZeroWeight: GLTFSeverity::Warning;
         case MaterialAlphaCutoffInvalidMode: GLTFSeverity::Warning;
         case KhrMaterialsVolumeNoTransmission: GLTFSeverity::Warning;
+        case KhrMaterialsIridescenceThicknessTextureUnused: GLTFSeverity::Information;
+        case KhrMaterialsIridescenceThicknessRangeWithoutTexture: GLTFSeverity::Information;
         case BufferViewTooBigByteStride: GLTFSeverity::Error;
         case ValueNotInList: GLTFSeverity::Warning;
         case BufferViewInvalidByteStride: GLTFSeverity::Error;
@@ -680,6 +684,8 @@ fn string codeOf(GLTFRule rule) {
         case AccessorJointsUsedZeroWeight: "ACCESSOR_JOINTS_USED_ZERO_WEIGHT";
         case MaterialAlphaCutoffInvalidMode: "MATERIAL_ALPHA_CUTOFF_INVALID_MODE";
         case KhrMaterialsVolumeNoTransmission: "KHR_MATERIALS_VOLUME_NO_TRANSMISSION";
+        case KhrMaterialsIridescenceThicknessTextureUnused: "KHR_MATERIALS_IRIDESCENCE_THICKNESS_TEXTURE_UNUSED";
+        case KhrMaterialsIridescenceThicknessRangeWithoutTexture: "KHR_MATERIALS_IRIDESCENCE_THICKNESS_RANGE_WITHOUT_TEXTURE";
         case BufferViewTooBigByteStride: "BUFFER_VIEW_TOO_BIG_BYTE_STRIDE";
         case ValueNotInList: "VALUE_NOT_IN_LIST";
         case BufferViewInvalidByteStride: "BUFFER_VIEW_INVALID_BYTE_STRIDE";
@@ -767,6 +773,7 @@ type resource GLTFIssue {
     friend weightsCountIssue[holding];
     friend materialLinkIssues[holding];
     friend factorRangeIssues[holding];
+    friend iridescenceNotes[holding];
     friend unusedWeightsIssues[holding];
     friend pointerNoteIssues[holding];
     friend accessorLinkIssues[holding];
@@ -4754,6 +4761,69 @@ fn void factorRangeIssues(isize f, const ref Optional<DynamicArray<float64>> giv
     };
 }
 
+// The number of the material extensions' factor at `path`, as `materialExtensionFactorPath` gives it.
+fn isize factorNumbered(const ref string path) {
+    for (isize f = 0; f < materialExtensionFactorCount(); f = f + 1) {
+        if (materialExtensionFactorPath(f: f) == path) { return f; }
+    }
+    return -1;
+}
+
+// The number of the material extensions' texture map at `path`, as `materialExtensionMapPath` gives it.
+fn isize mapNumbered(const ref string path) {
+    for (isize k = 0; k < materialExtensionMapCount(); k = k + 1) {
+        if (materialExtensionMapPath(k: k) == path) { return k; }
+    }
+    return -1;
+}
+
+// Material extension factor `f`, one number, of `material`, as glTF-Validator's `getFloat` reads it (40a561d,
+// `lib/src/utils.dart:117`): `def` where the file leaves it out, and none where it is outside its range, which the
+// validator reads as NaN, so no rule that compares it holds.
+fn Optional<float64> factorRead(const ref GltfMaterialJson material, isize f, float64 def) {
+    Optional<DynamicArray<float64>> given = material.extensionFactor(f: f);
+    match (given) {
+        case Some(value: l): {
+            float64 v = l[0];
+            if (factorInRange(range: materialExtensionFactorRange(f: f), v: v)) { return Optional::Some(value: v); }
+            return Optional::None;
+        }
+        case None: { }
+    };
+    return Optional::Some(value: def);
+}
+
+// The notes of `material`'s KHR_materials_iridescence at `at`, as glTF-Validator's `fromMap` names them after the
+// extension's thickness texture (40a561d, `lib/src/ext/KHR_materials_iridescence/khr_materials_iridescence.dart:67-81`;
+// kyoten's rendering.md § Decided, 2026-12-22, the owner's "All 28 now"), each added to `out`: a thickness texture
+// where the thickness minimum and maximum are equal, KHR_MATERIALS_IRIDESCENCE_THICKNESS_TEXTURE_UNUSED at it, each its
+// default where left out, 100 and 400, and neither equal where one is outside its range; else, without one, a minimum
+// the file gives in its range, KHR_MATERIALS_IRIDESCENCE_THICKNESS_RANGE_WITHOUT_TEXTURE at it.
+fn void iridescenceNotes(const ref GltfMaterialJson material, const ref string at, ref DynamicArray<GLTFIssue> out) {
+    isize low = factorNumbered(path: "KHR_materials_iridescence/iridescenceThicknessMinimum");
+    Optional<float64> least = factorRead(material: material, f: low, def: 100.0);
+    Optional<float64> most = factorRead(material: material, f: factorNumbered(path: "KHR_materials_iridescence/iridescenceThicknessMaximum"), def: 400.0);
+    if (material.extensionMap(k: mapNumbered(path: "KHR_materials_iridescence/iridescenceThicknessTexture")).isSome()) {
+        match (least) {
+            case Some(value: a): {
+                match (most) {
+                    case Some(value: b): {
+                        if (a == b) {
+                            out.add(item: GLTFIssue.holding(rule: GLTFRule::KhrMaterialsIridescenceThicknessTextureUnused, pointer: at + "/iridescenceThicknessTexture",
+                                                            what: "its iridescenceThicknessMinimum and iridescenceThicknessMaximum are both ${a}, so it has no effect"));
+                        }
+                    }
+                    case None: { }
+                };
+            }
+            case None: { }
+        };
+    } else if (material.extensionFactor(f: low).isSome() && least.isSome()) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::KhrMaterialsIridescenceThicknessRangeWithoutTexture, pointer: at + "/iridescenceThicknessMinimum",
+                                        what: "the extension has no iridescenceThicknessTexture, without which it has no effect"));
+    }
+}
+
 // Core texture map `k` of `material`, 0 to 4 in glTF's order: its base color and metallic-roughness maps, then its
 // normal, occlusion and emissive maps, where it has it.
 fn Optional<GltfTextureInfoJson> coreMapOf(const ref GltfMaterialJson material, isize k) {
@@ -5054,12 +5124,14 @@ fn void coordIssues(const ref GltfJson json, const ref Optional<GltfTextureInfoJ
 // where its alphaMode is not MASK, as the validator's `containsKey`; then its extensions in the file's order, each
 // extensionsUsed does not list as `extensionIssues` names it, and each the loader reads for its maps that the list
 // names, its maps' sets below 0, as the validator reads nothing inside an extension the list does not name, the 17 maps
-// alike, each where the validator loads the extension after its factors given empty that come before the map, as its
-// `fromMap` reads them, EMPTY_ENTITY at each (kyoten's rendering.md § Decided, 2026-12-18, the owner's entry on reading
-// texCoord now), then, where the validator loads the extension, as `validatorLoads` says, the extensions within it, as
+// alike (kyoten's rendering.md § Decided, 2026-12-18, the owner's entry on reading texCoord now), each where the
+// validator loads the extension, as `validatorLoads` says, after its factors that come before the map, as its
+// `fromMap` reads them, each held to its range as `factorRangeIssues` holds it (2026-12-22, the owner's "All 28 now");
+// then, where it loads the extension, KHR_materials_iridescence's notes, where `notes` asks for them, as
+// `iridescenceNotes` names them, the factors of an extension that names no maps, and the extensions within it, as
 // each extension's `fromMap` reads them last. For a file the refusals have held to glTF's rules, so a factor of the
 // material's own has its count of numbers and an alphaMode is glTF's.
-fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+fn void materialIssues(const ref GltfJson json, bool notes, ref DynamicArray<GLTFIssue> out) {
     emptyListIssue(json: json, list: "materials", item: "material", out: ref out);
     for (isize i = 0; i < json.materialCount(); i = i + 1) {
         string at = "/materials/${i}";
@@ -5130,6 +5202,9 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                         }
                         coordIssues(json: json, info: material.extensionMap(k: k), at: at + "/extensions/" + materialExtensionMapPath(k: k), out: ref out);
                     }
+                }
+                if (notes && loads && ext == "KHR_materials_iridescence") {
+                    iridescenceNotes(material: material, at: at + "/extensions/KHR_materials_iridescence", out: ref out);
                 }
                 for (isize f = 0; f < materialExtensionFactorCount(); f = f + 1) {
                     if (loads && materialExtensionFactorBefore(f: f) < 0 && materialExtensionFactorOf(f: f) == ext) {
@@ -5945,7 +6020,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Some(value: e): { return Result::Err(error: give e); }
         case None: { }
     };
-    materialIssues(json: parser.document(), out: ref issues);
+    materialIssues(json: parser.document(), notes: notes, out: ref issues);
     meshReadIssues(json: parser.document(), out: ref issues);
     nodeIssues(json: parser.document(), lights: lights, notes: notes, out: ref issues);
     samplerReadIssues(json: parser.document(), out: ref issues);

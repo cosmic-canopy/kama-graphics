@@ -25,7 +25,7 @@ import {
     graphics::loaders::gltf::GltfBufferViewJson, graphics::loaders::gltf::GltfAccessorJson,
     graphics::loaders::gltf::GltfSparseJson, graphics::loaders::gltf::GltfPrimitiveJson,
     graphics::loaders::gltf::GltfNodeJson, graphics::loaders::gltf::GltfSceneJson,
-    graphics::loaders::gltf::threeName, graphics::loaders::gltf::keyed, graphics::loaders::gltf::primitiveKey,
+    graphics::loaders::gltf::GltfAnimationJson, graphics::loaders::gltf::threeName, graphics::loaders::gltf::keyed, graphics::loaders::gltf::primitiveKey,
     graphics::loaders::gltf::meshesRefusal, graphics::loaders::gltf::materialOf,
     graphics::loaders::gltf::defaultMaterialOf,
     graphics::BufferGeometry, graphics::MeshStandardMaterial, graphics::Mesh, graphics::TrianglesDrawMode, graphics::toTrianglesDrawMode,
@@ -740,6 +740,7 @@ type resource GLTFIssue {
     friend variantCoordIssues[holding];
     friend animationReadIssues[holding];
     friend emptyListIssue[holding];
+    friend emptyMemberIssue[holding];
     friend pointerNoteIssues[holding];
     friend accessorLinkIssues[holding];
     friend imageLinkIssues[holding];
@@ -1713,15 +1714,18 @@ fn void chunkPadding(const ref GltfJson json, isize binLength, ref DynamicArray<
 }
 
 // What each node breaks, added to `out` as glTF-Validator's `Node.fromMap` finds it (40a561d,
-// `lib/src/base/node.dart:105-130`): a skin on a node with no mesh, UNSATISFIED_DEPENDENCY at its skin; then a `matrix`
-// that is the identity, as float32 holds it, which vector_math's `Matrix4` stores it in, NODE_MATRIX_DEFAULT, a note,
-// only where `notes` asks for them; then its extensions, as `extensionIssues` names them, at each one the validator
-// loads the names within it, as its `fromMap` reads them last: its KHR_lights_punctual's, where `lights` says the
-// file's lights are built, and its KHR_node_hoverability's, KHR_node_selectability's and KHR_node_visibility's. A
-// node's other rules are refused as it is read.
+// `lib/src/base/node.dart:105-130`): its children, then its weights, given empty, at each, as `emptyMemberIssue` names
+// them; a skin on a node with no mesh, UNSATISFIED_DEPENDENCY at its skin; then a `matrix` that is the identity, as
+// float32 holds it, which vector_math's `Matrix4` stores it in, NODE_MATRIX_DEFAULT, a note, only where `notes` asks
+// for them; then its extensions, as `extensionIssues` names them, at each one the validator loads the names within it,
+// as its `fromMap` reads them last: its KHR_lights_punctual's, where `lights` says the file's lights are built, and its
+// KHR_node_hoverability's, KHR_node_selectability's and KHR_node_visibility's. A node's other rules are refused as it
+// is read.
 fn void nodeIssues(const ref GltfJson json, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
     emptyListIssue(json: json, list: "nodes", item: "node", out: ref out);
     for (isize i = 0; i < json.nodeCount(); i = i + 1) {
+        emptyMemberIssue(empty: json.nodeAt(at: i).kidsGivenEmpty(), at: "/nodes/${i}/children", item: "child", out: ref out);
+        emptyMemberIssue(empty: givenEmpty(list: json.nodeAt(at: i).weightsOf()), at: "/nodes/${i}/weights", item: "weight", out: ref out);
         if (json.nodeAt(at: i).skinIndex().isSome() && json.nodeAt(at: i).meshIndex().isNone()) {
             out.add(item: GLTFIssue.holding(rule: GLTFRule::UnsatisfiedDependency, pointer: "/nodes/${i}/skin",
                                             what: "it needs the node's mesh, and the node has none"));
@@ -1757,11 +1761,13 @@ fn void nodeIssues(const ref GltfJson json, bool lights, bool notes, ref Dynamic
 // Each node's skin and its mesh's JOINTS sets, added to `out` as glTF-Validator links the nodes (40a561d,
 // `lib/src/base/node.dart:205-215`), after the meshes and before the skins: a skin beside a mesh no primitive of which
 // has a JOINTS set, as `jointSets` counts them, NODE_SKIN_WITH_NON_SKINNED_MESH, and a mesh one primitive of which has
-// one on a node with no skin, NODE_SKINNED_MESH_WITHOUT_SKIN, each at the node. A node with no mesh names neither.
+// one on a node with no skin, NODE_SKINNED_MESH_WITHOUT_SKIN, each at the node. A node with no mesh names neither, nor
+// one whose mesh has no primitives, which the validator reads as none and does not link (`:193`).
 fn void nodeLinkIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     for (isize i = 0; i < json.nodeCount(); i = i + 1) {
         match (json.nodeAt(at: i).meshIndex()) {
             case Some(value: m): {
+                if (json.meshAt(at: cast<isize>(m)).primitiveList().length() == 0) { continue; }
                 bool skinned = false;
                 for (isize j = 0; j < json.meshAt(at: cast<isize>(m)).primitiveList().length(); j = j + 1) {
                     if (jointSets(primitive: json.meshAt(at: cast<isize>(m)).primitiveList()[j]) > 0) { skinned = true; }
@@ -2131,12 +2137,14 @@ fn void pointerNoteIssues(const ref GltfJson json, bool notes, ref DynamicArray<
     }
 }
 
-// Each animation's sampler no channel of that animation names, added to `out` as glTF-Validator finds it as it links the
-// animations (40a561d, `lib/src/base/animation.dart:286`), UNUSED_OBJECT, a note, only where `notes` asks for them: a
-// channel names a sampler of its own animation by its index, which the loader holds to the animation's samplers.
+// Each animation's sampler no channel of that animation names, added to `out` as glTF-Validator finds it as it links
+// the animations (40a561d, `lib/src/base/animation.dart:286`), UNUSED_OBJECT, a note, only where `notes` asks for them:
+// a channel names a sampler of its own animation by its index, which the loader holds to the animation's samplers. An
+// animation the validator does not link, as `animationLinked` says, names none.
 fn void unusedSamplerIssues(const ref GltfJson json, bool notes, ref DynamicArray<GLTFIssue> out) {
     if (!notes) { return; }
     for (isize i = 0; i < json.animationCount(); i = i + 1) {
+        if (!animationLinked(animation: json.animationAt(at: i))) { continue; }
         DynamicArray<bool> named = unnamed(n: json.animationAt(at: i).samplerList().length());
         for (isize c = 0; c < json.animationAt(at: i).channelList().length(); c = c + 1) {
             markNamed(named: ref named, at: json.animationAt(at: i).channelList()[c].samplerIndex());
@@ -2148,6 +2156,13 @@ fn void unusedSamplerIssues(const ref GltfJson json, bool notes, ref DynamicArra
             }
         }
     }
+}
+
+// Whether glTF-Validator links `animation`, its channels' targets and its samplers' accessors among it: where its
+// channels and its samplers each have one or more, as it reads an empty list as none and links no animation missing
+// either (40a561d, `lib/src/base/animation.dart:70`).
+fn bool animationLinked(const ref GltfAnimationJson animation) {
+    return animation.channelList().length() > 0 && animation.samplerList().length() > 0;
 }
 
 // `n` falses, none of a collection's `n` objects named yet.
@@ -2179,7 +2194,8 @@ fn void unusedIn(const ref DynamicArray<bool> named, const ref string at, ref Dy
 // textures, then the lights and KHR_materials_variants' variants, in the order the file's `extensions` gives them, as
 // the validator links them. An object another names is used whether that one is used or not, as the validator marks an
 // object used when it links the one that names it. A node is named by a scene, a node's children, a skin's joints and
-// an animation's channels; a skin's skeleton names none, as there. A KHR_materials_variants mapping names its material
+// an animation's channels, and an accessor by an animation's samplers, of an animation the validator links, as
+// `animationLinked` says; a skin's skeleton names none, as there. A KHR_materials_variants mapping names its material
 // and its variants only where the file's `extensions` gives KHR_materials_variants, as the validator links one. An
 // extension the file's extensionsUsed does not list names nothing, and its lights and variants are not listed, as
 // neither the validator nor glTF-Transform reads one (`lib/src/utils.dart:545-549`; c5cfdeb,
@@ -2355,6 +2371,7 @@ fn void unusedIssues(const ref GltfJson json, bool cameras, bool lights, bool no
         match (json.skinAt(at: i).bindMatrices()) { case Some(value: a): { markNamed(named: ref accessors, at: a); } case None: { } };
     }
     for (isize i = 0; i < json.animationCount(); i = i + 1) {
+        if (!animationLinked(animation: json.animationAt(at: i))) { continue; }
         for (isize c = 0; c < json.animationAt(at: i).channelList().length(); c = c + 1) {
             match (json.animationAt(at: i).channelList()[c].targetOf().nodeIndex()) { case Some(value: x): { markNamed(named: ref nodes, at: x); } case None: { } };
         }
@@ -2556,18 +2573,21 @@ fn void setsOf(const ref GltfPrimitiveJson primitive, ref DynamicArray<int64> co
 
 // What each primitive of the file's meshes breaks of glTF's rules in its own JSON, as glTF-Validator reads it (40a561d,
 // `lib/src/base/mesh.dart`'s `fromMap`), each added to `out`, the meshes and their primitives in the file's order: each
-// attribute name glTF does not define, at it, as the attributes are read; then, at its attributes, a POSITION missing;
-// a TANGENT without a NORMAL, at the TANGENT; each set's numbers from 0 with no gap, COLOR, JOINTS, WEIGHTS and
-// TEXCOORD in turn; and as many JOINTS sets as WEIGHTS sets, a broken set counting none; then its morph targets, as the
-// validator reads them (`lib/src/utils.dart`'s `getIndicesMapsList`, `mesh.dart:285-306`): an empty list, at it, else
-// each target in turn, empty, at it, or each name a morph target cannot have, at it; then its extensions, as
-// `extensionIssues` names them; then each of its EXT_mesh_features feature ID textures' sets below 0, which the
-// validator does not read, as `dataCoordIssues` names them; then a count of its morph targets other than its mesh's
-// first primitive's, as `targetsRead` counts them, at its targets where it has some, else at the primitive
+// mesh's weights, then its primitives, given empty, at each, as `emptyMemberIssue` names them, first; then each
+// attribute name glTF does not define, at it, as the attributes are read; then, at its attributes, none given, or a
+// POSITION missing; a TANGENT without a NORMAL, at the TANGENT; each set's numbers from 0 with no gap, COLOR, JOINTS,
+// WEIGHTS and TEXCOORD in turn; and as many JOINTS sets as WEIGHTS sets, a broken set counting none; then its morph
+// targets, as the validator reads them (`lib/src/utils.dart`'s `getIndicesMapsList`, `mesh.dart:285-306`): an empty
+// list, at it, else each target in turn, empty, at it, or each name a morph target cannot have, at it; then its
+// extensions, as `extensionIssues` names them; then each of its EXT_mesh_features feature ID textures' sets below 0,
+// which the validator does not read, as `dataCoordIssues` names them; then a count of its morph targets other than its
+// mesh's first primitive's, as `targetsRead` counts them, at its targets where it has some, else at the primitive
 // (`mesh.dart:51-62`); and after its primitives, each mesh's extensions.
 fn void meshReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     emptyListIssue(json: json, list: "meshes", item: "mesh", out: ref out);
     for (isize m = 0; m < json.meshCount(); m = m + 1) {
+        emptyMemberIssue(empty: givenEmpty(list: json.meshAt(at: m).weightsOf()), at: "/meshes/${m}/weights", item: "weight", out: ref out);
+        emptyMemberIssue(empty: json.meshAt(at: m).primitiveList().length() == 0, at: "/meshes/${m}/primitives", item: "primitive", out: ref out);
         for (isize j = 0; j < json.meshAt(at: m).primitiveList().length(); j = j + 1) {
             string where = "/meshes/${m}/primitives/${j}/attributes";
             bool hasPosition = false;
@@ -2583,7 +2603,9 @@ fn void meshReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                                                     what: "glTF does not define the attribute ${name}, which is read as ${three}"));
                 }
             }
-            if (!hasPosition) {
+            if (json.meshAt(at: m).primitiveList()[j].attributeMap().length() == 0) {
+                emptyMemberIssue(empty: true, at: where, item: "attribute", out: ref out);
+            } else if (!hasPosition) {
                 out.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveNoPosition, pointer: copy where, what: "it has no POSITION"));
             }
             if (hasTangent && !hasNormal) {
@@ -3908,6 +3930,20 @@ fn void emptyListIssue(const ref GltfJson json, const ref string list, const ref
     }
 }
 
+// EMPTY_ENTITY at `at`, a member of an object, where `empty` says the file gives it with none in it, as glTF-Validator
+// names it at a list or object glTF asks for one `item` or more of (40a561d, `lib/src/utils.dart`'s readers; kyoten's
+// rendering.md § Decided, 2026-12-21, the owner's "Everywhere"), then reads it as none.
+fn void emptyMemberIssue(bool empty, const ref string at, const ref string item, ref DynamicArray<GLTFIssue> out) {
+    if (empty) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::EmptyEntity, pointer: copy at, what: "it is empty, where glTF asks for one ${item} or more"));
+    }
+}
+
+// Whether the file gives `list` with no numbers in it: false where it gives none.
+fn bool givenEmpty(const ref Optional<DynamicArray<float64>> list) {
+    return match (list) { case Some(value: l): l.length() == 0; case None: false; };
+}
+
 // What the file's accessors break of glTF's rules as glTF-Validator reads them (40a561d, `lib/src/base/accessor.dart`'s
 // `fromMap`), used or not, each added to `out` in the file's order: a byteOffset without a bufferView; its `min`, then
 // its `max`, as `boundIssues` holds them; a sparse accessor's indices', its values' and its sparse's own extensions, as
@@ -3958,12 +3994,13 @@ fn void accessorReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> 
 }
 
 // What the file's animations break as glTF-Validator reads them (40a561d, `lib/src/base/animation.dart`'s `fromMap`),
-// each added to `out` in the file's order, as `extensionIssues` names them: each channel's target's extensions, which
-// the validator reads first, at its KHR_animation_pointer the names within it, where the validator loads it; then its
-// path outside translation, rotation, scale and weights, VALUE_NOT_IN_LIST at it, pointer in the list where the
-// validator loads KHR_animation_pointer (`:348`, `lib/src/ext/KHR_animation_pointer/khr_animation_pointer.dart:75`;
-// kyoten's rendering.md § Decided, 2026-12-21, the owner's "Read path now"); then its channel's; each sampler's; then
-// the animation's own. Its channels' and samplers' other rules are refused as they are read, or read with the step that
+// each added to `out` in the file's order, as `extensionIssues` names them: its channels given empty, as
+// `emptyMemberIssue` names them; each channel's target's extensions, which the validator reads first, at its
+// KHR_animation_pointer the names within it, where the validator loads it; then its path outside translation, rotation,
+// scale and weights, VALUE_NOT_IN_LIST at it, pointer in the list where the validator loads KHR_animation_pointer
+// (`:348`, `lib/src/ext/KHR_animation_pointer/khr_animation_pointer.dart:75`; kyoten's rendering.md § Decided,
+// 2026-12-21, the owner's "Read path now"); then its channel's; its samplers given empty; each sampler's; then the
+// animation's own. Its channels' and samplers' other rules are refused as they are read, or read with the step that
 // plays clips.
 fn void animationReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     emptyListIssue(json: json, list: "animations", item: "animation", out: ref out);
@@ -3972,6 +4009,7 @@ fn void animationReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue>
     for (isize i = 0; i < json.animationCount(); i = i + 1) {
         string at = "/animations/${i}";
         borrow json.animationAt(at: i) as animation {
+            emptyMemberIssue(empty: animation.channelList().length() == 0, at: at + "/channels", item: "channel", out: ref out);
             for (isize c = 0; c < animation.channelList().length(); c = c + 1) {
                 borrow animation.channelList()[c] as channel {
                     DynamicArray<GltfExtensionName> names = channel.targetOf().extensionNameList();
@@ -3993,6 +4031,7 @@ fn void animationReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue>
                     extensionIssues(json: json, names: channel.extensionNameList(), at: at + "/channels/${c}", out: ref out);
                 }
             }
+            emptyMemberIssue(empty: animation.samplerList().length() == 0, at: at + "/samplers", item: "sampler", out: ref out);
             for (isize k = 0; k < animation.samplerList().length(); k = k + 1) {
                 extensionIssues(json: json, names: animation.samplerList()[k].extensionNameList(), at: at + "/samplers/${k}",
                                 out: ref out);
@@ -4309,11 +4348,12 @@ fn void textureReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> o
 }
 
 // What the file's scenes break as glTF-Validator reads them (40a561d, `lib/src/base/scene.dart`'s `fromMap`), each
-// added to `out` in the file's order: each one's extensions, as `extensionIssues` names them. A scene's other rules
-// are refused as it is read.
+// added to `out` in the file's order: each one's nodes given empty, as `emptyMemberIssue` names them, then its
+// extensions, as `extensionIssues` names them. A scene's other rules are refused as it is read.
 fn void sceneReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     emptyListIssue(json: json, list: "scenes", item: "scene", out: ref out);
     for (isize i = 0; i < json.sceneCount(); i = i + 1) {
+        emptyMemberIssue(empty: json.sceneAt(at: i).rootsGivenEmpty(), at: "/scenes/${i}/nodes", item: "node", out: ref out);
         extensionIssues(json: json, names: json.sceneAt(at: i).extensionNameList(), at: "/scenes/${i}", out: ref out);
     }
 }

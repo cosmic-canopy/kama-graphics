@@ -1422,11 +1422,13 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `ARRAY_LENGTH_NOT_IN_LIST`, else each number not an integer, `ARRAY_TYPE_MISMATCH`, or outside its component type's
     range, `INVALID_GL_VALUE`, each at it, a bound so broken read as none, as the validator drops it, so a POSITION's is
     missing; a matrix's `byteOffset` off 4 bytes, `ACCESSOR_MATRIX_ALIGNMENT` at it;
-  - **an animation's,** in the file's order: each channel target's `path` outside translation, rotation, scale and
-    weights, `VALUE_NOT_IN_LIST` at it, a Warning, `pointer` in the list where the validator loads
-    `KHR_animation_pointer` (`lib/src/base/animation.dart:348`, `khr_animation_pointer.dart:75`; kyoten's rendering.md
-    § Decided, 2026-12-21, the owner's "Read path now"), after the target's extensions and before its channel's, as
-    the validator's `fromMap` reads them;
+  - **an animation's,** in the file's order: its `channels` empty, `EMPTY_ENTITY` at it; each channel target's `path`
+    outside translation, rotation, scale and weights, `VALUE_NOT_IN_LIST` at it, a Warning, `pointer` in the list where
+    the validator loads `KHR_animation_pointer` (`lib/src/base/animation.dart:348`, `khr_animation_pointer.dart:75`;
+    kyoten's rendering.md § Decided, 2026-12-21, the owner's "Read path now"), after the target's extensions and
+    before its channel's, as the validator's `fromMap` reads them; then its `samplers` empty, `EMPTY_ENTITY` at it. An
+    animation with no channels or no samplers is not linked, as the validator links none (`:70`): it names no unused
+    sampler, and its samplers name no accessor;
   - **a buffer's,** at its `uri`, in the validator's order: in a .glb, a uri at all, `URI_GLB`, a note; then a data uri
     that Dart's `UriData` does not parse, a media type with no `/` or more than one, or a parameter with no `=` but a
     last `base64`, `INVALID_URI`; else, in a .glb, `DATA_URI_GLB`, and a media type, its escapes decoded and
@@ -1463,23 +1465,28 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it; then its extensions in the order it gives them, each the loader reads
     for its maps that `extensionsUsed` lists, the 17 maps alike, their `texCoord` below 0, `VALUE_NOT_IN_RANGE`. A set
     below 0 is held to none.
+  - **a mesh's,** first: its `weights`, then its `primitives`, empty, `EMPTY_ENTITY` at each, its weights read for that
+    alone until the morph targets are drawn. A mesh with no primitives is not linked, as the validator reads the list as
+    none, so a node of it names neither of the nodes' link rules below;
   - **a primitive's own,** in the validator's order: each attribute name glTF does not define, as its attributes are
     read, `MESH_PRIMITIVE_INVALID_ATTRIBUTE` at it: a semantic not glTF's, upper case, an index with a leading zero or
-    none, or a second `_`, where a name starting `_` is the application's own; then, at its `attributes`, no `POSITION`,
-    `MESH_PRIMITIVE_NO_POSITION`; a `TANGENT` with no `NORMAL` beside it, `MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL` at the
-    `TANGENT`; a set not numbered from 0 with no gap, COLOR, JOINTS, WEIGHTS and TEXCOORD in turn,
-    `MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY`; and its JOINTS sets other in number than its WEIGHTS sets, a broken
-    set counting none, `MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH`; then its `targets`, an empty list `EMPTY_ENTITY` at it,
-    else each target in turn, an empty one `EMPTY_ENTITY` at it, and each name a morph target cannot have, an
-    attribute's but no JOINTS or WEIGHTS set, `MESH_PRIMITIVE_INVALID_ATTRIBUTE` at it, a list holding an empty target
-    read as none; then each of its `EXT_mesh_features` feature ID textures' `texCoord` below 0, its
+    none, or a second `_`, where a name starting `_` is the application's own; then, at its `attributes`, none,
+    `EMPTY_ENTITY`, else no `POSITION`, `MESH_PRIMITIVE_NO_POSITION`; a `TANGENT` with no `NORMAL` beside it,
+    `MESH_PRIMITIVE_TANGENT_WITHOUT_NORMAL` at the `TANGENT`; a set not numbered from 0 with no gap, COLOR, JOINTS,
+    WEIGHTS and TEXCOORD in turn, `MESH_PRIMITIVE_INDEXED_SEMANTIC_CONTINUITY`; and its JOINTS sets other in number than
+    its WEIGHTS sets, a broken set counting none, `MESH_PRIMITIVE_JOINTS_WEIGHTS_MISMATCH`; then its `targets`, an empty
+    list `EMPTY_ENTITY` at it, else each target in turn, an empty one `EMPTY_ENTITY` at it, and each name a morph target
+    cannot have, an attribute's but no JOINTS or WEIGHTS set, `MESH_PRIMITIVE_INVALID_ATTRIBUTE` at it, a list holding
+    an empty target read as none; then each of its `EXT_mesh_features` feature ID textures' `texCoord` below 0, its
     `KHR_texture_transform`'s before its own, `VALUE_NOT_IN_RANGE` at it, which the validator does not read; then a
     count of morph targets other than its mesh's first primitive's, a list read as none counting none,
     `MESH_PRIMITIVES_UNEQUAL_TARGETS_COUNT` at its `targets` where it has some, else at the primitive. A set below 0 is
     held to none;
-  - **a node's,** a `skin` on a node with no `mesh`, `UNSATISFIED_DEPENDENCY` at it; then a note: a `matrix` that is the
-    identity, `NODE_MATRIX_DEFAULT` at it, compared in float32, as the validator holds a matrix. A node's other rules
-    are refused as it is read (below).
+  - **a node's,** its `children`, then its `weights`, empty, `EMPTY_ENTITY` at each, its weights read for that alone
+    until the morph targets are drawn; a `skin` on a node with no `mesh`, `UNSATISFIED_DEPENDENCY` at it; then a note: a
+    `matrix` that is the identity, `NODE_MATRIX_DEFAULT` at it, compared in float32, as the validator holds a matrix. A
+    node's other rules are refused as it is read (below).
+  - **a scene's,** its `nodes` empty, `EMPTY_ENTITY` at it, before its extensions;
   - **a skin's,** its `joints` empty, `EMPTY_ENTITY` at it, else each joint the list names before, `DUPLICATE_ELEMENTS`
     at it;
   - **a light's,** in the validator's order: each `color` number outside 0 to 1 and a negative `intensity`,
@@ -1555,7 +1562,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     a set, with no rule for `UNSIGNED_INT`; and its data's alignment and its view's `byteStride`, as an attribute's;
   - **then each node's,** as the nodes are linked, at the node: a `skin` beside a mesh no primitive of which has a
     JOINTS set, a broken or unpaired set counting none, `NODE_SKIN_WITH_NON_SKINNED_MESH`, and a mesh one primitive of
-    which has one on a node with no `skin`, `NODE_SKINNED_MESH_WITHOUT_SKIN`, a Warning;
+    which has one on a node with no `skin`, `NODE_SKINNED_MESH_WITHOUT_SKIN`, a Warning, neither of a mesh with no
+    primitives;
   - **then each skin's,** as the skins are linked: its joints with no common root, a node each of them is or descends
     from, walked as the validator walks them, which starts again from a joint where the joints before it leave none,
     `SKIN_NO_COMMON_ROOT` at its `joints`; then at its `inverseBindMatrices`, their accessor used before for another
@@ -1564,7 +1572,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `SKIN_IBM_INVALID_FORMAT`; and a count below its joints', `INVALID_IBM_ACCESSOR_COUNT`; then a `skeleton` that is no
     common root of its joints, `SKIN_SKELETON_INVALID`;
   - **then an animation's,** as the file is linked, a note: a sampler no channel of that animation names,
-    `UNUSED_OBJECT` at `/animations/i/samplers/k`;
+    `UNUSED_OBJECT` at `/animations/i/samplers/k`, of an animation with channels and samplers;
   - **then each channel target's `KHR_animation_pointer`** that `extensionsUsed` lists, after every animation's, in the
     file's order, a note, `INCOMPLETE_EXTENSION_SUPPORT` at it, as the validator links it as an animation's extension
     (`lib/src/ext/KHR_animation_pointer/khr_animation_pointer.dart:46`): the loader checks none of the extension's own
@@ -1591,11 +1599,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     view, its KHR_materials_variants mappings their variants and materials where the file's extensions give
     KHR_materials_variants, and its EXT_mesh_features feature ID textures their textures, a node its children, mesh,
     camera, skin and light and its EXT_mesh_gpu_instancing attributes their accessors, a buffer view's
-    EXT_meshopt_compression its buffer, a skin its joints and inverse bind matrices, an animation its channels' nodes
-    and its samplers' accessors, a scene its nodes, and the root's EXT_structural_metadata its property tables'
-    properties' buffer views and its property textures' properties' textures. A skin's `skeleton` names no node, as the
-    validator reads it. An object named by one that is itself unused is named all the same, the validator's one step.
-    The cameras or the lights are not listed where `loadCameras()` or `loadLights()` turns them off.
+    EXT_meshopt_compression its buffer, a skin its joints and inverse bind matrices, an animation with channels and
+    samplers its channels' nodes and its samplers' accessors, a scene its nodes, and the root's EXT_structural_metadata
+    its property tables' properties' buffer views and its property textures' properties' textures. A skin's `skeleton`
+    names no node, as the validator reads it. An object named by one that is itself unused is named all the same, the
+    validator's one step. The cameras or the lights are not listed where `loadCameras()` or `loadLights()` turns them
+    off.
   - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's
     `byteLength` padded to 4, `BUFFER_GLB_CHUNK_TOO_BIG` at the buffer, as the validator finds it as it loads the
     file's resources.

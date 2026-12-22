@@ -391,7 +391,7 @@ type enum GLTFRule {
     ValueNotInRange,                               // a light's colour number outside 0 to 1, a negative intensity, a
                                                    // directional light's range of 0 or less
     ExtraProperty,                                 // a directional light's range, a spot on a light that is not one
-    UndefinedProperty,                             // a spot light without its spot
+    UndefinedProperty,                             // a spot light without its spot, or a list an extension requires left out
     AccessorInvalidSign,                           // a TANGENT's w other than 1 or -1
     MeshPrimitiveNoPosition,                       // a primitive with no POSITION
     MeshPrimitiveTangentWithoutNormal,             // a TANGENT with no NORMAL beside it
@@ -744,6 +744,7 @@ type resource GLTFIssue {
     friend animationReadIssues[holding];
     friend emptyListIssue[holding];
     friend emptyMemberIssue[holding];
+    friend leftOutIssue[holding];
     friend pointerNoteIssues[holding];
     friend accessorLinkIssues[holding];
     friend imageLinkIssues[holding];
@@ -3942,6 +3943,17 @@ fn void emptyMemberIssue(bool empty, const ref string at, const ref string item,
     }
 }
 
+// UNDEFINED_PROPERTY at the extension `at` where `left` says it leaves out `list`, the list glTF requires inside it,
+// added to `out`: glTF-Validator names it at the extension where `getMapList` finds no list (40a561d,
+// `lib/src/utils.dart:517`), at the place its EMPTY_ENTITY would be, and the list is read as none, as three.js r187
+// reads it (kyoten's rendering.md § Decided, 2026-12-22, the owner's "Name it, read empty").
+fn void leftOutIssue(bool left, const ref string at, const ref string list, ref DynamicArray<GLTFIssue> out) {
+    if (left) {
+        out.add(item: GLTFIssue.holding(rule: GLTFRule::UndefinedProperty, pointer: copy at,
+                                        what: "its ${list}, which glTF requires, are left out, and read as none"));
+    }
+}
+
 // Whether the file gives `list` with no numbers in it: false where it gives none.
 fn bool givenEmpty(const ref Optional<DynamicArray<float64>> list) {
     return match (list) { case Some(value: l): l.length() == 0; case None: false; };
@@ -4364,10 +4376,10 @@ fn void sceneReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out
 // What the file's own extensions break, added to `out` as glTF-Validator reads them, last of the file (40a561d,
 // `lib/src/base/gltf.dart:198`), in the order the file gives them: each extensionsUsed does not list, as
 // `extensionIssues` names it; at KHR_lights_punctual's place its lights', as `lightIssues` holds them, then the names
-// within it, where `lights` says they are built; and at KHR_materials_variants' place its variants given empty, as
-// `emptyMemberIssue` names them, the names within each of its variants, then within it; each where the list names it,
-// as the validator reads nothing inside an extension the list does not, and reads an extension's `extensions` last of
-// it.
+// within it, where `lights` says they are built; and at KHR_materials_variants' place its variants left out, as
+// `leftOutIssue` names them, or given empty, as `emptyMemberIssue` names them, the names within each of its variants,
+// then within it; each where the list names it, as the validator reads nothing inside an extension the list does not,
+// and reads an extension's `extensions` last of it.
 fn void rootExtensionIssues(const ref GltfJson json, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
     DynamicArray<GltfExtensionName> names = json.extensionNameList();
     for (isize k = 0; k < names.length(); k = k + 1) {
@@ -4380,6 +4392,7 @@ fn void rootExtensionIssues(const ref GltfJson json, bool lights, bool notes, re
             }
         }
         if (names[k].name() == "KHR_materials_variants" && validatorLoads(json: json, name: names[k].name())) {
+            leftOutIssue(left: json.variantsLeftOut(), at: "/extensions/KHR_materials_variants", list: "variants", out: ref out);
             emptyMemberIssue(empty: json.variantsGivenEmpty(), at: "/extensions/KHR_materials_variants/variants", item: "variant", out: ref out);
             for (isize v = 0; v < json.variantCount(); v = v + 1) {
                 extensionIssues(json: json, names: json.variantNameList(k: v), at: "/extensions/KHR_materials_variants/variants/${v}",
@@ -4391,15 +4404,16 @@ fn void rootExtensionIssues(const ref GltfJson json, bool lights, bool notes, re
 }
 
 // The names within `primitive`'s KHR_materials_variants, at `at`, as glTF-Validator reads them last of each object
-// (40a561d, `lib/src/ext/KHR_materials_variants/khr_materials_variants.dart`), each added to `out`: its mappings given
-// empty, then each mapping's variants given empty, as `emptyMemberIssue` names them, and its names, as
-// `extensionIssues` names them; then its own.
+// (40a561d, `lib/src/ext/KHR_materials_variants/khr_materials_variants.dart`), each added to `out`: its mappings left
+// out, as `leftOutIssue` names them, or given empty, then each mapping's variants given empty, as `emptyMemberIssue`
+// names them, and its names, as `extensionIssues` names them; then its own.
 fn void mappingNameIssues(const ref GltfJson json, const ref GltfPrimitiveJson primitive, const ref string at,
                           ref DynamicArray<GLTFIssue> out) {
     match (primitive.extensionsOf()) {
         case Some(value: e): {
             match (e.variantsOf()) {
                 case Some(value: v): {
+                    leftOutIssue(left: v.mappingsLeftOut(), at: at, list: "mappings", out: ref out);
                     emptyMemberIssue(empty: v.mappingsGivenEmpty(), at: at + "/mappings", item: "mapping", out: ref out);
                     for (isize k = 0; k < v.mappingList().length(); k = k + 1) {
                         emptyMemberIssue(empty: v.mappingList()[k].variantList().length() == 0, at: at + "/mappings/${k}/variants",
@@ -4952,14 +4966,15 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
 
 // What the file's lights break of glTF's rules where `lights` says they are built, each light's in glTF-Validator's
 // order (40a561d, `lib/src/ext/KHR_lights_punctual/khr_lights_punctual.dart`, with `getFloat` and `getFloatList` in
-// `lib/src/utils.dart`): its lights given empty, as `emptyMemberIssue` names them; then each colour number outside 0 to
-// 1, a negative intensity, a spot light without its spot or a spot on a light that is not one, then a directional
-// light's range, out of range at 0 or less, as the validator's `exclMin`, and else unused, each added to `out`, the two
-// unused ones, notes, only where `notes` asks for them; a spot light's spot's extensions, after its spot, and each
-// light's own, last of it, as `extensionIssues` names them. For a file the refusals have held to glTF's rules, so a
-// colour is three numbers.
+// `lib/src/utils.dart`): its lights left out, as `leftOutIssue` names them, or given empty, as `emptyMemberIssue` names
+// them; then each colour number outside 0 to 1, a negative intensity, a spot light without its spot or a spot on a
+// light that is not one, then a directional light's range, out of range at 0 or less, as the validator's `exclMin`, and
+// else unused, each added to `out`, the two unused ones, notes, only where `notes` asks for them; a spot light's spot's
+// extensions, after its spot, and each light's own, last of it, as `extensionIssues` names them. For a file the
+// refusals have held to glTF's rules, so a colour is three numbers.
 fn void lightIssues(const ref GltfJson json, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
     if (!lights) { return; }
+    leftOutIssue(left: json.lightsLeftOut(), at: "/extensions/KHR_lights_punctual", list: "lights", out: ref out);
     emptyMemberIssue(empty: json.lightsGivenEmpty(), at: "/extensions/KHR_lights_punctual/lights", item: "light", out: ref out);
     for (isize i = 0; i < json.lightCount(); i = i + 1) {
         string at = "/extensions/KHR_lights_punctual/lights/${i}";

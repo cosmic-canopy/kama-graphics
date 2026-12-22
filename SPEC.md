@@ -1509,14 +1509,16 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **a scene's,** its `nodes` empty, `EMPTY_ENTITY` at it, before its extensions;
   - **a skin's,** its `joints` empty, `EMPTY_ENTITY` at it, else each joint the list names before, `DUPLICATE_ELEMENTS`
     at it;
-  - **a light's,** in the validator's order, after the file's `lights` empty, `EMPTY_ENTITY` at it: each `color` number
-    outside 0 to 1 and a negative `intensity`, `VALUE_NOT_IN_RANGE` at it; a spot light without its `spot`,
-    `UNDEFINED_PROPERTY` at the light, read with its cone's defaults, or a `spot` on a light that is not one,
-    `EXTRA_PROPERTY` at it, a note; and a directional light's `range`, `VALUE_NOT_IN_RANGE` at 0 or less, as the
-    validator's `exclMin`, else `EXTRA_PROPERTY`, a note;
-  - **`KHR_materials_variants`',** where the validator loads it: the file's `variants` empty, at the extension's place
-    among the root's, and a primitive's `mappings` empty, then each mapping's `variants` empty, before the mapping's
-    extensions, at the extension's place among the primitive's, `EMPTY_ENTITY` at each;
+  - **a light's,** in the validator's order, after the file's `lights` left out, `UNDEFINED_PROPERTY` at the extension,
+    read as none (kyoten's rendering.md § Decided, 2026-12-22, the owner's "Name it, read empty"), or empty,
+    `EMPTY_ENTITY` at it: each `color` number outside 0 to 1 and a negative `intensity`, `VALUE_NOT_IN_RANGE` at it; a
+    spot light without its `spot`, `UNDEFINED_PROPERTY` at the light, read with its cone's defaults, or a `spot` on a
+    light that is not one, `EXTRA_PROPERTY` at it, a note; and a directional light's `range`, `VALUE_NOT_IN_RANGE` at 0
+    or less, as the validator's `exclMin`, else `EXTRA_PROPERTY`, a note;
+  - **`KHR_materials_variants`',** where the validator loads it: the file's `variants`, at the extension's place among
+    the root's, and a primitive's `mappings`, at the extension's place among the primitive's, each left out,
+    `UNDEFINED_PROPERTY` at the extension, read as none, or empty, `EMPTY_ENTITY` at it; then each mapping's `variants`
+    empty, before the mapping's extensions, `EMPTY_ENTITY` at it;
   - **the root's `EXT_structural_metadata`'s,** which the validator does not read: each property texture's properties'
     `texCoord` below 0, its `KHR_texture_transform`'s before its own, `VALUE_NOT_IN_RANGE` at it, each texture and
     property in the file's order. A set below 0 is held to none;

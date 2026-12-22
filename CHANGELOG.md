@@ -5,6 +5,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `KHR_MATERIALS_VOLUME_NO_TRANSMISSION`,** a Warning at a material's `KHR_materials_volume` with no
+  `KHR_materials_transmission`, as glTF-Validator names it as it links the materials' extensions, none where the
+  material has an extension the validator does not load (kyoten's rendering.md § Decided, 2026-12-22, the owner's "Name
+  it now").
 - **Added: the rules that read a node's and a mesh's `weights`** (kyoten's rendering.md § Decided, 2026-12-22, the
   owner's "Name them now"), each as glTF-Validator names it, in its order: a node's `weights` without a `mesh`,
   `UNSATISFIED_DEPENDENCY` at them, after its `skin`'s; a mesh's not as many as its first primitive's morph targets,

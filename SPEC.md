@@ -1535,6 +1535,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `target` or a sparse accessor's, `BUFFER_VIEW_TARGET_OVERRIDE`, then on a view with a `byteStride`,
     `IMAGE_BUFFER_VIEW_WITH_BYTESTRIDE` (kyoten's rendering.md § Decided, 2026-12-20, the owner's entries on the image
     rules and on an image's other rules that read no image);
+  - **then each material's extensions',** as the validator links them, in the file's order: a `KHR_materials_volume`
+    on a material with no `KHR_materials_transmission`, `KHR_MATERIALS_VOLUME_NO_TRANSMISSION` at it, a Warning, none
+    where the material has an extension the validator does not load, which it keeps unread, an object or not, so it
+    cannot tell whether that one lets light through (`lib/src/ext/KHR_materials_volume/khr_materials_volume.dart:86`;
+    kyoten's rendering.md § Decided, 2026-12-22, the owner's "Name it now");
   - **then each primitive's `KHR_materials_variants` mappings',** before the rest of that primitive's issues, as the
     validator links a primitive's extensions before the primitive (`lib/src/base/mesh.dart:86-97`), where
     `extensionsUsed` lists the extension and the file's `extensions` gives it (kyoten's rendering.md § Decided,

@@ -430,6 +430,7 @@ type enum GLTFRule {
     AccessorWeightsNonNormalized,                  // a skinned vertex's weights not summing to 1
     AccessorJointsUsedZeroWeight,                  // a skinned vertex's joint other than 0 with a weight of 0
     MaterialAlphaCutoffInvalidMode,                // an alphaCutoff where alphaMode is not MASK
+    KhrMaterialsVolumeNoTransmission,              // a material's volume without its transmission
     BufferViewTooBigByteStride,                    // a view's byteStride past its byteLength
     ValueNotInList,                                // a view's target glTF does not define, an image's type the file
                                                    // does not allow, a channel target's path or an animation
@@ -558,6 +559,7 @@ fn GLTFSeverity severityOf(GLTFRule rule) {
         case AccessorWeightsNonNormalized: GLTFSeverity::Error;
         case AccessorJointsUsedZeroWeight: GLTFSeverity::Warning;
         case MaterialAlphaCutoffInvalidMode: GLTFSeverity::Warning;
+        case KhrMaterialsVolumeNoTransmission: GLTFSeverity::Warning;
         case BufferViewTooBigByteStride: GLTFSeverity::Error;
         case ValueNotInList: GLTFSeverity::Warning;
         case BufferViewInvalidByteStride: GLTFSeverity::Error;
@@ -675,6 +677,7 @@ fn string codeOf(GLTFRule rule) {
         case AccessorWeightsNonNormalized: "ACCESSOR_WEIGHTS_NON_NORMALIZED";
         case AccessorJointsUsedZeroWeight: "ACCESSOR_JOINTS_USED_ZERO_WEIGHT";
         case MaterialAlphaCutoffInvalidMode: "MATERIAL_ALPHA_CUTOFF_INVALID_MODE";
+        case KhrMaterialsVolumeNoTransmission: "KHR_MATERIALS_VOLUME_NO_TRANSMISSION";
         case BufferViewTooBigByteStride: "BUFFER_VIEW_TOO_BIG_BYTE_STRIDE";
         case ValueNotInList: "VALUE_NOT_IN_LIST";
         case BufferViewInvalidByteStride: "BUFFER_VIEW_INVALID_BYTE_STRIDE";
@@ -760,6 +763,7 @@ type resource GLTFIssue {
     friend emptyMemberIssue[holding];
     friend leftOutIssue[holding];
     friend weightsCountIssue[holding];
+    friend materialLinkIssues[holding];
     friend unusedWeightsIssues[holding];
     friend pointerNoteIssues[holding];
     friend accessorLinkIssues[holding];
@@ -4572,6 +4576,32 @@ fn void imageLinkIssues(const ref GltfJson json, ref Uses uses, ref DynamicArray
     }
 }
 
+// What the file's materials' extensions break as glTF-Validator links them (40a561d, `lib/src/base/gltf.dart:224-256`),
+// after the textures and the materials and before the meshes, each added to `out` in the file's order: a
+// KHR_materials_volume the validator loads on a material with no KHR_materials_transmission,
+// KHR_MATERIALS_VOLUME_NO_TRANSMISSION at it (`lib/src/ext/KHR_materials_volume/khr_materials_volume.dart:86`;
+// kyoten's rendering.md § Decided, 2026-12-22, the owner's "Name it now"), none where the material has an extension the
+// validator does not load, which its `getExtensions` keeps as a map, an object or not (`lib/src/utils.dart:545-551`,
+// `getMap`'s `:204`), so it cannot tell whether that one lets light through. One it loads and has no material reader
+// for, UNEXPECTED_EXTENSION_OBJECT, it does not keep, so that hides nothing.
+fn void materialLinkIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
+    if (!validatorLoads(json: json, name: "KHR_materials_volume")) { return; }
+    for (isize i = 0; i < json.materialCount(); i = i + 1) {
+        DynamicArray<GltfExtensionName> names = json.materialAt(at: i).extensionNameList();
+        bool volume = false;
+        bool through = false;
+        for (isize n = 0; n < names.length(); n = n + 1) {
+            string name = copy names[n].name();
+            if (name == "KHR_materials_volume") { volume = true; }
+            else if (name == "KHR_materials_transmission" || !validatorLoads(json: json, name: name)) { through = true; }
+        }
+        if (volume && !through) {
+            out.add(item: GLTFIssue.holding(rule: GLTFRule::KhrMaterialsVolumeNoTransmission, pointer: "/materials/${i}/extensions/KHR_materials_volume",
+                                            what: "the material has no KHR_materials_transmission, which a volume needs to let light through its surface"));
+        }
+    }
+}
+
 // What the file's textures break once its images are read, as glTF-Validator's `validateResources` finds it (40a561d,
 // `lib/src/base/gltf.dart:403-430`), last, after the accessors' data
 // (`lib/src/data_access/resources_loader.dart:68-80`), each added to `out`: first each texture's own source of a type
@@ -5862,6 +5892,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     Uses uses = Uses.of(json: parser.document(), notes: notes);
     accessorLinkIssues(json: parser.document(), uses: ref uses, out: ref issues);
     imageLinkIssues(json: parser.document(), uses: ref uses, out: ref issues);
+    materialLinkIssues(json: parser.document(), out: ref issues);
     AccessorData data = AccessorData.of(json: parser.document(), notes: notes);
     Result<BuiltMeshes, GLTFError> meshes = parser.buildMeshes(uses: ref uses, data: ref data, issues: ref issues);
     BuiltMeshes kept = match (give meshes) {

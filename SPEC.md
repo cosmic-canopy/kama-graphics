@@ -1114,7 +1114,23 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   or one with a space, `a b.bin`, is asked for as it is written, as the URL Standard's parser escapes such a byte
   rather than refusing it. A `%` without two hex digits after it is refused, and so is a name that does not decode to
   UTF-8. A data URI, its scheme in any case (`data:`, `DATA:`), is never asked for, since the loader decodes it.
-  `NoFiles` refuses every read, for a model that names no file.
+  `NoFiles` refuses every read, for a model that names no file. `AssetFiles.beside(model:)` reads each through
+  `std::asset`, beside the model `model`, an asset's name, as `resolveBeside` names it, and a URI that names no asset
+  is `Unsupported`.
+- **`resolveBeside(model:, uri:)` names the asset a URI names beside its model,** as three.js r187's
+  `LoaderUtils.resolveURL` leaves it to the browser: the URI resolved against the model's name by RFC 3986 § 5.2, the
+  assets' root its root (kyoten's rendering.md § Decided, 2026-12-21). A path from the root, `/g`, starts at the
+  assets' root; dot segments are removed, one above the root left at it (§ 5.2.4); and an empty URI names the model
+  itself. A URI with a scheme (§ 3.1: `https:`, `file:`, `C:`) or an authority (`//host`, § 3.2) names none, so it
+  gives `None`. The URI is the one a resolver is asked for, its percent-escapes decoded, so its `?` and `#` are its
+  name's own, as its spaces are, and a first segment with a `:` after its first character reads as a scheme: RFC 3986
+  has such a file written `./a:b`.
+- **`GLTFLoader.load(path:)` reads the model the asset `path` holds, as three.js's `load` but synchronous,** through
+  `std::asset`, which reads a file packed with the program the same way on every host, natively beside the program and
+  on the web preloaded with the page, its files read beside it through `AssetFiles`, then as `parse` reads it. It is
+  for a one-shot program; a program that reads its models another way, as kyoten reads its content layer, calls
+  `parse`. A model `std::asset` cannot read, one it does not have or a name it does not take, is refused as a `File`,
+  naming it.
 - **`GLTFLoader.parse(bytes:, resolver:)` reads glTF 2.0, as three.js's `parse`,** from a `.gltf`'s JSON or a `.glb`.
   It gives a `GLTF` or the `GLTFError` that says why not:
   - **a `.glb`'s chunks:** the first is the JSON and a BIN chunk may follow, which is the first buffer when that buffer

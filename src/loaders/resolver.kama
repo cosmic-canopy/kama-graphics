@@ -1,10 +1,10 @@
 // The files a loader reads beside a model, through the caller (kyoten's rendering.md § Decided, 2026-12-13, GFX-2's
 // first part): a loader never fetches. A program hands `parse` a `Resolver`, which reads each file the model names, a
 // glTF's external buffers first: from a program's packed assets, a content layer, a file system or a network, as the
-// program chooses.
+// program chooses. `AssetFiles` reads them from the program's packed assets, as `GLTFLoader.load` does.
 
-import { std::collections::DynamicArray, std::io::IoError, std::io::IoErrorKind };
-export { Resolver, NoFiles };
+import { std::collections::DynamicArray, std::io::IoError, std::io::IoErrorKind, std::asset::read as readAsset };
+export { Resolver, NoFiles, AssetFiles, resolveBeside };
 
 // What reads the files a model names. `uri` is the reference as the model wrote it, relative to the model, its
 // percent-escapes decoded (`sub%20dir/a.bin` is asked for as `sub dir/a.bin`); a `data:` URI is never asked for, since
@@ -19,4 +19,100 @@ type resource NoFiles implements Resolver {
     public fn Result<DynamicArray<uint8>, IoError> read(const ref string uri) {
         return Result::Err(error: IoError.make(kind: IoErrorKind::NotFound));
     }
+}
+
+// What `GLTFLoader.load` reads a model's files through, and what a program's own `parse` may: each file a uri names,
+// read through std::asset beside the model `model`, an asset's name, as `resolveBeside` names it. A uri that names no
+// asset, one with a scheme or an authority, is `Unsupported`, as cgltf refuses one holding `://` (`cgltf.h:1534`).
+type resource AssetFiles implements Resolver {
+    string model;
+
+    public ctor beside(const ref string model) { this.model = copy model; }
+
+    public fn Result<DynamicArray<uint8>, IoError> read(const ref string uri) {
+        Optional<string> name = resolveBeside(model: this.model, uri: uri);
+        return match (give name) {
+            case Some(value: n): readAsset(name: n);
+            case None: Result::Err(error: IoError.make(kind: IoErrorKind::Unsupported));
+        };
+    }
+}
+
+// The asset the uri `uri` names beside the model `model`, an asset's name: the uri resolved against the model's name by
+// RFC 3986 § 5.2, the assets' root its root, as a browser resolves three.js r187's on the web (`LoaderUtils.resolveURL`
+// joins a relative URL to its path and leaves the rest to the browser; kyoten's rendering.md § Decided, 2026-12-21). A
+// path from the root, `/g`, starts at the assets' root, dot segments are removed and one above the root is left at it
+// (§ 5.2.4), and an empty uri names the model itself. None for a uri with a scheme (§ 3.1: `https:`, `file:`, `C:`) or
+// an authority (`//host`, § 3.2), which names no asset. `uri` is the one a resolver is asked for, its percent-escapes
+// decoded, so its `?` and `#` are its name's own, as its spaces are, and a first segment with a `:` after its first
+// character reads as a scheme: RFC 3986 has such a file written `./a:b`.
+fn Optional<string> resolveBeside(const ref string model, const ref string uri) {
+    if (hasScheme(uri: uri) || uri.startsWith(prefix: "//")) { return Optional::None; }
+    string merged = "";
+    if (uri.startsWith(prefix: "/")) {
+        merged = copy uri;
+    } else if (uri.isEmpty()) {
+        merged = "/" + model;
+    } else {
+        merged = "/" + model.substring(start: 0, end: lastSlash(text: model) + 1) + uri;   // § 5.2.3, the merge
+    }
+    string path = removeDotSegments(path: merged);
+    return Optional::Some(value: path.substring(start: 1, end: path.length()));
+}
+
+// Whether `uri` starts with a scheme, RFC 3986 § 3.1's `ALPHA *( ALPHA / DIGIT / "+" / "-" / "." ) ":"`.
+fn bool hasScheme(const ref string uri) {
+    for (isize i = 0; i < uri.length(); i = i + 1) {
+        uint8 c = uri[i];
+        if (c == 58ui8) { return i > 0; }                                                  // ':'
+        bool letter = (c >= 65ui8 && c <= 90ui8) || (c >= 97ui8 && c <= 122ui8);
+        bool other = (c >= 48ui8 && c <= 57ui8) || c == 43ui8 || c == 45ui8 || c == 46ui8;  // a digit, '+', '-', '.'
+        if (!letter && (i == 0 || !other)) { return false; }
+    }
+    return false;
+}
+
+// The byte offset of `text`'s last `/`, -1 where it has none.
+fn isize lastSlash(const ref string text) {
+    for (isize i = text.length() - 1; i >= 0; i = i - 1) {
+        if (text[i] == 47ui8) { return i; }
+    }
+    return -1;
+}
+
+// `path` without its last segment and the `/` before it, as RFC 3986 § 5.2.4's C takes one from its output.
+fn string withoutLastSegment(const ref string path) {
+    isize cut = lastSlash(text: path);
+    return path.substring(start: 0, end: cut < 0 ? 0 : cut);
+}
+
+// RFC 3986 § 5.2.4's remove_dot_segments, over a path that starts with `/`.
+fn string removeDotSegments(const ref string path) {
+    string input = copy path;
+    string output = "";
+    while (!input.isEmpty()) {
+        isize n = input.length();
+        if (input.startsWith(prefix: "../")) {                                             // A
+            input = input.substring(start: 3, end: n);
+        } else if (input.startsWith(prefix: "./")) {
+            input = input.substring(start: 2, end: n);
+        } else if (input.startsWith(prefix: "/./")) {                                      // B
+            input = input.substring(start: 2, end: n);
+        } else if (input == "/.") {
+            input = "/";
+        } else if (input.startsWith(prefix: "/../")) {                                     // C
+            input = input.substring(start: 3, end: n);
+            output = withoutLastSegment(path: output);
+        } else if (input == "/..") {
+            input = "/";
+            output = withoutLastSegment(path: output);
+        } else if (input == "." || input == "..") {                                        // D
+            input = "";
+        } else {                                                                           // E: a segment, its `/` too
+            isize end = match (input.findFrom(substring: "/", start: 1)) { case Some(value: k): k; case None: n; };
+            output = output + input.substring(start: 0, end: end);
+            input = input.substring(start: end, end: n);
+        }
+    }
+    return output;
 }

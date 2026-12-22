@@ -1364,6 +1364,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `EXT_texture_avif`, `KHR_accessor_float16` and `_float64`, `KHR_draco_mesh_compression`,
     `KHR_materials_diffuse_transmission`, `KHR_mesh_primitive_restart`, `KHR_texture_basisu` and `KHR_xmp_json_ld`. The
     validator names those 12 `UNSUPPORTED_EXTENSION`, and the loader does not;
+  - **a root list the file gives empty,** `EMPTY_ENTITY` at it, an Error, first among its kind's, as glTF-Validator
+    reads each collection in turn (its `lib/src/base/gltf.dart`'s `toSafeList`; kyoten's rendering.md § Decided,
+    2026-12-21, the owner's "Everywhere"): `accessors`, `animations`, `buffers`, `bufferViews`, `cameras`, `images`,
+    `materials`, `meshes`, `nodes`, `samplers`, `scenes`, `skins` and `textures`, whatever order the file gives them
+    in, `cameras` not listed where `loadCameras()` is off. A list left out names nothing;
   - **an object's extension that `extensionsUsed` does not list,** `UNDECLARED_EXTENSION` at it, its name escaped, each
     once in the order the object first gives it, at the object's place in what the validator finds as it reads the file
     (kyoten's rendering.md § Decided, 2026-12-19, the owner's "Hand-read names now"): the asset's after the file's own

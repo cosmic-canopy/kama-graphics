@@ -1291,7 +1291,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   `KHR_texture_basisu` gives, after its `source` and `sampler`, in that order; the texture each of the 17 maps of the
   material extensions that name one gives, after the material's own five maps; a primitive's
   `KHR_draco_mesh_compression` `bufferView`, then its `KHR_materials_variants` mappings' `variants` and `material`, each
-  mapping's variants before its material, after the primitive's own members, then its `EXT_mesh_features` feature ID
+  mapping's variants before its material, after the primitive's own members, where the file's `extensions` gives
+  `KHR_materials_variants`, a mapping in a file that gives none linked to nothing, as the validator links it (kyoten's
+  rendering.md § Decided, 2026-12-21, the owner's "Follow validator"), then its `EXT_mesh_features` feature ID
   textures' `texture` `index`, each feature ID in the file's order; a node's `EXT_mesh_gpu_instancing`
   attributes' accessors, after its `mesh`; a buffer view's `EXT_meshopt_compression` `buffer`, held where its view
   is, after the view's own members; and the root's `EXT_structural_metadata`, held after every texture map, texture and
@@ -1489,7 +1491,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `extensionsUsed` lists the extension and the file's `extensions` gives it (kyoten's rendering.md § Decided,
     2026-12-21, the owner's entry on a mapping's sets): each mapping in its order, its material's maps read as the
     primitive's own material's are below, one past the primitive's TEXCOORD sets `MESH_PRIMITIVE_TOO_FEW_TEXCOORDS` at
-    the mapping's `material`, else that set read;
+    the mapping's `material`, else that set read; and where `extensionsUsed` lists the extension and the file's
+    `extensions` does not give it, `UNSATISFIED_DEPENDENCY` at each mapping, nothing of it linked (the same day's
+    entry, "Follow validator");
   - **then each primitive's attributes',** in the file's order, each attribute's in this order:
     - its accessor used as indices too, `ACCESSOR_USAGE_OVERRIDE`, then its view used for indices, a sparse
       accessor's or an image too, `BUFFER_VIEW_TARGET_OVERRIDE`, or its view's first use with no `target`,
@@ -1565,23 +1569,23 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `NODE_SKINNED_MESH_PARENT_TRANSFORMS`, a Warning; a parent, `NODE_SKINNED_MESH_NON_ROOT`, a note; and a scene that
     holds it without the root of its joints' common roots, `NODE_SKIN_NO_SCENE`, the first such scene named, a skin
     whose joints have no common root naming none; then each object nothing the loader reads names, `UNUSED_OBJECT` at
-    it, a note, in the validator's order,
-    the accessors, buffers, buffer views, cameras, images, materials, meshes, nodes, samplers, skins and textures, then
-    the lights and KHR_materials_variants' variants, at `/extensions/KHR_materials_variants/variants/i`, in the order
-    the file's `extensions` gives the two, as the validator links them. What names an object is what the loader reads: a
-    view names its buffer, an accessor and its sparse parts their views, an image its view, a texture its image and
-    sampler and the image EXT_texture_avif, EXT_texture_webp or KHR_texture_basisu gives it, a material its five maps
-    and the 17 of its extensions that name textures, KHR_materials_anisotropy's, clearcoat's, diffuse_transmission's,
-    iridescence's, pbrSpecularGlossiness', retroreflection's, sheen's, specular's, transmission's and volume's, a
-    primitive its attributes', indices', targets' accessors, a list of targets read as none naming none, and its
-    material, its KHR_draco_mesh_compression its buffer view, its KHR_materials_variants mappings their variants and
-    materials and its EXT_mesh_features feature ID textures their textures, a node its children, mesh, camera, skin and
-    light and its EXT_mesh_gpu_instancing attributes their accessors, a buffer view's EXT_meshopt_compression its
-    buffer, a skin its joints and inverse bind matrices, an animation its channels' nodes and its samplers' accessors, a
-    scene its nodes, and the root's EXT_structural_metadata its property tables' properties' buffer views and its
-    property textures' properties' textures. A skin's `skeleton` names no node, as the validator reads it. An object
-    named by one that is itself unused is named all the same, the validator's one step. The cameras or the lights are
-    not listed where `loadCameras()` or `loadLights()` turns them off.
+    it, a note, in the validator's order, the accessors, buffers, buffer views, cameras, images, materials, meshes,
+    nodes, samplers, skins and textures, then the lights and KHR_materials_variants' variants, at
+    `/extensions/KHR_materials_variants/variants/i`, in the order the file's `extensions` gives the two, as the
+    validator links them. What names an object is what the loader reads: a view names its buffer, an accessor and its
+    sparse parts their views, an image its view, a texture its image and sampler and the image EXT_texture_avif,
+    EXT_texture_webp or KHR_texture_basisu gives it, a material its five maps and the 17 of its extensions that name
+    textures, KHR_materials_anisotropy's, clearcoat's, diffuse_transmission's, iridescence's, pbrSpecularGlossiness',
+    retroreflection's, sheen's, specular's, transmission's and volume's, a primitive its attributes', indices', targets'
+    accessors, a list of targets read as none naming none, and its material, its KHR_draco_mesh_compression its buffer
+    view, its KHR_materials_variants mappings their variants and materials where the file's extensions give
+    KHR_materials_variants, and its EXT_mesh_features feature ID textures their textures, a node its children, mesh,
+    camera, skin and light and its EXT_mesh_gpu_instancing attributes their accessors, a buffer view's
+    EXT_meshopt_compression its buffer, a skin its joints and inverse bind matrices, an animation its channels' nodes
+    and its samplers' accessors, a scene its nodes, and the root's EXT_structural_metadata its property tables'
+    properties' buffer views and its property textures' properties' textures. A skin's `skeleton` names no node, as the
+    validator reads it. An object named by one that is itself unused is named all the same, the validator's one step.
+    The cameras or the lights are not listed where `loadCameras()` or `loadLights()` turns them off.
   - **a .glb's BIN chunk's,** where buffer 0 has no uri and so is that chunk: the chunk longer than the buffer's
     `byteLength` padded to 4, `BUFFER_GLB_CHUNK_TOO_BIG` at the buffer, as the validator finds it as it loads the
     file's resources.

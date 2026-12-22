@@ -37,6 +37,8 @@ import {
     graphics::loaders::gltf::GltfTablePropertyJson,
     graphics::loaders::gltf::materialExtensionMapCount, graphics::loaders::gltf::materialExtensionMapPath,
     graphics::loaders::gltf::materialExtensionOfMap, graphics::loaders::gltf::GltfMaterialJson,
+    graphics::loaders::gltf::materialExtensionFactorCount, graphics::loaders::gltf::materialExtensionFactorBefore,
+    graphics::loaders::gltf::materialExtensionFactorPath, graphics::loaders::gltf::materialExtensionFactorLength,
     graphics::loaders::gltf::materialExtensionNumber, graphics::loaders::gltf::materialExtensionName,
     graphics::loaders::gltf::GltfExtensionName,
     graphics::loaders::gltf::textureSourceExtension,
@@ -4360,10 +4362,11 @@ fn void sceneReadIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out
 
 // What the file's own extensions break, added to `out` as glTF-Validator reads them, last of the file (40a561d,
 // `lib/src/base/gltf.dart:198`), in the order the file gives them: each extensionsUsed does not list, as
-// `extensionIssues` names it; at KHR_lights_punctual's place its lights', as `lightIssues` holds them, then the
-// names within it, where `lights` says they are built; and at KHR_materials_variants' place the names within each of
-// its variants, then within it; each where the list names it, as the validator reads nothing inside an extension the
-// list does not, and reads an extension's `extensions` last of it.
+// `extensionIssues` names it; at KHR_lights_punctual's place its lights', as `lightIssues` holds them, then the names
+// within it, where `lights` says they are built; and at KHR_materials_variants' place its variants given empty, as
+// `emptyMemberIssue` names them, the names within each of its variants, then within it; each where the list names it,
+// as the validator reads nothing inside an extension the list does not, and reads an extension's `extensions` last of
+// it.
 fn void rootExtensionIssues(const ref GltfJson json, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
     DynamicArray<GltfExtensionName> names = json.extensionNameList();
     for (isize k = 0; k < names.length(); k = k + 1) {
@@ -4376,6 +4379,7 @@ fn void rootExtensionIssues(const ref GltfJson json, bool lights, bool notes, re
             }
         }
         if (names[k].name() == "KHR_materials_variants" && validatorLoads(json: json, name: names[k].name())) {
+            emptyMemberIssue(empty: json.variantsGivenEmpty(), at: "/extensions/KHR_materials_variants/variants", item: "variant", out: ref out);
             for (isize v = 0; v < json.variantCount(); v = v + 1) {
                 extensionIssues(json: json, names: json.variantNameList(k: v), at: "/extensions/KHR_materials_variants/variants/${v}",
                                 out: ref out);
@@ -4386,15 +4390,19 @@ fn void rootExtensionIssues(const ref GltfJson json, bool lights, bool notes, re
 }
 
 // The names within `primitive`'s KHR_materials_variants, at `at`, as glTF-Validator reads them last of each object
-// (40a561d, `lib/src/ext/KHR_materials_variants/khr_materials_variants.dart`): each mapping's, then its own, each added
-// to `out` as `extensionIssues` names it.
+// (40a561d, `lib/src/ext/KHR_materials_variants/khr_materials_variants.dart`), each added to `out`: its mappings given
+// empty, then each mapping's variants given empty, as `emptyMemberIssue` names them, and its names, as
+// `extensionIssues` names them; then its own.
 fn void mappingNameIssues(const ref GltfJson json, const ref GltfPrimitiveJson primitive, const ref string at,
                           ref DynamicArray<GLTFIssue> out) {
     match (primitive.extensionsOf()) {
         case Some(value: e): {
             match (e.variantsOf()) {
                 case Some(value: v): {
+                    emptyMemberIssue(empty: v.mappingsGivenEmpty(), at: at + "/mappings", item: "mapping", out: ref out);
                     for (isize k = 0; k < v.mappingList().length(); k = k + 1) {
+                        emptyMemberIssue(empty: v.mappingList()[k].variantList().length() == 0, at: at + "/mappings/${k}/variants",
+                                         item: "variant", out: ref out);
                         extensionIssues(json: json, names: v.mappingList()[k].extensionNameList(), at: at + "/mappings/${k}", out: ref out);
                     }
                     extensionIssues(json: json, names: v.extensionNameList(), at: at, out: ref out);
@@ -4804,7 +4812,8 @@ fn void dataCoordIssues(const ref GltfDataTextureJson texture, const ref string 
 // Texture map `info` at `at`, where the material has it, as glTF-Validator reads a texture map (40a561d,
 // `lib/src/base/material.dart`'s `TextureInfo.fromMap`, its extensions read before its members), each added to `out`:
 // its extensions in the order the file gives them, each extensionsUsed does not list as `extensionIssue` names it, and
-// a KHR_texture_transform it lists, its set below 0, then the extensions within it, as its `fromMap` reads them last
+// a KHR_texture_transform it lists, its offset, then its scale, given empty, EMPTY_ENTITY at each, its set below 0,
+// then the extensions within it, as its `fromMap` reads them last
 // (`lib/src/ext/KHR_texture_transform/khr_texture_transform.dart`); then its own set below 0. A transform it does not
 // list is not read, as the validator loads an extension only where the list names it.
 fn void coordIssues(const ref GltfJson json, const ref Optional<GltfTextureInfoJson> info, const ref string at,
@@ -4816,6 +4825,14 @@ fn void coordIssues(const ref GltfJson json, const ref Optional<GltfTextureInfoJ
                 extensionIssue(json: json, ext: names[n], place: ExtensionPlace::TextureInfo, members: names.length(),
                                at: at, out: ref out);
                 if (names[n].name() == "KHR_texture_transform" && usedListed(json: json, name: names[n].name())) {
+                    if (t.transformOffsetEmpty()) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::EmptyEntity, pointer: at + "/extensions/KHR_texture_transform/offset",
+                                                        what: "it is empty, where KHR_texture_transform gives it 2 numbers"));
+                    }
+                    if (t.transformScaleEmpty()) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::EmptyEntity, pointer: at + "/extensions/KHR_texture_transform/scale",
+                                                        what: "it is empty, where KHR_texture_transform gives it 2 numbers"));
+                    }
                     match (t.transformCoord()) {
                         case Some(value: c): {
                             if (c < 0) {
@@ -4845,10 +4862,11 @@ fn void coordIssues(const ref GltfJson json, const ref Optional<GltfTextureInfoJ
 // where its alphaMode is not MASK, as the validator's `containsKey`; then its extensions in the file's order, each
 // extensionsUsed does not list as `extensionIssues` names it, and each the loader reads for its maps that the list
 // names, its maps' sets below 0, as the validator reads nothing inside an extension the list does not name, the 17 maps
-// alike (kyoten's rendering.md § Decided, 2026-12-18, the owner's entry on reading texCoord now), then, where the
-// validator loads the extension, as `validatorLoads` says, the extensions within it, as each extension's `fromMap`
-// reads them last. For a file the refusals have held to glTF's rules, so a factor has its count of numbers and an
-// alphaMode is glTF's.
+// alike, each where the validator loads the extension after its factors given empty that come before the map, as its
+// `fromMap` reads them, EMPTY_ENTITY at each (kyoten's rendering.md § Decided, 2026-12-18, the owner's entry on reading
+// texCoord now), then, where the validator loads the extension, as `validatorLoads` says, the extensions within it, as
+// each extension's `fromMap` reads them last. For a file the refusals have held to glTF's rules, so a factor of the
+// material's own has its count of numbers and an alphaMode is glTF's.
 fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out) {
     emptyListIssue(json: json, list: "materials", item: "material", out: ref out);
     for (isize i = 0; i < json.materialCount(); i = i + 1) {
@@ -4908,8 +4926,17 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                                at: at, out: ref out);
                 int64 e = materialExtensionNumber(name: names[n].name());
                 bool listed = usedListed(json: json, name: names[n].name());
+                bool loads = validatorLoads(json: json, name: names[n].name());
                 for (isize k = 0; k < materialExtensionMapCount(); k = k + 1) {
                     if (listed && e >= 0 && materialExtensionOfMap(k: k) == e) {
+                        for (isize f = 0; f < materialExtensionFactorCount(); f = f + 1) {
+                            if (loads && materialExtensionFactorBefore(f: f) == k && material.extensionFactorEmpty(f: f)) {
+                                string ext = copy names[n].name();
+                                int64 wants = materialExtensionFactorLength(f: f);
+                                out.add(item: GLTFIssue.holding(rule: GLTFRule::EmptyEntity, pointer: at + "/extensions/" + materialExtensionFactorPath(f: f),
+                                                                what: "it is empty, where ${ext} gives it ${wants} numbers"));
+                            }
+                        }
                         coordIssues(json: json, info: material.extensionMap(k: k), at: at + "/extensions/" + materialExtensionMapPath(k: k), out: ref out);
                     }
                 }
@@ -4924,13 +4951,15 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
 
 // What the file's lights break of glTF's rules where `lights` says they are built, each light's in glTF-Validator's
 // order (40a561d, `lib/src/ext/KHR_lights_punctual/khr_lights_punctual.dart`, with `getFloat` and `getFloatList` in
-// `lib/src/utils.dart`): each colour number outside 0 to 1, a negative intensity, a spot light without its spot or a
-// spot on a light that is not one, then a directional light's range, out of range at 0 or less, as the validator's
-// `exclMin`, and else unused, each added to `out`, the two unused ones, notes, only where `notes` asks for them; a spot
-// light's spot's extensions, after its spot, and each light's own, last of it, as `extensionIssues` names them. For a
-// file the refusals have held to glTF's rules, so a colour is three numbers.
+// `lib/src/utils.dart`): its lights given empty, as `emptyMemberIssue` names them; then each colour number outside 0 to
+// 1, a negative intensity, a spot light without its spot or a spot on a light that is not one, then a directional
+// light's range, out of range at 0 or less, as the validator's `exclMin`, and else unused, each added to `out`, the two
+// unused ones, notes, only where `notes` asks for them; a spot light's spot's extensions, after its spot, and each
+// light's own, last of it, as `extensionIssues` names them. For a file the refusals have held to glTF's rules, so a
+// colour is three numbers.
 fn void lightIssues(const ref GltfJson json, bool lights, bool notes, ref DynamicArray<GLTFIssue> out) {
     if (!lights) { return; }
+    emptyMemberIssue(empty: json.lightsGivenEmpty(), at: "/extensions/KHR_lights_punctual/lights", item: "light", out: ref out);
     for (isize i = 0; i < json.lightCount(); i = i + 1) {
         string at = "/extensions/KHR_lights_punctual/lights/${i}";
         borrow json.lightAt(at: i) as light {

@@ -1461,10 +1461,14 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `texCoord` below 0, a `metallicFactor` or `roughnessFactor` outside 0 to 1, its metallic-roughness, normal,
     occlusion and emissive maps' `texCoord` below 0, an `emissiveFactor` number outside 0 to 1, and an `alphaCutoff`
     below 0, `VALUE_NOT_IN_RANGE` at it, a map's `KHR_texture_transform`'s `texCoord`, where `extensionsUsed` lists the
-    transform, before its own; an `alphaCutoff` where its `alphaMode` is not `MASK`,
-    `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it; then its extensions in the order it gives them, each the loader reads
-    for its maps that `extensionsUsed` lists, the 17 maps alike, their `texCoord` below 0, `VALUE_NOT_IN_RANGE`. A set
-    below 0 is held to none.
+    transform, before its own, after the transform's `offset`, then its `scale`, empty, `EMPTY_ENTITY` at each; an
+    `alphaCutoff` where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it; then its extensions
+    in the order it gives them, each the loader reads for its maps that `extensionsUsed` lists, the 17 maps alike, their
+    `texCoord` below 0, `VALUE_NOT_IN_RANGE`, each after the factors of its extension the validator reads before it,
+    empty, `EMPTY_ENTITY` at each: `KHR_materials_pbrSpecularGlossiness`' `diffuseFactor` and `specularFactor`,
+    `KHR_materials_sheen`'s `sheenColorFactor`, `KHR_materials_specular`'s `specularColorFactor` and
+    `KHR_materials_volume`'s `attenuationColor`. A set below 0 is held to none. A transform's `offset` and `scale` and
+    those five factors are read for being empty alone until what they change is drawn.
   - **a mesh's,** first: its `weights`, then its `primitives`, empty, `EMPTY_ENTITY` at each, its weights read for that
     alone until the morph targets are drawn. A mesh with no primitives is not linked, as the validator reads the list as
     none, so a node of it names neither of the nodes' link rules below;
@@ -1489,10 +1493,14 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **a scene's,** its `nodes` empty, `EMPTY_ENTITY` at it, before its extensions;
   - **a skin's,** its `joints` empty, `EMPTY_ENTITY` at it, else each joint the list names before, `DUPLICATE_ELEMENTS`
     at it;
-  - **a light's,** in the validator's order: each `color` number outside 0 to 1 and a negative `intensity`,
-    `VALUE_NOT_IN_RANGE` at it; a spot light without its `spot`, `UNDEFINED_PROPERTY` at the light, read with its
-    cone's defaults, or a `spot` on a light that is not one, `EXTRA_PROPERTY` at it, a note; and a directional light's
-    `range`, `VALUE_NOT_IN_RANGE` at 0 or less, as the validator's `exclMin`, else `EXTRA_PROPERTY`, a note;
+  - **a light's,** in the validator's order, after the file's `lights` empty, `EMPTY_ENTITY` at it: each `color` number
+    outside 0 to 1 and a negative `intensity`, `VALUE_NOT_IN_RANGE` at it; a spot light without its `spot`,
+    `UNDEFINED_PROPERTY` at the light, read with its cone's defaults, or a `spot` on a light that is not one,
+    `EXTRA_PROPERTY` at it, a note; and a directional light's `range`, `VALUE_NOT_IN_RANGE` at 0 or less, as the
+    validator's `exclMin`, else `EXTRA_PROPERTY`, a note;
+  - **`KHR_materials_variants`',** where the validator loads it: the file's `variants` empty, at the extension's place
+    among the root's, and a primitive's `mappings` empty, then each mapping's `variants` empty, before the mapping's
+    extensions, at the extension's place among the primitive's, `EMPTY_ENTITY` at each;
   - **the root's `EXT_structural_metadata`'s,** which the validator does not read: each property texture's properties'
     `texCoord` below 0, its `KHR_texture_transform`'s before its own, `VALUE_NOT_IN_RANGE` at it, each texture and
     property in the file's order. A set below 0 is held to none;

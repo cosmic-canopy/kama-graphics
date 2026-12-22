@@ -40,6 +40,8 @@ import {
     graphics::loaders::gltf::materialExtensionOfMap, graphics::loaders::gltf::GltfMaterialJson,
     graphics::loaders::gltf::materialExtensionFactorCount, graphics::loaders::gltf::materialExtensionFactorBefore,
     graphics::loaders::gltf::materialExtensionFactorPath, graphics::loaders::gltf::materialExtensionFactorLength,
+    graphics::loaders::gltf::materialExtensionFactorOf, graphics::loaders::gltf::materialExtensionFactorRange,
+    graphics::loaders::gltf::GltfFactorRange,
     graphics::loaders::gltf::materialExtensionNumber, graphics::loaders::gltf::materialExtensionName,
     graphics::loaders::gltf::GltfExtensionName,
     graphics::loaders::gltf::textureSourceExtension,
@@ -764,6 +766,7 @@ type resource GLTFIssue {
     friend leftOutIssue[holding];
     friend weightsCountIssue[holding];
     friend materialLinkIssues[holding];
+    friend factorRangeIssues[holding];
     friend unusedWeightsIssues[holding];
     friend pointerNoteIssues[holding];
     friend accessorLinkIssues[holding];
@@ -4694,6 +4697,63 @@ fn void factorIssue(float64 v, const ref string at, ref DynamicArray<GLTFIssue> 
     }
 }
 
+// Whether `v` is in `range`, as glTF-Validator's `getFloat` and `getFloatList` hold a material extension's factor to
+// it (40a561d, `lib/src/utils.dart:117`, `:356`).
+fn bool factorInRange(GltfFactorRange range, float64 v) {
+    return match (range) {
+        case Unit: v >= 0.0 && v <= 1.0;
+        case NonNegative: v >= 0.0;
+        case AtLeastOne: v >= 1.0;
+        case IorRange: v >= 1.0 || v == 0.0;
+        case Positive: v > 0.0;
+    };
+}
+
+// The words that say where a number not in `range` is.
+fn string rangeWords(GltfFactorRange range) {
+    return match (range) {
+        case Unit: "outside 0 to 1";
+        case NonNegative: "below 0";
+        case AtLeastOne: "below 1";
+        case IorRange: "below 1 and not 0";
+        case Positive: "not above 0";
+    };
+}
+
+// Material extension factor `f` at `at`, `given` where its extension `ext` gives it, as glTF-Validator's `getFloat` and
+// `getFloatList` read it (40a561d, `lib/src/utils.dart:117`, `:356`), each added to `out`: a list given empty,
+// EMPTY_ENTITY, else of another length than its extension gives it, ARRAY_LENGTH_NOT_IN_LIST, its numbers then unread,
+// else each number outside its range, VALUE_NOT_IN_RANGE at it; one number outside its range, VALUE_NOT_IN_RANGE.
+fn void factorRangeIssues(isize f, const ref Optional<DynamicArray<float64>> given, const ref string ext, const ref string at,
+                          ref DynamicArray<GLTFIssue> out) {
+    match (given) {
+        case Some(value: l): {
+            int64 wants = materialExtensionFactorLength(f: f);
+            GltfFactorRange range = materialExtensionFactorRange(f: f);
+            string words = rangeWords(range: range);
+            isize k = l.length();
+            if (wants == 0) {
+                float64 v = l[0];
+                if (!factorInRange(range: range, v: v)) {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: copy at, what: "it is ${v}, ${words}"));
+                }
+            } else if (k == 0) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::EmptyEntity, pointer: copy at, what: "it is empty, where ${ext} gives it ${wants} numbers"));
+            } else if (cast<int64>(k) != wants) {
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::ArrayLengthNotInList, pointer: copy at, what: "it has ${k} numbers, where ${ext} gives it ${wants}"));
+            } else {
+                for (isize i = 0; i < k; i = i + 1) {
+                    float64 v = l[i];
+                    if (!factorInRange(range: range, v: v)) {
+                        out.add(item: GLTFIssue.holding(rule: GLTFRule::ValueNotInRange, pointer: at + "/${i}", what: "it is ${v}, ${words}"));
+                    }
+                }
+            }
+        }
+        case None: { }
+    };
+}
+
 // Core texture map `k` of `material`, 0 to 4 in glTF's order: its base color and metallic-roughness maps, then its
 // normal, occlusion and emissive maps, where it has it.
 fn Optional<GltfTextureInfoJson> coreMapOf(const ref GltfMaterialJson material, isize k) {
@@ -5059,17 +5119,22 @@ fn void materialIssues(const ref GltfJson json, ref DynamicArray<GLTFIssue> out)
                 int64 e = materialExtensionNumber(name: names[n].name());
                 bool listed = usedListed(json: json, name: names[n].name());
                 bool loads = validatorLoads(json: json, name: names[n].name());
+                string ext = copy names[n].name();
                 for (isize k = 0; k < materialExtensionMapCount(); k = k + 1) {
                     if (listed && e >= 0 && materialExtensionOfMap(k: k) == e) {
                         for (isize f = 0; f < materialExtensionFactorCount(); f = f + 1) {
-                            if (loads && materialExtensionFactorBefore(f: f) == k && material.extensionFactorEmpty(f: f)) {
-                                string ext = copy names[n].name();
-                                int64 wants = materialExtensionFactorLength(f: f);
-                                out.add(item: GLTFIssue.holding(rule: GLTFRule::EmptyEntity, pointer: at + "/extensions/" + materialExtensionFactorPath(f: f),
-                                                                what: "it is empty, where ${ext} gives it ${wants} numbers"));
+                            if (loads && materialExtensionFactorBefore(f: f) == k) {
+                                factorRangeIssues(f: f, given: material.extensionFactor(f: f), ext: ext,
+                                                  at: at + "/extensions/" + materialExtensionFactorPath(f: f), out: ref out);
                             }
                         }
                         coordIssues(json: json, info: material.extensionMap(k: k), at: at + "/extensions/" + materialExtensionMapPath(k: k), out: ref out);
+                    }
+                }
+                for (isize f = 0; f < materialExtensionFactorCount(); f = f + 1) {
+                    if (loads && materialExtensionFactorBefore(f: f) < 0 && materialExtensionFactorOf(f: f) == ext) {
+                        factorRangeIssues(f: f, given: material.extensionFactor(f: f), ext: ext,
+                                          at: at + "/extensions/" + materialExtensionFactorPath(f: f), out: ref out);
                     }
                 }
                 if (validatorLoads(json: json, name: names[n].name())) {

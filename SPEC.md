@@ -1482,11 +1482,19 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     transform, before its own, after the transform's `offset`, then its `scale`, empty, `EMPTY_ENTITY` at each; an
     `alphaCutoff` where its `alphaMode` is not `MASK`, `MATERIAL_ALPHA_CUTOFF_INVALID_MODE` at it; then its extensions
     in the order it gives them, each the loader reads for its maps that `extensionsUsed` lists, the 17 maps alike, their
-    `texCoord` below 0, `VALUE_NOT_IN_RANGE`, each after the factors of its extension the validator reads before it,
-    empty, `EMPTY_ENTITY` at each: `KHR_materials_pbrSpecularGlossiness`' `diffuseFactor` and `specularFactor`,
-    `KHR_materials_sheen`'s `sheenColorFactor`, `KHR_materials_specular`'s `specularColorFactor` and
-    `KHR_materials_volume`'s `attenuationColor`. A set below 0 is held to none. A transform's `offset` and `scale` and
-    those five factors are read for being empty alone until what they change is drawn.
+    `texCoord` below 0, `VALUE_NOT_IN_RANGE`, each after the factors of its extension the validator reads before it;
+    and in each extension the validator loads, the 22 factors it holds to a range, in its `fromMap`'s order between the
+    maps, those of `KHR_materials_dispersion`, `KHR_materials_emissive_strength` and `KHR_materials_ior`, which name no
+    maps, alone: a number outside its range, `VALUE_NOT_IN_RANGE` at it, each number of a list's, and a list empty,
+    `EMPTY_ENTITY`, or of another length, `ARRAY_LENGTH_NOT_IN_LIST`, its numbers then unread
+    (`KHR_materials_pbrSpecularGlossiness`' `diffuseFactor` four numbers, its `specularFactor`, `KHR_materials_sheen`'s
+    `sheenColorFactor`, `KHR_materials_specular`'s `specularColorFactor` and `KHR_materials_volume`'s `attenuationColor`
+    three); each 0 to 1 but `KHR_materials_dispersion`'s, `KHR_materials_emissive_strength`'s,
+    `KHR_materials_iridescence`' two thicknesses, `specularColorFactor` and `thicknessFactor`, 0 or more,
+    `iridescenceIor`, 1 or more, `ior`, 1 or more or 0, and `attenuationDistance`, above 0 (kyoten's rendering.md §
+    Decided, 2026-12-22, the owner's "All 28 now"). A set below 0 is held to none. A transform's `offset` and `scale` are
+    read for being empty alone until what they change is drawn, and the factors for their ranges alone; a factor that
+    is not a number is refused at it.
   - **a mesh's,** first: its `weights`, then its `primitives`, empty, `EMPTY_ENTITY` at each, its weights read for the
     rules alone until the morph targets are drawn. A mesh with no primitives is not linked, as the validator reads the
     list as none, so a node of it names none of the nodes' link rules below;

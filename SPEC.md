@@ -1615,6 +1615,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     alone until the morph targets are drawn; a `skin`, then `weights`, on a node with no `mesh`,
     `UNSATISFIED_DEPENDENCY` at each; then a note: a `matrix` that is the identity, `NODE_MATRIX_DEFAULT` at it,
     compared in float32, as the validator holds a matrix. A node's other rules are refused as it is read (below).
+  - **a sampler's,** in the validator's order: a `magFilter`, a `minFilter`, a `wrapS` and a `wrapT` outside the GL
+    enums glTF allows it (`NEAREST` and `LINEAR`; those and the four mipmap filters; `CLAMP_TO_EDGE`, `MIRRORED_REPEAT`
+    and `REPEAT`), `VALUE_NOT_IN_LIST` at each, a Warning, read as none, as the validator's `getUint` reads it;
   - **a scene's,** its `nodes` empty, `EMPTY_ENTITY` at it, before its extensions;
   - **a skin's,** its `joints` empty, `EMPTY_ENTITY` at it, else each joint the list names before, `DUPLICATE_ELEMENTS`
     at it;

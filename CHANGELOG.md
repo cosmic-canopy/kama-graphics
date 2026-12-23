@@ -13,6 +13,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   channels laid out as grey, and sampled by a sampler made from its settings. `MeshBasicMaterial` and
   `MeshStandardMaterial` have `map()`/`mapMut()`, its colour times theirs, a `colorNode` taking the place of both. An
   image of 32-bit floats is not uploaded yet, and is reported.
+- **Added: a glTF sampler's `magFilter`, `minFilter`, `wrapS` and `wrapT` read, each outside the GL enums glTF allows it
+  `VALUE_NOT_IN_LIST`, a Warning, as glTF-Validator names it,** read as none, for the step that draws texture maps.
 - **Added: `TextureSource.keepsImage()`/`keepsImageMut()`,** true by default: false lets a source's image go once a
   renderer has it uploaded (kyoten's rendering.md § Decided, 2026-12-22), a later upload of it drawing nothing and said
   once, until it is given a new image. **Changed:** `TextureSource.image()` and `imageMut()` give an `Optional<Image>`,

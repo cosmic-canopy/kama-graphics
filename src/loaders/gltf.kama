@@ -502,7 +502,7 @@ type enum GLTFRule {
     IoError,                                       // an image's file the resolver could not read
     ImageUnrecognizedFormat,                       // an image's bytes of no format the file reads
     ImageUnexpectedEos,                            // an image's bytes that end before its header does
-    ImageDataInvalid,                              // an image's header that does not read
+    ImageDataInvalid,                              // an image's header that does not read, or a drawn PNG that does not decode
     ImageNonEnabledMimeType,                       // an image of a type whose extension the file does not list
     ImageMimeTypeInvalid,                          // an image's mimeType other than its bytes' type
     ImageNpotDimensions,                           // an image's side not a power of two, a note
@@ -3046,12 +3046,15 @@ type resource GLTFParser {
     }
 
     // Image `image`'s pixels, decoded by @kama/image's PNG decoder at its default limits from the bytes `imageIssues`
-    // read, its own or its view's; None where they do not decode.
-    const fn Optional<Image> pngOf(isize image) {
+    // read, its own or its view's, or why they do not decode: the decoder's words.
+    const fn Result<Image, Reason> pngOf(isize image) {
         DecodeOptions options = DecodeOptions.defaults();
         if (this.ownBytes(image: image)) {
             Result<Image, ImageError> own = pngDecode(bytes: this.images[image].bytes().view(), options: options);
-            return match (give own) { case Ok(value: x): Optional::Some(value: give x); case Err(error: _): Optional::None; };
+            return match (give own) {
+                case Ok(value: x): Result::Ok(value: give x);
+                case Err(error: e): Result::Err(error: Reason.because(why: e.message()));
+            };
         }
         Optional<int64> view = this.json.imageAt(at: image).viewIndex();
         Optional<ImageSpan> span = this.spanOf(view: view);
@@ -3059,9 +3062,12 @@ type resource GLTFParser {
             case Some(value: p): {
                 Result<Image, ImageError> viewed = pngDecode(bytes: this.buffers[p.buffer].slice(from: p.start, count: p.count),
                                                              options: options);
-                return match (give viewed) { case Ok(value: x): Optional::Some(value: give x); case Err(error: _): Optional::None; };
+                return match (give viewed) {
+                    case Ok(value: x): Result::Ok(value: give x);
+                    case Err(error: e): Result::Err(error: Reason.because(why: e.message()));
+                };
             }
-            case None: { return Optional::None; }
+            case None: { return Result::Err(error: Reason.because(why: "it has no bytes of its own and its view holds none")); }
         };
     }
 
@@ -3070,8 +3076,10 @@ type resource GLTFParser {
     // one glTF gives a client that reads none of its extensions; `types` is each image's type as `imageIssues` read it,
     // and an image of another type, or a PNG that does not decode, makes no map. Nor does a map of a TEXCOORD other than
     // 0, or under a KHR_texture_transform where the file lists it in extensionsUsed, as r187 reads one, which the
-    // renderer does not draw yet.
-    unsafe const fn DynamicArray<bool> baseColorMaps(const ref DynamicArray<string> types, const ref BuiltMeshes meshes) {
+    // renderer does not draw yet. A PNG that does not decode is IMAGE_DATA_INVALID at its image, once, added to `out`,
+    // and the load goes on, as r187's and Godot's do (the owner, kyoten's rendering.md § Decided, 2026-12-22).
+    unsafe const fn DynamicArray<bool> baseColorMaps(const ref DynamicArray<string> types, const ref BuiltMeshes meshes,
+                                                     ref DynamicArray<GLTFIssue> out) {
         DynamicArray<bool> drawn = DynamicArray.empty();
         DynamicArray<Optional<Shared<TextureSource>>> sources = DynamicArray.empty();
         DynamicArray<bool> tried = DynamicArray.empty();
@@ -3097,7 +3105,7 @@ type resource GLTFParser {
                     }
                     if (t.coord() == 0 && !transformed) {
                         map = this.textureFor(texture: cast<isize>(t.textureIndex()), types: types, sources: ref sources,
-                                              tried: ref tried, keys: ref keys, made: ref made);
+                                              tried: ref tried, keys: ref keys, made: ref made, out: ref out);
                     }
                 }
                 case None: { }
@@ -3121,11 +3129,12 @@ type resource GLTFParser {
     // made it, as its `sourceCache` does (`:3401-3507`), decoded the first time, `tried` saying so. Its rows not flipped,
     // named by its texture, else its image, else its image's uri but a data:image/ one, its sampler's filters and wraps
     // as `magnifyOf`, `minifyOf` and `wrapOf` read them, its mip levels made where its minFilter reads them, and read in
-    // sRGB, as `assignTexture` sets a base color map's. None where its image is not a PNG that decodes.
+    // sRGB, as `assignTexture` sets a base color map's. None where its image is not a PNG that decodes, one that does
+    // not IMAGE_DATA_INVALID at it in `out`.
     unsafe const fn Optional<Shared<Texture>> textureFor(isize texture, const ref DynamicArray<string> types,
                                                          ref DynamicArray<Optional<Shared<TextureSource>>> sources,
                                                          ref DynamicArray<bool> tried, ref DynamicArray<int64> keys,
-                                                         ref DynamicArray<Shared<Texture>> made) {
+                                                         ref DynamicArray<Shared<Texture>> made, ref DynamicArray<GLTFIssue> out) {
         Optional<int64> source = this.json.textureAt(at: texture).sourceIndex();
         Optional<int64> sampler = this.json.textureAt(at: texture).samplerIndex();
         int64 s = match (source) { case Some(value: x): x; case None: { return Optional::None; } };
@@ -3137,14 +3146,17 @@ type resource GLTFParser {
         }
         if (!tried[image]) {
             tried[image] = true;
-            Optional<Image> pixels = this.pngOf(image: image);
+            Result<Image, Reason> pixels = this.pngOf(image: image);
             match (give pixels) {
-                case Some(value: p): {
+                case Ok(value: p): {
                     Shared<TextureSource> decoded = new TextureSource.make(image: give p);
                     Optional<Shared<TextureSource>> one = Optional::Some(value: give decoded);
                     sources[image] = give one;
                 }
-                case None: { }
+                case Err(error: why): {
+                    out.add(item: GLTFIssue.holding(rule: GLTFRule::ImageDataInvalid, pointer: "/images/${image}",
+                                                    what: "its PNG does not decode: " + why.message()));
+                }
             };
         }
         Optional<Shared<TextureSource>> held = copy sources[image];
@@ -6367,7 +6379,8 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     // validator does not read; then what it finds as it links them, the accessors', the meshes', the nodes', the skins'
     // and the animations' unused samplers; then once the file is linked, each node's, empty or skinned, and its unused
     // objects; then a .glb's BIN chunk's; then the images, read; then the data of the accessors the meshes and the skins
-    // read; then each skinned primitive's influences; and last the textures' sources
+    // read; then each skinned primitive's influences; then the textures' sources; and last each PNG a base color map
+    // names that does not decode, which the validator does not decode
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
     framingIssues(found: framing, notes: notes, out: ref issues);
     fileIssues(json: json, notes: notes, out: ref issues);
@@ -6423,7 +6436,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case None: { }
     };
     textureTypeIssues(json: parser.document(), types: types, out: ref issues);
-    DynamicArray<bool> drawn = parser.baseColorMaps(types: types, meshes: kept);
+    DynamicArray<bool> drawn = parser.baseColorMaps(types: types, meshes: kept, out: ref issues);
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: parser.document(), cameras: cameras, lights: lights, drawn: drawn);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,

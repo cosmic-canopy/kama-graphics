@@ -14,7 +14,7 @@ import {
     graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError,
     graphics::Texture, graphics::TextureSource, graphics::ColorSpace, graphics::Wrapping,
     graphics::MagnificationTextureFilter, graphics::MinificationTextureFilter,
-    graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFLoader,
+    graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFLoader, graphics::loaders::GLTFSeverity,
     Verdicts, Bin, parsedFile, quad,
 };
 export { gltfTextureCases, fourPng, gltfUvs, upQuad, fourFlipped };
@@ -165,6 +165,21 @@ fn string pointersOf(const ref GLTF g) {
     return out;
 }
 
+// Each of `g`'s issues of `code`: its pointer, "Error" where it is one, and its words, " | " between.
+fn string issuesNamed(const ref GLTF g, const ref string code) {
+    string out = "";
+    for (isize i = 0; i < g.issues().length(); i = i + 1) {
+        string c = g.issues()[i].code();
+        if (c == code) {
+            string at = g.issues()[i].pointer();
+            string level = g.issues()[i].severity() == GLTFSeverity::Error ? "Error" : "not an Error";
+            string what = g.issues()[i].what();
+            out = out + (out.isEmpty() ? "" : " | ") + at + " " + level + " " + what;
+        }
+    }
+    return out;
+}
+
 unsafe fn Result<GLTF, GLTFError> loaded(const ref string path) {
     GLTFLoader loader = GLTFLoader.make();
     loader.printNoticesMut() = false;
@@ -310,6 +325,29 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
     };
     found.add(name: "glTF textures: a map not drawn yet stays listed and is no map: a JPEG's, a TEXCOORD_1's, one under KHR_texture_transform, one whose PNG does not decode, and each but base color",
               why: give left);
+
+    // a PNG a map names that does not decode is IMAGE_DATA_INVALID at its image, once, and the load goes on (the owner,
+    // 2026-12-22: "An issue at the image"), as r187 and Godot go on and say so
+    string twice = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}}, "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 1}}}, {\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 2}}}], "
+        + "\"textures\": [{\"source\": 0}, {\"source\": 0, \"sampler\": 0}, {\"source\": 1}], \"samplers\": [{}], "
+        + "\"images\": [{\"uri\": \"" + broken + "\"}, {\"bufferView\": ${four}, \"mimeType\": \"image/png\"}]";
+    Result<GLTF, GLTFError> bad = parsedFile(file: bin.file(rest: twice));
+    string undecoded = "";
+    match (bad) {
+        case Err(error: e): { undecoded = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            string got = issuesNamed(g: g, code: "IMAGE_DATA_INVALID");
+            if (!got.startsWith(prefix: "/images/0 Error its PNG does not decode: ") || got.contains(substring: " | ")) {
+                undecoded = "its IMAGE_DATA_INVALID issues are '" + got + "', where one at /images/0, an Error, saying its PNG does not decode; ";
+            }
+            string maps = mapOf(g: g, m: 0) + " | " + mapOf(g: g, m: 1);
+            undecoded = undecoded + expect(got: maps, want: "none | none")
+                 + expect(got: mapOf(g: g, m: 2), want: "'' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2");
+        }
+    };
+    found.add(name: "glTF textures: a PNG a base color map names that does not decode is IMAGE_DATA_INVALID at its image, an Error, once, in the decoder's words, and the load goes on",
+              why: give undecoded);
 
     // r187 reads KHR_texture_transform only where extensionsUsed lists it, and draws the map without it otherwise
     string unlisted = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, "

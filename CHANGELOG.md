@@ -18,7 +18,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   rows not flipped, filtered and wrapped as its sampler's GL codes say, its mip levels made where its minFilter reads
   them, named as r187 names it, one `Texture` for each image and sampler and one `TextureSource` for each image. Each
   image's bytes are kept on the parser, read once. A map of another image, of a PNG that does not decode, of a TEXCOORD
-  other than 0 or under a listed `KHR_texture_transform` is still listed in `notDrawn()`, as is every other map.
+  other than 0 or under a listed `KHR_texture_transform` is still listed in `notDrawn()`, as is every other map, and a
+  PNG that does not decode is `IMAGE_DATA_INVALID` at its image, an Error, the load going on (the owner, 2026-12-22).
   **Changed:** a texture's or an image's `name` that is not a string refuses the file at it, as a node's does.
 - **Added: a glTF sampler's `magFilter`, `minFilter`, `wrapS` and `wrapT` read, each outside the GL enums glTF allows it
   `VALUE_NOT_IN_LIST`, a Warning, as glTF-Validator names it,** read as none, for the step that draws texture maps.

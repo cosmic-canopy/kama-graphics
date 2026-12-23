@@ -1346,7 +1346,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     caches give them. The image is the texture's `source`, the one glTF gives a client that reads none of its
     extensions. A map of another image, of a PNG that does not decode, of a TEXCOORD other than 0, or under a
     `KHR_texture_transform` the file lists in `extensionsUsed`, where r187 reads one, is no map, and `notDrawn()`
-    lists it, as it lists every other map;
+    lists it, as it lists every other map, a PNG that does not decode `IMAGE_DATA_INVALID` at the image in `issues()`;
   - **`defaultMaterial()`:** glTF's default material, as three.js's `createDefaultMaterial` makes it (white, metalness
     1, roughness 1, no emission, front faces), one for the file, which every primitive naming no material draws.
     `None` when every primitive names one;
@@ -1836,7 +1836,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     Warning, at its JOINTS; and a vertex whose other weights, an integer one read normalized whether its accessor says
     so or not, summed in float32, are off 1 by more than 2e-7 for each, `ACCESSOR_WEIGHTS_NON_NORMALIZED` at each set's
     WEIGHTS. Each is named once at its attribute, counted, with the first, in the order each is first found;
-  - **and last each texture's source's type,** as the validator holds it once the file's images are read
+  - **then each texture's source's type,** as the validator holds it once the file's images are read
     (`lib/src/base/gltf.dart:403-430`): first each texture's own source of a type other than `image/jpeg` or
     `image/png`, in the file's order, at its `source`; then texture by texture, each extension in the order the file
     gives it, an `EXT_texture_webp` the validator loads whose source is not `image/webp`, and a `KHR_texture_basisu`
@@ -1844,7 +1844,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `KHR_texture_basisu` (its #177); each `TEXTURE_INVALID_IMAGE_MIME_TYPE` (kyoten's rendering.md § Decided,
     2026-12-20, the owner's entry on the image rules). An `EXT_texture_avif`'s source is not held, as the validator
     loads none. The type held is the one the image declares, as the validator holds it first, else the one its bytes
-    give where they were read; an image whose type neither gives is not held.
+    give where they were read; an image whose type neither gives is not held;
+  - **and last each PNG a base color map `materials()` draws whose data does not decode,** `IMAGE_DATA_INVALID`, an
+    Error, at the image, once however many maps name it, with @kama/image's words, the load going on and the map
+    listed in `notDrawn()`, as three.js r187 and Godot go on and say so (the owner, kyoten's rendering.md § Decided,
+    2026-12-22, "An issue at the image"). The validator decodes no image's data, so it names none of these.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the
@@ -2414,7 +2418,8 @@ Firefox's WebGPU does.
   and from a data URI, its settings, its texels and its name; each GL code of a sampler's and its defaults; one
   `Texture` for one image and one sampler and two sharing a source for two; a JPEG's map, a TEXCOORD_1's, one under a
   listed `KHR_texture_transform`, one of a PNG that does not decode and each map but base color still listed, and
-  one under an unlisted transform drawn; and a texture's and an image's name read as strings); `glTF cameras:`,
+  one under an unlisted transform drawn; a PNG that does not decode `IMAGE_DATA_INVALID` at its image, once; and a
+  texture's and an image's name read as strings); `glTF cameras:`,
   `glTF lights:` and `glTF view:` (a
   node's camera and light, `tests/src/gltf_cameras_lights.kama`: a node that is its camera or its light, a `Group` of a
   mesh, a camera and a light in three.js's order, each named as three.js names it, `_instance_` copies counted on at

@@ -17,7 +17,14 @@
 //   uploaded, so its checkerboard's levels are made in linear light; of one channel and of two; of 16-bit floats as they
 //   are and in sRGB; and a grey of 1000 / 65535 read back from a float target with its 16 bits kept;
 // - a source that keeps its image, holding it once uploaded, and one that lets it go: drawn, holding none after, its
-//   size kept; laid out another way, drawing nothing and reported once; and given a new image, uploaded and let go again.
+//   size kept; laid out another way, drawing nothing and reported once; and given a new image, uploaded and let go again;
+// - a checkerboard of a texel each, 32 x 32, drawn between its image and its level 1, which is grey: LinearMipmapLinear
+//   blends the two, so it is drawn uneven, and LinearMipmapNearest, set after a render, reads level 1 alone, so even;
+// - one texture drawn by a renderer on the device the check opened, then by one on a second device, opened on the same
+//   adapter, which uploads it on its own;
+// - a floor seen at a grazing angle, its stripes running into the distance, its far rows keeping them at an anisotropy of
+//   16 and drawn grey at 1, set after a render (kyoten's rendering.md § Decided, 2026-12-23): what anisotropy is for, on
+//   each leg's adapter, with no golden.
 
 import {
     std::collections::DynamicArray, std::collections::FixedArray,
@@ -33,12 +40,19 @@ import {
     graphics::vec3, graphics::vec4, graphics::constant, graphics::param, graphics::called,
     graphics::Texture, graphics::TextureSource, graphics::ColorSpace, graphics::Wrapping, graphics::MagnificationTextureFilter,
     graphics::MinificationTextureFilter, graphics::texture, graphics::uv, graphics::RendererErrors, graphics::TargetFormat,
-    gpuResolved, Verdicts, quad,
+    graphics::Euler, graphics::EulerOrder,
+    gpuResolved, Verdicts, quad, GpuOpen,
 };
 export { textureCases, TexturesRun };
 
 comptime int64 SETTLE_MS = 10000;
 comptime uint32 EDGE = 32;
+// The floor's target, and its far rows: from 44 to 52 every adapter probed here keeps the stripes at an anisotropy of 16
+// (each row's spread 255) and draws them grey at 1 (0), on 2026-12-23: the 4090 natively and in Chrome for Testing and
+// Firefox, lavapipe, and SwiftShader. Nearer, the level the depth alone chooses keeps them; further, the floor ends.
+comptime uint32 FLOOR = 64;
+comptime isize FAR_FIRST = 44;
+comptime isize FAR_LAST = 52;
 
 fn BufferAttribute taken(Result<BufferAttribute, GeometryError> made) {
     return match (give made) {
@@ -47,17 +61,18 @@ fn BufferAttribute taken(Result<BufferAttribute, GeometryError> made) {
     };
 }
 
-// `into`'s `uv`, three.js's for a plane: (0, 0) at its bottom left corner and (1, 1) at its top right, times `scale`.
-unsafe fn void withUv(Shared<BufferGeometry> into, float32 scale) {
+// `into`'s `uv`, three.js's for a plane: (0, 0) at its bottom left corner and (1, 1) at its top right, its u times
+// `across` and its v times `along`.
+unsafe fn void withUvs(Shared<BufferGeometry> into, float32 across, float32 along) {
     InlineArray<float32>#(8) corners = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
     DynamicArray<float32> u = DynamicArray.empty();
-    for (isize i = 0; i < 8; i = i + 1) { u.add(item: corners[i] * scale); }
+    for (isize i = 0; i < 4; i = i + 1) { u.add(item: corners[2 * i] * across); u.add(item: corners[2 * i + 1] * along); }
     into.setAttribute(name: "uv", attribute: taken(made: BufferAttribute.ofFloat32(array: give u, itemSize: 2)));
 }
 // A quad with normals and uvs from 0 to `scale`.
 unsafe fn Shared<BufferGeometry> mapped(float32 scale) {
     Shared<BufferGeometry> q = quad(normals: true);
-    withUv(into: copy q, scale: scale);
+    withUvs(into: copy q, across: scale, along: scale);
     return q;
 }
 
@@ -110,6 +125,16 @@ fn Image checker(isize width, isize height, uint8 r, uint8 g, uint8 b) {
     for (isize y = 0; y < height; y = y + 1) {
         for (isize x = 0; x < width; x = x + 1) {
             if ((x + y) % 2 == 0) { put(into: ref px, r: r, g: g, b: b); } else { put(into: ref px, r: 0, g: 0, b: 0); }
+        }
+    }
+    return imageOf(width: width, height: height, rgba: px);
+}
+// Stripes `wide` texels wide across `width` x `height` texels, white and black by turns, each the same all the way down.
+fn Image stripes(isize width, isize height, isize wide) {
+    DynamicArray<uint8> px = DynamicArray.withCapacity(capacity: width * height * 4);
+    for (isize y = 0; y < height; y = y + 1) {
+        for (isize x = 0; x < width; x = x + 1) {
+            if ((x / wide) % 2 == 0) { put(into: ref px, r: 255, g: 255, b: 255); } else { put(into: ref px, r: 0, g: 0, b: 0); }
         }
     }
     return imageOf(width: width, height: height, rgba: px);
@@ -419,13 +444,18 @@ type resource TexturesRun {
     DynamicArray<uint8> litBytes;     // the centre texel of the lit quad whose colour is the map's
     bool floatTarget = false;         // whether the next draw is into a 16-bit float target
     DynamicArray<float32> floatsRead; // ...and what its read gave, its samples as floats
+    string gpu;                       // the software GPU the leg names, "" for none: the second device's adapter asks so
+    Optional<GpuOpen> opening = Optional::None;   // the second device, while it opens
+    Optional<Renderer> other = Optional::None;    // ...a renderer on it once open
+    string otherWhy = "";                         // ...or why there is none
 
-    public ctor make(Device device, Queue queue) {
+    public ctor make(Device device, Queue queue, string gpu) {
         this.found = Verdicts.make();
         this.device = give device;
         this.queue = give queue;
         this.litBytes = DynamicArray.empty();
         this.floatsRead = DynamicArray.empty();
+        this.gpu = give gpu;
     }
 
     public fn ref Verdicts verdicts() { return this.found; }
@@ -440,12 +470,25 @@ type resource TexturesRun {
         return cam;
     }
 
-    // `s` drawn over black from z = 2 by a renderer of its own, its read started. The scene, camera and renderer are
-    // kept for a render again.
+    // The floor's: 1 above it, looking level along it, into a target of FLOOR x FLOOR.
+    unsafe fn Shared<PerspectiveCamera> floorCamera() {
+        Shared<RenderTarget> target = new RenderTarget.withFormat(width: FLOOR, height: FLOOR, format: TargetFormat::Rgba8UnormSrgb);
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.positionMut() = F32Vec3.of(x: 0.0, y: 1.0, z: 0.0);
+        cam.lookAt(target: F32Vec3.of(x: 0.0, y: 1.0, z: -10.0));
+        cam.targetMut() = Optional::Some(value: copy target);
+        return cam;
+    }
+
+    // `s` drawn over black from z = 2 by a renderer of its own on the device the check opened, its read started.
     unsafe fn void drawScene(Shared<Scene> s) {
-        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        this.drawBy(r: gpuResolved(device: copy this.device, queue: copy this.queue), s: s, cam: this.camera());
+    }
+    // `s` drawn over black by `r`, seen by `cam`, its read started. The scene, camera and renderer are kept for a render
+    // again, and the renderer's reports are what `reported` drains.
+    unsafe fn void drawBy(Renderer r, Shared<Scene> s, Shared<PerspectiveCamera> cam) {
         r.clearColorMut() = Color.fromHex(hex: 0x000000);
-        Shared<PerspectiveCamera> cam = this.camera();
         r.render(scene: copy s, camera: copy cam);
         Shared<RenderTarget> target = match (cam.target()) { case Some(value: x): copy x; case None: { panic(msg: "the camera has its target"); } };
         this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy target));
@@ -480,6 +523,85 @@ type resource TexturesRun {
         t.wrapSMut() = wrap;
         t.wrapTMut() = wrap;
         this.draw(geometry: mapped(scale: scale), look: this.showing(map: t, colour: 0xffffff), lit: false);
+    }
+    // A floor 10 wide and 20 long, from z = -0.5 to -20.5, seen by the floor's camera at a grazing angle: stripes 4 texels
+    // wide, about a texel a pixel across at z = 5 and five times as dense along it, repeated both ways, its filters
+    // three.js' defaults, all three linear, at an anisotropy of `aniso`. Far off, the level the depth alone chooses is
+    // one where the stripes are grey; anisotropic filtering reads a finer one along the depth, which they do not vary
+    // along, so it keeps them. Its texture is kept.
+    unsafe fn void drawFloor(uint16 aniso) {
+        Shared<Texture> t = new Texture.make(image: stripes(width: 64, height: 64, wide: 4));
+        t.wrapSMut() = Wrapping::Repeat;
+        t.wrapTMut() = Wrapping::Repeat;
+        t.anisotropyMut() = aniso;
+        Shared<BufferGeometry> g = quad(normals: true);
+        withUvs(into: copy g, across: 2.14, along: 21.4);
+        Shared<Mesh> floor = new Mesh.make(geometry: give g, material: this.showing(map: copy t, colour: 0xffffff));
+        floor.rotationMut() = Euler.fromDegrees(x: -90.0, y: 0.0, z: 0.0, order: EulerOrder::XYZ);
+        floor.scaleMut() = F32Vec3.of(x: 10.0, y: 20.0, z: 1.0);
+        floor.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: -10.5);
+        Shared<Scene> s = new Scene.make();
+        s.add(object: floor);
+        this.keptMap = Optional::Some(value: give t);
+        this.drawBy(r: gpuResolved(device: copy this.device, queue: copy this.queue), s: s, cam: this.floorCamera());
+    }
+
+    // The second device, opened a tick at a time on the adapter the leg asks for, as the check opened its own: once
+    // settled, a renderer on it in `other`, or why there is none in `otherWhy`. True once settled.
+    unsafe fn bool openSecond() {
+        Optional<GpuOpen> was = replace(place: this.opening, with: Optional::None);
+        GpuOpen pending = match (give was) { case Some(value: o): give o; case None: GpuOpen.make(gpu: copy this.gpu); };
+        bool done = pending.step();
+        for (isize i = 0; i < pending.verdicts().count(); i = i + 1) {
+            string why = pending.verdicts().whyAt(at: i);
+            if (!why.isEmpty() && this.otherWhy.isEmpty()) { this.otherWhy = pending.verdicts().nameAt(at: i) + ": " + why; }
+        }
+        pending.verdicts().clear();
+        if (!done) { this.opening = Optional::Some(value: give pending); return false; }
+        Optional<Device> d = pending.takeDevice();
+        Optional<Queue> q = pending.takeQueue();
+        match (give d) {
+            case Some(value: dd): {
+                match (give q) {
+                    case Some(value: qq): { this.other = Optional::Some(value: gpuResolved(device: give dd, queue: give qq)); }
+                    case None: { Device unused = give dd; }
+                };
+            }
+            case None: { Optional<Queue> unused = give q; }
+        };
+        if (this.other.isNone() && this.otherWhy.isEmpty()) { this.otherWhy = "no second device was opened"; }
+        return true;
+    }
+
+    // Each far row's spread across the floor, from x = 8 to 55: its brightest texel's red less its darkest's.
+    const fn DynamicArray<int32> farSpreads(const ref DynamicArray<uint8> frame) {
+        DynamicArray<int32> spreads = DynamicArray.empty();
+        isize e = cast<isize>(FLOOR);
+        if (frame.length() < e * e * 4) { return spreads; }
+        for (isize y = FAR_FIRST; y <= FAR_LAST; y = y + 1) {
+            int32 lo = 255;
+            int32 hi = 0;
+            for (isize x = 8; x < e - 8; x = x + 1) {
+                int32 v = cast<int32>(frame[(y * e + x) * 4]);
+                if (v < lo) { lo = v; }
+                if (v > hi) { hi = v; }
+            }
+            spreads.add(item: hi - lo);
+        }
+        return spreads;
+    }
+    // "" when each far row's spread is from `least` to `most`; else every one, so a leg's FAIL says what its adapter drew.
+    const fn string farRows(const ref DynamicArray<uint8> frame, int32 least, int32 most) {
+        DynamicArray<int32> spreads = this.farSpreads(frame: frame);
+        if (spreads.length() == 0) { return "too few bytes read"; }
+        bool within = true;
+        string said = "";
+        for (isize i = 0; i < spreads.length(); i = i + 1) {
+            int32 s = spreads[i];
+            if (s < least || s > most) { within = false; }
+            said = said + (i == 0 ? "" : " ") + "${s}";
+        }
+        return within ? "" : "rows ${FAR_FIRST} to ${FAR_LAST} spread " + said + " across the floor, each wanted from ${least} to ${most}";
     }
 
     // The same scene rendered again by the same renderer, and its read started.
@@ -561,8 +683,9 @@ type resource TexturesRun {
         }
         return "";
     }
-    // "" when a texel there is further than 30 from a grey of `v`: a checkerboard drawn smaller read from its image.
-    const fn string unevenFrom(const ref DynamicArray<uint8> frame, int32 v) {
+    // "" when a texel there is further than `beyond` from a grey of `v`: a checkerboard drawn smaller read from its image,
+    // or from more than its grey levels alone.
+    const fn string unevenFrom(const ref DynamicArray<uint8> frame, int32 v, int32 beyond) {
         if (frame.length() < cast<isize>(EDGE) * cast<isize>(EDGE) * 4) { return "too few bytes read"; }
         int32 far = 0;
         for (isize y = 10; y <= 21; y = y + 1) {
@@ -572,7 +695,7 @@ type resource TexturesRun {
                 if (d > far) { far = d; }
             }
         }
-        return far > 30 ? "" : "every texel is within ${far} of ${v}, as if it read mip levels";
+        return far > beyond ? "" : "every texel is within ${far} of ${v}, as if it read only grey mip levels";
     }
     // "" when the kept map's source holds no image, its size, 1 x 1, kept.
     unsafe fn string letGoneIn() {
@@ -614,6 +737,15 @@ type resource TexturesRun {
         if (this.stage == 0) {
             this.four(flip: true, wrap: Wrapping::ClampToEdge, scale: 1.0);
             this.stage = 1;
+            return false;
+        }
+        if (this.stage == 57) {
+            // the second device opens first, with no read pending; then one red texture is drawn on the first
+            if (!this.openSecond()) { return false; }
+            Shared<Texture> red = textureOf(image: one(r: 255, g: 0, b: 0), mag: MagnificationTextureFilter::Nearest);
+            this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: copy red, colour: 0xffffff), lit: false);
+            this.keptMap = Optional::Some(value: give red);
+            this.stage = 58;
             return false;
         }
         DynamicArray<uint8> frame = DynamicArray.empty();
@@ -813,13 +945,13 @@ type resource TexturesRun {
             t.generateMipmapsMut() = false;
             this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
         } else if (this.stage == 27) {
-            if (why.isEmpty()) { why = this.unevenFrom(frame: frame, v: 188); }
+            if (why.isEmpty()) { why = this.unevenFrom(frame: frame, v: 188, beyond: 30); }
             this.found.add(name: "mipmaps: with generateMipmaps off it makes no levels, so the checkerboard drawn smaller is read from its image", why: give why);
             Shared<Texture> t = new Texture.make(image: checker(width: 128, height: 128, r: 255, g: 255, b: 255));
             t.minFilterMut() = MinificationTextureFilter::Linear;
             this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
         } else if (this.stage == 28) {
-            if (why.isEmpty()) { why = this.unevenFrom(frame: frame, v: 188); }
+            if (why.isEmpty()) { why = this.unevenFrom(frame: frame, v: 188, beyond: 30); }
             this.found.add(name: "mipmaps: ...nor with a minFilter that reads no mip levels, as three.js's", why: give why);
             // seven levels, 100 x 60 to 1 x 1, the last few one texel high
             Shared<Texture> t = new Texture.make(image: checker(width: 100, height: 60, r: 255, g: 255, b: 255));
@@ -1032,12 +1164,63 @@ type resource TexturesRun {
                            why: count == 1 && first == "a material's settings declare 2 textures and its WGSL 1, so nothing draws with it: one added or taken away moves its graphVersion()"
                                ? "" : "it reported ${count}, the first: " + first);
             this.again();
-        } else {
+        } else if (this.stage == 54) {
             isize count = 0;
             string first = this.reported(count: ref count);
             if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 0, g: 0, b: 0, slack: 0); }
             if (why.isEmpty() && count != 0) { why = "it reported ${count} again: " + first; }
             this.found.add(name: "texture-maps: ...and at the next render it still draws nothing, and is not reported again", why: give why);
+            // 32 texels across 0.84 of the quad's 17 pixels: a level of about 0.65, between the image and its level 1,
+            // each texel of which is the average of four, black and white, so grey
+            Shared<Texture> t = new Texture.make(image: checker(width: 32, height: 32, r: 255, g: 255, b: 255));
+            this.draw(geometry: mapped(scale: 0.84), look: this.showing(map: copy t, colour: 0xffffff), lit: false);
+            this.keptMap = Optional::Some(value: give t);
+        } else if (this.stage == 55) {
+            // blended, about a third of the checkerboard is left over the grey: 32 to 36 from it on every adapter probed
+            if (why.isEmpty()) { why = this.unevenFrom(frame: frame, v: 188, beyond: 16); }
+            this.found.add(name: "samplers: a minFilter of LinearMipmapLinear blends two mip levels, so a checkerboard of a texel each drawn between its image and its grey level 1 is uneven", why: give why);
+            match (this.keptMap) { case Some(value: t): { t.minFilterMut() = MinificationTextureFilter::LinearMipmapNearest; } case None: { } };
+            this.again();
+        } else if (this.stage == 56) {
+            if (why.isEmpty()) { why = this.evenIs(frame: frame, r: 188, g: 188, b: 188, slack: 2); }
+            this.found.add(name: "samplers: ...its minFilter made LinearMipmapNearest after a render, it reads the nearest level alone at the next, the grey, by a sampler of its own", why: give why);
+            // the next step opens the second device before it draws
+        } else if (this.stage == 58) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 0, b: 0, slack: 0); }
+            this.found.add(name: "texture-maps: a texture drawn by a renderer on the device the check opened", why: give why);
+            Optional<Renderer> second = replace(place: this.other, with: Optional::None);
+            match (give second) {
+                case Some(value: r): {
+                    Shared<Texture> t = match (this.keptMap) { case Some(value: x): copy x; case None: { panic(msg: "the red texture is kept"); } };
+                    Shared<Scene> s = new Scene.make();
+                    s.add(object: new Mesh.make(geometry: mapped(scale: 1.0), material: this.showing(map: t, colour: 0xffffff)));
+                    this.drawBy(r: give r, s: s, cam: this.camera());
+                }
+                case None: {
+                    this.found.add(name: "texture-maps: ...then by a renderer on a second device, opened on the same adapter, is uploaded on that device too and drawn, and nothing is reported",
+                                   why: copy this.otherWhy);
+                    this.drawFloor(aniso: 16);
+                    this.stage = 59;
+                }
+            };
+        } else if (this.stage == 59) {
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 0, b: 0, slack: 0); }
+            if (why.isEmpty() && count != 0) { why = "it reported ${count}: " + first; }
+            this.found.add(name: "texture-maps: ...then by a renderer on a second device, opened on the same adapter, is uploaded on that device too and drawn, and nothing is reported", why: give why);
+            this.drawFloor(aniso: 16);
+        } else if (this.stage == 60) {
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            if (why.isEmpty()) { why = this.farRows(frame: frame, least: 128, most: 255); }
+            if (why.isEmpty() && count != 0) { why = "it reported ${count}: " + first; }
+            this.found.add(name: "samplers: a floor at a grazing angle, its stripes running into the distance and its filters all linear, keeps them in its far rows at an anisotropy of 16, and nothing is reported", why: give why);
+            match (this.keptMap) { case Some(value: t): { t.anisotropyMut() = 1; } case None: { } };
+            this.again();
+        } else {
+            if (why.isEmpty()) { why = this.farRows(frame: frame, least: 0, most: 16); }
+            this.found.add(name: "samplers: ...its anisotropy made 1 after a render, its far rows are drawn grey at the next, by a sampler of its own", why: give why);
             return true;
         }
         this.stage = this.stage + 1;

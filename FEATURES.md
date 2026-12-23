@@ -182,7 +182,7 @@ that kind needs.
 | Images | `TextureLoader`, `ImageBitmapLoader` | the browser's decoder on the web · a decoder natively | planned | level | images | — |
 | Compressed textures | `KTX2Loader`, Basis Universal | KTX2 transcoded to BC, ASTC or ETC2 as the device offers | planned | level | ktx2 | — |
 | Mipmaps at runtime | `generateMipmaps` | made on the GPU, a render pass a level, each a linear sample of the level above through the texture's own format, so an sRGB texture's in linear light ✓ | built | level | mipmaps | 219.7 KB, the cube's |
-| Samplers | `minFilter`, `magFilter`, `anisotropy`, `wrapS` | — | planned | level | samplers | — |
+| Samplers | `minFilter`, `magFilter`, `anisotropy`, `wrapS` | a sampler made from a texture's settings, its wrapping, its filters and the filter between its mip levels, and its anisotropy where all three filters are linear, shared by every texture of the same settings ✓ | built | level | samplers | 219.7 KB, the cube's |
 | Cube textures | `CubeTexture`, `CubeTextureLoader` | — | planned | viewer | cube-textures | — |
 | Data, 3D and array textures | `DataTexture`, `Data3DTexture`, `DataArrayTexture` | — | planned | dataviz | data-textures | — |
 | Video textures | `VideoTexture` | external textures on the web · decoded frames natively | planned | asked | video | — |

@@ -179,6 +179,26 @@ type resource Sampling implements Material {
     }
 }
 
+// A program's own material that samples its map, and once `more()` is called declares a second texture, its version
+// moving and its graph not, so its settings declare another number of textures than its WGSL.
+type resource Recounted implements Material {
+    Shared<Texture> held;
+    bool twice = false;
+    uint32 changes = 0;
+    MaterialGpu cache;
+    public ctor make(Shared<Texture> held) { this.held = give held; this.cache = MaterialGpu.make(); }
+    public fn void more() { this.twice = true; this.changes = this.changes + 1; }
+    public const fn MaterialState state() { return MaterialState.defaults(); }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return this.changes; }
+    public const fn uint32 graphVersion() { return 0; }
+    public const fn void settings(ref MaterialSettings into) {
+        into.addTexture(name: "map", texture: copy this.held);
+        if (this.twice) { into.addTexture(name: "more", texture: copy this.held); }
+    }
+    public fn void shade(ref NodeBuilder builder) { builder.fragmentColor(node: texture(name: "map", at: uv())); }
+}
+
 // A program's own material that draws its map's alpha as a grey.
 type resource AlphaOf implements Material {
     Shared<Texture> held;
@@ -394,6 +414,7 @@ type resource TexturesRun {
     Optional<Shared<Scene>> held = Optional::None;
     Optional<Shared<PerspectiveCamera>> eye = Optional::None;
     Optional<Shared<MeshBasicMaterial>> kept = Optional::None;   // the material whose map is changed after a render
+    Optional<Shared<Recounted>> recounted = Optional::None;      // the material that declares a texture more after a render
     Optional<Shared<Texture>> keptMap = Optional::None;          // ...and its map
     DynamicArray<uint8> litBytes;     // the centre texel of the lit quad whose colour is the map's
     bool floatTarget = false;         // whether the next draw is into a 16-bit float target
@@ -988,12 +1009,35 @@ type resource TexturesRun {
             Shared<Texture> t = textureOf(image: fourColours(), mag: MagnificationTextureFilter::Nearest);
             t.anisotropyMut() = 4;
             this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
-        } else {
+        } else if (this.stage == 51) {
             isize count = 0;
             string first = this.reported(count: ref count);
             if (why.isEmpty()) { why = this.quarters(frame: frame, tl: 0xff0000, tr: 0x00ff00, bl: 0x0000ff, br: 0xffffff); }
             if (why.isEmpty() && count != 0) { why = "it reported ${count}: " + first; }
             this.found.add(name: "texture-maps: an anisotropy of 4 with a filter that is not linear is drawn at 1, as WebGPU takes no other, and nothing is reported", why: give why);
+            Shared<Recounted> m = new Recounted.make(held: textureOf(image: one(r: 255, g: 0, b: 0), mag: MagnificationTextureFilter::Nearest));
+            this.draw(geometry: mapped(scale: 1.0), look: copy m, lit: false);
+            this.recounted = Optional::Some(value: give m);
+        } else if (this.stage == 52) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 0, b: 0, slack: 0); }
+            this.found.add(name: "texture-maps: a program's own material that samples its map is drawn", why: give why);
+            match (this.recounted) { case Some(value: m): { m.more(); } case None: { } };
+            this.again();
+        } else if (this.stage == 53) {
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 0, g: 0, b: 0, slack: 0); }
+            this.found.add(name: "texture-maps: ...its settings then declaring a texture more, its graph unmoved, it draws nothing", why: give why);
+            this.found.add(name: "texture-maps: ...and the renderer reports it once",
+                           why: count == 1 && first == "a material's settings declare 2 textures and its WGSL 1, so nothing draws with it: one added or taken away moves its graphVersion()"
+                               ? "" : "it reported ${count}, the first: " + first);
+            this.again();
+        } else {
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 0, g: 0, b: 0, slack: 0); }
+            if (why.isEmpty() && count != 0) { why = "it reported ${count} again: " + first; }
+            this.found.add(name: "texture-maps: ...and at the next render it still draws nothing, and is not reported again", why: give why);
             return true;
         }
         this.stage = this.stage + 1;

@@ -811,12 +811,12 @@ kyoten's rendering.md § Decided, 2026-12-22, the texture path's first four ques
   `imageMut()`, which moves the source's `version()`, so a renderer uploads it again before its next draw, as three.js's
   `needsUpdate`, the image changed in place or replaced; `width()` and `height()`.
 - **A source keeps its image once uploaded by default, and `keepsImageMut() = false` lets it go** (kyoten's rendering.md
-  § Decided, 2026-12-22, the texture path's second question), so a program that does not read, change or upload it
-  again halves what it costs, as Bevy's image without `RenderAssetUsages::MAIN_WORLD`. The switch is the source's, as
-  Bevy's is its image's, since textures share a source. Its image goes once a renderer has it uploaded, and `image()`
-  is then None, `width()` and `height()` keeping its size; a renderer that would upload it again, laid out another way
-  or on another device, draws nothing with it and says so once (§ Misuse), until `imageMut()` gives it a new image,
-  which is uploaded and let go in turn.
+  § Decided, 2026-12-22, the texture path's second question), so a program that does not read, change or upload it again
+  halves what it costs, as Bevy's image without `RenderAssetUsages::MAIN_WORLD`. The switch is the source's, as Bevy's
+  is its image's, since textures share a source. Its image goes once a renderer has it uploaded, or, the switch turned
+  off after that, at the next render that draws with it, and `image()` is then None, `width()` and `height()` keeping
+  its size; a renderer that would upload it again, laid out another way or on another device, draws nothing with it and
+  says so once (§ Misuse), until `imageMut()` gives it a new image, which is uploaded and let go in turn.
 - **A renderer uploads a source the first time it draws with it, on its own device, and again once its image changed,**
   one texture for each way it is laid out: its rows flipped or not, read as sRGB or not, and with mip levels or not. An
   image of bytes in `ColorSpace::SRGB` is uploaded as `rgba8unorm-srgb`, so it is read linear, filtered in linear light,

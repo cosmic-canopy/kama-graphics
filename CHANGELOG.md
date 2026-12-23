@@ -24,9 +24,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Added: a glTF sampler's `magFilter`, `minFilter`, `wrapS` and `wrapT` read, each outside the GL enums glTF allows it
   `VALUE_NOT_IN_LIST`, a Warning, as glTF-Validator names it,** read as none, for the step that draws texture maps.
 - **Added: `TextureSource.keepsImage()`/`keepsImageMut()`,** true by default: false lets a source's image go once a
-  renderer has it uploaded (kyoten's rendering.md § Decided, 2026-12-22), a later upload of it drawing nothing and said
-  once, until it is given a new image. **Changed:** `TextureSource.image()` and `imageMut()` give an `Optional<Image>`,
-  None once let go.
+  renderer has it uploaded, or at the next render that draws with it where turned off after its upload (kyoten's
+  rendering.md § Decided, 2026-12-22), a later upload of it drawing nothing and said once, until it is given a new
+  image. **Changed:** `TextureSource.image()` and `imageMut()` give an `Optional<Image>`, None once let go.
 - **Added: an image of 16 bits uploaded as `rgba16float`** (kyoten's rendering.md § Decided, 2026-12-22), a unorm's or
   half floats, its colour made linear as it is uploaded where it is read as sRGB, so it is filtered and its levels made
   in linear light as an 8-bit sRGB texture's are.

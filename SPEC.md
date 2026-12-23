@@ -1007,8 +1007,8 @@ the material's nodes: `vertexPosition(node:)` and `fragmentColor(node:)`, as TSL
     declared whether a node samples it or not, so the renderer's group of them is the module's. Which textures a
     material declares is part of its graph: one added or taken away moves its `graphVersion()`, and another in a place
     it declared its `version()` alone.
-  - A texture and its sampler take two names of the module's own: a texture named as another, as another's sampler, as
-    a name the compiler writes, as a shader function, or as a WGSL built-in the shader calls, the compiler's own `max`,
+  - A texture and its sampler take two names of the module's own: a texture named as another, as another's sampler,
+    with a sampler named as another texture, as a name the compiler writes, as a shader function, or as a WGSL built-in the shader calls, the compiler's own `max`,
     `select` and `textureSample` among them, is refused, and so is a sample of a texture the material does not
     declare.
 - **each typed function the stages reach, once, its callees first;**

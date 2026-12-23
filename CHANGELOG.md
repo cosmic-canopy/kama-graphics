@@ -13,6 +13,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   channels laid out as grey, and sampled by a sampler made from its settings. `MeshBasicMaterial` and
   `MeshStandardMaterial` have `map()`/`mapMut()`, its colour times theirs, a `colorNode` taking the place of both. An
   image of 32-bit floats is not uploaded yet, and is reported.
+- **Added: `TextureSource.keepsImage()`/`keepsImageMut()`,** true by default: false lets a source's image go once a
+  renderer has it uploaded (kyoten's rendering.md § Decided, 2026-12-22), a later upload of it drawing nothing and said
+  once, until it is given a new image. **Changed:** `TextureSource.image()` and `imageMut()` give an `Optional<Image>`,
+  None once let go.
 - **Added: an image of 16 bits uploaded as `rgba16float`** (kyoten's rendering.md § Decided, 2026-12-22), a unorm's or
   half floats, its colour made linear as it is uploaded where it is read as sRGB, so it is filtered and its levels made
   in linear light as an 8-bit sRGB texture's are.
@@ -29,8 +33,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   calls whatever a material's nodes call, which it hid, so only the device's compile refused the WGSL.
 - **Changed: a sample of a texture the material does not declare is refused in the words "is no texture the material
   declares",** where it said the renderer binds only the DFG table.
-- **Changed: the cube's web code is 218,788 B,** 11,609 B more, every draw reaching the texture path, its mip levels'
-  passes and its 16-bit upload (`examples/cube/web-size.json`).
+- **Changed: the cube's web code is 219,394 B,** 12,215 B more, every draw reaching the texture path, its mip levels'
+  passes, its 16-bit upload and its image let go (`examples/cube/web-size.json`).
 
 - **Added: `KHR_MATERIALS_ANISOTROPY_ANISOTROPY_TEXTURE_TEXCOORD`,
   `KHR_MATERIALS_CLEARCOAT_CLEARCOAT_NORMAL_TEXTURE_TEXCOORD`, `KHR_MATERIALS_DISPERSION_NO_VOLUME`,

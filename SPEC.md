@@ -309,7 +309,10 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
 - **A material with a texture whose image the renderer does not upload yet draws nothing** (§ Textures), one of 32-bit
   floats: every mesh using it is skipped, and the renderer records it once, of kind
   `GraphicsErrorKind::Material` ("a texture's image is of 32-bit floats, which the renderer does not upload yet, so
-  nothing draws with it"), and again only once the image changes. A program's own material whose settings declare
+  nothing draws with it"), and again only once the image changes. So does one whose image was let go once it was
+  uploaded, which a renderer would upload again ("a texture's image was let go once it was uploaded, so it is not
+  uploaded again and nothing draws with it: keep it with keepsImageMut() = true, or give it a new image"). A program's
+  own material whose settings declare
   another number of textures than its WGSL, having moved neither number, draws nothing, said once a version.
 - **A material whose pipeline the device refuses draws nothing,** such as one passing more values from its vertex
   stage to its fragment stage than the device's `maxInterStageShaderVariables`: every mesh drawing its WGSL is skipped,
@@ -804,9 +807,16 @@ kyoten's rendering.md § Decided, 2026-12-22, the texture path's first four ques
     v = 1 on three.js's uvs. glTF's loader turns it off, since glTF's v = 0 is an image's top;
   - `generateMipmaps()`/`generateMipmapsMut()`, true by default: its mip levels made where its `minFilter` reads them
     (below); `name()`/`nameMut()`, "" by default, which moves nothing.
-- **Its image is its `TextureSource`, three.js's `Source`:** `source()`; `image()` and `imageMut()`, which moves the
-  source's `version()`, so a renderer uploads it again before its next draw, as three.js's `needsUpdate`; `width()` and
-  `height()`.
+- **Its image is its `TextureSource`, three.js's `Source`:** `source()`; `image()`, an `Optional<Image>`, and
+  `imageMut()`, which moves the source's `version()`, so a renderer uploads it again before its next draw, as three.js's
+  `needsUpdate`, the image changed in place or replaced; `width()` and `height()`.
+- **A source keeps its image once uploaded by default, and `keepsImageMut() = false` lets it go** (kyoten's rendering.md
+  § Decided, 2026-12-22, the texture path's second question), so a program that does not read, change or upload it
+  again halves what it costs, as Bevy's image without `RenderAssetUsages::MAIN_WORLD`. The switch is the source's, as
+  Bevy's is its image's, since textures share a source. Its image goes once a renderer has it uploaded, and `image()`
+  is then None, `width()` and `height()` keeping its size; a renderer that would upload it again, laid out another way
+  or on another device, draws nothing with it and says so once (§ Misuse), until `imageMut()` gives it a new image,
+  which is uploaded and let go in turn.
 - **A renderer uploads a source the first time it draws with it, on its own device, and again once its image changed,**
   one texture for each way it is laid out: its rows flipped or not, read as sRGB or not, and with mip levels or not. An
   image of bytes in `ColorSpace::SRGB` is uploaded as `rgba8unorm-srgb`, so it is read linear, filtered in linear light,
@@ -2427,7 +2437,9 @@ Firefox's WebGPU does.
   linear light where it is sRGB, made again once its image changed and for a texture of 100 x 60, and read from its
   image with `generateMipmaps` off or a `minFilter` that reads no levels; and images of 16 bits, a grey of 32768 read as
   it is and made linear in sRGB, a checkerboard's levels made in linear light, one channel and two, half floats as they
-  are and in sRGB, and a grey of 1000 / 65535 read back from a float target with its 16 bits kept.
+  are and in sRGB, and a grey of 1000 / 65535 read back from a float target with its 16 bits kept; and a source that
+  keeps its image holding it once uploaded, and one that lets it go drawn, holding none after with its size kept,
+  drawing nothing laid out another way and reported once, and uploaded and let go again once given a new image.
 - **Khronos' sample models, `glTF corpus:`** (`tests/src/gltf_corpus.kama`; kyoten's rendering.md § Decided,
   2026-12-21). Twenty-five models of glTF-Sample-Assets, one for each feature the loader reads, are kept in every form
   Khronos gives, 57 files in `tests/assets/gltf/<model>/<form>/`, with each model's licence and its credits in that

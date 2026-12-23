@@ -15,14 +15,16 @@
 //   its image changed; with generateMipmaps off, or a minFilter that reads none, it is read from its image and is not;
 // - images of 16 bits, uploaded as half floats: a grey of 32768 read as it is and in sRGB, made linear as it is
 //   uploaded, so its checkerboard's levels are made in linear light; of one channel and of two; of 16-bit floats as they
-//   are and in sRGB; and a grey of 1000 / 65535 read back from a float target with its 16 bits kept.
+//   are and in sRGB; and a grey of 1000 / 65535 read back from a float target with its 16 bits kept;
+// - a source that keeps its image, holding it once uploaded, and one that lets it go: drawn, holding none after, its
+//   size kept; laid out another way, drawing nothing and reported once; and given a new image, uploaded and let go again.
 
 import {
     std::collections::DynamicArray, std::collections::FixedArray,
     std::math::F32Vec3, std::math::radians,
     std::time::Instant, std::time::monotonicNow,
     gpu::Device, gpu::Queue,
-    image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace as ImageColorSpace,
+    image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace as ImageColorSpace, image::Transfer,
     graphics::Color, graphics::Renderer, graphics::RenderTarget, graphics::Scene, graphics::Mesh, graphics::Material,
     graphics::PerspectiveCamera, graphics::ToneMapping, graphics::MeshBasicMaterial, graphics::MeshStandardMaterial,
     graphics::DirectionalLight, graphics::PixelRead, graphics::PixelStatus, graphics::BufferGeometry, graphics::BufferAttribute,
@@ -246,10 +248,19 @@ unsafe fn void textureCases(ref Verdicts found) {
     found.add(name: "texture: its source holds its image, 2 x 2", why: source.width() == 2 && source.height() == 2 ? "" : "it does not");
     Shared<Texture> twin = new Texture.sharing(source: t.source());
     uint32 imageBefore = twin.source().version();
-    source.imageMut() = one(r: 1, g: 2, b: 3);
+    source.imageMut() = Optional::Some(value: one(r: 1, g: 2, b: 3));
     uint32 imageAfter = twin.source().version();
     found.add(name: "texture: two textures of one source share its image, and changing it moves the source's version",
               why: imageAfter != imageBefore && twin.source().width() == 1 ? "" : "the source went ${imageBefore} to ${imageAfter}");
+    bool holds = match (source.image()) { case Some(value: i): i.width() == 1; case None: false; };
+    found.add(name: "texture: a source keeps its image once uploaded by default, and holds it",
+              why: source.keepsImage() && holds ? "" : "it does not keep it, or holds none");
+    // an image changed in place, through the borrow its Optional gives
+    uint32 inPlaceBefore = source.version();
+    match (source.imageMut()) { case Some(value: i): { i.setColorSpace(space: ImageColorSpace.linearSrgb()); } case None: { } };
+    bool linear = match (source.image()) { case Some(value: i): i.colorSpace().transfer == Transfer::Linear; case None: false; };
+    found.add(name: "texture: a source's image is changed in place through imageMut, which moves its version",
+              why: linear && source.version() != inPlaceBefore ? "" : "it is not, or its version stayed");
     found.add(name: "texture: a filter's mipmaps are read by its name, as three.js r187's WebGPU backend",
               why: MinificationTextureFilter::LinearMipmapLinear.mipmapped() && !MinificationTextureFilter::Linear.mipmapped()
                    && MinificationTextureFilter::NearestMipmapLinear.betweenLevelsLinear() && !MinificationTextureFilter::LinearMipmapNearest.betweenLevelsLinear()
@@ -631,7 +642,7 @@ type resource TexturesRun {
         } else if (this.stage == 12) {
             if (why.isEmpty()) { why = this.blendAt(frame: frame, x: 15, y: 10); }
             this.found.add(name: "texture-maps: its filter changed after a render samples so at the next", why: give why);
-            match (this.keptMap) { case Some(value: t): { t.source().imageMut() = one(r: 255, g: 255, b: 0); } case None: { } };
+            match (this.keptMap) { case Some(value: t): { t.source().imageMut() = Optional::Some(value: one(r: 255, g: 255, b: 0)); } case None: { } };
             this.again();
         } else if (this.stage == 13) {
             if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 255, b: 0, slack: 0); }
@@ -734,7 +745,15 @@ type resource TexturesRun {
             // its first level and every one after it are grey, 0.5 read as it is, which is drawn 188
             if (why.isEmpty()) { why = this.evenIs(frame: frame, r: 188, g: 188, b: 188, slack: 2); }
             this.found.add(name: "mipmaps: a checkerboard drawn smaller reads its mip levels, made on the GPU, so it is even, the average of its texels", why: give why);
-            match (this.keptMap) { case Some(value: t): { t.source().imageMut() = checker(width: 128, height: 128, r: 255, g: 0, b: 0); } case None: { } };
+            bool holds = match (this.keptMap) {
+                case Some(value: t): match (t.source().image()) { case Some(value: _): true; case None: false; };
+                case None: false;
+            };
+            this.found.add(name: "texture: a source that keeps its image, as by default, still holds it once uploaded", why: holds ? "" : "it holds none");
+            match (this.keptMap) {
+                case Some(value: t): { t.source().imageMut() = Optional::Some(value: checker(width: 128, height: 128, r: 255, g: 0, b: 0)); }
+                case None: { }
+            };
             this.again();
         } else if (this.stage == 25) {
             if (why.isEmpty()) { why = this.evenIs(frame: frame, r: 188, g: 0, b: 0, slack: 2); }
@@ -818,7 +837,7 @@ type resource TexturesRun {
             this.floatTarget = true;
             Shared<Texture> t = new Texture.make(image: one16(format: PixelFormat::Rgba16Unorm, channels: 4, v: 1000, alpha: 65535));
             this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
-        } else {
+        } else if (this.stage == 37) {
             // a float target keeps the linear scene: 1000 / 65535 is 0.015259, a half float within 8e-6 of it, where 8
             // bits would make it 4 / 255, 0.015686
             if (why.isEmpty()) {
@@ -833,6 +852,44 @@ type resource TexturesRun {
                 }
             }
             this.found.add(name: "texture-maps: a 16-bit image keeps its 16 bits, a grey of 1000 / 65535 read back from a float target as 0.015259", why: give why);
+            this.floatTarget = false;
+            Shared<Texture> t = textureOf(image: one(r: 255, g: 0, b: 0), mag: MagnificationTextureFilter::Nearest);
+            t.source().keepsImageMut() = false;
+            this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: copy t, colour: 0xffffff), lit: false);
+            this.keptMap = Optional::Some(value: give t);
+        } else if (this.stage == 38) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 0, b: 0, slack: 0); }
+            this.found.add(name: "texture-maps: a source that lets its image go once uploaded is drawn", why: give why);
+            string gone = "no texture kept";
+            match (this.keptMap) {
+                case Some(value: t): {
+                    bool none = match (t.source().image()) { case Some(value: _): false; case None: true; };
+                    gone = none && t.source().width() == 1 && t.source().height() == 1 ? "" : "it still holds its image, or lost its size";
+                    t.flipYMut() = false;
+                }
+                case None: { }
+            };
+            this.found.add(name: "texture: ...and once uploaded it holds no image, its size kept", why: give gone);
+            this.again();
+        } else if (this.stage == 39) {
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 0, g: 0, b: 0, slack: 0); }
+            this.found.add(name: "texture-maps: ...laid out another way after, its rows' flip changed, it draws nothing", why: give why);
+            this.found.add(name: "texture-maps: ...and the renderer reports it once",
+                           why: count == 1 && first == "a texture's image was let go once it was uploaded, so it is not uploaded again and nothing draws with it: keep it with keepsImageMut() = true, or give it a new image"
+                               ? "" : "it reported ${count}, the first: " + first);
+            match (this.keptMap) { case Some(value: t): { t.source().imageMut() = Optional::Some(value: one(r: 0, g: 255, b: 0)); } case None: { } };
+            this.again();
+        } else {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 0, g: 255, b: 0, slack: 0); }
+            string gone = "no texture kept";
+            match (this.keptMap) {
+                case Some(value: t): { gone = match (t.source().image()) { case Some(value: _): "it holds its new image"; case None: ""; }; }
+                case None: { }
+            };
+            if (why.isEmpty()) { why = copy gone; }
+            this.found.add(name: "texture-maps: ...given a new image, it is uploaded and let go again", why: give why);
             return true;
         }
         this.stage = this.stage + 1;

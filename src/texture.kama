@@ -72,51 +72,86 @@ type resource TextureSourceGpu {
     }
 }
 
-// The image a texture samples, as three.js's `Source`: shared by every texture made from it, so they upload it once.
+// The image a texture samples, as three.js's `Source`: shared by every texture made from it, so they upload it once. It
+// keeps its image once uploaded by default, so a program can read it, change it, or have another renderer upload it; a
+// source told not to lets it go once a renderer has it uploaded (kyoten's rendering.md § Decided, 2026-12-22, the
+// texture path's second question), as Bevy's image without `RenderAssetUsages::MAIN_WORLD`, halving what it costs.
 type resource TextureSource {
-    Image pixels;
+    Optional<Image> pixels;
+    bool keep = true;
+    isize goneWidth = 0;    // its image's size, once let go
+    isize goneHeight = 0;
     uint32 changes = 0;
     TextureSourceGpu gpu;
 
     friend Texture[viewOn];
 
     public ctor make(Image image) {
-        this.pixels = give image;
+        this.pixels = Optional::Some(value: give image);
         this.gpu = TextureSourceGpu.make();
     }
 
-    // Its image, as three.js's `source.data`.
-    public const fn const ref Image image() { return this.pixels; }
-    // ...to change: a renderer uploads it again before its next draw, as three.js's `source.needsUpdate = true`.
-    public fn ref Image imageMut() { this.changes = this.changes + 1; return this.pixels; }
-    public const fn isize width() { return this.pixels.width(); }
-    public const fn isize height() { return this.pixels.height(); }
+    // Its image, as three.js's `source.data`; None once let go.
+    public const fn const ref Optional<Image> image() { return this.pixels; }
+    // ...to change, in place or by a new one: a renderer uploads it again before its next draw, as three.js's
+    // `source.needsUpdate = true`.
+    public fn ref Optional<Image> imageMut() { this.changes = this.changes + 1; return this.pixels; }
+    // Its image's size, kept once it is let go.
+    public const fn isize width() { return match (this.pixels) { case Some(value: i): i.width(); case None: this.goneWidth; }; }
+    public const fn isize height() { return match (this.pixels) { case Some(value: i): i.height(); case None: this.goneHeight; }; }
+    // Whether it keeps its image once a renderer has it uploaded, true by default; false lets it go then, and a renderer
+    // that would upload it again after, laid out another way or on another device, draws nothing with it and says so,
+    // until it is given a new image.
+    public const fn bool keepsImage() { return this.keep; }
+    public fn ref bool keepsImageMut() { return this.keep; }
     // How many times its image changed, as three.js's `source.version`.
     public const fn uint32 version() { return this.changes; }
 
+    // Its image let go, where it keeps none.
+    fn void letGo() {
+        if (this.keep) { return; }
+        isize w = this.width();
+        isize h = this.height();
+        this.goneWidth = w;
+        this.goneHeight = h;
+        this.pixels = Optional::None;
+    }
+
     // Its texture on `device` laid out as `key` says (bit 0, its rows flipped; bit 1, read as sRGB; bit 2, with its mip
     // levels, which `mips` makes), made the first time and again once its image changed, and its view; None where its
-    // image is in a format this renderer does not upload yet, one of 32-bit floats, which `refused` then says the first
-    // time.
+    // image is in a format this renderer does not upload yet, one of 32-bit floats, or was let go, which `refused` then
+    // says the first time. Its image is let go once it is uploaded, where it keeps none.
     unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, ref MipMaker mips, uint32 key, ref string refused) {
         UnsafePtr at = device.raw();
         isize found = -1;
         for (isize i = 0; i < this.gpu.devices.length(); i = i + 1) {
             if (this.gpu.devices[i] == at && this.gpu.keys[i] == key) { found = i; }
         }
-        if (found >= 0 && this.gpu.versions[found] == this.changes) { return copy this.gpu.views[found]; }
+        if (found >= 0 && this.gpu.versions[found] == this.changes) {
+            bool drawn = match (this.gpu.views[found]) { case Some(value: _): true; case None: false; };
+            if (drawn) { this.letGo(); }
+            return copy this.gpu.views[found];
+        }
         bool flipped = (key & 1) != 0;
         bool srgb = (key & 2) != 0;
         bool mipmapped = (key & 4) != 0;
-        PixelFormat held = this.pixels.format();
-        Optional<Uploaded> up = uploaded(device: ref device, queue: ref queue, mips: ref mips, from: this.pixels, flipped: flipped,
-                                         srgb: srgb, mipmapped: mipmapped);
         Optional<GpuTexture> made = Optional::None;
         Optional<TextureView> view = Optional::None;
-        match (give up) {
-            case Some(value: u): { made = Optional::Some(value: u.texture()); view = Optional::Some(value: u.view()); }
-            case None: { refused = "a texture's image is " + formatWords(format: held) + ", which the renderer does not upload yet, so nothing draws with it"; }
+        match (this.pixels) {
+            case Some(value: img): {
+                Optional<Uploaded> up = uploaded(device: ref device, queue: ref queue, mips: ref mips, from: img, flipped: flipped,
+                                                 srgb: srgb, mipmapped: mipmapped);
+                match (give up) {
+                    case Some(value: u): { made = Optional::Some(value: u.texture()); view = Optional::Some(value: u.view()); }
+                    case None: { refused = "a texture's image is " + formatWords(format: img.format()) + ", which the renderer does not upload yet, so nothing draws with it"; }
+                };
+            }
+            case None: {
+                refused = "a texture's image was let go once it was uploaded, so it is not uploaded again and nothing draws with it: keep it with keepsImageMut() = true, or give it a new image";
+            }
         };
+        bool uploadedNow = match (view) { case Some(value: _): true; case None: false; };
+        if (uploadedNow) { this.letGo(); }
         if (found >= 0) {
             this.gpu.textures[found] = give made;
             this.gpu.views[found] = copy view;

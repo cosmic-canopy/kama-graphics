@@ -12,7 +12,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   once its image changed, as `rgba8unorm-srgb` in `ColorSpace::SRGB` and `rgba8unorm` otherwise, an image of one or two
   channels laid out as grey, and sampled by a sampler made from its settings. `MeshBasicMaterial` and
   `MeshStandardMaterial` have `map()`/`mapMut()`, its colour times theirs, a `colorNode` taking the place of both. An
-  image of 16 bits or of floats is not uploaded yet, and is reported.
+  image of 32-bit floats is not uploaded yet, and is reported.
+- **Added: an image of 16 bits uploaded as `rgba16float`** (kyoten's rendering.md § Decided, 2026-12-22), a unorm's or
+  half floats, its colour made linear as it is uploaded where it is read as sRGB, so it is filtered and its levels made
+  in linear light as an 8-bit sRGB texture's are.
 - **Added: a texture's mip levels, made on the GPU** (kyoten's rendering.md § Decided, 2026-12-22, the texture path's
   third question) where `generateMipmaps()` holds and its `minFilter` reads them, as three.js r187's: a render pass a
   level, each a linear sample of the level above through the texture's own format, so an sRGB texture's are made in
@@ -26,8 +29,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   calls whatever a material's nodes call, which it hid, so only the device's compile refused the WGSL.
 - **Changed: a sample of a texture the material does not declare is refused in the words "is no texture the material
   declares",** where it said the renderer binds only the DFG table.
-- **Changed: the cube's web code is 217,999 B,** 10,820 B more, every draw reaching the texture path and its mip levels'
-  passes (`examples/cube/web-size.json`).
+- **Changed: the cube's web code is 218,788 B,** 11,609 B more, every draw reaching the texture path, its mip levels'
+  passes and its 16-bit upload (`examples/cube/web-size.json`).
 
 - **Added: `KHR_MATERIALS_ANISOTROPY_ANISOTROPY_TEXTURE_TEXCOORD`,
   `KHR_MATERIALS_CLEARCOAT_CLEARCOAT_NORMAL_TEXTURE_TEXCOORD`, `KHR_MATERIALS_DISPERSION_NO_VOLUME`,

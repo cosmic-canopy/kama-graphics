@@ -1,0 +1,55 @@
+// How values are encoded: sRGB's curve both ways, as three.js's ColorManagement writes it, and half floats. A module of its
+// own, internal, so a colour, the AgX table and a texture's upload encode one way and no program imports it.
+
+import { std::math::pow, std::math::log2, std::math::floor };
+export { srgbToLinear, linearToSrgb, halfOf, valueOfHalf };
+
+// The sRGB curve, both ways, as three.js's ColorManagement writes it (SRGBToLinear and LinearToSRGB).
+fn float64 srgbToLinear(float64 c) {
+    if (c < 0.04045) { return c * 0.0773993808; }
+    return pow(x: c * 0.9478672986 + 0.0521327014, y: 2.4);
+}
+
+fn float64 linearToSrgb(float64 c) {
+    if (c < 0.0031308) { return c * 12.92; }
+    return 1.055 * pow(x: c, y: 0.41666) - 0.055;
+}
+
+// A float64 as a half float's bits, rounded to the nearest, ties to even, as IEEE 754 converts one: its sign kept, a
+// magnitude too large for a half infinite, and a NaN 0.
+fn uint16 halfOf(float64 v) {
+    if (v != v) { return 0; }
+    if (v < 0.0) { return 0x8000 | halfOf(v: -v); }
+    if (v == 0.0) { return 0; }
+    if (v >= 65520.0) { return 0x7c00; }
+    float64 two = 2.0;
+    float64 e = floor::<float64>(x: log2::<float64>(x: v));
+    // log2 rounded across a power of two
+    if (v < pow::<float64>(x: two, y: e)) { e = e - 1.0; }
+    if (v >= pow::<float64>(x: two, y: e + 1.0)) { e = e + 1.0; }
+    if (e < -14.0) {
+        float64 m = v / pow::<float64>(x: two, y: -24.0);
+        float64 f = floor::<float64>(x: m);
+        float64 rest = m - f;
+        if (rest > 0.5 || (rest == 0.5 && cast<int64>(f) % 2 == 1)) { f = f + 1.0; }
+        return cast<uint16>(f);
+    }
+    float64 scaled = (v / pow::<float64>(x: two, y: e) - 1.0) * 1024.0;
+    float64 f = floor::<float64>(x: scaled);
+    float64 rest = scaled - f;
+    if (rest > 0.5 || (rest == 0.5 && cast<int64>(f) % 2 == 1)) { f = f + 1.0; }
+    int64 exponent = cast<int64>(e) + 15;
+    int64 mantissa = cast<int64>(f);
+    if (mantissa == 1024) { mantissa = 0; exponent = exponent + 1; }
+    return cast<uint16>(exponent * 1024 + mantissa);
+}
+
+// A half float's value from its bits, one that is finite: an infinity's or a NaN's bits are the caller's to keep.
+fn float64 valueOfHalf(uint16 bits) {
+    float64 two = 2.0;
+    float64 sign = (bits & 0x8000) != 0 ? -1.0 : 1.0;
+    int64 exponent = cast<int64>((bits >> 10) & 0x1f);
+    float64 mantissa = cast<float64>(bits & 0x3ff);
+    if (exponent == 0) { return sign * mantissa * pow::<float64>(x: two, y: -24.0); }
+    return sign * (1.0 + mantissa / 1024.0) * pow::<float64>(x: two, y: cast<float64>(exponent - 15));
+}

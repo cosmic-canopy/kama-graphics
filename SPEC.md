@@ -306,8 +306,8 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   geometry it draws does not have: it reads (0, 1, 0) in its place"), where three.js r187 warns. The vertex colour
   alone is read as white with no report, as r187's. A material lit by `normalWorld()`, as the library's are, reads no
   normal of a geometry with none, which it shades flat (§ Materials), so it reports nothing.
-- **A material with a texture whose image the renderer does not upload yet draws nothing** (§ Textures), one of 16 bits
-  or of floats: every mesh using it is skipped, and the renderer records it once, of kind
+- **A material with a texture whose image the renderer does not upload yet draws nothing** (§ Textures), one of 32-bit
+  floats: every mesh using it is skipped, and the renderer records it once, of kind
   `GraphicsErrorKind::Material` ("a texture's image is of 32-bit floats, which the renderer does not upload yet, so
   nothing draws with it"), and again only once the image changes. A program's own material whose settings declare
   another number of textures than its WGSL, having moved neither number, draws nothing, said once a version.
@@ -808,12 +808,17 @@ kyoten's rendering.md § Decided, 2026-12-22, the texture path's first four ques
   source's `version()`, so a renderer uploads it again before its next draw, as three.js's `needsUpdate`; `width()` and
   `height()`.
 - **A renderer uploads a source the first time it draws with it, on its own device, and again once its image changed,**
-  one texture for each way it is laid out: its rows flipped or not, read as sRGB or not, and with mip levels or not. A texture in
-  `ColorSpace::SRGB` is uploaded as `rgba8unorm-srgb`, so it is read linear, filtered in linear light, as r187's
-  `getFormat`; any other as `rgba8unorm`, read as it is. An image of one channel is grey and of two grey and alpha, as
-  `@kama/image` holds them, and each is laid out as four, as a browser decodes one for three.js, since WebGPU has no
-  swizzle on every device; its rows are flipped and widened in one pass over its bytes. An image of 16 bits or of
-  floats is not uploaded yet, and draws nothing (§ Misuse).
+  one texture for each way it is laid out: its rows flipped or not, read as sRGB or not, and with mip levels or not. An
+  image of bytes in `ColorSpace::SRGB` is uploaded as `rgba8unorm-srgb`, so it is read linear, filtered in linear light,
+  as r187's `getFormat`; any other as `rgba8unorm`, read as it is. An image of 16 bits, a unorm's or half floats, is
+  uploaded as `rgba16float`, core WebGPU's one filterable format of 16 bits, on every leg (kyoten's rendering.md
+  § Decided, 2026-12-22): in `ColorSpace::SRGB` its colour made linear as it is uploaded, since a float format has no
+  sRGB form, so it too is filtered and its levels made in linear light, its alpha as it is; otherwise as it is. A
+  unorm's samples go through a table of their 65,536 values made once an upload, and a half float's in sRGB through
+  one of every half. An image of one channel is grey and of two grey and alpha, as `@kama/image` holds them, and each
+  is laid out as four, as a browser decodes one for three.js, since WebGPU has no swizzle on every device; its rows are
+  flipped and widened in one pass over its samples. An image of 32-bit floats is not uploaded yet, and draws nothing
+  (§ Misuse).
 - **Its mip levels are made on the GPU where `generateMipmaps()` holds and its `minFilter` reads mip levels** (any but
   `Nearest` and `Linear`), as r187's (`GLTFLoader.js:3383`; `WebGPUTexturePassUtils.generateMipmaps`): levels down to
   1 x 1, floor(log2(max(width, height))) + 1 of them, as r187's `getMipLevels`, each after the first made by a render
@@ -2409,18 +2414,20 @@ Firefox's WebGPU does.
   flag turned on after a render, still drawn through its index, and smooth again with it off; a mirrored copy with no
   normals drawn by its material's general form; and two mirrored quads drawn by the stand-in, one whose normals lean
   aside, lit by the sky alone, and one with no normals, lit by the sun too, each by the stand-in of its own layout).
-- **A texture and a material's map, `texture:`, `texture-maps:`, `color-space:` and `mipmaps:`** (`tests/src/textures.kama`;
-  kyoten's rendering.md § Decided, 2026-12-22): a `Texture`'s defaults, each setting's pair and its version, two
-  textures of one source, a map's default and its two numbers, a geometry's `uv` in its layout, and what a builder
-  writes for a texture and refuses, with no GPU; then a quad with uvs drawn and read back on each leg: a 2 x 2 image of
-  four colours sampled nearest, its rows flipped and not, magnified linearly, repeated, clamped and mirrored past 1, a
-  grey of 128 read as it is and in sRGB, a map times the material's colour, a map's flip, filter and image changed after
-  a render, another map set and the map cleared, a lit `MeshStandardMaterial` with a red map held to one whose colour is
-  red, a map over a geometry with no uv and its report, an image of floats not drawn and reported once, images of one
-  and two channels drawn grey and with their alpha, and one source sampled two ways in one render; and a checkerboard
-  of a texel each drawn about seven times smaller, even where its mip levels are read, in linear light where it is sRGB,
-  made again once its image changed and for a texture of 100 x 60, and read from its image with `generateMipmaps` off
-  or a `minFilter` that reads no levels.
+- **A texture and a material's map, `texture:`, `texture-maps:`, `color-space:` and `mipmaps:`**
+  (`tests/src/textures.kama`; kyoten's rendering.md § Decided, 2026-12-22): a `Texture`'s defaults, each setting's pair
+  and its version, two textures of one source, a map's default and its two numbers, a geometry's `uv` in its layout, and
+  what a builder writes for a texture and refuses, with no GPU; then a quad with uvs drawn and read back on each leg: a
+  2 x 2 image of four colours sampled nearest, its rows flipped and not, magnified linearly, repeated, clamped and
+  mirrored past 1, a grey of 128 read as it is and in sRGB, a map times the material's colour, a map's flip, filter and
+  image changed after a render, another map set and the map cleared, a lit `MeshStandardMaterial` with a red map held to
+  one whose colour is red, a map over a geometry with no uv and its report, an image of 32-bit floats not drawn and
+  reported once, images of one and two channels drawn grey and with their alpha, and one source sampled two ways in one
+  render; and a checkerboard of a texel each drawn about seven times smaller, even where its mip levels are read, in
+  linear light where it is sRGB, made again once its image changed and for a texture of 100 x 60, and read from its
+  image with `generateMipmaps` off or a `minFilter` that reads no levels; and images of 16 bits, a grey of 32768 read as
+  it is and made linear in sRGB, a checkerboard's levels made in linear light, one channel and two, half floats as they
+  are and in sRGB, and a grey of 1000 / 65535 read back from a float target with its 16 bits kept.
 - **Khronos' sample models, `glTF corpus:`** (`tests/src/gltf_corpus.kama`; kyoten's rendering.md § Decided,
   2026-12-21). Twenty-five models of glTF-Sample-Assets, one for each feature the loader reads, are kept in every form
   Khronos gives, 57 files in `tests/assets/gltf/<model>/<form>/`, with each model's licence and its credits in that

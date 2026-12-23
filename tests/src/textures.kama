@@ -12,7 +12,10 @@
 //   says so; and one source sampled two ways by two textures in one render;
 // - a checkerboard of a texel each, 128 x 128, drawn about seven times smaller: its mip levels, made on the GPU, are grey
 //   from the first down, so where they are read it is drawn even, in linear light where it is sRGB, and made again once
-//   its image changed; with generateMipmaps off, or a minFilter that reads none, it is read from its image and is not.
+//   its image changed; with generateMipmaps off, or a minFilter that reads none, it is read from its image and is not;
+// - images of 16 bits, uploaded as half floats: a grey of 32768 read as it is and in sRGB, made linear as it is
+//   uploaded, so its checkerboard's levels are made in linear light; of one channel and of two; of 16-bit floats as they
+//   are and in sRGB; and a grey of 1000 / 65535 read back from a float target with its 16 bits kept.
 
 import {
     std::collections::DynamicArray, std::collections::FixedArray,
@@ -27,7 +30,7 @@ import {
     graphics::NodeBuilder, graphics::Vec3Node, graphics::Vec4Node, graphics::ShaderFunction, graphics::FloatNode,
     graphics::vec3, graphics::vec4, graphics::constant, graphics::param, graphics::called,
     graphics::Texture, graphics::TextureSource, graphics::ColorSpace, graphics::Wrapping, graphics::MagnificationTextureFilter,
-    graphics::MinificationTextureFilter, graphics::texture, graphics::uv, graphics::RendererErrors,
+    graphics::MinificationTextureFilter, graphics::texture, graphics::uv, graphics::RendererErrors, graphics::TargetFormat,
     gpuResolved, Verdicts, quad,
 };
 export { textureCases, TexturesRun };
@@ -108,6 +111,32 @@ fn Image checker(isize width, isize height, uint8 r, uint8 g, uint8 b) {
         }
     }
     return imageOf(width: width, height: height, rgba: px);
+}
+
+// An image of `width` x `height` 16-bit samples in `format`, `samples` its samples, top row first.
+fn Image image16(isize width, isize height, PixelFormat format, const ref DynamicArray<uint16> samples) {
+    FixedArray<uint16> held = FixedArray.make(size: samples.length());
+    for (isize i = 0; i < samples.length(); i = i + 1) { held[i] = samples[i]; }
+    Result<Image, ImageError> made = Image.fromSamples16(width: width, height: height, format: format, alpha: AlphaMode::Straight,
+                                                         colorSpace: ImageColorSpace.srgb(), samples: give held);
+    return match (give made) { case Ok(value: i): give i; case Err(error: _): { panic(msg: "a 16-bit test image was refused"); } };
+}
+// One texel of 16-bit samples: `v` in each of `channels`, and with four, an alpha of `alpha`.
+fn Image one16(PixelFormat format, isize channels, uint16 v, uint16 alpha) {
+    DynamicArray<uint16> px = DynamicArray.empty();
+    for (isize c = 0; c < channels; c = c + 1) { px.add(item: channels == 4 && c == 3 ? alpha : v); }
+    return image16(width: 1, height: 1, format: format, samples: px);
+}
+// A 16-bit checkerboard of `width` x `height` texels, white and black by turns.
+fn Image checker16(isize width, isize height) {
+    DynamicArray<uint16> px = DynamicArray.withCapacity(capacity: width * height * 4);
+    for (isize y = 0; y < height; y = y + 1) {
+        for (isize x = 0; x < width; x = x + 1) {
+            uint16 v = (x + y) % 2 == 0 ? 65535 : 0;
+            px.add(item: v); px.add(item: v); px.add(item: v); px.add(item: 65535);
+        }
+    }
+    return image16(width: width, height: height, format: PixelFormat::Rgba16Unorm, samples: px);
 }
 
 unsafe fn Shared<Texture> textureOf(Image image, MagnificationTextureFilter mag) {
@@ -351,18 +380,22 @@ type resource TexturesRun {
     Optional<Shared<MeshBasicMaterial>> kept = Optional::None;   // the material whose map is changed after a render
     Optional<Shared<Texture>> keptMap = Optional::None;          // ...and its map
     DynamicArray<uint8> litBytes;     // the centre texel of the lit quad whose colour is the map's
+    bool floatTarget = false;         // whether the next draw is into a 16-bit float target
+    DynamicArray<float32> floatsRead; // ...and what its read gave, its samples as floats
 
     public ctor make(Device device, Queue queue) {
         this.found = Verdicts.make();
         this.device = give device;
         this.queue = give queue;
         this.litBytes = DynamicArray.empty();
+        this.floatsRead = DynamicArray.empty();
     }
 
     public fn ref Verdicts verdicts() { return this.found; }
 
     unsafe fn Shared<PerspectiveCamera> camera() {
-        Shared<RenderTarget> target = new RenderTarget.make(width: EDGE, height: EDGE);
+        Shared<RenderTarget> target = new RenderTarget.withFormat(width: EDGE, height: EDGE,
+                                                                  format: this.floatTarget ? TargetFormat::Rgba16Float : TargetFormat::Rgba8UnormSrgb);
         Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
         cam.toneMappingMut() = ToneMapping::None;
         cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 2.0);
@@ -427,7 +460,7 @@ type resource TexturesRun {
         this.began = monotonicNow();
     }
 
-    // The read's texels once it answers; false while pending.
+    // The read's texels once it answers, a float target's as floats in `floatsRead`; false while pending.
     unsafe fn bool polled(ref DynamicArray<uint8> frame, ref string why) {
         PixelStatus s = match (this.reading) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
         bool pending = match (s) { case Pending: true; case _: false; };
@@ -436,6 +469,15 @@ type resource TexturesRun {
         match (give s) {
             case Ready(image: img): {
                 borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { frame.add(item: px[i]); } }
+                if (img.format() == PixelFormat::Rgba16Float) {
+                    Result<Image, ImageError> wide = img.convert(to: PixelFormat::Rgba32Float);
+                    match (give wide) {
+                        case Ok(value: f): {
+                            borrow f.samplesF32() as fs { for (isize i = 0; i < fs.length(); i = i + 1) { this.floatsRead.add(item: fs[i]); } }
+                        }
+                        case Err(error: _): { why = "the float target's image did not convert"; }
+                    };
+                }
             }
             case Failed(error: e): { why = "the read failed: " + e.message(); }
             case Pending: { why = "the read was still pending after ${SETTLE_MS} ms"; }
@@ -719,12 +761,78 @@ type resource TexturesRun {
             // seven levels, 100 x 60 to 1 x 1, the last few one texel high
             Shared<Texture> t = new Texture.make(image: checker(width: 100, height: 60, r: 255, g: 255, b: 255));
             this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
-        } else {
+        } else if (this.stage == 29) {
             isize count = 0;
             string first = this.reported(count: ref count);
             if (why.isEmpty()) { why = this.evenIs(frame: frame, r: 188, g: 188, b: 188, slack: 2); }
             if (why.isEmpty() && count != 0) { why = "it reported ${count}: " + first; }
             this.found.add(name: "mipmaps: a texture neither square nor of a power of two has each of its levels made, and nothing is reported", why: give why);
+            Shared<Texture> t = new Texture.make(image: one16(format: PixelFormat::Rgba16Unorm, channels: 4, v: 32768, alpha: 65535));
+            this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
+        } else if (this.stage == 30) {
+            // 32768 read as it is is 0.5, written as sRGB 188
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 188, g: 188, b: 188, slack: 1); }
+            if (why.isEmpty() && count != 0) { why = "it reported ${count}: " + first; }
+            this.found.add(name: "texture-maps: a 16-bit image of no colour space is read as it is, so a grey of 32768 is drawn 188, and nothing is reported", why: give why);
+            Shared<Texture> t = new Texture.make(image: one16(format: PixelFormat::Rgba16Unorm, channels: 4, v: 32768, alpha: 65535));
+            t.colorSpaceMut() = ColorSpace::SRGB;
+            this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
+        } else if (this.stage == 31) {
+            // 32768 in sRGB is 0.214 linear, written back as sRGB 128
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 128, g: 128, b: 128, slack: 1); }
+            this.found.add(name: "color-space: a 16-bit image in sRGB is made linear as it is uploaded, so a grey of 32768 is drawn 128", why: give why);
+            Shared<Texture> t = new Texture.make(image: checker16(width: 128, height: 128));
+            t.colorSpaceMut() = ColorSpace::SRGB;
+            this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
+        } else if (this.stage == 32) {
+            if (why.isEmpty()) { why = this.evenIs(frame: frame, r: 188, g: 188, b: 188, slack: 2); }
+            this.found.add(name: "mipmaps: a 16-bit checkerboard in sRGB has its levels made in linear light too, so black and white average to 188", why: give why);
+            Shared<Texture> t = new Texture.make(image: one16(format: PixelFormat::R16Unorm, channels: 1, v: 32768, alpha: 0));
+            this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
+        } else if (this.stage == 33) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 188, g: 188, b: 188, slack: 1); }
+            this.found.add(name: "texture-maps: a 16-bit image of one channel is grey, drawn grey", why: give why);
+            DynamicArray<uint16> pair = DynamicArray.empty();
+            pair.add(item: 0);
+            pair.add(item: 32768);
+            Shared<Texture> t = new Texture.make(image: image16(width: 1, height: 1, format: PixelFormat::Rg16Unorm, samples: pair));
+            Shared<Material> look = new AlphaOf.make(held: give t);
+            this.draw(geometry: mapped(scale: 1.0), look: look, lit: false);
+        } else if (this.stage == 34) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 188, g: 188, b: 188, slack: 1); }
+            this.found.add(name: "texture-maps: a 16-bit image of two channels is grey and alpha, its alpha the texture's fourth value", why: give why);
+            // a half float's bits: 0x3800 is 0.5 and 0x3c00 is 1
+            Shared<Texture> t = new Texture.make(image: one16(format: PixelFormat::Rgba16Float, channels: 4, v: 0x3800, alpha: 0x3c00));
+            this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
+        } else if (this.stage == 35) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 188, g: 188, b: 188, slack: 1); }
+            this.found.add(name: "texture-maps: an image of 16-bit floats is uploaded as it is, so a grey of 0.5 is drawn 188", why: give why);
+            Shared<Texture> t = new Texture.make(image: one16(format: PixelFormat::Rgba16Float, channels: 4, v: 0x3800, alpha: 0x3c00));
+            t.colorSpaceMut() = ColorSpace::SRGB;
+            this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
+        } else if (this.stage == 36) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 128, g: 128, b: 128, slack: 1); }
+            this.found.add(name: "color-space: an image of 16-bit floats in sRGB is made linear as it is uploaded, so 0.5 is drawn 128", why: give why);
+            this.floatTarget = true;
+            Shared<Texture> t = new Texture.make(image: one16(format: PixelFormat::Rgba16Unorm, channels: 4, v: 1000, alpha: 65535));
+            this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: t, colour: 0xffffff), lit: false);
+        } else {
+            // a float target keeps the linear scene: 1000 / 65535 is 0.015259, a half float within 8e-6 of it, where 8
+            // bits would make it 4 / 255, 0.015686
+            if (why.isEmpty()) {
+                isize at = (16 * cast<isize>(EDGE) + 16) * 4;
+                isize n = this.floatsRead.length();
+                if (n <= at) { why = "the float target read ${n} values"; }
+                else {
+                    float32 got = this.floatsRead[at];
+                    float32 off = got - 0.0152590;
+                    if (off < 0.0) { off = -off; }
+                    if (off > 0.00002) { why = "its centre's red is ${got}, not 0.015259"; }
+                }
+            }
+            this.found.add(name: "texture-maps: a 16-bit image keeps its 16 bits, a grey of 1000 / 65535 read back from a float target as 0.015259", why: give why);
             return true;
         }
         this.stage = this.stage + 1;

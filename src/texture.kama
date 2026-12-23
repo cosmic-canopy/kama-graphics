@@ -11,6 +11,7 @@ import {
     gpu::TextureFormat, gpu::TextureUsage, gpu::TexelCopyTextureInfo, gpu::TexelCopyBufferLayout, gpu::Extent3D,
     image::Image, image::PixelFormat,
     graphics::mipmaps::MipMaker, graphics::mipmaps::mipLevels,
+    graphics::encoding::srgbToLinear, graphics::encoding::halfOf, graphics::encoding::valueOfHalf,
     Renderer, MaterialGpu,
 };
 export { Texture, TextureSource, ColorSpace, Wrapping, MagnificationTextureFilter, MinificationTextureFilter };
@@ -95,8 +96,8 @@ type resource TextureSource {
 
     // Its texture on `device` laid out as `key` says (bit 0, its rows flipped; bit 1, read as sRGB; bit 2, with its mip
     // levels, which `mips` makes), made the first time and again once its image changed, and its view; None where its
-    // image is in a format this renderer does not upload yet, one of 16 bits or of floats, which `refused` then says the
-    // first time.
+    // image is in a format this renderer does not upload yet, one of 32-bit floats, which `refused` then says the first
+    // time.
     unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, ref MipMaker mips, uint32 key, ref string refused) {
         UnsafePtr at = device.raw();
         isize found = -1;
@@ -133,11 +134,7 @@ type resource TextureSource {
 
 // What an image's format holds, as a refusal says it.
 fn string formatWords(PixelFormat format) {
-    return match (format) {
-        case Rgba16Float: "of 16-bit floats";
-        case Rgba32Float: "of 32-bit floats";
-        case _: format.sampleBytes() == 2 ? "of 16-bit samples" : "of bytes";
-    };
+    return format == PixelFormat::Rgba32Float ? "of 32-bit floats" : "of bytes";
 }
 
 // A source's texture on a device and its view.
@@ -156,20 +153,24 @@ type resource Uploaded {
     fn TextureView view() { return copy this.seen; }
 }
 
-// `from` made a texture on `device`, its rows flipped with `flipped`, read as sRGB with `srgb` (`rgba8unorm-srgb`, as
-// three.js r187's `getFormat` chooses for an sRGB texture of bytes), in one pass over its bytes; with `mipmapped`, its
-// levels down to 1 x 1, made by `mips` from the first. An image of one or two channels, grey or grey and alpha, is laid
-// out as four, as a browser decodes one for three.js, since WebGPU has no swizzle on every device to read one channel as
-// grey. None for an image of 16 bits or of floats, which this renderer does not upload yet.
+// `from` made a texture on `device`, its rows flipped with `flipped`, read as sRGB with `srgb`, in one pass over its
+// samples; with `mipmapped`, its levels down to 1 x 1, made by `mips` from the first. An image of bytes is
+// `rgba8unorm-srgb` read as sRGB, as three.js r187's `getFormat` chooses for an sRGB texture of bytes, and `rgba8unorm`
+// otherwise; one of 16 bits `rgba16float` (kyoten's rendering.md § Decided, 2026-12-22), WebGPU's one filterable format
+// of 16 bits, made linear as it is uploaded where it is read as sRGB, since a float format has no sRGB form (`halvesOf`).
+// An image of one or two channels, grey or grey and alpha, is laid out as four, as a browser decodes one for three.js,
+// since WebGPU has no swizzle on every device to read one channel as grey. None for an image of 32-bit floats, which
+// this renderer does not upload yet.
 unsafe fn Optional<Uploaded> uploaded(ref Device device, ref Queue queue, ref MipMaker mips, const ref Image from, bool flipped,
                                       bool srgb, bool mipmapped) {
-    if (from.format().sampleBytes() != 1) { return Optional::None; }
+    if (from.format().sampleBytes() == 4) { return Optional::None; }
+    bool bytes8 = from.format().sampleBytes() == 1;
     isize channels = from.format().channels();
     isize width = from.width();
     isize height = from.height();
     uint32 w = cast<uint32>(width);
     uint32 h = cast<uint32>(height);
-    TextureFormat format = srgb ? TextureFormat::RGBA8UnormSrgb : TextureFormat::RGBA8Unorm;
+    TextureFormat format = !bytes8 ? TextureFormat::RGBA16Float : srgb ? TextureFormat::RGBA8UnormSrgb : TextureFormat::RGBA8Unorm;
     uint32 levels = mipmapped ? mipLevels(width: w, height: h) : 1;
     // a level after the first is drawn into
     TextureDescriptor described = TextureDescriptor.make(width: w, height: h, format: format,
@@ -179,34 +180,100 @@ unsafe fn Optional<Uploaded> uploaded(ref Device device, ref Queue queue, ref Mi
     described.label(text: "a texture's image");
     GpuTexture made = device.createTexture(descriptor: give described);
     TexelCopyBufferLayout rows = TexelCopyBufferLayout.make();
-    rows.bytesPerRow(bytes: w * 4);
+    rows.bytesPerRow(bytes: bytes8 ? w * 4 : w * 8);
     Extent3D size = Extent3D.of(width: w, height: h, depthOrArrayLayers: 1);
-    borrow from.bytes() as bytes {
-        if (!flipped && channels == 4) {
-            queue.writeTexture(destination: TexelCopyTextureInfo.make(texture: copy made), data: bytes, layout: rows, size: size);
-        } else {
-            // three.js's `flipY`: the image's last row first, so its top is at a `uv` of v = 1
-            DynamicArray<uint8> laid = DynamicArray.withCapacity(capacity: width * height * 4);
-            for (isize i = 0; i < height; i = i + 1) {
-                isize y = flipped ? height - 1 - i : i;
-                for (isize x = 0; x < width; x = x + 1) {
-                    isize at = (y * width + x) * channels;
-                    if (channels == 4) {
-                        laid.add(item: bytes[at]); laid.add(item: bytes[at + 1]); laid.add(item: bytes[at + 2]); laid.add(item: bytes[at + 3]);
-                    } else {
-                        uint8 grey = bytes[at];
-                        laid.add(item: grey); laid.add(item: grey); laid.add(item: grey);
-                        laid.add(item: channels == 2 ? bytes[at + 1] : 255);
+    if (!bytes8) {
+        DynamicArray<uint16> halves = halvesOf(from: from, flipped: flipped, srgb: srgb);
+        borrow halves.view() as laid {
+            queue.writeTexture(destination: TexelCopyTextureInfo.make(texture: copy made), data: laid.bytes(), layout: rows, size: size);
+        }
+    } else {
+        borrow from.bytes() as bytes {
+            if (!flipped && channels == 4) {
+                queue.writeTexture(destination: TexelCopyTextureInfo.make(texture: copy made), data: bytes, layout: rows, size: size);
+            } else {
+                // three.js's `flipY`: the image's last row first, so its top is at a `uv` of v = 1
+                DynamicArray<uint8> laid = DynamicArray.withCapacity(capacity: width * height * 4);
+                for (isize i = 0; i < height; i = i + 1) {
+                    isize y = flipped ? height - 1 - i : i;
+                    for (isize x = 0; x < width; x = x + 1) {
+                        isize at = (y * width + x) * channels;
+                        if (channels == 4) {
+                            laid.add(item: bytes[at]); laid.add(item: bytes[at + 1]); laid.add(item: bytes[at + 2]); laid.add(item: bytes[at + 3]);
+                        } else {
+                            uint8 grey = bytes[at];
+                            laid.add(item: grey); laid.add(item: grey); laid.add(item: grey);
+                            laid.add(item: channels == 2 ? bytes[at + 1] : 255);
+                        }
                     }
                 }
+                queue.writeTexture(destination: TexelCopyTextureInfo.make(texture: copy made), data: laid.view(), layout: rows,
+                                   size: size);
             }
-            queue.writeTexture(destination: TexelCopyTextureInfo.make(texture: copy made), data: laid.view(), layout: rows,
-                               size: size);
         }
     }
     mips.levelsOf(device: ref device, queue: ref queue, texture: ref made, format: format, levels: levels);
     TextureView view = made.createView(descriptor: TextureViewDescriptor.make());
     return Optional::Some(value: Uploaded.of(texture: give made, view: give view));
+}
+
+// `from`'s 16-bit samples as four half floats a texel, its rows flipped with `flipped`, and with `srgb` its colour made
+// linear through sRGB's curve, so the texture holds linear values and is filtered and its levels made in linear light, as
+// an 8-bit sRGB texture's are (kyoten's rendering.md § Decided, 2026-12-22, the 16-bit question's correction); an alpha
+// is linear already. A unorm's samples go through a table of their 65,536 values, made once an upload: a half float of
+// each, and with `srgb` one of each made linear. A half float's are as they are, or with `srgb` through a table of
+// every half's bits, an infinity's or a NaN's kept.
+fn DynamicArray<uint16> halvesOf(const ref Image from, bool flipped, bool srgb) {
+    bool halves = from.format() == PixelFormat::Rgba16Float;
+    isize channels = from.format().channels();
+    isize width = from.width();
+    isize height = from.height();
+    // a unorm's sample as a half float; and with `srgb`, its colour made linear
+    DynamicArray<uint16> linear = DynamicArray.empty();
+    DynamicArray<uint16> curved = DynamicArray.empty();
+    if (!halves) {
+        linear = DynamicArray.withCapacity(capacity: 65536);
+        for (isize s = 0; s < 65536; s = s + 1) { linear.add(item: halfOf(v: cast<float64>(s) / 65535.0)); }
+    }
+    if (srgb) {
+        curved = DynamicArray.withCapacity(capacity: 65536);
+        for (isize s = 0; s < 65536; s = s + 1) {
+            uint16 bits = cast<uint16>(s);
+            if (!halves) { curved.add(item: halfOf(v: srgbToLinear(c: cast<float64>(s) / 65535.0))); }
+            else if (((bits >> 10) & 0x1f) == 0x1f) { curved.add(item: bits); }
+            else { curved.add(item: halfOf(v: srgbToLinear(c: valueOfHalf(bits: bits)))); }
+        }
+    }
+    DynamicArray<uint16> laid = DynamicArray.withCapacity(capacity: width * height * 4);
+    borrow from.samples16() as samples {
+        for (isize i = 0; i < height; i = i + 1) {
+            isize y = flipped ? height - 1 - i : i;
+            for (isize x = 0; x < width; x = x + 1) {
+                isize at = (y * width + x) * channels;
+                if (channels == 4) {
+                    laid.add(item: colourOf(linear: linear, curved: curved, srgb: srgb, sample: samples[at]));
+                    laid.add(item: colourOf(linear: linear, curved: curved, srgb: srgb, sample: samples[at + 1]));
+                    laid.add(item: colourOf(linear: linear, curved: curved, srgb: srgb, sample: samples[at + 2]));
+                    laid.add(item: through(table: linear, sample: samples[at + 3]));
+                } else {
+                    uint16 grey = colourOf(linear: linear, curved: curved, srgb: srgb, sample: samples[at]);
+                    laid.add(item: grey); laid.add(item: grey); laid.add(item: grey);
+                    // a half float's 1
+                    laid.add(item: channels == 2 ? through(table: linear, sample: samples[at + 1]) : 0x3c00);
+                }
+            }
+        }
+    }
+    return laid;
+}
+
+// A colour's `sample` through `curved` with `srgb`, else through `linear`.
+fn uint16 colourOf(const ref DynamicArray<uint16> linear, const ref DynamicArray<uint16> curved, bool srgb, uint16 sample) {
+    return srgb ? through(table: curved, sample: sample) : through(table: linear, sample: sample);
+}
+// `sample` through `table`, or as it is where `table` is empty.
+fn uint16 through(const ref DynamicArray<uint16> table, uint16 sample) {
+    return table.length() == 0 ? sample : table[cast<isize>(sample)];
 }
 
 // An image and how a material samples it, as three.js r187's `Texture`, with its defaults (`Texture.js:48`): clamped

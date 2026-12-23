@@ -62,6 +62,9 @@ import {
     graphics::loaders::gltf::emptyTargetHeld,
     image::header::readHeader as readImageHeader, image::header::formatOf, image::ImageInfo, image::ImageError,
     image::ImageErrorKind, image::ImageFormat, image::DecodeOptions, image::ColorSpace, image::Primaries, image::Transfer,
+    image::Image, image::png::decode as pngDecode,
+    graphics::Texture, graphics::TextureSource, graphics::ColorSpace as TextureColorSpace, graphics::Wrapping,
+    graphics::MagnificationTextureFilter, graphics::MinificationTextureFilter,
     Resolver, AssetFiles, std::asset::read as readAsset,
 };
 export {
@@ -2903,7 +2906,7 @@ type resource BuiltMeshes {
     DynamicArray<Shared<MeshStandardMaterial>> materials;
     Optional<Shared<MeshStandardMaterial>> fallback;
 
-    friend GLTFParser[holding];
+    friend GLTFParser[holding, materialList];
     friend GLTF[meshList, materialList, defaultOne];
     friend scenesOf[meshList, objectOf];
 
@@ -2959,13 +2962,16 @@ type resource GLTFParser {
     GltfJson json;
     DynamicArray<DynamicArray<uint8>> buffers;
     DynamicArray<isize> lengths;
+    DynamicArray<ImageBytes> images;    // each image's bytes from its file or its data uri, kept as the buffers are
 
-    friend built[holding, buildMeshes, document, heldRefusal, imageIssues];
+    friend built[holding, buildMeshes, document, heldRefusal, imageIssues, baseColorMaps];
 
-    ctor holding(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths) {
+    ctor holding(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths,
+                 DynamicArray<ImageBytes> images) {
         this.json = give json;
         this.buffers = give buffers;
         this.lengths = give lengths;
+        this.images = give images;
     }
 
     // The document the parser holds, for the scenes built from it.
@@ -2977,8 +2983,7 @@ type resource GLTFParser {
     // of its file, its data uri's data where that is what the uri declares, as `dataUnfit` says, and its view's bytes in
     // its buffer (`:176-193`, `lib/src/base/image.dart:118-127`); a file `held` could not have is IO_ERROR at its uri
     // (`:197-201`). The type each image's bytes give, "" where none are read, for its textures' sources.
-    const fn DynamicArray<string> imageIssues(const ref DynamicArray<ImageBytes> held, bool notes,
-                                              ref DynamicArray<GLTFIssue> out) {
+    const fn DynamicArray<string> imageIssues(bool notes, ref DynamicArray<GLTFIssue> out) {
         DynamicArray<string> types = DynamicArray.empty();
         bool webp = validatorLoads(json: this.json, name: "EXT_texture_webp");
         bool ktx2 = usedListed(json: this.json, name: "KHR_texture_basisu");
@@ -2990,33 +2995,20 @@ type resource GLTFParser {
             Optional<int64> view = this.json.imageAt(at: i).viewIndex();
             bool kept = keepsExtension(json: this.json, names: this.json.imageAt(at: i).extensionNameList(),
                                        place: ExtensionPlace::Other);
-            ImageOrigin origin = held[i].origin();
-            bool fits = false;
-            if (origin == ImageOrigin::Data) {
-                string given = match (uri) { case Some(value: u): copy u; case None: ""; };
-                string unfit = dataUnfit(uri: given, held: held[i]);
-                fits = unfit.isEmpty();
-            }
+            ImageOrigin origin = this.images[i].origin();
             if (kept) {
-            } else if (origin == ImageOrigin::File || fits) {
-                type = imageFacts(bytes: held[i].bytes().view(), at: at, member: "uri", declared: declared, webp: webp,
+            } else if (this.ownBytes(image: i)) {
+                type = imageFacts(bytes: this.images[i].bytes().view(), at: at, member: "uri", declared: declared, webp: webp,
                                   ktx2: ktx2, notes: notes, out: ref out);
             } else if (origin == ImageOrigin::Unread) {
-                out.add(item: GLTFIssue.holding(rule: GLTFRule::IoError, pointer: at + "/uri", what: held[i].why()));
+                out.add(item: GLTFIssue.holding(rule: GLTFRule::IoError, pointer: at + "/uri", what: this.images[i].why()));
             } else {
-                match (view) {
-                    case Some(value: v): {
-                        if (v >= 0 && v < cast<int64>(this.json.viewCount())) {
-                            int64 b = this.json.viewAt(at: cast<isize>(v)).bufferIndex();
-                            int64 start = this.json.viewAt(at: cast<isize>(v)).offset();
-                            int64 n = this.json.viewAt(at: cast<isize>(v)).length();
-                            if (b >= 0 && b < cast<int64>(this.buffers.length()) && start >= 0 && n >= 0
-                                && start <= cast<int64>(this.buffers[cast<isize>(b)].length()) - n) {
-                                type = imageFacts(bytes: this.buffers[cast<isize>(b)].slice(from: cast<isize>(start), count: cast<isize>(n)),
-                                                  at: at, member: "bufferView", declared: declared, webp: webp, ktx2: ktx2,
-                                                  notes: notes, out: ref out);
-                            }
-                        }
+                Optional<ImageSpan> span = this.spanOf(view: view);
+                match (span) {
+                    case Some(value: p): {
+                        type = imageFacts(bytes: this.buffers[p.buffer].slice(from: p.start, count: p.count), at: at,
+                                          member: "bufferView", declared: declared, webp: webp, ktx2: ktx2, notes: notes,
+                                          out: ref out);
                     }
                     case None: { }
                 };
@@ -3024,6 +3016,177 @@ type resource GLTFParser {
             types.add(item: give type);
         }
         return types;
+    }
+
+    // Whether image `image`'s bytes are its own, its file's, or its data uri's where the data is what the uri declares, as
+    // `dataUnfit` says, rather than its view's: the bytes `imageIssues` reads.
+    const fn bool ownBytes(isize image) {
+        ImageOrigin origin = this.images[image].origin();
+        if (origin == ImageOrigin::File) { return true; }
+        if (origin != ImageOrigin::Data) { return false; }
+        Optional<string> uri = this.json.imageAt(at: image).uriText();   // bound first: kama's KY-89
+        string given = match (uri) { case Some(value: u): copy u; case None: ""; };
+        string unfit = dataUnfit(uri: given, held: this.images[image]);
+        return unfit.isEmpty();
+    }
+
+    // Where `view` holds an image's bytes in its buffer, where the view is the file's and its range is within its
+    // buffer: the bytes `imageIssues` reads of an image with none of its own.
+    const fn Optional<ImageSpan> spanOf(const ref Optional<int64> view) {
+        int64 v = match (view) { case Some(value: x): x; case None: { return Optional::None; } };
+        if (v < 0 || v >= cast<int64>(this.json.viewCount())) { return Optional::None; }
+        int64 b = this.json.viewAt(at: cast<isize>(v)).bufferIndex();
+        int64 start = this.json.viewAt(at: cast<isize>(v)).offset();
+        int64 n = this.json.viewAt(at: cast<isize>(v)).length();
+        if (b < 0 || b >= cast<int64>(this.buffers.length()) || start < 0 || n < 0
+            || start > cast<int64>(this.buffers[cast<isize>(b)].length()) - n) {
+            return Optional::None;
+        }
+        return Optional::Some(value: ImageSpan.of(buffer: cast<isize>(b), start: cast<isize>(start), count: cast<isize>(n)));
+    }
+
+    // Image `image`'s pixels, decoded by @kama/image's PNG decoder at its default limits from the bytes `imageIssues`
+    // read, its own or its view's; None where they do not decode.
+    const fn Optional<Image> pngOf(isize image) {
+        DecodeOptions options = DecodeOptions.defaults();
+        if (this.ownBytes(image: image)) {
+            Result<Image, ImageError> own = pngDecode(bytes: this.images[image].bytes().view(), options: options);
+            return match (give own) { case Ok(value: x): Optional::Some(value: give x); case Err(error: _): Optional::None; };
+        }
+        Optional<int64> view = this.json.imageAt(at: image).viewIndex();
+        Optional<ImageSpan> span = this.spanOf(view: view);
+        match (span) {
+            case Some(value: p): {
+                Result<Image, ImageError> viewed = pngDecode(bytes: this.buffers[p.buffer].slice(from: p.start, count: p.count),
+                                                             options: options);
+                return match (give viewed) { case Ok(value: x): Optional::Some(value: give x); case Err(error: _): Optional::None; };
+            }
+            case None: { return Optional::None; }
+        };
+    }
+
+    // Each material's base color texture made its `map` where its image is a PNG, as three.js r187's `assignTexture`
+    // makes it (`GLTFLoader.js:3521-3562`), and whether it was, material i at i. The texture's image is its `source`, the
+    // one glTF gives a client that reads none of its extensions; `types` is each image's type as `imageIssues` read it,
+    // and an image of another type, or a PNG that does not decode, makes no map. Nor does a map of a TEXCOORD other than
+    // 0, or under a KHR_texture_transform where the file lists it in extensionsUsed, as r187 reads one, which the
+    // renderer does not draw yet.
+    unsafe const fn DynamicArray<bool> baseColorMaps(const ref DynamicArray<string> types, const ref BuiltMeshes meshes) {
+        DynamicArray<bool> drawn = DynamicArray.empty();
+        DynamicArray<Optional<Shared<TextureSource>>> sources = DynamicArray.empty();
+        DynamicArray<bool> tried = DynamicArray.empty();
+        for (isize i = 0; i < this.json.imageCount(); i = i + 1) {
+            sources.add(item: Optional::None);
+            tried.add(item: false);
+        }
+        DynamicArray<int64> keys = DynamicArray.empty();
+        DynamicArray<Shared<Texture>> made = DynamicArray.empty();
+        bool transforms = usedListed(json: this.json, name: "KHR_texture_transform");
+        for (isize m = 0; m < this.json.materialCount(); m = m + 1) {
+            Optional<GltfTextureInfoJson> info = match (this.json.materialAt(at: m).pbr()) {
+                case Some(value: pbr): copy pbr.baseColorMap();
+                case None: Optional::None;
+            };
+            Optional<Shared<Texture>> map = Optional::None;
+            match (info) {
+                case Some(value: t): {
+                    bool transformed = false;
+                    DynamicArray<GltfExtensionName> names = t.extensionNameList();
+                    for (isize n = 0; n < names.length(); n = n + 1) {
+                        if (names[n].name() == "KHR_texture_transform") { transformed = transforms; }
+                    }
+                    if (t.coord() == 0 && !transformed) {
+                        map = this.textureFor(texture: cast<isize>(t.textureIndex()), types: types, sources: ref sources,
+                                              tried: ref tried, keys: ref keys, made: ref made);
+                    }
+                }
+                case None: { }
+            };
+            bool has = map.isSome();
+            match (give map) {
+                case Some(value: x): {
+                    Shared<MeshStandardMaterial> material = copy meshes.materialList()[m];
+                    material.mapMut() = Optional::Some(value: give x);
+                }
+                case None: { }
+            };
+            drawn.add(item: has);
+        }
+        return drawn;
+    }
+
+    // Texture `texture`, a base color map's, as r187's `loadTextureImage` makes it (`GLTFLoader.js:3349-3397`): one
+    // `Texture` for each image and sampler, the one in `made` where its image and sampler, `keys` two by two, are
+    // another's, as r187's `textureCache` gives it, and its image's `TextureSource` from `sources` where another texture
+    // made it, as its `sourceCache` does (`:3401-3507`), decoded the first time, `tried` saying so. Its rows not flipped,
+    // named by its texture, else its image, else its image's uri but a data:image/ one, its sampler's filters and wraps
+    // as `magnifyOf`, `minifyOf` and `wrapOf` read them, its mip levels made where its minFilter reads them, and read in
+    // sRGB, as `assignTexture` sets a base color map's. None where its image is not a PNG that decodes.
+    unsafe const fn Optional<Shared<Texture>> textureFor(isize texture, const ref DynamicArray<string> types,
+                                                         ref DynamicArray<Optional<Shared<TextureSource>>> sources,
+                                                         ref DynamicArray<bool> tried, ref DynamicArray<int64> keys,
+                                                         ref DynamicArray<Shared<Texture>> made) {
+        Optional<int64> source = this.json.textureAt(at: texture).sourceIndex();
+        Optional<int64> sampler = this.json.textureAt(at: texture).samplerIndex();
+        int64 s = match (source) { case Some(value: x): x; case None: { return Optional::None; } };
+        isize image = cast<isize>(s);
+        if (types[image] != "image/png") { return Optional::None; }
+        int64 k = match (sampler) { case Some(value: x): x; case None: -1; };
+        for (isize i = 0; i < made.length(); i = i + 1) {
+            if (keys[2 * i] == s && keys[2 * i + 1] == k) { return Optional::Some(value: copy made[i]); }
+        }
+        if (!tried[image]) {
+            tried[image] = true;
+            Optional<Image> pixels = this.pngOf(image: image);
+            match (give pixels) {
+                case Some(value: p): {
+                    Shared<TextureSource> decoded = new TextureSource.make(image: give p);
+                    Optional<Shared<TextureSource>> one = Optional::Some(value: give decoded);
+                    sources[image] = give one;
+                }
+                case None: { }
+            };
+        }
+        Optional<Shared<TextureSource>> held = copy sources[image];
+        Shared<TextureSource> from = match (give held) { case Some(value: x): give x; case None: { return Optional::None; } };
+        Shared<Texture> t = new Texture.sharing(source: give from);
+        t.flipYMut() = false;
+        t.nameMut() = this.textureName(texture: texture, image: image);
+        Optional<int64> mag = Optional::None;
+        Optional<int64> min = Optional::None;
+        Optional<int64> ws = Optional::None;
+        Optional<int64> wt = Optional::None;
+        if (k >= 0) {
+            mag = this.json.samplerAt(at: cast<isize>(k)).magFilterCode();
+            min = this.json.samplerAt(at: cast<isize>(k)).minFilterCode();
+            ws = this.json.samplerAt(at: cast<isize>(k)).wrapSCode();
+            wt = this.json.samplerAt(at: cast<isize>(k)).wrapTCode();
+        }
+        t.magFilterMut() = magnifyOf(code: mag);
+        t.minFilterMut() = minifyOf(code: min);
+        t.wrapSMut() = wrapOf(code: ws);
+        t.wrapTMut() = wrapOf(code: wt);
+        t.generateMipmapsMut() = t.minFilter().mipmapped();
+        t.colorSpaceMut() = TextureColorSpace::SRGB;
+        keys.add(item: s);
+        keys.add(item: k);
+        made.add(item: copy t);
+        return Optional::Some(value: give t);
+    }
+
+    // A texture's name as r187's `loadTextureImage` gives it (`GLTFLoader.js:3368-3374`): its texture's, else its image's,
+    // each where it is not empty, else its image's uri as the file gives it but a data:image/ one, else empty.
+    const fn string textureName(isize texture, isize image) {
+        Optional<string> own = this.json.textureAt(at: texture).nameText();   // bound first: kama's KY-89
+        string given = match (own) { case Some(value: n): copy n; case None: ""; };
+        if (!given.isEmpty()) { return given; }
+        Optional<string> its = this.json.imageAt(at: image).nameText();
+        string named = match (its) { case Some(value: n): copy n; case None: ""; };
+        if (!named.isEmpty()) { return named; }
+        Optional<string> uri = this.json.imageAt(at: image).uriText();
+        string at = match (uri) { case Some(value: u): copy u; case None: ""; };
+        if (at.startsWith(prefix: "data:image/")) { return ""; }
+        return at;
     }
 
     // A copy of buffer `bufferIndex`'s bytes, its `byteLength` of them, as three.js's `loadBuffer` gives its buffer. The
@@ -4285,6 +4448,44 @@ type resource ImageBytes {
     public const fn string why() { return copy this.reason; }
 }
 
+// Where an image's bytes are in a buffer: which buffer, its first byte and how many.
+type value ImageSpan {
+    public isize buffer = 0;
+    public isize start = 0;
+    public isize count = 0;
+
+    public ctor of(isize buffer, isize start, isize count) {
+        this.buffer = buffer;
+        this.start = start;
+        this.count = count;
+    }
+}
+
+// A sampler's magFilter as three.js r187 reads it: WEBGL_FILTERS' filter of its GL code, else LinearFilter
+// (`GLTFLoader.js:2305-2312`, `:3379`), sampled as its WebGPU backend samples it, nearest for NearestFilter,
+// NearestMipmapNearestFilter and NearestMipmapLinearFilter and linear for the rest (`WebGPUTextureUtils.js:1281-1293`).
+fn MagnificationTextureFilter magnifyOf(Optional<int64> code) {
+    int64 c = match (code) { case Some(value: x): x; case None: 0; };
+    return c == 9728 || c == 9984 || c == 9986 ? MagnificationTextureFilter::Nearest : MagnificationTextureFilter::Linear;
+}
+// Its minFilter: WEBGL_FILTERS' filter of its code, else LinearMipmapLinearFilter (`:3380`).
+fn MinificationTextureFilter minifyOf(Optional<int64> code) {
+    int64 c = match (code) { case Some(value: x): x; case None: 0; };
+    if (c == 9728) { return MinificationTextureFilter::Nearest; }
+    if (c == 9729) { return MinificationTextureFilter::Linear; }
+    if (c == 9984) { return MinificationTextureFilter::NearestMipmapNearest; }
+    if (c == 9985) { return MinificationTextureFilter::LinearMipmapNearest; }
+    if (c == 9986) { return MinificationTextureFilter::NearestMipmapLinear; }
+    return MinificationTextureFilter::LinearMipmapLinear;
+}
+// Its wrapS or wrapT: WEBGL_WRAPPINGS' wrapping of its code, else RepeatWrapping (`:2314-2318`, `:3381-3382`).
+fn Wrapping wrapOf(Optional<int64> code) {
+    int64 c = match (code) { case Some(value: x): x; case None: 0; };
+    if (c == 33071) { return Wrapping::ClampToEdge; }
+    if (c == 33648) { return Wrapping::MirroredRepeat; }
+    return Wrapping::Repeat;
+}
+
 // Each image's bytes as glTF-Validator holds them before its resources loader reads them, in the file's order: a data
 // uri that parses, its data decoded, as its `Image.fromMap` decodes it whatever extensions the image keeps (40a561d,
 // `lib/src/base/image.dart:69-93`); and where the image keeps none, as `keepsExtension` says, the file any other uri
@@ -5484,7 +5685,7 @@ fn void mapNamed(const ref Optional<GltfTextureInfoJson> info, isize material, G
 // targets after it, then its MASK and BLEND materials, each material's texture maps after it, then its point and spot
 // lights where `lights` says its lights are, then its skins, then its animations. For a file the refusals have held to
 // glTF's rules, so an orthographic camera has its projection and every number fits a float32.
-fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, bool lights) {
+fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, bool lights, const ref DynamicArray<bool> drawn) {
     DynamicArray<GLTFNotDrawn> out = DynamicArray.empty();
     if (cameras) {
         for (isize i = 0; i < json.cameraCount(); i = i + 1) {
@@ -5536,7 +5737,7 @@ fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, 
         }
         match (json.materialAt(at: i).pbr()) {
             case Some(value: pbr): {
-                mapNamed(info: pbr.baseColorMap(), material: i, slot: GLTFTextureSlot::BaseColor, out: ref out);
+                if (!drawn[i]) { mapNamed(info: pbr.baseColorMap(), material: i, slot: GLTFTextureSlot::BaseColor, out: ref out); }
                 mapNamed(info: pbr.metallicRoughnessMap(), material: i, slot: GLTFTextureSlot::MetallicRoughness,
                          out: ref out);
             }
@@ -6159,7 +6360,6 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case None: { }
     };
     GLTFAsset asset = GLTFAsset.from(json: json.asset());
-    DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: json, cameras: cameras, lights: lights);
     // the rules the file breaks, in glTF-Validator's order (40a561d, `lib/src/base/gltf.dart`'s `fromMap`): a .glb's
     // framing; then what it finds as it reads the file, the file's own, its accessors', its animations', its buffers',
     // its views', its cameras', its images', its materials', its meshes', its nodes', its samplers', its scenes', its
@@ -6177,7 +6377,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     viewIssues(json: json, out: ref issues);
     cameraIssues(json: json, cameras: cameras, out: ref issues);
     imageReadIssues(json: json, held: images, glb: glb, notes: notes, out: ref issues);
-    GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths);
+    GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths, images: give images);
     Optional<GLTFError> unheld = parser.heldRefusal();
     match (give unheld) {
         case Some(value: e): { return Result::Err(error: give e); }
@@ -6215,7 +6415,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     unusedIssues(json: parser.document(), cameras: cameras, lights: lights, notes: notes, out: ref issues);
     unusedWeightsIssues(json: parser.document(), notes: notes, out: ref issues);
     chunkPadding(json: parser.document(), binLength: binLength, out: ref issues);
-    DynamicArray<string> types = parser.imageIssues(held: images, notes: notes, out: ref issues);
+    DynamicArray<string> types = parser.imageIssues(notes: notes, out: ref issues);
     data.listed(out: ref issues);
     Optional<GLTFError> uninfluenced = influenceIssues(json: parser.document(), parser: parser, out: ref issues);
     match (give uninfluenced) {
@@ -6223,6 +6423,8 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case None: { }
     };
     textureTypeIssues(json: parser.document(), types: types, out: ref issues);
+    DynamicArray<bool> drawn = parser.baseColorMaps(types: types, meshes: kept);
+    DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: parser.document(), cameras: cameras, lights: lights, drawn: drawn);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,
                                        notDrawn: give undrawn, issues: give issues));

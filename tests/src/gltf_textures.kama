@@ -1,0 +1,342 @@
+// glTF's base color textures drawn from PNG, GFX-2's second part (kyoten's rendering.md § Decided, 2026-12-22): each
+// material's base color map whose image is a PNG, decoded by @kama/image, made its `map` as three.js r187's
+// `loadTexture` and `assignTexture` make it, its rows not flipped, in sRGB, sampled as its sampler says; a texture of one
+// image and one sampler one `Texture`, and of one image and two samplers two sharing the image's source. A map that is
+// not drawn yet stays listed in `notDrawn()`: a JPEG's, a TEXCOORD_1's, one under KHR_texture_transform, one whose PNG
+// does not decode, and every map but base color. The drawn quad is held to the same quad built by hand in
+// `GltfDrawRun`.
+
+import {
+    std::collections::DynamicArray, std::collections::ConstView,
+    std::memory::sameObject,
+    std::encoding::base64::decode as base64Decode, std::encoding::base64::DecodeError as Base64Error,
+    image::Image, image::ImageError, image::DecodeOptions, image::png::decode as pngDecode,
+    graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError,
+    graphics::Texture, graphics::TextureSource, graphics::ColorSpace, graphics::Wrapping,
+    graphics::MagnificationTextureFilter, graphics::MinificationTextureFilter,
+    graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFLoader,
+    Verdicts, Bin, parsedFile, quad,
+};
+export { gltfTextureCases, fourPng, gltfUvs, upQuad, fourFlipped };
+
+// A 2 x 2 RGBA PNG, its top row red and green and its bottom row blue and white, 75 bytes.
+fn string fourPngText() {
+    return "iVBORw0KGgoAAAANSUhEUgAAAAIAAAACCAYAAABytg0kAAAAEklEQVR42mP4z8DwHwyBNBgAAEnICfcD2WTxAAAAAElFTkSuQmCC";
+}
+// A 1 x 1 PNG whose header reads and whose image data does not inflate, its CRCs right, 68 bytes.
+fn string brokenPngText() {
+    return "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAAC0lEQVR4nJz4DwQACfsD/bIRZ2AAAAAASUVORK5CYII=";
+}
+// A 1 x 1 baseline JPEG, 160 bytes.
+fn string jpegText() {
+    return "/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/2wBDAQkJCQwLDBgNDRgyIRwhMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjIyMjL/wAARCAABAAEDASIAAhEBAxEB/8QAFQABAQAAAAAAAAAAAAAAAAAAAAb/xAAUEAEAAAAAAAAAAAAAAAAAAAAA/8QAFQEBAQAAAAAAAAAAAAAAAAAABQf/xAAUEQEAAAAAAAAAAAAAAAAAAAAA/9oADAMBAAIRAxEAPwCCABqo/9k=";
+}
+
+fn DynamicArray<uint8> bytesOf(const ref string text) {
+    Result<DynamicArray<uint8>, Base64Error> b = base64Decode(text: text);
+    return match (give b) { case Ok(value: d): give d; case Err(error: _): DynamicArray.empty(); };
+}
+// The four colours' PNG, for a bufferView.
+fn DynamicArray<uint8> fourPng() { return bytesOf(text: fourPngText()); }
+
+// glTF's uvs for `corners`' quad, its image's top left corner at the quad's top left: (0, 1) at its bottom left.
+fn DynamicArray<float32> gltfUvs() {
+    InlineArray<float32>#(8) at = [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    DynamicArray<float32> out = DynamicArray.empty();
+    for (isize i = 0; i < 8; i = i + 1) { out.add(item: at[i]); }
+    return out;
+}
+// `quad`'s, with three.js's uvs, (0, 0) at its bottom left: the twin of a glTF quad of `gltfUvs`.
+unsafe fn Shared<BufferGeometry> upQuad() {
+    Shared<BufferGeometry> q = quad(normals: true);
+    InlineArray<float32>#(8) at = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+    DynamicArray<float32> u = DynamicArray.empty();
+    for (isize i = 0; i < 8; i = i + 1) { u.add(item: at[i]); }
+    Result<BufferAttribute, GeometryError> made = BufferAttribute.ofFloat32(array: give u, itemSize: 2);
+    match (give made) {
+        case Ok(value: a): { q.setAttribute(name: "uv", attribute: give a); }
+        case Err(error: e): { panic(msg: "the twin's uvs were refused: " + e.message()); }
+    };
+    return q;
+}
+// The four colours' texture as the loader makes it for a sampler of nearest filters, but with its rows flipped, as
+// three.js's are by default, for `upQuad`.
+unsafe fn Shared<Texture> fourFlipped() {
+    DynamicArray<uint8> png = fourPng();
+    Result<Image, ImageError> decoded = pngDecode(bytes: png.view(), options: DecodeOptions.defaults());
+    Image image = match (give decoded) {
+        case Ok(value: i): give i;
+        case Err(error: e): { panic(msg: "the four colours' PNG did not decode: " + e.message()); }
+    };
+    Shared<Texture> t = new Texture.make(image: give image);
+    t.colorSpaceMut() = ColorSpace::SRGB;
+    t.magFilterMut() = MagnificationTextureFilter::Nearest;
+    t.minFilterMut() = MinificationTextureFilter::Nearest;
+    t.wrapSMut() = Wrapping::Repeat;
+    t.wrapTMut() = Wrapping::Repeat;
+    t.generateMipmapsMut() = false;
+    return t;
+}
+
+fn string expect(const ref string got, const ref string want) {
+    return got == want ? "" : "got '" + got + "', where '" + want + "'; ";
+}
+
+fn string spaceName(ColorSpace c) {
+    return match (c) { case None: "none"; case SRGB: "srgb"; case LinearSRGB: "linear"; };
+}
+fn string wrapName(Wrapping w) {
+    return match (w) { case Repeat: "repeat"; case ClampToEdge: "clamp"; case MirroredRepeat: "mirrored"; };
+}
+fn string magName(MagnificationTextureFilter f) {
+    return match (f) { case Nearest: "nearest"; case Linear: "linear"; };
+}
+fn string minName(MinificationTextureFilter f) {
+    return match (f) {
+        case Nearest: "nearest"; case NearestMipmapNearest: "nearest-mipmap-nearest"; case NearestMipmapLinear: "nearest-mipmap-linear";
+        case Linear: "linear"; case LinearMipmapNearest: "linear-mipmap-nearest"; case LinearMipmapLinear: "linear-mipmap-linear";
+    };
+}
+
+// The texel at (`x`, `y`) of `held`, top row first, as "r g b a", or what it holds instead.
+fn string texelOf(const ref Optional<Image> held, isize x, isize y) {
+    match (held) {
+        case Some(value: img): {
+            isize w = img.width();
+            isize at = (y * w + x) * 4;
+            string out = "";
+            borrow img.samples8() as px {
+                if (px.length() < at + 4) { return "too few samples"; }
+                uint8 r = px[at];
+                uint8 g = px[at + 1];
+                uint8 b = px[at + 2];
+                uint8 a = px[at + 3];
+                out = "${r} ${g} ${b} ${a}";
+            }
+            return out;
+        }
+        case None: { return "no image"; }
+    };
+}
+
+// Material `m`'s map, its settings in words: its name, colour space, flipY, filters, wraps, mip levels and size; "none"
+// where it has none.
+unsafe fn string mapOf(const ref GLTF g, isize m) {
+    if (m >= g.materials().length()) { return "no material ${m}"; }
+    Optional<Shared<Texture>> map = g.materials()[m].map();
+    match (map) {
+        case Some(value: t): {
+            string name = t.name();
+            string space = spaceName(c: t.colorSpace());
+            string flip = t.flipY() ? "flipped" : "upright";
+            string mag = magName(f: t.magFilter());
+            string min = minName(f: t.minFilter());
+            string s = wrapName(w: t.wrapS());
+            string u = wrapName(w: t.wrapT());
+            string mips = t.generateMipmaps() ? "mips" : "no-mips";
+            Shared<TextureSource> src = t.source();
+            isize w = src.width();
+            isize h = src.height();
+            return "'${name}' ${space} ${flip} ${mag} ${min} ${s} ${u} ${mips} ${w}x${h}";
+        }
+        case None: { return "none"; }
+    };
+}
+
+// The texel at (`x`, `y`) of material `m`'s map's image, as `texelOf` gives it.
+unsafe fn string mapTexel(const ref GLTF g, isize m, isize x, isize y) {
+    Optional<Shared<Texture>> map = g.materials()[m].map();
+    match (map) {
+        case Some(value: t): {
+            Shared<TextureSource> src = t.source();
+            return texelOf(held: src.image(), x: x, y: y);
+        }
+        case None: { return "no map"; }
+    };
+}
+
+// Each of `g`'s not-drawn items' pointers, joined by " | ".
+fn string pointersOf(const ref GLTF g) {
+    string out = "";
+    for (isize i = 0; i < g.notDrawn().length(); i = i + 1) {
+        string at = g.notDrawn()[i].pointer();
+        out = out + (i == 0 ? "" : " | ") + at;
+    }
+    return out;
+}
+
+unsafe fn Result<GLTF, GLTFError> loaded(const ref string path) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    return loader.load(path: path);
+}
+
+// SimpleTexture, of glTF's sample models: its one material's base color texture, a 256 x 256 PNG whose texel at (x, y)
+// is x, y, 0 and 255, sampled linearly, mirrored both ways.
+unsafe fn string simpleTexture(const ref string path, const ref string name) {
+    Result<GLTF, GLTFError> r = loaded(path: path);
+    match (r) {
+        case Err(error: e): { return "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            return expect(got: mapOf(g: g, m: 0),
+                          want: "'" + name + "' srgb upright linear linear-mipmap-linear mirrored mirrored mips 256x256")
+                 + expect(got: mapTexel(g: g, m: 0, x: 64, y: 64), want: "64 64 0 255")
+                 + expect(got: mapTexel(g: g, m: 0, x: 192, y: 10), want: "192 10 0 255")
+                 + expect(got: pointersOf(g: g), want: "");
+        }
+    };
+}
+
+// A file of `rest` after a .glb's buffer, read, as `mapOf` gives each of its first `n` materials' maps, " | " between.
+unsafe fn string mapsOf(ref Bin bin, const ref string rest, isize n) {
+    Result<GLTF, GLTFError> r = parsedFile(file: bin.file(rest: rest));
+    match (r) {
+        case Err(error: e): { return "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            string out = "";
+            for (isize m = 0; m < n; m = m + 1) { out = out + (m == 0 ? "" : " | ") + mapOf(g: g, m: m); }
+            return out;
+        }
+    };
+}
+
+// `n` materials, the i-th's base color texture texture i.
+fn string eachTextureMaterial(isize n) {
+    string out = "\"materials\": [";
+    for (isize i = 0; i < n; i = i + 1) {
+        out = out + (i == 0 ? "" : ", ") + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": ${i}}}}";
+    }
+    return out + "]";
+}
+
+unsafe fn void gltfTextureCases(ref Verdicts found) {
+    found.add(name: "glTF textures: a base color texture of a PNG is its material's map, as r187's loadTexture makes it: in sRGB, its rows not flipped, sampled as its sampler says, named by its file, and not listed as undrawn",
+              why: simpleTexture(path: "gltf/SimpleTexture/glTF/SimpleTexture.gltf", name: "testTexture.png"));
+    found.add(name: "glTF textures: a base color texture of a PNG in a data uri is drawn alike, its name empty, as r187 names no data:image/ uri",
+              why: simpleTexture(path: "gltf/SimpleTexture/glTF-Embedded/SimpleTexture.gltf", name: ""));
+
+    // each GL code of a sampler's as r187's WEBGL_FILTERS and WEBGL_WRAPPINGS read it, a member left out or outside
+    // them its default, and a magFilter of a mipmap filter's code read as r187's WebGPU backend reads it
+    Bin bin = Bin.make();
+    isize four = bin.rawView(data: fourPng(), members: "");
+    string samplers = "\"samplers\": [{}, {\"magFilter\": 9728, \"minFilter\": 9728, \"wrapS\": 33071, \"wrapT\": 33648}, "
+        + "{\"magFilter\": 9729, \"minFilter\": 9729, \"wrapS\": 10497}, {\"magFilter\": 9984, \"minFilter\": 9984}, "
+        + "{\"magFilter\": 9986, \"minFilter\": 9986}, {\"magFilter\": 9987, \"minFilter\": 9985}, "
+        + "{\"magFilter\": 1, \"minFilter\": 1, \"wrapS\": 0, \"wrapT\": 2}]";
+    string textures = "\"textures\": [{\"source\": 0}, {\"source\": 0, \"sampler\": 0}, {\"source\": 0, \"sampler\": 1}, "
+        + "{\"source\": 0, \"sampler\": 2}, {\"source\": 0, \"sampler\": 3}, {\"source\": 0, \"sampler\": 4}, "
+        + "{\"source\": 0, \"sampler\": 5}, {\"source\": 0, \"sampler\": 6}]";
+    string images = "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}]";
+    string rest = eachTextureMaterial(n: 8) + ", " + textures + ", " + samplers + ", " + images;
+    found.add(name: "glTF textures: a sampler's GL codes are r187's filters and wraps, a member left out or outside them its default, and mip levels made where its minFilter reads them",
+              why: expect(got: mapsOf(bin: ref bin, rest: rest, n: 8),
+                           want: "'' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2 | "
+                               + "'' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2 | "
+                               + "'' srgb upright nearest nearest clamp mirrored no-mips 2x2 | "
+                               + "'' srgb upright linear linear repeat repeat no-mips 2x2 | "
+                               + "'' srgb upright nearest nearest-mipmap-nearest repeat repeat mips 2x2 | "
+                               + "'' srgb upright nearest nearest-mipmap-linear repeat repeat mips 2x2 | "
+                               + "'' srgb upright linear linear-mipmap-nearest repeat repeat mips 2x2 | "
+                               + "'' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2"));
+
+    // one image and one sampler: one Texture, whichever texture and material name it; one image and two samplers: two
+    // Textures of one source; a texture's name its own, else its image's
+    string shared = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}}, "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 1}}}, {\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 2}}}, "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}}], "
+        + "\"textures\": [{\"source\": 0, \"sampler\": 0, \"name\": \"first\"}, {\"source\": 0, \"sampler\": 0, \"name\": \"second\"}, "
+        + "{\"source\": 0, \"sampler\": 1}], \"samplers\": [{}, {\"magFilter\": 9728}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\", \"name\": \"four\"}]";
+    Result<GLTF, GLTFError> r = parsedFile(file: bin.file(rest: shared));
+    string why = "";
+    match (r) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            why = expect(got: mapOf(g: g, m: 0), want: "'first' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2")
+                + expect(got: mapOf(g: g, m: 2), want: "'four' srgb upright nearest linear-mipmap-linear repeat repeat mips 2x2")
+                + expect(got: mapTexel(g: g, m: 2, x: 1, y: 1), want: "255 255 255 255");
+            Optional<Shared<Texture>> a = g.materials()[0].map();
+            Optional<Shared<Texture>> b = g.materials()[1].map();
+            Optional<Shared<Texture>> c = g.materials()[2].map();
+            Optional<Shared<Texture>> d = g.materials()[3].map();
+            match (a) {
+                case Some(value: ta): {
+                    bool oneB = match (b) { case Some(value: tb): sameObject(a: copy ta, b: copy tb); case None: false; };
+                    bool oneD = match (d) { case Some(value: td): sameObject(a: copy ta, b: copy td); case None: false; };
+                    bool twoC = match (c) { case Some(value: tc): !sameObject(a: copy ta, b: copy tc); case None: false; };
+                    bool sourceC = match (c) { case Some(value: tc): sameObject(a: ta.source(), b: tc.source()); case None: false; };
+                    if (!oneB) { why = why + "textures 0 and 1, of one image and one sampler, are not one Texture; "; }
+                    if (!oneD) { why = why + "materials 0 and 3, of one texture, do not hold one Texture; "; }
+                    if (!twoC) { why = why + "texture 2, of another sampler, is not a Texture of its own; "; }
+                    if (!sourceC) { why = why + "texture 2 does not share the image's source; "; }
+                }
+                case None: { why = why + "material 0 has no map; "; }
+            };
+        }
+    };
+    found.add(name: "glTF textures: textures of one image and one sampler are one Texture and of two samplers two sharing its source, as r187's caches give them, each named as its texture, else its image",
+              why: give why);
+
+    // what is not drawn yet stays listed, and its material holds no map
+    string jpeg = "data:image/jpeg;base64," + jpegText();
+    string broken = "data:image/png;base64," + brokenPngText();
+    string undrawn = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 1}}}, "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, \"texCoord\": 1}}}, "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, \"extensions\": {\"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}}, "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 2}}}, "
+        + "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 0}}, \"normalTexture\": {\"index\": 0}, "
+        + "\"occlusionTexture\": {\"index\": 0}, \"emissiveTexture\": {\"index\": 0}}, "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}}], "
+        + "\"textures\": [{\"source\": 0}, {\"source\": 1}, {\"source\": 2}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}, {\"uri\": \"" + jpeg + "\"}, {\"uri\": \"" + broken + "\"}], "
+        + "\"extensionsUsed\": [\"KHR_texture_transform\"]";
+    Result<GLTF, GLTFError> u = parsedFile(file: bin.file(rest: undrawn));
+    string left = "";
+    match (u) {
+        case Err(error: e): { left = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            left = expect(got: pointersOf(g: g),
+                          want: "/materials/0/pbrMetallicRoughness/baseColorTexture | /materials/1/pbrMetallicRoughness/baseColorTexture | "
+                              + "/materials/2/pbrMetallicRoughness/baseColorTexture | /materials/3/pbrMetallicRoughness/baseColorTexture | "
+                              + "/materials/4/pbrMetallicRoughness/metallicRoughnessTexture | /materials/4/normalTexture | "
+                              + "/materials/4/occlusionTexture | /materials/4/emissiveTexture");
+            string maps = "";
+            for (isize m = 0; m < 6; m = m + 1) {
+                string one = mapOf(g: g, m: m) == "none" ? "none" : "map";
+                maps = maps + (m == 0 ? "" : " ") + one;
+            }
+            left = left + expect(got: maps, want: "none none none none none map");
+        }
+    };
+    found.add(name: "glTF textures: a map not drawn yet stays listed and is no map: a JPEG's, a TEXCOORD_1's, one under KHR_texture_transform, one whose PNG does not decode, and each but base color",
+              why: give left);
+
+    // r187 reads KHR_texture_transform only where extensionsUsed lists it, and draws the map without it otherwise
+    string unlisted = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, "
+        + "\"extensions\": {\"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}}], \"textures\": [{\"source\": 0}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}]";
+    found.add(name: "glTF textures: a map under a KHR_texture_transform the file does not list in extensionsUsed is drawn without it, as r187 reads none",
+              why: expect(got: mapsOf(bin: ref bin, rest: unlisted, n: 1),
+                           want: "'' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2"));
+
+    // a texture's and an image's name are strings, as a node's is
+    Result<GLTF, GLTFError> named = parsedFile(file: bin.file(rest: "\"textures\": [{\"name\": 5}]"));
+    string refused = match (named) {
+        case Ok(value: _): "it was read; ";
+        case Err(error: e): {
+            string at = e.pointer();
+            string said = e.message();
+            := at.startsWith(prefix: "/textures/0") ? "" : "it was refused at '${at}': ${said}; ";
+        }
+    };
+    Result<GLTF, GLTFError> imageNamed = parsedFile(file: bin.file(rest: "\"images\": [{\"uri\": \"a.png\", \"name\": true}]"));
+    refused = refused + match (imageNamed) {
+        case Ok(value: _): "the image's was read; ";
+        case Err(error: e): {
+            string at = e.pointer();
+            string said = e.message();
+            := at.startsWith(prefix: "/images/0") ? "" : "the image's was refused at '${at}': ${said}; ";
+        }
+    };
+    found.add(name: "glTF textures: a texture's or an image's name that is not a string is refused at it, as a node's is", why: give refused);
+}

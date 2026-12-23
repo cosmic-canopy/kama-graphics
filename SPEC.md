@@ -1234,7 +1234,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     through the resolver,
     and each at least its `byteLength`;
   - **its images' files,** each image's that keeps no extension glTF-Validator keeps, through the resolver, for the
-    rules its bytes break (`issues()`, below). A file the resolver cannot give is named there, and refuses nothing.
+    rules its bytes break (`issues()`, below), and kept with a data URI's bytes as the buffers are, each read once,
+    its decode reading them from there (kyoten's rendering.md § Decided, 2026-12-22). A file the resolver cannot give
+    is named there, and refuses nothing.
 - **`GLTF` is what `parse` gives:** `asset()`, the asset's `version()`, `generator()`, `copyright()` and `minVersion()`
   as three.js's `gltf.asset`, "" where the file gives none; and `parser()`, the `GLTFParser` that read it.
   `loadBuffer(bufferIndex:)` gives a copy of a buffer's `byteLength` bytes, as three.js's gives its buffer.
@@ -1331,7 +1333,20 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     side `Double`, else `Front`. Its alpha, `alphaMode` and `alphaCutoff` are read and not yet drawn: every material
     draws opaque until the renderer draws transparency. **`vertexColors` is on** for a material a primitive with
     `COLOR_0` draws, where three.js draws a copy of it made for that primitive's flags (`assignFinalMaterial`). A
-    geometry with no `color` draws as with it off, so one material serves both;
+    geometry with no `color` draws as with it off, so one material serves both. **Its base color texture is its
+    `map`** where the texture's image is a PNG, as three.js r187's `loadTexture` and `assignTexture` make it (kyoten's
+    rendering.md § Decided, 2026-12-22): the image decoded by @kama/image at its default limits from the bytes its
+    issues are read from, its file's, its data URI's or its view's; its rows not flipped (`flipY` off), as glTF's
+    images are; in sRGB; filtered and wrapped as its sampler's `magFilter`, `minFilter`, `wrapS` and `wrapT` say, read
+    as r187's `WEBGL_FILTERS` and `WEBGL_WRAPPINGS` read their GL codes, a member left out or outside them `Linear`,
+    `LinearMipmapLinear` and `Repeat`, and a magFilter of a mipmap filter's code nearest or linear as r187's WebGPU
+    backend samples it; its mip levels made where its minFilter reads them; and named by its texture, else its image,
+    else its image's uri but a `data:image/` one. A texture of one image and one sampler is one `Texture`, whichever
+    textures and materials name it, and an image of two samplers two `Texture`s sharing its `TextureSource`, as r187's
+    caches give them. The image is the texture's `source`, the one glTF gives a client that reads none of its
+    extensions. A map of another image, of a PNG that does not decode, of a TEXCOORD other than 0, or under a
+    `KHR_texture_transform` the file lists in `extensionsUsed`, where r187 reads one, is no map, and `notDrawn()`
+    lists it, as it lists every other map;
   - **`defaultMaterial()`:** glTF's default material, as three.js's `createDefaultMaterial` makes it (white, metalness
     1, roughness 1, no emission, front faces), one for the file, which every primitive naming no material draws.
     `None` when every primitive names one;
@@ -1413,13 +1428,13 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   texture map's `index`, an `EXT_mesh_features`' `featureIds` and its feature ID texture's `index`, and an
   `EXT_structural_metadata` table property's `values` and property texture property's `index`, is `Json` at that member.
   Each is read for these alone until the step that draws it reads it whole, and `notDrawn()` names it.
-- **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, or named
-  by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
+- **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, or
+  named by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
   rendering.md § Decided, 2026-12-14 and 2026-12-17): its orthographic cameras, its `POINTS`, `LINES`, `LINE_LOOP` and
   `LINE_STRIP` primitives, each primitive's morph targets after it, named, its `MASK` and `BLEND` materials, each
-  material's texture maps after it, named, its point and spot lights, its skins and its animations, named, in that
-  order, each once, whether or not a scene reaches it. A camera or light `loadCameras()` or `loadLights()` turned off is
-  not listed. Each item is a `GLTFNotDrawn`:
+  material's texture maps after it but a base color map `materials()` draws, named, its point and spot lights, its
+  skins and its animations, named, in that order, each once, whether or not a scene reaches it. A camera or light
+  `loadCameras()` or `loadLights()` turned off is not listed. Each item is a `GLTFNotDrawn`:
   - **`item()`, what it is, typed, a `GLTFUndrawn`,** with the file's index of it: `OrthographicCamera`, its
     `GLTFOrthographic` projection (`xmag`, `ymag`, `znear`, `zfar`); `PointLight` and `SpotLight`, its `GLTFPunctual`
     (`color`, linear, `intensity` and `range`, `None` where it reaches to infinity, white at 1 where the file gives
@@ -2393,7 +2408,14 @@ Firefox's WebGPU does.
   and `primitiveIndexOf`; then on the GPU, a loaded quad drawn byte for byte as the same quad built by hand, plain and
   in vertex colours, a mesh two nodes use drawn at each, a mesh of a triangle list and a strip drawn each in its
   material, front faces alone, beside a point primitive that draws nothing yet, and a fan drawn as both its triangles
-  beside a line, a line loop and a line strip that draw nothing yet); `glTF cameras:`, `glTF lights:` and `glTF view:` (a
+  beside a line, a line loop and a line strip that draw nothing yet, and a PNG's base color texture drawn upright at
+  glTF's uvs byte for byte as the same quad built by hand with three.js's uvs and its rows flipped); `glTF textures:`
+  (a material's base color map, `tests/src/gltf_textures.kama`: SimpleTexture of glTF's sample models, from its file
+  and from a data URI, its settings, its texels and its name; each GL code of a sampler's and its defaults; one
+  `Texture` for one image and one sampler and two sharing a source for two; a JPEG's map, a TEXCOORD_1's, one under a
+  listed `KHR_texture_transform`, one of a PNG that does not decode and each map but base color still listed, and
+  one under an unlisted transform drawn; and a texture's and an image's name read as strings); `glTF cameras:`,
+  `glTF lights:` and `glTF view:` (a
   node's camera and light, `tests/src/gltf_cameras_lights.kama`: a node that is its camera or its light, a `Group` of a
   mesh, a camera and a light in three.js's order, each named as three.js names it, `_instance_` copies counted on at
   each use, an unplaced camera's name, glTF's numbers and defaults, the stand-ins, each switch off, `cameras()`,

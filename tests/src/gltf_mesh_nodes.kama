@@ -18,7 +18,7 @@ import {
     graphics::RenderTarget, graphics::PerspectiveCamera, graphics::ToneMapping, graphics::DirectionalLight,
     graphics::PixelRead, graphics::PixelStatus, graphics::BufferGeometry, graphics::MeshStandardMaterial,
     graphics::loaders::GLTF, graphics::loaders::GLTFError,
-    Verdicts, Bin, parsedFile, positions, quad, paintBytes, gpuResolved,
+    Verdicts, Bin, parsedFile, positions, quad, paintBytes, gpuResolved, fourPng, gltfUvs, upQuad, fourFlipped,
 };
 export { gltfMeshNodeCases, GltfDrawRun, corners };
 
@@ -192,12 +192,14 @@ type resource GltfDrawRun {
     Optional<Renderer> renderer = Optional::None;
     Optional<PixelRead> reading = Optional::None;
     DynamicArray<uint8> kept;           // the centre texel of the last loaded quad, to hold the one built by hand to
+    DynamicArray<uint8> keptFrame;      // the textured quad's frame, to hold its twin's to
 
     public ctor make(Device device, Queue queue) {
         this.found = Verdicts.make();
         this.device = give device;
         this.queue = give queue;
         this.kept = DynamicArray.empty();
+        this.keptFrame = DynamicArray.empty();
     }
 
     public fn ref Verdicts verdicts() { return this.found; }
@@ -260,7 +262,7 @@ type resource GltfDrawRun {
     }
 
     // The texel at (`x`, `y`)'s three bytes.
-    fn DynamicArray<uint8> texelOf(const ref DynamicArray<uint8> frame, isize x, isize y) {
+    const fn DynamicArray<uint8> texelOf(const ref DynamicArray<uint8> frame, isize x, isize y) {
         DynamicArray<uint8> out = DynamicArray.empty();
         isize at = (y * cast<isize>(EDGE) + x) * 4;
         if (frame.length() < at + 3) { return out; }
@@ -410,13 +412,69 @@ type resource GltfDrawRun {
             this.stage = 7;
             return false;
         }
-        // the fan's two triangles, (0, 1, 2) towards x1 and (0, 2, 3) towards x0, each read at a texel of its own
-        if (why.isEmpty()) {
-            why = this.texelIs(frame: frame, x: 5, y: mid, r: 255, g: 0, b: 0, slack: 1)
-                + this.texelIs(frame: frame, x: 11, y: mid, r: 255, g: 0, b: 0, slack: 1)
-                + this.texelIs(frame: frame, x: mid, y: mid, r: 0, g: 0, b: 0, slack: 0);
+        if (this.stage == 7) {
+            // the fan's two triangles, (0, 1, 2) towards x1 and (0, 2, 3) towards x0, each read at a texel of its own
+            if (why.isEmpty()) {
+                why = this.texelIs(frame: frame, x: 5, y: mid, r: 255, g: 0, b: 0, slack: 1)
+                    + this.texelIs(frame: frame, x: 11, y: mid, r: 255, g: 0, b: 0, slack: 1)
+                    + this.texelIs(frame: frame, x: mid, y: mid, r: 0, g: 0, b: 0, slack: 0);
+            }
+            this.found.add(name: "glTF draws: a fan is drawn as its triangles, and a line, a line loop and a line strip nothing yet", why: give why);
+            // the four colours' PNG on the quad, at glTF's uvs, sampled nearest
+            isize four = bin.rawView(data: fourPng(), members: "");
+            isize uv = bin.floats(values: gltfUvs(), shape: "VEC2", size: 2);
+            string rest = "\"materials\": [{\"pbrMetallicRoughness\": {\"metallicFactor\": 0.0, \"roughnessFactor\": 0.5, \"baseColorTexture\": {\"index\": 0}}}], "
+                + "\"textures\": [{\"source\": 0, \"sampler\": 0}], \"samplers\": [{\"magFilter\": 9728, \"minFilter\": 9728}], "
+                + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}], "
+                + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${pos}, \"NORMAL\": ${nrm}, \"TEXCOORD_0\": ${uv}}, \"indices\": ${order}, \"material\": 0}]}], " + scene;
+            string refused = this.drawFile(bin: ref bin, rest: rest, lit: true);
+            if (!refused.isEmpty()) { this.found.add(name: texturedName(), why: give refused); return true; }
+            this.stage = 8;
+            return false;
         }
-        this.found.add(name: "glTF draws: a fan is drawn as its triangles, and a line, a line loop and a line strip nothing yet", why: give why);
+        if (this.stage == 8) {
+            if (!why.isEmpty()) { this.found.add(name: texturedName(), why: give why); return true; }
+            this.keptFrame = copy frame;
+            Shared<Scene> s = new Scene.make();
+            Shared<MeshStandardMaterial> m = this.standard(r: 1.0, g: 1.0, b: 1.0, vertexColors: false);
+            m.mapMut() = Optional::Some(value: fourFlipped());
+            Shared<Mesh> made = new Mesh.make(geometry: upQuad(), material: m);
+            s.add(object: made);
+            this.draw(s: s, lit: true);
+            this.stage = 9;
+            return false;
+        }
+        // the file's quad upright, red and green above blue and white, and the twin's, byte for byte
+        if (why.isEmpty()) {
+            why = this.dominant(frame: this.keptFrame, x: 11, y: 11, which: 0) + this.dominant(frame: this.keptFrame, x: 20, y: 11, which: 1)
+                + this.dominant(frame: this.keptFrame, x: 11, y: 20, which: 2) + this.dominant(frame: this.keptFrame, x: 20, y: 20, which: 3);
+            isize differ = 0;
+            for (isize i = 0; i < frame.length() && i < this.keptFrame.length(); i = i + 1) {
+                if (frame[i] != this.keptFrame[i]) { differ = differ + 1; }
+            }
+            if (differ > 0 || frame.length() != this.keptFrame.length()) { why = why + "${differ} bytes differ from the twin's; "; }
+        }
+        this.found.add(name: texturedName(), why: give why);
         return true;
     }
+
+    // "" when the texel at (`x`, `y`) is `which`'s colour: red, green or blue above 40 and twice the others, or with
+    // `which` 3, white, each above 40.
+    const fn string dominant(const ref DynamicArray<uint8> frame, isize x, isize y, int32 which) {
+        DynamicArray<uint8> t = this.texelOf(frame: frame, x: x, y: y);
+        if (t.length() < 3) { return "too few bytes read; "; }
+        int32 r = cast<int32>(t[0]);
+        int32 g = cast<int32>(t[1]);
+        int32 b = cast<int32>(t[2]);
+        bool fits = which == 0 ? r > 40 && r > 2 * g && r > 2 * b
+                  : which == 1 ? g > 40 && g > 2 * r && g > 2 * b
+                  : which == 2 ? b > 40 && b > 2 * r && b > 2 * g
+                  : r > 40 && g > 40 && b > 40;
+        return fits ? "" : "the texel at (${x}, ${y}) is ${r} ${g} ${b}, not colour ${which}; ";
+    }
+}
+
+// The textured quad's case, named in three stages.
+fn string texturedName() {
+    return "glTF draws: a base color texture of a PNG is drawn upright at glTF's uvs, as the same quad built by hand with three.js's uvs and its rows flipped, byte for byte";
 }

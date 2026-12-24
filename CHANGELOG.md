@@ -5,6 +5,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Changed: `Material`'s `settings(into:)` is no `const fn`** (2026-12-24, kama 0.9.1126 and 0.9.1232; kyoten's
+  FIRST-SLICE, question 44), so the package compiles on kama 0.9.1156 and later, whose KR-531 makes `const` deep through
+  a copied `Shared`. A program's own material writes `fn void settings(ref MaterialSettings into)`. The renderer keeps
+  the textures a material declares, uploads each and lets its image go, and a handle copied out of a `const` place is
+  read-only: a stopgap until kama's KR-532 gives a read-only handle that can be kept and the renderer keeps a
+  texture's state on the device itself, when it is a `const fn` again. The glTF loader no longer reaches the materials
+  it sets maps on, or the textures it makes for them, through a `const` place.
 - **Added: `GLTFDocument.read(bytes:, resolver:)`, a glTF file read as a document alone, with no GPU** (kyoten's
   content-delivery-tool.md § Decided, 2026-12-23): its container, JSON, version, required extensions and buffers, then
   each reference and bound it is held to before anything is built, as `parse` reads it first, so the two refuse a file in

@@ -711,7 +711,8 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
 - **`Material` is the contract a mesh's look implements;** three.js's mesh materials are typed presets over it (area 3,
   item 2). It has six members:
   - `state()`, how it is drawn besides its nodes, its `MaterialState` (below);
-  - `settings(into:)`, its settings declared with their values now;
+  - `settings(into:)`, its settings declared with their values now, its textures among them, no `const fn`, since the
+    renderer keeps each texture it declares and writes it, uploading it and letting its image go;
   - `shade(builder:)`, its typed nodes (§ Typed nodes);
   - `version()`, which moves whenever a setting changes;
   - `graphVersion()`, which moves whenever its nodes change, a slot set or cleared. A material whose nodes never change

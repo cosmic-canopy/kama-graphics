@@ -1,10 +1,12 @@
-// glTF's base color textures drawn from PNG, GFX-2's second part (kyoten's rendering.md § Decided, 2026-12-22): each
-// material's base color map whose image is a PNG, decoded by @kama/image, made its `map` as three.js r187's
-// `loadTexture` and `assignTexture` make it, its rows not flipped, in sRGB, sampled as its sampler says; a texture of one
-// image and one sampler one `Texture`, and of one image and two samplers two sharing the image's source. A map that is
-// not drawn yet stays listed in `notDrawn()`: a JPEG's, a TEXCOORD_1's, one under KHR_texture_transform, one whose PNG
-// does not decode, and every map but base color. The drawn quad is held to the same quad built by hand in
-// `GltfDrawRun`.
+// glTF's base color and metallic-roughness textures drawn from PNG, GFX-2's second part (kyoten's rendering.md
+// § Decided, 2026-12-22): each material's base color map whose image is a PNG, decoded by @kama/image, made its `map`
+// as three.js r187's `loadTexture` and `assignTexture` make it, its rows not flipped, in sRGB, sampled as its sampler
+// says; and its metallic-roughness map both its `roughnessMap` and its `metalnessMap`, one `Texture` in no colour
+// space. A texture of one image, one sampler and one colour space is one `Texture`; of one image and two samplers, or
+// of one image as a base color map and a metallic-roughness map (the owner, 2026-12-23), two sharing the image's
+// source. A map that is not drawn yet stays listed in `notDrawn()`: a JPEG's, a TEXCOORD_1's, one under
+// KHR_texture_transform, one whose PNG does not decode, and every map but those two. The drawn quad is held to the same
+// quad built by hand in `GltfDrawRun`.
 
 import {
     std::collections::DynamicArray, std::collections::ConstView,
@@ -124,6 +126,24 @@ fn string texelOf(const ref Optional<Image> held, isize x, isize y) {
 unsafe fn string mapOf(const ref GLTF g, isize m) {
     if (m >= g.materials().length()) { return "no material ${m}"; }
     Optional<Shared<Texture>> map = g.materials()[m].map();
+    return described(map: map);
+}
+// Material `m`'s roughness and metalness maps: "none" where it has neither, "both" and the one texture's settings as
+// `described` gives them where both are one Texture, else each in turn.
+unsafe fn string dataMapsOf(const ref GLTF g, isize m) {
+    if (m >= g.materials().length()) { return "no material ${m}"; }
+    Optional<Shared<Texture>> rough = g.materials()[m].roughnessMap();
+    Optional<Shared<Texture>> metal = g.materials()[m].metalnessMap();
+    if (rough.isNone() && metal.isNone()) { return "none"; }
+    bool one = match (rough) {
+        case Some(value: r): match (metal) { case Some(value: x): sameObject(a: copy r, b: copy x); case None: false; };
+        case None: false;
+    };
+    if (one) { return "both " + described(map: rough); }
+    return "roughness " + described(map: rough) + ", metalness " + described(map: metal);
+}
+// A texture's settings in words: its name, colour space, flipY, filters, wraps, mip levels and size; "none" for none.
+unsafe fn string described(const ref Optional<Shared<Texture>> map) {
     match (map) {
         case Some(value: t): {
             string name = t.name();
@@ -299,12 +319,16 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
         + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, \"texCoord\": 1}}}, "
         + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, \"extensions\": {\"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}}, "
         + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 2}}}, "
-        + "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 0}}, \"normalTexture\": {\"index\": 0}, "
+        + "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 0, \"texCoord\": 1}}, \"normalTexture\": {\"index\": 0}, "
         + "\"occlusionTexture\": {\"index\": 0}, \"emissiveTexture\": {\"index\": 0}}, "
-        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}}], "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}}, "
+        + "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 1}}}, "
+        + "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 0, \"extensions\": {\"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}}, "
+        + "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 2}}}, "
+        + "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 0, \"extensions\": {\"EXT_first\": {}, \"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}}], "
         + "\"textures\": [{\"source\": 0}, {\"source\": 1}, {\"source\": 2}], "
         + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}, {\"uri\": \"" + jpeg + "\"}, {\"uri\": \"" + broken + "\"}], "
-        + "\"extensionsUsed\": [\"KHR_texture_transform\"]";
+        + "\"extensionsUsed\": [\"KHR_texture_transform\", \"EXT_first\"]";
     Result<GLTF, GLTFError> u = parsedFile(file: bin.file(rest: undrawn));
     string left = "";
     match (u) {
@@ -314,16 +338,22 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
                           want: "/materials/0/pbrMetallicRoughness/baseColorTexture | /materials/1/pbrMetallicRoughness/baseColorTexture | "
                               + "/materials/2/pbrMetallicRoughness/baseColorTexture | /materials/3/pbrMetallicRoughness/baseColorTexture | "
                               + "/materials/4/pbrMetallicRoughness/metallicRoughnessTexture | /materials/4/normalTexture | "
-                              + "/materials/4/occlusionTexture | /materials/4/emissiveTexture");
+                              + "/materials/4/occlusionTexture | /materials/4/emissiveTexture | "
+                              + "/materials/6/pbrMetallicRoughness/metallicRoughnessTexture | /materials/7/pbrMetallicRoughness/metallicRoughnessTexture | "
+                              + "/materials/8/pbrMetallicRoughness/metallicRoughnessTexture | /materials/9/pbrMetallicRoughness/metallicRoughnessTexture");
             string maps = "";
-            for (isize m = 0; m < 6; m = m + 1) {
+            string data = "";
+            for (isize m = 0; m < 10; m = m + 1) {
                 string one = mapOf(g: g, m: m) == "none" ? "none" : "map";
                 maps = maps + (m == 0 ? "" : " ") + one;
+                string two = dataMapsOf(g: g, m: m) == "none" ? "none" : "maps";
+                data = data + (m == 0 ? "" : " ") + two;
             }
-            left = left + expect(got: maps, want: "none none none none none map");
+            left = left + expect(got: maps, want: "none none none none none map none none none none")
+                 + expect(got: data, want: "none none none none none none none none none none");
         }
     };
-    found.add(name: "glTF textures: a map not drawn yet stays listed and is no map: a JPEG's, a TEXCOORD_1's, one under KHR_texture_transform, one whose PNG does not decode, and each but base color",
+    found.add(name: "glTF textures: a map not drawn yet stays listed and is no map: a JPEG's, a TEXCOORD_1's, one under KHR_texture_transform, first among its extensions or not, one whose PNG does not decode, base color and metallic-roughness alike, and each of the others",
               why: give left);
 
     // a PNG a map names that does not decode is IMAGE_DATA_INVALID at its image, once, and the load goes on (the owner,
@@ -348,6 +378,112 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
     };
     found.add(name: "glTF textures: a PNG a base color map names that does not decode is IMAGE_DATA_INVALID at its image, an Error, once, in the decoder's words, and the load goes on",
               why: give undecoded);
+
+    // a metallic-roughness map of a PNG is both the roughness and the metalness map, one Texture in no colour space, as
+    // r187's assignTexture gives both (GLTFLoader.js:3724-3727), and not listed
+    string data = "\"materials\": [{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 0}}}], "
+        + "\"textures\": [{\"source\": 0, \"sampler\": 0}], \"samplers\": [{\"magFilter\": 9728, \"minFilter\": 9728}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}]";
+    Result<GLTF, GLTFError> mr = parsedFile(file: bin.file(rest: data));
+    string held = "";
+    match (mr) {
+        case Err(error: e): { held = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            held = expect(got: dataMapsOf(g: g, m: 0), want: "both '' none upright nearest nearest repeat repeat no-mips 2x2")
+                 + expect(got: mapOf(g: g, m: 0), want: "none")
+                 + expect(got: pointersOf(g: g), want: "");
+            Optional<Shared<Texture>> rough = g.materials()[0].roughnessMap();
+            match (rough) {
+                case Some(value: t): {
+                    Shared<TextureSource> src = t.source();
+                    held = held + expect(got: texelOf(held: src.image(), x: 1, y: 1), want: "255 255 255 255");
+                }
+                case None: { }
+            };
+        }
+    };
+    found.add(name: "glTF textures: a metallic-roughness texture of a PNG is its material's roughnessMap and metalnessMap, one Texture, as r187's assignTexture makes both: in no colour space, its rows not flipped, sampled as its sampler says, and not listed as undrawn",
+              why: give held);
+
+    // TwoSidedPlane, of glTF's sample models: its one material's base color and metallic-roughness textures, each a
+    // 256 x 256 PNG, the second of a palette, under a sampler of none of its own; its normal texture not drawn yet
+    Result<GLTF, GLTFError> plane = loaded(path: "gltf/TwoSidedPlane/glTF/TwoSidedPlane.gltf");
+    string sample = "";
+    match (plane) {
+        case Err(error: e): { sample = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            sample = expect(got: mapOf(g: g, m: 0), want: "'TwoSidedPlane_BaseColor.png' srgb upright linear linear-mipmap-linear repeat repeat mips 256x256")
+                   + expect(got: dataMapsOf(g: g, m: 0),
+                            want: "both 'TwoSidedPlane_MetallicRoughness.png' none upright linear linear-mipmap-linear repeat repeat mips 256x256")
+                   + expect(got: pointersOf(g: g), want: "/materials/0/normalTexture");
+        }
+    };
+    found.add(name: "glTF textures: TwoSidedPlane's metallic-roughness texture, a PNG of a palette, is its roughnessMap and metalnessMap, in no colour space, and its normal texture alone is listed as undrawn",
+              why: give sample);
+
+    // one image and sampler as a base color map and as a metallic-roughness map: a Texture for each colour space, of
+    // one source, as Filament's caches key one (the owner, 2026-12-23); each one Texture whichever glTF texture names
+    // it
+    string both = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}}, "
+        + "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 0}}}, "
+        + "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 1}}}, "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 1}, \"metallicRoughnessTexture\": {\"index\": 0}}}], "
+        + "\"textures\": [{\"source\": 0}, {\"source\": 0}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}]";
+    Result<GLTF, GLTFError> spaces = parsedFile(file: bin.file(rest: both));
+    string split = "";
+    match (spaces) {
+        case Err(error: e): { split = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            split = expect(got: mapOf(g: g, m: 0), want: "'' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2")
+                  + expect(got: dataMapsOf(g: g, m: 1), want: "both '' none upright linear linear-mipmap-linear repeat repeat mips 2x2")
+                  + expect(got: dataMapsOf(g: g, m: 2), want: "both '' none upright linear linear-mipmap-linear repeat repeat mips 2x2")
+                  + expect(got: pointersOf(g: g), want: "");
+            Optional<Shared<Texture>> colour = g.materials()[0].map();
+            Optional<Shared<Texture>> data1 = g.materials()[1].roughnessMap();
+            Optional<Shared<Texture>> data2 = g.materials()[2].metalnessMap();
+            Optional<Shared<Texture>> colour3 = g.materials()[3].map();
+            Optional<Shared<Texture>> data3 = g.materials()[3].roughnessMap();
+            match (colour) {
+                case Some(value: c): {
+                    match (data1) {
+                        case Some(value: d): {
+                            if (sameObject(a: copy c, b: copy d)) { split = split + "the base color map and the metallic-roughness map are one Texture; "; }
+                            if (!sameObject(a: c.source(), b: d.source())) { split = split + "they do not share the image's source; "; }
+                            bool two = match (data2) { case Some(value: x): sameObject(a: copy d, b: copy x); case None: false; };
+                            bool three = match (data3) { case Some(value: x): sameObject(a: copy d, b: copy x); case None: false; };
+                            if (!two || !three) { split = split + "the metallic-roughness maps of one image and sampler are not one Texture; "; }
+                        }
+                        case None: { split = split + "material 1 has no roughness map; "; }
+                    };
+                    bool again = match (colour3) { case Some(value: x): sameObject(a: copy c, b: copy x); case None: false; };
+                    if (!again) { split = split + "the base color maps of one image and sampler are not one Texture; "; }
+                }
+                case None: { split = split + "material 0 has no map; "; }
+            };
+        }
+    };
+    found.add(name: "glTF textures: one image and sampler as a base color map and as a metallic-roughness map is a Texture for each colour space, of one source, as Filament's caches give them (the owner, 2026-12-23), each one Texture whichever glTF texture names it",
+              why: give split);
+
+    // a PNG that does not decode, named only by a metallic-roughness map, is IMAGE_DATA_INVALID at it too
+    string brokenData = "\"materials\": [{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 0}}}], "
+        + "\"textures\": [{\"source\": 0}], \"images\": [{\"uri\": \"" + broken + "\"}]";
+    Result<GLTF, GLTFError> badData = parsedFile(file: bin.file(rest: brokenData));
+    string undecodedData = "";
+    match (badData) {
+        case Err(error: e): { undecodedData = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            string got = issuesNamed(g: g, code: "IMAGE_DATA_INVALID");
+            if (!got.startsWith(prefix: "/images/0 Error its PNG does not decode: ") || got.contains(substring: " | ")) {
+                undecodedData = "its IMAGE_DATA_INVALID issues are '" + got + "', where one at /images/0, an Error; ";
+            }
+            undecodedData = undecodedData + expect(got: dataMapsOf(g: g, m: 0), want: "none")
+                          + expect(got: pointersOf(g: g), want: "/materials/0/pbrMetallicRoughness/metallicRoughnessTexture");
+        }
+    };
+    found.add(name: "glTF textures: a PNG only a metallic-roughness map names that does not decode is IMAGE_DATA_INVALID at its image too, its maps none and still listed, and the load goes on",
+              why: give undecodedData);
 
     // r187 reads KHR_texture_transform only where extensionsUsed lists it, and draws the map without it otherwise
     string unlisted = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, "

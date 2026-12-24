@@ -1,8 +1,9 @@
 // GFX-2's second part, the texture path's first piece (kyoten's rendering.md § Decided, 2026-12-22, the texture path's
 // first four questions): a `Texture` of an `@kama/image` `Image`, its settings three.js r187's, uploaded the first time
-// it is drawn, sampled by its own sampler at the geometry's `uv` as a material's `map`. With no GPU: a texture's defaults
-// and its settings, a geometry's `uv` in its layout, and what a builder writes for a texture and refuses. Then, a step a
-// tick on the device the check opened, a quad with uvs drawn over black, unlit, from z = 2, read back:
+// it is drawn, sampled by its own sampler at the geometry's `uv` as a material's `map`. With no GPU: a texture's
+// defaults and its settings, a standard material's roughness and metalness maps, together and each alone, a geometry's
+// `uv` in its layout, and what a builder writes for a texture and refuses. Then, a step a tick on the device the check
+// opened, a quad with uvs drawn over black, unlit, from z = 2, read back:
 // - a 2 x 2 image of four colours, its top row red and green and its bottom row blue and white, sampled nearest, its
 //   rows flipped as three.js's `flipY`, and not flipped; filtered linearly; repeated, clamped and mirrored past its edge;
 // - a grey of 128 read as it is and in sRGB; the material's colour times its map's;
@@ -24,7 +25,10 @@
 //   adapter, which uploads it on its own;
 // - a floor seen at a grazing angle, its stripes running into the distance, its far rows keeping them at an anisotropy of
 //   16 and drawn grey at 1, set after a render (kyoten's rendering.md § Decided, 2026-12-23): what anisotropy is for, on
-//   each leg's adapter, with no golden.
+//   each leg's adapter, with no golden;
+// - an orange `MeshStandardMaterial` lit, its `roughnessMap` and `metalnessMap` one texture whose red, green and blue
+//   differ, within a step of the same material with no maps and the values the maps make of its settings, as three.js
+//   r187's `MaterialNode` makes them: the roughness times the map's green, the metalness times its blue.
 
 import {
     std::collections::DynamicArray, std::collections::FixedArray,
@@ -376,6 +380,67 @@ unsafe fn void textureCases(ref Verdicts found) {
     string nodeColour = wgslOf::<MeshStandardMaterial>(material: ref replaced.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
     found.add(name: "NodeBuilder: a colorNode takes the place of a MeshStandardMaterial's colour and its map, which is then not bound",
               why: !nodeColour.contains(substring: "var map") && !nodeColour.contains(substring: "@location(3)") ? "" : "its WGSL is " + nodeColour);
+
+    // a standard material's roughness and metalness maps, as three.js r187's MaterialNode: none by default, each set
+    // moving both its numbers, declared after the map in three.js' order, the roughness times the roughness map's green
+    // and the metalness times the metalness map's blue, and a slot's node in the place of its value and its map
+    Shared<MeshStandardMaterial> rough = new MeshStandardMaterial.make();
+    found.add(name: "texture-maps: a MeshStandardMaterial has no roughnessMap or metalnessMap by default, as three.js's",
+              why: rough.roughnessMap().isNone() && rough.metalnessMap().isNone() ? "" : "it has one");
+    uint32 rv = rough.version();
+    uint32 rg = rough.graphVersion();
+    rough.roughnessMapMut() = Optional::Some(value: copy t);
+    bool roughMoved = rough.version() != rv && rough.graphVersion() != rg;
+    found.add(name: "texture-maps: a roughnessMap set alone is the roughnessMap, and the metalnessMap is still none",
+              why: rough.roughnessMap().isSome() && rough.metalnessMap().isNone() ? "" : "the two are crossed");
+    rv = rough.version();
+    rg = rough.graphVersion();
+    rough.metalnessMapMut() = Optional::Some(value: copy t);
+    found.add(name: "texture-maps: setting a roughnessMap or a metalnessMap moves version() and graphVersion(), since its WGSL samples it",
+              why: roughMoved && rough.version() != rv && rough.graphVersion() != rg ? "" : "one did not move");
+    rough.mapMut() = Optional::Some(value: copy t);
+    string threeMaps = wgslOf::<MeshStandardMaterial>(material: ref rough.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: a MeshStandardMaterial's map, roughnessMap and metalnessMap are bindings 1, 3 and 5, in three.js' order, each its sampler after it",
+              why: threeMaps.contains(substring: "@group(1) @binding(1) var map: texture_2d<f32>;\n@group(1) @binding(2) var map_sampler: sampler;\n"
+                                                 + "@group(1) @binding(3) var roughnessMap: texture_2d<f32>;\n@group(1) @binding(4) var roughnessMap_sampler: sampler;\n"
+                                                 + "@group(1) @binding(5) var metalnessMap: texture_2d<f32>;\n@group(1) @binding(6) var metalnessMap_sampler: sampler;\n")
+                   && problems.length() == 0 ? "" : "its WGSL is " + threeMaps);
+    found.add(name: "NodeBuilder: its roughness is the setting times the roughnessMap's green and its metalness the setting times the metalnessMap's blue, each sampled at the uv, as three.js r187's MaterialNode",
+              why: threeMaps.contains(substring: "(material.roughness * textureSample(roughnessMap, roughnessMap_sampler, v.v1).xyz.y)")
+                   && threeMaps.contains(substring: "(material.metalness * textureSample(metalnessMap, metalnessMap_sampler, v.v1).xyz.z)")
+                   ? "" : "its WGSL is " + threeMaps);
+    Shared<MeshStandardMaterial> roughSlot = new MeshStandardMaterial.make();
+    roughSlot.roughnessMapMut() = Optional::Some(value: copy t);
+    roughSlot.metalnessMapMut() = Optional::Some(value: copy t);
+    roughSlot.roughnessNodeMut() = Optional::Some(value: constant(value: 0.5));
+    string roughNode = wgslOf::<MeshStandardMaterial>(material: ref roughSlot.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: a roughnessNode takes the place of a MeshStandardMaterial's roughness and its roughnessMap, which is then not bound, and its metalnessMap is binding 1",
+              why: !roughNode.contains(substring: "roughnessMap") && !roughNode.contains(substring: "material.roughness")
+                   && roughNode.contains(substring: "@group(1) @binding(1) var metalnessMap: texture_2d<f32>;\n")
+                   && problems.length() == 0 ? "" : "its WGSL is " + roughNode);
+    Shared<MeshStandardMaterial> metalSlot = new MeshStandardMaterial.make();
+    metalSlot.roughnessMapMut() = Optional::Some(value: copy t);
+    metalSlot.metalnessMapMut() = Optional::Some(value: copy t);
+    metalSlot.metalnessNodeMut() = Optional::Some(value: constant(value: 0.5));
+    string metalNode = wgslOf::<MeshStandardMaterial>(material: ref metalSlot.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: a metalnessNode takes the place of its metalness and its metalnessMap, which is then not bound, and its roughnessMap is binding 1",
+              why: !metalNode.contains(substring: "metalnessMap") && !metalNode.contains(substring: "material.metalness")
+                   && metalNode.contains(substring: "@group(1) @binding(1) var roughnessMap: texture_2d<f32>;\n")
+                   && problems.length() == 0 ? "" : "its WGSL is " + metalNode);
+    Shared<MeshStandardMaterial> roughAlone = new MeshStandardMaterial.make();
+    roughAlone.roughnessMapMut() = Optional::Some(value: copy t);
+    string roughOnly = wgslOf::<MeshStandardMaterial>(material: ref roughAlone.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: a roughnessMap alone is binding 1 and sampled, and no metalnessMap is bound",
+              why: roughOnly.contains(substring: "@group(1) @binding(1) var roughnessMap: texture_2d<f32>;\n")
+                   && roughOnly.contains(substring: "(material.roughness * textureSample(roughnessMap, roughnessMap_sampler, ")
+                   && !roughOnly.contains(substring: "metalnessMap") && problems.length() == 0 ? "" : "its WGSL is " + roughOnly);
+    Shared<MeshStandardMaterial> metalAlone = new MeshStandardMaterial.make();
+    metalAlone.metalnessMapMut() = Optional::Some(value: copy t);
+    string metalOnly = wgslOf::<MeshStandardMaterial>(material: ref metalAlone.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: a metalnessMap alone is binding 1 and sampled, and no roughnessMap is bound",
+              why: metalOnly.contains(substring: "@group(1) @binding(1) var metalnessMap: texture_2d<f32>;\n")
+                   && metalOnly.contains(substring: "(material.metalness * textureSample(metalnessMap, metalnessMap_sampler, ")
+                   && !metalOnly.contains(substring: "roughnessMap") && problems.length() == 0 ? "" : "its WGSL is " + metalOnly);
     Sampling pair = Sampling.make(declares: names2(a: "base", b: "detail"), samples: "detail", function: "", held: copy t);
     string both = wgslOf::<Sampling>(material: ref pair, uvs: true, problems: ref problems, warnings: ref warnings);
     found.add(name: "NodeBuilder: two textures are bindings 1 and 2, then 3 and 4, each declared whether it is sampled or not",
@@ -514,6 +579,32 @@ type resource TexturesRun {
         Shared<MeshBasicMaterial> m = new MeshBasicMaterial.make();
         m.colorMut() = Color.fromHex(hex: colour);
         m.mapMut() = Optional::Some(value: give map);
+        return m;
+    }
+    // An orange MeshStandardMaterial, 0xff8040: with `maps`, a roughness of 0.8 and a metalness of 0.9, its
+    // roughnessMap and metalnessMap one texture of one texel, red 255, green 230 and blue 64, as it is and sampled
+    // nearest, each channel apart from the others, so a map reading another draws otherwise; without, no maps, and its
+    // roughness and metalness what the maps make of the settings, 0.8 x 230/255 and 0.9 x 64/255. Orange, since a metal
+    // tints what it reflects: on white, a metal and a dielectric can draw near alike, both maps dropped 3 from the
+    // twin, where on orange each mistake probed on the 4090 drew at least 8 apart (a roughness read from red, 8; the
+    // settings dropped, 14; both maps, 18; a metalness read from red, 26).
+    unsafe fn Shared<MeshStandardMaterial> roughMetal(bool maps) {
+        Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
+        m.colorMut() = Color.fromHex(hex: 0xff8040);
+        float32 roughness = 0.8;
+        float32 metalness = 0.9;
+        if (maps) {
+            Shared<Texture> t = textureOf(image: one(r: 255, g: 230, b: 64), mag: MagnificationTextureFilter::Nearest);
+            m.roughnessMapMut() = Optional::Some(value: copy t);
+            m.metalnessMapMut() = Optional::Some(value: give t);
+        } else {
+            float32 green = 230.0;
+            float32 blue = 64.0;
+            roughness = roughness * (green / 255.0);
+            metalness = metalness * (blue / 255.0);
+        }
+        m.roughnessMut() = roughness;
+        m.metalnessMut() = metalness;
         return m;
     }
     // The four colours on a quad with uvs from 0 to `scale`, sampled nearest and wrapped by `wrap`; flipped with `flip`.
@@ -1218,9 +1309,24 @@ type resource TexturesRun {
             this.found.add(name: "samplers: a floor at a grazing angle, its stripes running into the distance and its filters all linear, keeps them in its far rows at an anisotropy of 16, and nothing is reported", why: give why);
             match (this.keptMap) { case Some(value: t): { t.anisotropyMut() = 1; } case None: { } };
             this.again();
-        } else {
+        } else if (this.stage == 61) {
             if (why.isEmpty()) { why = this.farRows(frame: frame, least: 0, most: 16); }
             this.found.add(name: "samplers: ...its anisotropy made 1 after a render, its far rows are drawn grey at the next, by a sampler of its own", why: give why);
+            this.draw(geometry: mapped(scale: 1.0), look: this.roughMetal(maps: true), lit: true);
+        } else if (this.stage == 62) {
+            this.litBytes = DynamicArray.empty();
+            if (why.isEmpty() && frame.length() > (16 * 32 + 16) * 4 + 2) {
+                isize at = (16 * 32 + 16) * 4;
+                this.litBytes.add(item: frame[at]); this.litBytes.add(item: frame[at + 1]); this.litBytes.add(item: frame[at + 2]);
+                if (frame[at] < 20) { why = "the lit quad is dark"; }
+            }
+            this.found.add(name: "texture-maps: an orange MeshStandardMaterial lit, its roughnessMap and metalnessMap one texture of red 255, green 230 and blue 64 under a roughness of 0.8 and a metalness of 0.9, is drawn", why: give why);
+            this.draw(geometry: mapped(scale: 1.0), look: this.roughMetal(maps: false), lit: true);
+        } else {
+            if (why.isEmpty() && this.litBytes.length() == 3) {
+                why = this.centreIs(frame: frame, r: cast<int32>(this.litBytes[0]), g: cast<int32>(this.litBytes[1]), b: cast<int32>(this.litBytes[2]), slack: 1);
+            }
+            this.found.add(name: "texture-maps: ...within a step of one with no maps whose roughness is 0.8 x 230/255 and metalness 0.9 x 64/255: the roughness the map's green times the setting and the metalness its blue, as three.js r187's MaterialNode", why: give why);
             return true;
         }
         this.stage = this.stage + 1;

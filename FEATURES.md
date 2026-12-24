@@ -163,7 +163,7 @@ that kind needs.
 | Order-independent transparency | three.js's and Bevy's OIT | weighted blended · sorted per object | planned | asked | oit | — |
 | Transmission and refraction | `transmission`, `thickness`; glTF's `KHR_materials_transmission`, `KHR_materials_volume` | ray traced (rt) · screen space, from the opaque pass | planned | viewer | transmission | — |
 | Sides, flat shading and vertex colors | `side`, `flatShading`, `vertexColors` | a material's side, culled as three.js r187's and the normal turned to the camera ✓ · vertex colors, the material's colour times the geometry's, off by default ✓ · flat shading, each face lit by its own normal, worked out while it is drawn, and always over a geometry with no normals ✓ | built | level | material-flags | 189.0 KB, the cube's |
-| Texture maps | `map`, `metalnessMap`, `roughnessMap`, `aoMap`, `emissiveMap`; glTF's base color, metallic-roughness, occlusion and emissive textures | the base colour map, `map`, sampled at the geometry's `uv` by its texture's own sampler, uploaded the first time it is drawn ✓ · glTF's base color texture of a PNG, as three.js r187's loader makes it ✓ · the metal-roughness, occlusion and emissive maps, each sampled so | partial | level | texture-maps | 219.7 KB, the cube's |
+| Texture maps | `map`, `metalnessMap`, `roughnessMap`, `aoMap`, `emissiveMap`; glTF's base color, metallic-roughness, occlusion and emissive textures | the base colour map, `map`, sampled at the geometry's `uv` by its texture's own sampler, uploaded the first time it is drawn ✓ · glTF's base color texture of a PNG, as three.js r187's loader makes it ✓ · the roughness and metalness maps, `roughnessMap`'s green and `metalnessMap`'s blue times their settings, as r187's ✓ · glTF's metallic-roughness texture of a PNG as both, in no colour space, an image it shares with a base color map a texture of its own ✓ · the occlusion and emissive maps, each sampled so | partial | level | texture-maps | 219.8 KB, the cube's |
 | Normal and bump maps | `normalMap`, `bumpMap` | — | planned | level | normal-maps | — |
 | Displacement | `displacementMap`; Unreal's Nanite tessellation | virtualized displacement (a64) · parallax occlusion mapping · vertex displacement | planned | asked | displacement | — |
 | Layered materials | Unreal's Substrate | layers and slabs over the standard model | planned | character | material-layered | — |
@@ -177,12 +177,12 @@ that kind needs.
 
 | Feature | Known as | Methods, best first (needs) | Status | Example | Test | Budget |
 |---|---|---|---|---|---|---|
-| Color spaces | `colorSpace`, `SRGBColorSpace` | sRGB textures read linear and filtered in linear light, by an sRGB format for bytes and made linear as they are uploaded for 16 bits; data textures as they are ✓ | built | level | color-space | 219.7 KB, the cube's |
+| Color spaces | `colorSpace`, `SRGBColorSpace` | sRGB textures read linear and filtered in linear light, by an sRGB format for bytes and made linear as they are uploaded for 16 bits; data textures as they are ✓ | built | level | color-space | 219.8 KB, the cube's |
 | Depth textures | `DepthTexture` | — | planned | shooter | depth-textures | — |
 | Images | `TextureLoader`, `ImageBitmapLoader` | the browser's decoder on the web · a decoder natively | planned | level | images | — |
 | Compressed textures | `KTX2Loader`, Basis Universal | KTX2 transcoded to BC, ASTC or ETC2 as the device offers | planned | level | ktx2 | — |
-| Mipmaps at runtime | `generateMipmaps` | made on the GPU, a render pass a level, each a linear sample of the level above through the texture's own format, so an sRGB texture's in linear light ✓ | built | level | mipmaps | 219.7 KB, the cube's |
-| Samplers | `minFilter`, `magFilter`, `anisotropy`, `wrapS` | a sampler made from a texture's settings, its wrapping, its filters and the filter between its mip levels, and its anisotropy where all three filters are linear, shared by every texture of the same settings ✓ | built | level | samplers | 219.7 KB, the cube's |
+| Mipmaps at runtime | `generateMipmaps` | made on the GPU, a render pass a level, each a linear sample of the level above through the texture's own format, so an sRGB texture's in linear light ✓ | built | level | mipmaps | 219.8 KB, the cube's |
+| Samplers | `minFilter`, `magFilter`, `anisotropy`, `wrapS` | a sampler made from a texture's settings, its wrapping, its filters and the filter between its mip levels, and its anisotropy where all three filters are linear, shared by every texture of the same settings ✓ | built | level | samplers | 219.8 KB, the cube's |
 | Cube textures | `CubeTexture`, `CubeTextureLoader` | — | planned | viewer | cube-textures | — |
 | Data, 3D and array textures | `DataTexture`, `Data3DTexture`, `DataArrayTexture` | — | planned | dataviz | data-textures | — |
 | Video textures | `VideoTexture` | external textures on the web · decoded frames natively | planned | asked | video | — |

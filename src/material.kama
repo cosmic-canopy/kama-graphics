@@ -271,7 +271,21 @@ type resource MeshBasicMaterial implements Material {
 
 // A material's colour map declared in `into` as `map`, where it has one.
 fn void declareMap(ref MaterialSettings into, const ref Optional<Shared<Texture>> map) {
-    match (map) { case Some(value: t): { into.addTexture(name: "map", texture: copy t); } case None: { } };
+    declared(into: ref into, name: "map", map: map);
+}
+// A material's map declared in `into` as `name`, where it has one.
+fn void declared(ref MaterialSettings into, string name, const ref Optional<Shared<Texture>> map) {
+    match (map) { case Some(value: t): { into.addTexture(name: copy name, texture: copy t); } case None: { } };
+}
+// `value` times one channel of the map it declares as `name`, at the geometry's `uv`, where it has one: its green at
+// `channel` 1 and its blue at 2, as three.js r187's `MaterialNode` reads `roughnessMap`'s `.g` and `metalnessMap`'s
+// `.b`; else `value` as it is.
+fn FloatNode scaled(FloatNode value, string name, const ref Optional<Shared<Texture>> map, int32 channel) {
+    if (map.isNone()) { return value; }
+    Vec4Node texel = texture(name: give name, at: uv());
+    Vec3Node rgb = texel.xyz();
+    if (channel == 1) { return value * rgb.y(); }
+    return value * rgb.z();
 }
 // `colour` times its colour map's at the geometry's `uv`, where it has one, as three.js r187's `MaterialNode` (`COLOR`:
 // `colorNode.mul( this.getTexture( 'map' ) )`); else `colour` as it is.
@@ -310,7 +324,9 @@ type resource MeshStandardMaterial implements Material {
     Color tint = Color.fromHex(hex: 0xffffff);
     Optional<Shared<Texture>> colorMap = Optional::None;
     float32 rough = 1.0;
+    Optional<Shared<Texture>> roughMap = Optional::None;
     float32 metal = 0.0;
+    Optional<Shared<Texture>> metalMap = Optional::None;
     Color glow = Color.fromHex(hex: 0x000000);
     float32 glowIntensity = 1.0;
     Optional<Vec3Node> glowNode = Optional::None;
@@ -344,6 +360,24 @@ type resource MeshStandardMaterial implements Material {
     // How metallic it is, from 0, a dielectric, to 1, a metal.
     public const fn float32 metalness() { return this.metal; }
     public fn ref float32 metalnessMut() { this.changes = this.changes + 1; return this.metal; }
+    // Its roughness map, as three.js's `roughnessMap`: sampled at the geometry's `uv`, its green times `roughness`,
+    // None by default; a `roughnessNode` takes the place of both. A change compiles it again, which for another texture
+    // in the place of one is the same WGSL and the same pipeline.
+    public const fn Optional<Shared<Texture>> roughnessMap() { return copy this.roughMap; }
+    public fn ref Optional<Shared<Texture>> roughnessMapMut() {
+        this.changes = this.changes + 1;
+        this.graphs = this.graphs + 1;
+        return this.roughMap;
+    }
+    // Its metalness map, as three.js's `metalnessMap`: sampled at the geometry's `uv`, its blue times `metalness`, None
+    // by default; a `metalnessNode` takes the place of both. glTF's metallic-roughness texture is both maps, its green
+    // the roughness and its blue the metalness. A change compiles it again, as `roughnessMap`'s does.
+    public const fn Optional<Shared<Texture>> metalnessMap() { return copy this.metalMap; }
+    public fn ref Optional<Shared<Texture>> metalnessMapMut() {
+        this.changes = this.changes + 1;
+        this.graphs = this.graphs + 1;
+        return this.metalMap;
+    }
     // The light it gives off whatever lights it, written in sRGB and held linear.
     public const fn Color emissive() { return this.glow; }
     public fn ref Color emissiveMut() { this.changes = this.changes + 1; return this.glow; }
@@ -381,7 +415,8 @@ type resource MeshStandardMaterial implements Material {
 
     public const fn uint32 version() { return this.changes; }
     public const fn uint32 graphVersion() { return this.graphs; }
-    // Its five values, linear, in three.js's order: 48 bytes by WGSL's uniform rules; and its map where it has one.
+    // Its five values, linear, in three.js's order: 48 bytes by WGSL's uniform rules; then its maps where it has them
+    // and no slot's node takes their place, in three.js' order, `map`, `roughnessMap` and `metalnessMap`.
     public const fn void settings(ref MaterialSettings into) {
         into.addColor(name: "color", value: this.tint);
         into.addFloat(name: "roughness", value: this.rough);
@@ -389,18 +424,28 @@ type resource MeshStandardMaterial implements Material {
         into.addColor(name: "emissive", value: this.glow);
         into.addFloat(name: "emissiveIntensity", value: this.glowIntensity);
         if (this.tintNode.isNone()) { declareMap(into: ref into, map: this.colorMap); }
+        if (this.roughNode.isNone()) { declared(into: ref into, name: "roughnessMap", map: this.roughMap); }
+        if (this.metalNode.isNone()) { declared(into: ref into, name: "metalnessMap", map: this.metalMap); }
     }
     // As three.js r187's `MeshStandardNodeMaterial`: its colour, roughness and metalness, each its slot's node or its
     // setting, the colour times its map's, the two of them a `colorNode`'s place, times the vertex's where it takes
-    // vertex colours, lit by the physical model at the surface's normal in world space, plus its emissive, opaque.
+    // vertex colours; the roughness times its map's green and the metalness times its map's blue, as r187's
+    // `MaterialNode`, each slot's node in the place of its value and its map; lit by the physical model at the
+    // surface's normal in world space, plus its emissive, opaque.
     public fn void shade(ref NodeBuilder builder) {
         Vec3Node own = match (this.tintNode) {
             case Some(value: n): copy n;
             case None: mapped(colour: builder.uniformVec3(name: "color"), map: this.colorMap);
         };
         Vec3Node colour = tinted(builder: ref builder, colour: own, state: this.drawn);
-        FloatNode roughness = match (this.roughNode) { case Some(value: n): copy n; case None: builder.uniformFloat(name: "roughness"); };
-        FloatNode metalness = match (this.metalNode) { case Some(value: n): copy n; case None: builder.uniformFloat(name: "metalness"); };
+        FloatNode roughness = match (this.roughNode) {
+            case Some(value: n): copy n;
+            case None: scaled(value: builder.uniformFloat(name: "roughness"), name: "roughnessMap", map: this.roughMap, channel: 1);
+        };
+        FloatNode metalness = match (this.metalNode) {
+            case Some(value: n): copy n;
+            case None: scaled(value: builder.uniformFloat(name: "metalness"), name: "metalnessMap", map: this.metalMap, channel: 2);
+        };
         PhysicalLightingModel model = PhysicalLightingModel.make(diffuseColor: colour, roughness: roughness, metalness: metalness,
                                                                  normal: normalWorld());
         Vec3Node light = lit(model: ref model) + emitted(builder: ref builder, own: copy this.glowNode);

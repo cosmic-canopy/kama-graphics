@@ -2964,7 +2964,7 @@ type resource GLTFParser {
     DynamicArray<isize> lengths;
     DynamicArray<ImageBytes> images;    // each image's bytes from its file or its data uri, kept as the buffers are
 
-    friend built[holding, buildMeshes, document, heldRefusal, imageIssues, baseColorMaps];
+    friend built[holding, buildMeshes, document, heldRefusal, imageIssues, textureMaps];
 
     ctor holding(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths,
                  DynamicArray<ImageBytes> images) {
@@ -3071,16 +3071,19 @@ type resource GLTFParser {
         };
     }
 
-    // Each material's base color texture made its `map` where its image is a PNG, as three.js r187's `assignTexture`
-    // makes it (`GLTFLoader.js:3521-3562`), and whether it was, material i at i. The texture's image is its `source`, the
+    // Each material's base color texture made its `map` and its metallic-roughness texture both its `roughnessMap` and
+    // its `metalnessMap`, where its image is a PNG, as three.js r187's `assignTexture` makes them
+    // (`GLTFLoader.js:3521-3562`, `:3717`, `:3724-3727`), and which were, material i's at i. The base color map is read
+    // in sRGB and the metallic-roughness map in no colour space, as r187 sets them, one image and sampler as both a
+    // Texture for each (the owner, kyoten's rendering.md § Decided, 2026-12-23). A texture's image is its `source`, the
     // one glTF gives a client that reads none of its extensions; `types` is each image's type as `imageIssues` read it,
-    // and an image of another type, or a PNG that does not decode, makes no map. Nor does a map of a TEXCOORD other than
-    // 0, or under a KHR_texture_transform where the file lists it in extensionsUsed, as r187 reads one, which the
+    // and an image of another type, or a PNG that does not decode, makes no map. Nor does a map of a TEXCOORD other
+    // than 0, or under a KHR_texture_transform where the file lists it in extensionsUsed, as r187 reads one, which the
     // renderer does not draw yet. A PNG that does not decode is IMAGE_DATA_INVALID at its image, once, added to `out`,
     // and the load goes on, as r187's and Godot's do (the owner, kyoten's rendering.md § Decided, 2026-12-22).
-    unsafe const fn DynamicArray<bool> baseColorMaps(const ref DynamicArray<string> types, const ref BuiltMeshes meshes,
-                                                     ref DynamicArray<GLTFIssue> out) {
-        DynamicArray<bool> drawn = DynamicArray.empty();
+    unsafe const fn DynamicArray<DrawnMaps> textureMaps(const ref DynamicArray<string> types, const ref BuiltMeshes meshes,
+                                                        ref DynamicArray<GLTFIssue> out) {
+        DynamicArray<DrawnMaps> drawn = DynamicArray.empty();
         DynamicArray<Optional<Shared<TextureSource>>> sources = DynamicArray.empty();
         DynamicArray<bool> tried = DynamicArray.empty();
         for (isize i = 0; i < this.json.imageCount(); i = i + 1) {
@@ -3091,47 +3094,53 @@ type resource GLTFParser {
         DynamicArray<Shared<Texture>> made = DynamicArray.empty();
         bool transforms = usedListed(json: this.json, name: "KHR_texture_transform");
         for (isize m = 0; m < this.json.materialCount(); m = m + 1) {
-            Optional<GltfTextureInfoJson> info = match (this.json.materialAt(at: m).pbr()) {
-                case Some(value: pbr): copy pbr.baseColorMap();
-                case None: Optional::None;
+            Optional<GltfTextureInfoJson> colour = Optional::None;
+            Optional<GltfTextureInfoJson> data = Optional::None;
+            match (this.json.materialAt(at: m).pbr()) {
+                case Some(value: pbr): { colour = copy pbr.baseColorMap(); data = copy pbr.metallicRoughnessMap(); }
+                case None: { }
             };
             Optional<Shared<Texture>> map = Optional::None;
-            match (info) {
-                case Some(value: t): {
-                    bool transformed = false;
-                    DynamicArray<GltfExtensionName> names = t.extensionNameList();
-                    for (isize n = 0; n < names.length(); n = n + 1) {
-                        if (names[n].name() == "KHR_texture_transform") { transformed = transforms; }
-                    }
-                    if (t.coord() == 0 && !transformed) {
-                        map = this.textureFor(texture: cast<isize>(t.textureIndex()), types: types, sources: ref sources,
-                                              tried: ref tried, keys: ref keys, made: ref made, out: ref out);
-                    }
-                }
-                case None: { }
-            };
-            bool has = map.isSome();
+            if (drawable(info: colour, transforms: transforms)) {
+                isize t = match (colour) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
+                map = this.textureFor(texture: t, space: TextureColorSpace::SRGB, types: types, sources: ref sources,
+                                      tried: ref tried, keys: ref keys, made: ref made, out: ref out);
+            }
+            Optional<Shared<Texture>> both = Optional::None;
+            if (drawable(info: data, transforms: transforms)) {
+                isize t = match (data) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
+                both = this.textureFor(texture: t, space: TextureColorSpace::None, types: types, sources: ref sources,
+                                       tried: ref tried, keys: ref keys, made: ref made, out: ref out);
+            }
+            DrawnMaps these = DrawnMaps.of(baseColor: map.isSome(), metallicRoughness: both.isSome());
+            Shared<MeshStandardMaterial> material = copy meshes.materialList()[m];
             match (give map) {
+                case Some(value: x): { material.mapMut() = Optional::Some(value: give x); }
+                case None: { }
+            };
+            match (give both) {
                 case Some(value: x): {
-                    Shared<MeshStandardMaterial> material = copy meshes.materialList()[m];
-                    material.mapMut() = Optional::Some(value: give x);
+                    material.roughnessMapMut() = Optional::Some(value: copy x);
+                    material.metalnessMapMut() = Optional::Some(value: give x);
                 }
                 case None: { }
             };
-            drawn.add(item: has);
+            drawn.add(item: these);
         }
         return drawn;
     }
 
-    // Texture `texture`, a base color map's, as r187's `loadTextureImage` makes it (`GLTFLoader.js:3349-3397`): one
-    // `Texture` for each image and sampler, the one in `made` where its image and sampler, `keys` two by two, are
-    // another's, as r187's `textureCache` gives it, and its image's `TextureSource` from `sources` where another texture
-    // made it, as its `sourceCache` does (`:3401-3507`), decoded the first time, `tried` saying so. Its rows not flipped,
-    // named by its texture, else its image, else its image's uri but a data:image/ one, its sampler's filters and wraps
-    // as `magnifyOf`, `minifyOf` and `wrapOf` read them, its mip levels made where its minFilter reads them, and read in
-    // sRGB, as `assignTexture` sets a base color map's. None where its image is not a PNG that decodes, one that does
-    // not IMAGE_DATA_INVALID at it in `out`.
-    unsafe const fn Optional<Shared<Texture>> textureFor(isize texture, const ref DynamicArray<string> types,
+    // Texture `texture`, a map's read in colour space `space`, as r187's `loadTextureImage` makes it
+    // (`GLTFLoader.js:3349-3397`): one `Texture` for each image, sampler and colour space, the one in `made` where its
+    // image, sampler and colour space, `keys` three by three, are another's, as r187's `textureCache` gives one for
+    // each image and sampler and Filament's caches one for each colour space too (the owner, kyoten's rendering.md
+    // § Decided, 2026-12-23), and its image's `TextureSource` from `sources` where another texture made it, as r187's
+    // `sourceCache` does (`:3401-3507`), decoded the first time, `tried` saying so. Its rows not flipped, named by its
+    // texture, else its image, else its image's uri but a data:image/ one, its sampler's filters and wraps as
+    // `magnifyOf`, `minifyOf` and `wrapOf` read them, its mip levels made where its minFilter reads them, and read in
+    // `space`, as `assignTexture` sets a map's. None where its image is not a PNG that decodes, one that does not
+    // IMAGE_DATA_INVALID at it in `out`.
+    unsafe const fn Optional<Shared<Texture>> textureFor(isize texture, TextureColorSpace space, const ref DynamicArray<string> types,
                                                          ref DynamicArray<Optional<Shared<TextureSource>>> sources,
                                                          ref DynamicArray<bool> tried, ref DynamicArray<int64> keys,
                                                          ref DynamicArray<Shared<Texture>> made, ref DynamicArray<GLTFIssue> out) {
@@ -3141,8 +3150,9 @@ type resource GLTFParser {
         isize image = cast<isize>(s);
         if (types[image] != "image/png") { return Optional::None; }
         int64 k = match (sampler) { case Some(value: x): x; case None: -1; };
+        int64 c = match (space) { case None: 0; case SRGB: 1; case LinearSRGB: 2; };
         for (isize i = 0; i < made.length(); i = i + 1) {
-            if (keys[2 * i] == s && keys[2 * i + 1] == k) { return Optional::Some(value: copy made[i]); }
+            if (keys[3 * i] == s && keys[3 * i + 1] == k && keys[3 * i + 2] == c) { return Optional::Some(value: copy made[i]); }
         }
         if (!tried[image]) {
             tried[image] = true;
@@ -3179,9 +3189,10 @@ type resource GLTFParser {
         t.wrapSMut() = wrapOf(code: ws);
         t.wrapTMut() = wrapOf(code: wt);
         t.generateMipmapsMut() = t.minFilter().mipmapped();
-        t.colorSpaceMut() = TextureColorSpace::SRGB;
+        t.colorSpaceMut() = space;
         keys.add(item: s);
         keys.add(item: k);
+        keys.add(item: c);
         made.add(item: copy t);
         return Optional::Some(value: give t);
     }
@@ -4473,6 +4484,33 @@ type value ImageSpan {
     }
 }
 
+// Which of a material's texture maps the loader made: its base color map and its metallic-roughness map.
+type value DrawnMaps {
+    public bool baseColor = false;
+    public bool metallicRoughness = false;
+
+    public ctor of(bool baseColor, bool metallicRoughness) {
+        this.baseColor = baseColor;
+        this.metallicRoughness = metallicRoughness;
+    }
+}
+
+// Whether texture map `info` is one the renderer draws: one the material has, of TEXCOORD 0, and under no
+// KHR_texture_transform where the file lists it in extensionsUsed (`transforms`), as r187 reads one.
+fn bool drawable(const ref Optional<GltfTextureInfoJson> info, bool transforms) {
+    match (info) {
+        case Some(value: t): {
+            if (t.coord() != 0) { return false; }
+            DynamicArray<GltfExtensionName> names = t.extensionNameList();
+            for (isize n = 0; n < names.length(); n = n + 1) {
+                if (transforms && names[n].name() == "KHR_texture_transform") { return false; }
+            }
+            return true;
+        }
+        case None: { return false; }
+    };
+}
+
 // A sampler's magFilter as three.js r187 reads it: WEBGL_FILTERS' filter of its GL code, else LinearFilter
 // (`GLTFLoader.js:2305-2312`, `:3379`), sampled as its WebGPU backend samples it, nearest for NearestFilter,
 // NearestMipmapNearestFilter and NearestMipmapLinearFilter and linear for the rest (`WebGPUTextureUtils.js:1281-1293`).
@@ -5694,10 +5732,11 @@ fn void mapNamed(const ref Optional<GltfTextureInfoJson> info, isize material, G
 // What the file holds that the library does not draw yet, each once, whether or not a scene reaches it, so nothing is
 // dropped silently (kyoten's rendering.md § Decided, 2026-12-14): its orthographic cameras where `cameras` says the
 // file's cameras are built, then its meshes' POINTS, LINES, LINE_LOOP and LINE_STRIP primitives, each primitive's morph
-// targets after it, then its MASK and BLEND materials, each material's texture maps after it, then its point and spot
+// targets after it, then its MASK and BLEND materials, each material's texture maps after it but those `drawn` says
+// were made, then its point and spot
 // lights where `lights` says its lights are, then its skins, then its animations. For a file the refusals have held to
 // glTF's rules, so an orthographic camera has its projection and every number fits a float32.
-fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, bool lights, const ref DynamicArray<bool> drawn) {
+fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, bool lights, const ref DynamicArray<DrawnMaps> drawn) {
     DynamicArray<GLTFNotDrawn> out = DynamicArray.empty();
     if (cameras) {
         for (isize i = 0; i < json.cameraCount(); i = i + 1) {
@@ -5749,9 +5788,11 @@ fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, 
         }
         match (json.materialAt(at: i).pbr()) {
             case Some(value: pbr): {
-                if (!drawn[i]) { mapNamed(info: pbr.baseColorMap(), material: i, slot: GLTFTextureSlot::BaseColor, out: ref out); }
-                mapNamed(info: pbr.metallicRoughnessMap(), material: i, slot: GLTFTextureSlot::MetallicRoughness,
-                         out: ref out);
+                if (!drawn[i].baseColor) { mapNamed(info: pbr.baseColorMap(), material: i, slot: GLTFTextureSlot::BaseColor, out: ref out); }
+                if (!drawn[i].metallicRoughness) {
+                    mapNamed(info: pbr.metallicRoughnessMap(), material: i, slot: GLTFTextureSlot::MetallicRoughness,
+                             out: ref out);
+                }
             }
             case None: { }
         };
@@ -6436,7 +6477,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case None: { }
     };
     textureTypeIssues(json: parser.document(), types: types, out: ref issues);
-    DynamicArray<bool> drawn = parser.baseColorMaps(types: types, meshes: kept, out: ref issues);
+    DynamicArray<DrawnMaps> drawn = parser.textureMaps(types: types, meshes: kept, out: ref issues);
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: parser.document(), cameras: cameras, lights: lights, drawn: drawn);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,

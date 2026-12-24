@@ -774,7 +774,19 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   - Its five values are property pairs with three.js r187's defaults: `color` white, `roughness` 1, `metalness` 0,
     `emissive` black and `emissiveIntensity` 1.
   - Its settings are those five, in that order, in 48 bytes: `color` at 0, `roughness` at 12, `metalness` at 16,
-    `emissive` at 32 and `emissiveIntensity` at 44; then its `map`, where it has one and no `colorNode`.
+    `emissive` at 32 and `emissiveIntensity` at 44; then its maps, in three.js' order, each where it has one and no
+    slot's node takes its place: `map`, `roughnessMap` and `metalnessMap`.
+  - **Its roughness and metalness maps are `roughnessMap()`/`roughnessMapMut()` and
+    `metalnessMap()`/`metalnessMapMut()`, three.js's, each an `Optional<Shared<Texture>>`, `None` by default** (kyoten's
+    rendering.md § Decided, 2026-12-22, "the other maps following one at a time under three.js' names"). Each is sampled
+    at the geometry's `uv` by its texture's own sampler, as `map` is: its `roughness` times the roughness map's green,
+    and its `metalness` times the metalness map's blue, as three.js r187's `MaterialNode`
+    (`roughnessNode.mul( this.getTexture( scope ).g )`, `metalnessNode.mul( this.getTexture( scope ).b )`). glTF's
+    metallic-roughness texture is both, one texture, as r187's loader assigns it, and each is bound on its own, as r187
+    binds a texture node a map: one texture named by both is two bindings of one view and one sampler. A data map is
+    read as it is, its `colorSpace` `ColorSpace::None`. A `roughnessNode` takes the place of the roughness and its map,
+    and a `metalnessNode` of the metalness and its, as r187's `MeshStandardNodeMaterial.setupVariants`, the map then not
+    bound. A change moves `version()` and `graphVersion()`, as `map`'s does.
   - Four slots replace a value with a node of the program's, as three.js's do, each an `Optional`, `None` giving the
     value back, and setting or clearing one moving `graphVersion()`:
     - `colorNode()`/`colorNodeMut()`, a `Vec3Node`, its diffuse colour, linear;
@@ -1341,12 +1353,18 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     as r187's `WEBGL_FILTERS` and `WEBGL_WRAPPINGS` read their GL codes, a member left out or outside them `Linear`,
     `LinearMipmapLinear` and `Repeat`, and a magFilter of a mipmap filter's code nearest or linear as r187's WebGPU
     backend samples it; its mip levels made where its minFilter reads them; and named by its texture, else its image,
-    else its image's uri but a `data:image/` one. A texture of one image and one sampler is one `Texture`, whichever
-    textures and materials name it, and an image of two samplers two `Texture`s sharing its `TextureSource`, as r187's
-    caches give them. The image is the texture's `source`, the one glTF gives a client that reads none of its
-    extensions. A map of another image, of a PNG that does not decode, of a TEXCOORD other than 0, or under a
-    `KHR_texture_transform` the file lists in `extensionsUsed`, where r187 reads one, is no map, and `notDrawn()`
-    lists it, as it lists every other map, a PNG that does not decode `IMAGE_DATA_INVALID` at the image in `issues()`;
+    else its image's uri but a `data:image/` one. **Its metallic-roughness texture is both its `roughnessMap` and its
+    `metalnessMap`,** one `Texture`, as r187's `assignTexture` makes both (`GLTFLoader.js:3724-3727`), made as a base
+    color map is but read in no colour space, as r187 sets none for it. A texture of one image, one sampler and one
+    colour space is one `Texture`, whichever textures and materials name it, and an image of two samplers two
+    `Texture`s sharing its `TextureSource`, as r187's caches give them; an image and sampler named as a base color map
+    and as a metallic-roughness map is a `Texture` for each colour space, sharing its source, as Filament's caches
+    give them, so each map reads its bytes as glTF means them (the owner, kyoten's rendering.md § Decided,
+    2026-12-23), where r187 shares one `Texture` in sRGB. The image is the texture's `source`, the one glTF gives a
+    client that reads none of its extensions. A map of another image, of a PNG that does not decode, of a TEXCOORD
+    other than 0, or under a `KHR_texture_transform` the file lists in `extensionsUsed`, where r187 reads one, is no
+    map, and `notDrawn()` lists it, as it lists every other map, a PNG that does not decode `IMAGE_DATA_INVALID` at the
+    image in `issues()`;
   - **`defaultMaterial()`:** glTF's default material, as three.js's `createDefaultMaterial` makes it (white, metalness
     1, roughness 1, no emission, front faces), one for the file, which every primitive naming no material draws.
     `None` when every primitive names one;
@@ -1432,7 +1450,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   named by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
   rendering.md § Decided, 2026-12-14 and 2026-12-17): its orthographic cameras, its `POINTS`, `LINES`, `LINE_LOOP` and
   `LINE_STRIP` primitives, each primitive's morph targets after it, named, its `MASK` and `BLEND` materials, each
-  material's texture maps after it but a base color map `materials()` draws, named, its point and spot lights, its
+  material's texture maps after it but a base color or metallic-roughness map `materials()` draws, named, its point
+  and spot lights, its
   skins and its animations, named, in that order, each once, whether or not a scene reaches it. A camera or light
   `loadCameras()` or `loadLights()` turned off is not listed. Each item is a `GLTFNotDrawn`:
   - **`item()`, what it is, typed, a `GLTFUndrawn`,** with the file's index of it: `OrthographicCamera`, its
@@ -1845,7 +1864,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     2026-12-20, the owner's entry on the image rules). An `EXT_texture_avif`'s source is not held, as the validator
     loads none. The type held is the one the image declares, as the validator holds it first, else the one its bytes
     give where they were read; an image whose type neither gives is not held;
-  - **and last each PNG a base color map `materials()` draws whose data does not decode,** `IMAGE_DATA_INVALID`, an
+  - **and last each PNG a base color or metallic-roughness map `materials()` draws whose data does not decode,**
+    `IMAGE_DATA_INVALID`, an
     Error, at the image, once however many maps name it, with @kama/image's words, the load going on and the map
     listed in `notDrawn()`, as three.js r187 and Godot go on and say so (the owner, kyoten's rendering.md § Decided,
     2026-12-22, "An issue at the image"). The validator decodes no image's data, so it names none of these.
@@ -2414,13 +2434,15 @@ Firefox's WebGPU does.
   material, front faces alone, beside a point primitive that draws nothing yet, and a fan drawn as both its triangles
   beside a line, a line loop and a line strip that draw nothing yet, and a PNG's base color texture drawn upright at
   glTF's uvs byte for byte as the same quad built by hand with three.js's uvs and its rows flipped); `glTF textures:`
-  (a material's base color map, `tests/src/gltf_textures.kama`: SimpleTexture of glTF's sample models, from its file
-  and from a data URI, its settings, its texels and its name; each GL code of a sampler's and its defaults; one
-  `Texture` for one image and one sampler and two sharing a source for two; a JPEG's map, a TEXCOORD_1's, one under a
-  listed `KHR_texture_transform`, one of a PNG that does not decode and each map but base color still listed, and
-  one under an unlisted transform drawn; a PNG that does not decode `IMAGE_DATA_INVALID` at its image, once; and a
-  texture's and an image's name read as strings); `glTF cameras:`,
-  `glTF lights:` and `glTF view:` (a
+  (a material's base color and metallic-roughness maps, `tests/src/gltf_textures.kama`: SimpleTexture of glTF's
+  sample models, from its file and from a data URI, its settings, its texels and its name; each GL code of a sampler's
+  and its defaults; one `Texture` for one image and one sampler and two sharing a source for two; a metallic-roughness
+  map both the roughness and the metalness map, one `Texture` in no colour space, and TwoSidedPlane's; one image and
+  sampler as both kinds of map a `Texture` for each colour space, of one source; a JPEG's map, a TEXCOORD_1's, one
+  under a listed `KHR_texture_transform`, first among its extensions or not, one of a PNG that does not decode, of
+  either kind, and each other map still listed, and one under an unlisted transform drawn; a PNG that does not decode
+  `IMAGE_DATA_INVALID` at its image, once, named by a base color or a metallic-roughness map; and a texture's and an
+  image's name read as strings); `glTF cameras:`, `glTF lights:` and `glTF view:` (a
   node's camera and light, `tests/src/gltf_cameras_lights.kama`: a node that is its camera or its light, a `Group` of a
   mesh, a camera and a light in three.js's order, each named as three.js names it, `_instance_` copies counted on at
   each use, an unplaced camera's name, glTF's numbers and defaults, the stand-ins, each switch off, `cameras()`,
@@ -2456,8 +2478,10 @@ Firefox's WebGPU does.
   aside, lit by the sky alone, and one with no normals, lit by the sun too, each by the stand-in of its own layout).
 - **A texture and a material's map, `texture:`, `texture-maps:`, `color-space:` and `mipmaps:`**
   (`tests/src/textures.kama`; kyoten's rendering.md § Decided, 2026-12-22): a `Texture`'s defaults, each setting's pair
-  and its version, two textures of one source, a map's default and its two numbers, a geometry's `uv` in its layout, and
-  what a builder writes for a texture and refuses, with no GPU; then a quad with uvs drawn and read back on each leg: a
+  and its version, two textures of one source, a map's default and its two numbers, a `MeshStandardMaterial`'s
+  roughness and metalness maps, their defaults, each set alone, their numbers, their bindings after `map` and alone, the
+  channel each reads and a slot's node in each one's place, a geometry's `uv` in its layout, and what a builder writes
+  for a texture and refuses, with no GPU; then a quad with uvs drawn and read back on each leg: a
   2 x 2 image of four colours sampled nearest, its rows flipped and not, magnified linearly, repeated, clamped and
   mirrored past 1, a grey of 128 read as it is and in sRGB, a map times the material's colour, a map's flip, filter and
   image changed after a render, another map set and the map cleared, a lit `MeshStandardMaterial` with a red map held to
@@ -2469,7 +2493,9 @@ Firefox's WebGPU does.
   it is and made linear in sRGB, a checkerboard's levels made in linear light, one channel and two, half floats as they
   are and in sRGB, and a grey of 1000 / 65535 read back from a float target with its 16 bits kept; and a source that
   keeps its image holding it once uploaded, and one that lets it go drawn, holding none after with its size kept,
-  drawing nothing laid out another way and reported once, and uploaded and let go again once given a new image.
+  drawing nothing laid out another way and reported once, and uploaded and let go again once given a new image; and a
+  lit orange `MeshStandardMaterial` whose roughness and metalness maps are one texel of three unlike channels, within a
+  step of the same material with no maps and the values they make of its settings.
 - **Khronos' sample models, `glTF corpus:`** (`tests/src/gltf_corpus.kama`; kyoten's rendering.md § Decided,
   2026-12-21). Twenty-five models of glTF-Sample-Assets, one for each feature the loader reads, are kept in every form
   Khronos gives, 57 files in `tests/assets/gltf/<model>/<form>/`, with each model's licence and its credits in that

@@ -21,6 +21,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   other than 0 or under a listed `KHR_texture_transform` is still listed in `notDrawn()`, as is every other map, and a
   PNG that does not decode is `IMAGE_DATA_INVALID` at its image, an Error, the load going on (the owner, 2026-12-22).
   **Changed:** a texture's or an image's `name` that is not a string refuses the file at it, as a node's does.
+- **Added: `MeshStandardMaterial`'s `roughnessMap()`/`roughnessMapMut()` and `metalnessMap()`/`metalnessMapMut()`,**
+  three.js r187's (kyoten's rendering.md § Decided, 2026-12-22): each sampled at the geometry's `uv`, its `roughness`
+  times the roughness map's green and its `metalness` times the metalness map's blue, declared after `map`, a slot's node
+  taking the place of its value and its map. **glTF's metallic-roughness textures of PNG are drawn,** each both maps,
+  one `Texture` in no colour space, as r187's `assignTexture` makes them; an image and sampler named as a base color map
+  and as a metallic-roughness map is a `Texture` for each colour space, sharing its source, where r187 shares one in sRGB
+  (the owner, 2026-12-23). A metallic-roughness map not drawn yet is listed in `notDrawn()` as a base color map is, and
+  a PNG only it names that does not decode is `IMAGE_DATA_INVALID` at its image.
 - **Added: a glTF sampler's `magFilter`, `minFilter`, `wrapS` and `wrapT` read, each outside the GL enums glTF allows it
   `VALUE_NOT_IN_LIST`, a Warning, as glTF-Validator names it,** read as none, for the step that draws texture maps.
 - **Added: `TextureSource.keepsImage()`/`keepsImageMut()`,** true by default: false lets a source's image go once a

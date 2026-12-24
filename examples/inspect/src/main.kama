@@ -1,0 +1,71 @@
+// examples/inspect: what a glTF model holds, its asset and each mesh's name, said with no GPU (SPEC § The example,
+// `examples/inspect`). It stands for a program that reads a model where no GPU is, a build tool or an asset pipeline,
+// and reads it through `GLTFDocument.read`, the files the model names read beside it through a resolver of its
+// own on std::fs, since the library never fetches. Its manifest names no `"webgpu"`, so a read that reached
+// `@kama/gpu`'s C would not build: the gate builds and runs it so.
+
+import {
+    core::println, core::eprintln, core::env::args,
+    std::collections::DynamicArray,
+    std::fs::readFile, std::io::IoError,
+    graphics::loaders::GLTFDocument, graphics::loaders::GLTFError,
+    graphics::loaders::Resolver,
+};
+
+// The files a model names, read from the folder it is in.
+type resource FilesBeside implements Resolver {
+    string folder;
+
+    // Beside `model`, a path: its folder is the path up to its last `/` or `\`, and "" for a file in the current one.
+    public ctor of(const ref string model) {
+        isize cut = 0;
+        for (isize i = 0; i < model.length(); i = i + 1) {
+            if (model[i] == 0x2F || model[i] == 0x5C) { cut = i + 1; }
+        }
+        this.folder = model.substring(start: 0, end: cut);
+    }
+
+    public fn Result<DynamicArray<uint8>, IoError> read(const ref string uri) { return readFile(path: this.folder + uri); }
+}
+
+// `inspect <model>`: its asset, then each mesh's name, quoted, in the file's order; 1 where the model cannot be read or
+// is refused, saying why, and 2 for a call that names no model.
+fn uint8 main() {
+    DynamicArray<string> all = DynamicArray.empty();
+    foreach (string a in args()) { all.add(item: give a); }
+    if (all.length() != 1) {
+        eprintln(s: "usage: inspect <model.gltf or model.glb>");
+        return 2;
+    }
+    string path = copy all[0];
+    Result<DynamicArray<uint8>, IoError> read = readFile(path: path);
+    DynamicArray<uint8> bytes = match (give read) {
+        case Ok(value: b): give b;
+        case Err(error: e): {
+            string why = e.message();
+            eprintln(s: "inspect: ${path} cannot be read: ${why}");
+            return 1;
+        }
+    };
+    FilesBeside files = FilesBeside.of(model: path);
+    Result<GLTFDocument, GLTFError> document = GLTFDocument.read(bytes: bytes.view(), resolver: files);
+    match (document) {
+        case Ok(value: d): {
+            string version = d.asset().version();
+            string by = d.asset().generator();
+            println(s: "asset: glTF ${version}, generator '${by}'");
+            isize n = d.meshNames().length();
+            println(s: "meshes: ${n}");
+            for (isize i = 0; i < n; i = i + 1) {
+                string name = copy d.meshNames()[i];
+                println(s: "mesh ${i}: '${name}'");
+            }
+            return 0;
+        }
+        case Err(error: e): {
+            string why = e.message();
+            eprintln(s: "inspect: ${path} is refused: ${why}");
+            return 1;
+        }
+    };
+}

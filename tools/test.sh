@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # tools/test.sh — @kama/graphics' gate: the roadmap and the feature map held to their rules, the library, its tests and
-# examples/cube checked, and the tests program and the cube run natively, debug and release, and built for the web, debug
+# its examples checked, and the tests program and the cube run natively, debug and release, and built for the web, debug
 # and release, and run in every headless browser present, every frame held to its software GPU's golden where the leg
-# names one (tools/legs.sh). The cube's is its window's last frame, read back from the window.
+# names one (tools/legs.sh). The cube's is its window's last frame, read back from the window. examples/inspect is built
+# natively with no webgpu, debug and release, and run on models.
 #
 #   tools/test.sh
 #
@@ -562,7 +563,7 @@ else
 fi
 
 step "kama check"
-for manifest in kama.json tests/kama.json examples/cube/kama.json; do
+for manifest in kama.json tests/kama.json examples/cube/kama.json examples/inspect/kama.json; do
     must "kama pkg install $manifest" quiet "$KAMA" pkg install "$manifest"
     must "kama check $manifest" "$KAMA" check "$manifest"
 done
@@ -758,6 +759,76 @@ if buildCubePlayerNative; then
 else
     buildFailed "examples/cube's player build, native," tests/out/build-cube-player-native.log
 fi
+
+# examples/inspect: a model read as a document alone, with no GPU, as a build tool reads one (kyoten's
+# content-delivery-tool.md § Decided, 2026-12-23, question 43). Its manifest names no webgpu, and its build compiles
+# none of @kama/gpu's or @kama/window's files, its C kept and read: kama reaches a package's files by what each imports,
+# so a document file that came to import a GPU type would bring the GPU's in, which a machine whose compiler finds
+# webgpu.h anyway would build. It names NegativeScaleTest's eight meshes from its .glb and its .gltf as the loader builds
+# them, refuses the Draco Box in the loader's words, and says how it is run when given no model.
+step "examples/inspect natively, debug and release: a model read as a document alone, built with no webgpu"
+if grep -q '"webgpu"' examples/inspect/kama.json; then
+    echo "FAIL examples/inspect's manifest names webgpu, which a document's read needs none of"; failed=1
+else
+    echo "ok   examples/inspect's manifest names no webgpu"
+fi
+negativeScale="asset: glTF 2.0, generator 'Khronos glTF Blender I/O v3.3.32'
+meshes: 8
+mesh 0: 'NegativeScaleBackMesh'
+mesh 1: 'BackgroundMesh'
+mesh 2: 'LabelMesh'
+mesh 3: 'PositiveScaleTestMesh'
+mesh 4: 'NegativeScaleFrontMesh'
+mesh 5: 'Icosphere'
+mesh 6: 'Icosphere'
+mesh 7: 'Icosphere'
+exit 0"
+dracoBox="inspect: tests/assets/gltf/Box/glTF-Draco/Box.gltf is refused: glTF, at /extensionsRequired/0: the file requires KHR_draco_mesh_compression, which this loader does not read
+exit 1"
+inspectUsage="usage: inspect <model.gltf or model.glb>
+exit 2"
+for mode in debug release; do
+    mflag=""
+    if [ "$mode" = release ]; then mflag="--release"; fi
+    rm -rf "tests/out/inspect-$mode"
+    exe="tests/out/inspect-$mode/inspect$EXE"
+    if ! "$KAMA" build examples/inspect/kama.json $mflag --keep-c -o "$exe" > "tests/out/build-inspect-$mode.log" 2>&1; then
+        tail -20 "tests/out/build-inspect-$mode.log"
+        buildFailed "examples/inspect, native, $mode," "tests/out/build-inspect-$mode.log"
+        continue
+    fi
+    # a file a module each in debug, one in release: either way, each name kama gives C carries its package's
+    kept="$(find "tests/out/inspect-$mode" -name '*.c' -o -name '*.h' | sort)"
+    if [ -z "$kept" ] || ! grep -q 'kama__graphics__loaders__gltf__readFile' $kept; then
+        echo "FAIL examples/inspect, $mode: its kept C names no readFile of @kama/graphics', so what it compiled is not read"
+        failed=1
+    elif grep -q 'kama__gpu__\|kama__window__\|webgpu' $kept; then
+        echo "FAIL examples/inspect, $mode, compiles @kama/gpu's or @kama/window's code: $(grep -l 'kama__gpu__\|kama__window__\|webgpu' $kept | tr '\n' ' ')"
+        failed=1
+    else
+        echo "ok   examples/inspect, $mode, compiles @kama/graphics' document read and none of @kama/gpu's or @kama/window's files"
+    fi
+    for model in NegativeScaleTest/glTF-Binary/NegativeScaleTest.glb NegativeScaleTest/glTF/NegativeScaleTest.gltf; do
+        said="$("$exe" "tests/assets/gltf/$model" < /dev/null 2>&1 | tr -d '\r'; echo "exit ${PIPESTATUS[0]}")"
+        if [ "$said" = "$negativeScale" ]; then
+            echo "ok   examples/inspect, $mode, names $model's asset and its eight meshes as the loader builds them"
+        else
+            echo "FAIL examples/inspect, $mode, on $model said: $(echo "$said" | tr '\n' '|' | cut -c1-300)"; failed=1
+        fi
+    done
+    said="$("$exe" tests/assets/gltf/Box/glTF-Draco/Box.gltf < /dev/null 2>&1 | tr -d '\r'; echo "exit ${PIPESTATUS[0]}")"
+    if [ "$said" = "$dracoBox" ]; then
+        echo "ok   examples/inspect, $mode, refuses the Draco Box in the loader's words, exiting 1"
+    else
+        echo "FAIL examples/inspect, $mode, on the Draco Box said: $(echo "$said" | tr '\n' '|' | cut -c1-300)"; failed=1
+    fi
+    said="$("$exe" < /dev/null 2>&1 | tr -d '\r'; echo "exit ${PIPESTATUS[0]}")"
+    if [ "$said" = "$inspectUsage" ]; then
+        echo "ok   examples/inspect, $mode, given no model says how it is run, exiting 2"
+    else
+        echo "FAIL examples/inspect, $mode, given no model said: $(echo "$said" | tr '\n' '|' | cut -c1-300)"; failed=1
+    fi
+done
 
 # The browsers the leg names (tools/browsers.mjs): KAMA_BROWSERS_INSTALLED=0 leaves Edge and Chrome as installed out,
 # since they run as a player's, on a real GPU, which a hosted runner has none of (kyoten's web-and-native.md § Decided,

@@ -5,6 +5,15 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `GLTFDocument.read(bytes:, resolver:)`, a glTF file read as a document alone, with no GPU** (kyoten's
+  content-delivery-tool.md § Decided, 2026-12-23): its container, JSON, version, required extensions and buffers, then
+  each reference and bound it is held to before anything is built, as `parse` reads it first, so the two refuse a file in
+  the same words; `asset()` and `meshNames()`, each mesh's name in the file's order. It reads no image. `parse` is now
+  this read, then the images' files, then the build, so a file refused before building no longer has its images read. A
+  program that reads documents alone builds with no `webgpu` (`examples/inspect`, new): the document's files import no
+  GPU type, `src/loaders/gltf_document.kama` and `src/loaders/gltf/file.kama`, and glTF's materials moved from
+  `gltf/meshes.kama` to `gltf/materials.kama`.
+
 - **Added: `Texture`, three.js r187's, and a material's colour map, `map`** (kyoten's rendering.md § Decided, 2026-12-22,
   the texture path's first four questions): a `Texture` of an `@kama/image` `Image`, its settings three.js's with its
   defaults (`wrapS`, `wrapT`, `magFilter`, `minFilter`, `anisotropy`, `colorSpace`, `flipY`, `generateMipmaps`,

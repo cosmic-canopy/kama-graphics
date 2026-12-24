@@ -66,140 +66,19 @@ import {
     image::Image, image::png::decode as pngDecode,
     graphics::Texture, graphics::TextureSource, graphics::ColorSpace as TextureColorSpace, graphics::Wrapping,
     graphics::MagnificationTextureFilter, graphics::MinificationTextureFilter,
+    graphics::loaders::gltf::GltfFile, graphics::loaders::gltf::readFile, graphics::loaders::gltf::failed,
+    graphics::loaders::gltf::pointerOf, graphics::loaders::gltf::versionPart, graphics::loaders::gltf::componentBytes, graphics::loaders::gltf::valuesOf,
+    graphics::loaders::gltf::matrixRows, graphics::loaders::gltf::u16At, graphics::loaders::gltf::sparseIndex,
+    graphics::loaders::gltf::Run, graphics::loaders::gltf::Placed, graphics::loaders::gltf::SparseRuns,
+    graphics::loaders::gltf::Reason, graphics::loaders::gltf::dataOf, graphics::loaders::gltf::iriDecode,
+    graphics::loaders::gltf::isDataUri, graphics::loaders::gltf::pathOf,
+    GLTFError, GLTFErrorKind, GLTFAsset,
     Resolver, AssetFiles, std::asset::read as readAsset,
 };
 export {
-    GLTFLoader, GLTF, GLTFAsset, GLTFParser, GLTFError, GLTFErrorKind, GLTFMesh, GLTFPrimitive, GLTFMode, GLTFNotDrawn,
+    GLTFLoader, GLTF, GLTFParser, GLTFMesh, GLTFPrimitive, GLTFMode, GLTFNotDrawn,
     GLTFUndrawn, GLTFOrthographic, GLTFPunctual, GLTFRule, GLTFIssue, GLTFSeverity, GLTFTextureSlot,
 };
-
-// What was wrong with a file.
-type enum GLTFErrorKind {
-    Container,   // a .glb's framing: its version, a length or a chunk
-    Json,        // not UTF-8 JSON, or a value of the wrong type, or a member glTF requires left out
-    Version,     // an asset of a glTF this loader does not read
-    Invalid,     // a value glTF forbids: a length, an index or a reference that does not fit what it points into
-    Extension,   // an extension the file requires and this loader does not read
-    File;        // a file the resolver could not read
-}
-
-// Why a file was not read: its kind, and the JSON pointer of the value at fault, "" for the file as a whole.
-type resource GLTFError implements Error {
-    GLTFErrorKind k;
-    string at;
-    string detail;
-
-    friend failed[raised];
-
-    ctor raised(GLTFErrorKind kind, string pointer, string detail) {
-        this.k = kind;
-        this.at = give pointer;
-        this.detail = give detail;
-    }
-
-    public const fn GLTFErrorKind kind() { return this.k; }
-    public const fn string pointer() { return copy this.at; }
-    // "glTF, at /buffers/0/byteLength: …", or "glTF: …" for the file as a whole.
-    public const fn string message() {
-        string where = copy this.at;
-        string what = copy this.detail;
-        if (where.isEmpty()) { return "glTF: ${what}"; }
-        return "glTF, at ${where}: ${what}";
-    }
-}
-
-fn GLTFError failed(GLTFErrorKind kind, string pointer, string detail) {
-    return GLTFError.raised(kind: kind, pointer: give pointer, detail: give detail);
-}
-
-// kama's path to a value, `buffers[0].byteLength`, as its JSON pointer, `/buffers/0/byteLength`.
-fn string pointerOf(const ref string path) {
-    if (path.isEmpty()) { return ""; }
-    string out = "/";
-    string run = "";
-    for (isize i = 0; i < path.length(); i = i + 1) {
-        uint8 c = path[i];
-        if (c == 0x2E || c == 0x5B) {          // `.` or `[`: a new step
-            if (!run.isEmpty()) { out = out + run + "/"; run = ""; }
-        } else if (c != 0x5D) {                 // not `]`
-            run = run + path.substring(start: i, end: i + 1);
-        }
-    }
-    if (out.endsWith(suffix: "/") && run.isEmpty()) { return out.substring(start: 0, end: out.length() - 1); }
-    return out + run;
-}
-
-// The number before and after the `.` of a glTF version, "2.0"; None when it is not two runs of digits.
-fn Optional<int64> versionPart(const ref string text, bool minor) {
-    Optional<isize> dot = text.find(substring: ".");
-    isize at = match (dot) { case Some(value: d): d; case None: -1; };
-    if (at <= 0 || at >= text.length() - 1) { return Optional::None; }
-    isize from = minor ? at + 1 : 0;
-    isize to = minor ? text.length() : at;
-    if (to - from > 9) { return Optional::None; }
-    int64 n = 0;
-    for (isize i = from; i < to; i = i + 1) {
-        uint8 c = text[i];
-        if (c < 0x30 || c > 0x39) { return Optional::None; }
-        n = n * 10 + cast<int64>(c - 0x30);
-    }
-    return Optional::Some(value: n);
-}
-
-// The extensions this loader reads, which a file may require.
-fn bool reads(const ref string extension) {
-    return extension == "KHR_lights_punctual";
-}
-
-// A file's asset, as three.js's `gltf.asset`: its glTF version, and the words that came with it, "" where none.
-type resource GLTFAsset {
-    string v;
-    string by;
-    string c;
-    string min;
-
-    friend built[from];
-
-    ctor from(const ref GltfAssetJson json) {
-        this.v = json.versionText();
-        this.by = match (json.generatorText()) { case Some(value: s): give s; case None: ""; };
-        this.c = match (json.copyrightText()) { case Some(value: s): give s; case None: ""; };
-        this.min = match (json.minVersionText()) { case Some(value: s): give s; case None: ""; };
-    }
-
-    public const fn string version() { return copy this.v; }
-    public const fn string generator() { return copy this.by; }
-    public const fn string copyright() { return copy this.c; }
-    public const fn string minVersion() { return copy this.min; }
-}
-
-// A component type's bytes, 1, 2 or 4, or 0 for none of glTF's: 5120 int8, 5121 uint8, 5122 int16, 5123 uint16,
-// 5125 uint32 and 5126 float32.
-fn int64 componentBytes(int64 componentType) {
-    if (componentType == 5120 || componentType == 5121) { return 1; }
-    if (componentType == 5122 || componentType == 5123) { return 2; }
-    if (componentType == 5125 || componentType == 5126) { return 4; }
-    return 0;
-}
-
-// An accessor type's values an item, or 0 for none of glTF's.
-fn int64 valuesOf(const ref string shape) {
-    if (shape == "SCALAR") { return 1; }
-    if (shape == "VEC2") { return 2; }
-    if (shape == "VEC3") { return 3; }
-    if (shape == "VEC4" || shape == "MAT2") { return 4; }
-    if (shape == "MAT3") { return 9; }
-    if (shape == "MAT4") { return 16; }
-    return 0;
-}
-
-// A matrix's values a column, 2 to 4, or 0 for a scalar or a vector.
-fn int64 matrixRows(const ref string shape) {
-    if (shape == "MAT2") { return 2; }
-    if (shape == "MAT3") { return 3; }
-    if (shape == "MAT4") { return 4; }
-    return 0;
-}
 
 // Where an accessor's values are in a buffer: from `first`, an element each `stride` bytes, its `size` values in
 // columns of `rows`, each column starting `columnBytes` after the last (glTF starts a matrix's columns on 4 bytes, so
@@ -212,15 +91,6 @@ type value Layout {
     public isize rows;
     public isize columnBytes;
     public isize component;
-}
-
-fn uint16 u16At(ConstView<uint8> b, isize at) { return cast<uint16>(b[at]) | (cast<uint16>(b[at + 1]) << 8); }
-
-// The sparse index at `at`, of unsigned component type `componentType`: 5121, 5123 or 5125.
-fn int64 sparseIndex(ConstView<uint8> b, isize at, int64 componentType) {
-    if (componentType == 5121) { return cast<int64>(b[at]); }
-    if (componentType == 5123) { return cast<int64>(u16At(b: b, at: at)); }
-    return cast<int64>(readU32(b: b, at: at));
 }
 
 // `elements` elements laid out as `l` in `bytes`, written into `out` in its own type: element `j` at item `at[j]`, or
@@ -291,41 +161,6 @@ fn Result<BufferAttribute, GeometryError> attributeOf(AttributeArray data, isize
         case Uint32(values: v): BufferAttribute.ofUint32(array: give v, itemSize: itemSize);
         case Float32(values: v): BufferAttribute.ofFloat32(array: give v, itemSize: itemSize);
     };
-}
-
-// Where a run of values is: its buffer, the byte it starts at, and the bytes from one element to the next.
-@generate(of)
-type value Run {
-    public isize buffer;
-    public isize start;
-    public isize stride;
-}
-
-// Where an accessor's values are and how they are laid out, each check reading it makes held: its component type and
-// bytes, its element count and bytes, a matrix's column bytes, its item size and columns, how many values it holds,
-// whether it is normalized, where its bufferView's values are, None with no bufferView, and its sparse values' runs.
-@generate(of)
-type value Placed {
-    public int64 componentType;
-    public int64 component;
-    public int64 count;
-    public int64 element;
-    public int64 columnBytes;
-    public isize itemSize;
-    public isize columns;
-    public isize values;
-    public bool normalized;
-    public Optional<Run> run;
-    public Optional<SparseRuns> sparse;
-}
-
-// Where a sparse accessor's indices and values are: how many it writes, its indices' component type, and their runs.
-@generate(of)
-type value SparseRuns {
-    public int64 written;
-    public int64 indexType;
-    public Run indices;
-    public Run values;
 }
 
 // A primitive's mode, glTF's seven, as three.js's `WEBGL_CONSTANTS` number them from `POINTS`, 0, to `TRIANGLE_FAN`, 6.
@@ -2960,23 +2795,23 @@ fn string typeWord(uint32 restart) { return restart == 255 ? "uint8" : restart =
 // What a file is made into, as three.js's `GLTFParser`: the document and its buffers, which the later steps make
 // into meshes, materials and scenes.
 type resource GLTFParser {
-    GltfJson json;
-    DynamicArray<DynamicArray<uint8>> buffers;
-    DynamicArray<isize> lengths;
+    GltfFile f;                         // the file read as a document, its views and accessors held to what they point into
     DynamicArray<ImageBytes> images;    // each image's bytes from its file or its data uri, kept as the buffers are
 
-    friend built[holding, buildMeshes, document, heldRefusal, imageIssues, textureMaps];
+    friend built[holding, buildMeshes, document, file, imageIssues, textureMaps];
+    friend GLTF[asset];
 
-    ctor holding(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths,
-                 DynamicArray<ImageBytes> images) {
-        this.json = give json;
-        this.buffers = give buffers;
-        this.lengths = give lengths;
+    ctor holding(GltfFile file, DynamicArray<ImageBytes> images) {
+        this.f = give file;
         this.images = give images;
     }
 
     // The document the parser holds, for the scenes built from it.
-    const fn const ref GltfJson document() { return this.json; }
+    const fn const ref GltfJson document() { return this.f.document(); }
+    // The file the parser holds, read as a document.
+    const fn const ref GltfFile file() { return this.f; }
+    // The file's asset.
+    const fn const ref GLTFAsset asset() { return this.f.asset(); }
 
     // What the file's images break once read, as glTF-Validator's resources loader reads them, its `_loadImages`
     // (40a561d, `lib/src/data_access/resources_loader.dart:159-260`), each added to `out` in the file's order: an image
@@ -2986,15 +2821,15 @@ type resource GLTFParser {
     // (`:197-201`). The type each image's bytes give, "" where none are read, for its textures' sources.
     const fn DynamicArray<string> imageIssues(bool notes, ref DynamicArray<GLTFIssue> out) {
         DynamicArray<string> types = DynamicArray.empty();
-        bool webp = validatorLoads(json: this.json, name: "EXT_texture_webp");
-        bool ktx2 = usedListed(json: this.json, name: "KHR_texture_basisu");
-        for (isize i = 0; i < this.json.imageCount(); i = i + 1) {
+        bool webp = validatorLoads(json: this.f.document(), name: "EXT_texture_webp");
+        bool ktx2 = usedListed(json: this.f.document(), name: "KHR_texture_basisu");
+        for (isize i = 0; i < this.f.document().imageCount(); i = i + 1) {
             string at = "/images/${i}";
             string type = "";
-            Optional<string> declared = this.json.imageAt(at: i).declaredType();   // bound first: kama's KY-89
-            Optional<string> uri = this.json.imageAt(at: i).uriText();
-            Optional<int64> view = this.json.imageAt(at: i).viewIndex();
-            bool kept = keepsExtension(json: this.json, names: this.json.imageAt(at: i).extensionNameList(),
+            Optional<string> declared = this.f.document().imageAt(at: i).declaredType();   // bound first: kama's KY-89
+            Optional<string> uri = this.f.document().imageAt(at: i).uriText();
+            Optional<int64> view = this.f.document().imageAt(at: i).viewIndex();
+            bool kept = keepsExtension(json: this.f.document(), names: this.f.document().imageAt(at: i).extensionNameList(),
                                        place: ExtensionPlace::Other);
             ImageOrigin origin = this.images[i].origin();
             if (kept) {
@@ -3007,7 +2842,7 @@ type resource GLTFParser {
                 Optional<ImageSpan> span = this.spanOf(view: view);
                 match (span) {
                     case Some(value: p): {
-                        type = imageFacts(bytes: this.buffers[p.buffer].slice(from: p.start, count: p.count), at: at,
+                        type = imageFacts(bytes: this.f.bufferBytes()[p.buffer].slice(from: p.start, count: p.count), at: at,
                                           member: "bufferView", declared: declared, webp: webp, ktx2: ktx2, notes: notes,
                                           out: ref out);
                     }
@@ -3025,7 +2860,7 @@ type resource GLTFParser {
         ImageOrigin origin = this.images[image].origin();
         if (origin == ImageOrigin::File) { return true; }
         if (origin != ImageOrigin::Data) { return false; }
-        Optional<string> uri = this.json.imageAt(at: image).uriText();   // bound first: kama's KY-89
+        Optional<string> uri = this.f.document().imageAt(at: image).uriText();   // bound first: kama's KY-89
         string given = match (uri) { case Some(value: u): copy u; case None: ""; };
         string unfit = dataUnfit(uri: given, held: this.images[image]);
         return unfit.isEmpty();
@@ -3035,12 +2870,12 @@ type resource GLTFParser {
     // buffer: the bytes `imageIssues` reads of an image with none of its own.
     const fn Optional<ImageSpan> spanOf(const ref Optional<int64> view) {
         int64 v = match (view) { case Some(value: x): x; case None: { return Optional::None; } };
-        if (v < 0 || v >= cast<int64>(this.json.viewCount())) { return Optional::None; }
-        int64 b = this.json.viewAt(at: cast<isize>(v)).bufferIndex();
-        int64 start = this.json.viewAt(at: cast<isize>(v)).offset();
-        int64 n = this.json.viewAt(at: cast<isize>(v)).length();
-        if (b < 0 || b >= cast<int64>(this.buffers.length()) || start < 0 || n < 0
-            || start > cast<int64>(this.buffers[cast<isize>(b)].length()) - n) {
+        if (v < 0 || v >= cast<int64>(this.f.document().viewCount())) { return Optional::None; }
+        int64 b = this.f.document().viewAt(at: cast<isize>(v)).bufferIndex();
+        int64 start = this.f.document().viewAt(at: cast<isize>(v)).offset();
+        int64 n = this.f.document().viewAt(at: cast<isize>(v)).length();
+        if (b < 0 || b >= cast<int64>(this.f.bufferBytes().length()) || start < 0 || n < 0
+            || start > cast<int64>(this.f.bufferBytes()[cast<isize>(b)].length()) - n) {
             return Optional::None;
         }
         return Optional::Some(value: ImageSpan.of(buffer: cast<isize>(b), start: cast<isize>(start), count: cast<isize>(n)));
@@ -3057,11 +2892,11 @@ type resource GLTFParser {
                 case Err(error: e): Result::Err(error: Reason.because(why: e.message()));
             };
         }
-        Optional<int64> view = this.json.imageAt(at: image).viewIndex();
+        Optional<int64> view = this.f.document().imageAt(at: image).viewIndex();
         Optional<ImageSpan> span = this.spanOf(view: view);
         match (span) {
             case Some(value: p): {
-                Result<Image, ImageError> viewed = pngDecode(bytes: this.buffers[p.buffer].slice(from: p.start, count: p.count),
+                Result<Image, ImageError> viewed = pngDecode(bytes: this.f.bufferBytes()[p.buffer].slice(from: p.start, count: p.count),
                                                              options: options);
                 return match (give viewed) {
                     case Ok(value: x): Result::Ok(value: give x);
@@ -3088,21 +2923,21 @@ type resource GLTFParser {
         DynamicArray<DrawnMaps> drawn = DynamicArray.empty();
         DynamicArray<Optional<Shared<TextureSource>>> sources = DynamicArray.empty();
         DynamicArray<bool> tried = DynamicArray.empty();
-        for (isize i = 0; i < this.json.imageCount(); i = i + 1) {
+        for (isize i = 0; i < this.f.document().imageCount(); i = i + 1) {
             sources.add(item: Optional::None);
             tried.add(item: false);
         }
         DynamicArray<int64> keys = DynamicArray.empty();
         DynamicArray<Shared<Texture>> made = DynamicArray.empty();
-        bool transforms = usedListed(json: this.json, name: "KHR_texture_transform");
-        for (isize m = 0; m < this.json.materialCount(); m = m + 1) {
+        bool transforms = usedListed(json: this.f.document(), name: "KHR_texture_transform");
+        for (isize m = 0; m < this.f.document().materialCount(); m = m + 1) {
             Optional<GltfTextureInfoJson> colour = Optional::None;
             Optional<GltfTextureInfoJson> data = Optional::None;
-            match (this.json.materialAt(at: m).pbr()) {
+            match (this.f.document().materialAt(at: m).pbr()) {
                 case Some(value: pbr): { colour = copy pbr.baseColorMap(); data = copy pbr.metallicRoughnessMap(); }
                 case None: { }
             };
-            Optional<GltfTextureInfoJson> emission = copy this.json.materialAt(at: m).emissiveMap();
+            Optional<GltfTextureInfoJson> emission = copy this.f.document().materialAt(at: m).emissiveMap();
             Optional<Shared<Texture>> map = Optional::None;
             if (drawable(info: colour, transforms: transforms)) {
                 isize t = match (colour) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
@@ -3157,8 +2992,8 @@ type resource GLTFParser {
                                                          ref DynamicArray<Optional<Shared<TextureSource>>> sources,
                                                          ref DynamicArray<bool> tried, ref DynamicArray<int64> keys,
                                                          ref DynamicArray<Shared<Texture>> made, ref DynamicArray<GLTFIssue> out) {
-        Optional<int64> source = this.json.textureAt(at: texture).sourceIndex();
-        Optional<int64> sampler = this.json.textureAt(at: texture).samplerIndex();
+        Optional<int64> source = this.f.document().textureAt(at: texture).sourceIndex();
+        Optional<int64> sampler = this.f.document().textureAt(at: texture).samplerIndex();
         int64 s = match (source) { case Some(value: x): x; case None: { return Optional::None; } };
         isize image = cast<isize>(s);
         if (types[image] != "image/png") { return Optional::None; }
@@ -3192,10 +3027,10 @@ type resource GLTFParser {
         Optional<int64> ws = Optional::None;
         Optional<int64> wt = Optional::None;
         if (k >= 0) {
-            mag = this.json.samplerAt(at: cast<isize>(k)).magFilterCode();
-            min = this.json.samplerAt(at: cast<isize>(k)).minFilterCode();
-            ws = this.json.samplerAt(at: cast<isize>(k)).wrapSCode();
-            wt = this.json.samplerAt(at: cast<isize>(k)).wrapTCode();
+            mag = this.f.document().samplerAt(at: cast<isize>(k)).magFilterCode();
+            min = this.f.document().samplerAt(at: cast<isize>(k)).minFilterCode();
+            ws = this.f.document().samplerAt(at: cast<isize>(k)).wrapSCode();
+            wt = this.f.document().samplerAt(at: cast<isize>(k)).wrapTCode();
         }
         t.magFilterMut() = magnifyOf(code: mag);
         t.minFilterMut() = minifyOf(code: min);
@@ -3213,13 +3048,13 @@ type resource GLTFParser {
     // A texture's name as r187's `loadTextureImage` gives it (`GLTFLoader.js:3368-3374`): its texture's, else its image's,
     // each where it is not empty, else its image's uri as the file gives it but a data:image/ one, else empty.
     const fn string textureName(isize texture, isize image) {
-        Optional<string> own = this.json.textureAt(at: texture).nameText();   // bound first: kama's KY-89
+        Optional<string> own = this.f.document().textureAt(at: texture).nameText();   // bound first: kama's KY-89
         string given = match (own) { case Some(value: n): copy n; case None: ""; };
         if (!given.isEmpty()) { return given; }
-        Optional<string> its = this.json.imageAt(at: image).nameText();
+        Optional<string> its = this.f.document().imageAt(at: image).nameText();
         string named = match (its) { case Some(value: n): copy n; case None: ""; };
         if (!named.isEmpty()) { return named; }
-        Optional<string> uri = this.json.imageAt(at: image).uriText();
+        Optional<string> uri = this.f.document().imageAt(at: image).uriText();
         string at = match (uri) { case Some(value: u): copy u; case None: ""; };
         if (at.startsWith(prefix: "data:image/")) { return ""; }
         return at;
@@ -3228,13 +3063,13 @@ type resource GLTFParser {
     // A copy of buffer `bufferIndex`'s bytes, its `byteLength` of them, as three.js's `loadBuffer` gives its buffer. The
     // loader reads its buffers in place; this is for a program that looks at one.
     public const fn Result<DynamicArray<uint8>, GLTFError> loadBuffer(isize bufferIndex) {
-        isize n = this.buffers.length();
+        isize n = this.f.bufferBytes().length();
         if (bufferIndex < 0 || bufferIndex >= n) {
             return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${bufferIndex}",
                                              detail: "there is no buffer ${bufferIndex}: the file has ${n}"));
         }
         DynamicArray<uint8> bytes = DynamicArray.empty();
-        bytes.addAll(items: this.buffers[bufferIndex].slice(from: 0, count: this.lengths[bufferIndex]));
+        bytes.addAll(items: this.f.bufferBytes()[bufferIndex].slice(from: 0, count: this.f.bufferLengths()[bufferIndex]));
         return Result::Ok(value: give bytes);
     }
 
@@ -3243,7 +3078,7 @@ type resource GLTFParser {
     // bufferView, and its sparse values written over them. Everything it reads is held to what it reads from first, and
     // a value glTF forbids is refused at its pointer, as `placeOf` holds it.
     public const fn Result<BufferAttribute, GLTFError> loadAccessor(isize accessorIndex) {
-        Result<Placed, GLTFError> placing = this.placeOf(i: accessorIndex);
+        Result<Placed, GLTFError> placing = this.f.placeOf(i: accessorIndex);
         Placed p = match (give placing) {
             case Ok(value: x): x;
             case Err(error: e): { return Result::Err(error: give e); }
@@ -3260,7 +3095,7 @@ type resource GLTFParser {
         match (p.run) {
             case Some(value: run): {
                 DynamicArray<isize> inOrder = DynamicArray.empty();
-                fill(out: ref data, bytes: this.buffers[run.buffer].view(),
+                fill(out: ref data, bytes: this.f.bufferBytes()[run.buffer].view(),
                      l: Layout.of(first: run.start, stride: run.stride, size: p.itemSize, rows: p.columns,
                                   columnBytes: cast<isize>(p.columnBytes), component: cast<isize>(p.component)),
                      elements: cast<isize>(count), at: inOrder);
@@ -3271,11 +3106,11 @@ type resource GLTFParser {
             case Some(value: sp): {
                 DynamicArray<isize> targets = DynamicArray.empty();
                 for (isize j = 0; j < cast<isize>(sp.written); j = j + 1) {
-                    int64 x = sparseIndex(b: this.buffers[sp.indices.buffer].view(), at: sp.indices.start + j * sp.indices.stride,
+                    int64 x = sparseIndex(b: this.f.bufferBytes()[sp.indices.buffer].view(), at: sp.indices.start + j * sp.indices.stride,
                                           componentType: sp.indexType);
                     targets.add(item: cast<isize>(x));
                 }
-                fill(out: ref data, bytes: this.buffers[sp.values.buffer].view(),
+                fill(out: ref data, bytes: this.f.bufferBytes()[sp.values.buffer].view(),
                      l: Layout.of(first: sp.values.start, stride: sp.values.stride, size: p.itemSize, rows: p.columns,
                                   columnBytes: cast<isize>(p.columnBytes), component: cast<isize>(p.component)),
                      elements: cast<isize>(sp.written), at: targets);
@@ -3289,145 +3124,6 @@ type resource GLTFParser {
         };
     }
 
-    // Where accessor `i`'s values and its sparse values are, each value glTF forbids refused at its pointer and
-    // everything it reads held to what it reads from first, its values unread: its componentType, type, normalized and
-    // count; its bufferView's run, or with none how many zeros it holds; then its sparse count, its indices' type, their
-    // run, each index within the accessor and above the one before it, and its values' run. Every accessor is placed as
-    // the file is read, whether or not anything reads it (kyoten's rendering.md § Decided, 2026-12-18).
-    const fn Result<Placed, GLTFError> placeOf(isize i) {
-        isize n = this.json.accessorCount();
-        if (i < 0 || i >= n) {
-            return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/accessors/${i}",
-                                             detail: "there is no accessor ${i}: the file has ${n}"));
-        }
-        string where = "/accessors/${i}";
-        int64 componentType = this.json.accessorAt(at: i).component();
-        int64 component = componentBytes(componentType: componentType);
-        if (component == 0) {
-            return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/componentType",
-                detail: "its componentType is ${componentType}, which is none of glTF's: 5120, 5121, 5122, 5123, 5125 or 5126"));
-        }
-        string shape = this.json.accessorAt(at: i).typeName();
-        int64 size = valuesOf(shape: shape);
-        if (size == 0) {
-            return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/type",
-                detail: "its type is '${shape}', which is none of glTF's: SCALAR, VEC2, VEC3, VEC4, MAT2, MAT3 or MAT4"));
-        }
-        bool normalized = this.json.accessorAt(at: i).isNormalized();
-        if (normalized && (componentType == 5125 || componentType == 5126)) {
-            return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/normalized",
-                detail: "it is normalized, and a float or 32-bit integer accessor is never normalized"));
-        }
-        int64 count = this.json.accessorAt(at: i).elements();
-        if (count < 1) {
-            return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/count",
-                                             detail: "its count is ${count}: an accessor has at least 1 element"));
-        }
-        int64 rows = matrixRows(shape: shape);
-        int64 columnBytes = rows > 0 ? (rows * component + 3) / 4 * 4 : 0;
-        int64 element = rows > 0 ? rows * columnBytes : size * component;
-        isize itemSize = cast<isize>(size);
-        isize columns = cast<isize>(rows > 0 ? rows : size);
-        Optional<Run> run = Optional::None;
-        isize values = 0;
-        match (this.json.accessorAt(at: i).view()) {
-            case Some(value: view): {
-                Result<Run, GLTFError> placed = this.runOf(view: view, offset: this.json.accessorAt(at: i).offset(),
-                    component: component, count: count, element: element, accessor: i, pointer: copy where,
-                    fitAt: where + "/count", what: "elements", strided: true);
-                match (give placed) {
-                    case Ok(value: r): { run = Optional::Some(value: r); }
-                    case Err(error: e): { return Result::Err(error: give e); }
-                };
-                values = cast<isize>(count) * itemSize;
-            }
-            case None: {
-                Optional<isize> total = Optional::None;
-                if (count <= 9223372036854775807 / 16) {
-                    Optional<isize> fits = try cast<isize>(count * size);
-                    total = fits;
-                }
-                values = match (total) {
-                    case Some(value: t): t;
-                    case None: {
-                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/count",
-                                                         detail: "its count is ${count}, too many values to hold"));
-                    }
-                };
-            }
-        };
-        // its sparse values
-        Optional<SparseRuns> runs = Optional::None;
-        match (this.json.accessorAt(at: i).sparseOf()) {
-            case Some(value: sparse): {
-                string at = where + "/sparse";
-                int64 written = sparse.elements();
-                if (written < 1 || written > count) {
-                    return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/count",
-                        detail: "its sparse count is ${written}: from 1 to the accessor's count, ${count}"));
-                }
-                int64 indexType = sparse.indicesOf().component();
-                if (indexType != 5121 && indexType != 5123 && indexType != 5125) {
-                    return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/indices/componentType",
-                        detail: "its componentType is ${indexType}: a sparse index is 5121, 5123 or 5125, an unsigned integer"));
-                }
-                int64 indexBytes = componentBytes(componentType: indexType);
-                Result<Run, GLTFError> indexRun = this.runOf(view: sparse.indicesOf().viewIndex(), offset: sparse.indicesOf().offset(),
-                    component: indexBytes, count: written, element: indexBytes, accessor: i, pointer: at + "/indices",
-                    fitAt: at + "/indices", what: "indices", strided: false);
-                Run ir = match (give indexRun) {
-                    case Ok(value: r): r;
-                    case Err(error: e): { return Result::Err(error: give e); }
-                };
-                int64 before = -1;   // below every index, as an unsigned index is never negative
-                for (isize j = 0; j < cast<isize>(written); j = j + 1) {
-                    int64 x = sparseIndex(b: this.buffers[ir.buffer].view(), at: ir.start + j * ir.stride, componentType: indexType);
-                    if (x >= count) {
-                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/indices",
-                            detail: "its index ${j} is ${x}, past the accessor's ${count} elements"));
-                    }
-                    if (x <= before) {
-                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: at + "/indices",
-                            detail: "its index ${j} is ${x}, not above the one before it, ${before}: sparse indices increase"));
-                    }
-                    before = x;
-                }
-                Result<Run, GLTFError> valueRun = this.runOf(view: sparse.valuesOf().viewIndex(), offset: sparse.valuesOf().offset(),
-                    component: component, count: written, element: element, accessor: i, pointer: at + "/values",
-                    fitAt: at + "/values", what: "values", strided: false);
-                Run vr = match (give valueRun) {
-                    case Ok(value: r): r;
-                    case Err(error: e): { return Result::Err(error: give e); }
-                };
-                runs = Optional::Some(value: SparseRuns.of(written: written, indexType: indexType, indices: ir, values: vr));
-            }
-            case None: { }
-        };
-        return Result::Ok(value: Placed.of(componentType: componentType, component: component, count: count, element: element,
-                                           columnBytes: columnBytes, itemSize: itemSize, columns: columns, values: values,
-                                           normalized: normalized, run: run, sparse: runs));
-    }
-
-    // Every bufferView, then every accessor, held as reading it holds it, each in the file's order, whether or not
-    // anything reads it (kyoten's rendering.md § Decided, 2026-12-18): Some(why not) at the first that does not fit.
-    const fn Optional<GLTFError> heldRefusal() {
-        for (isize v = 0; v < this.json.viewCount(); v = v + 1) {
-            Optional<GLTFError> bad = this.viewRefusal(v: v);
-            match (give bad) {
-                case Some(value: e): { return Optional::Some(value: give e); }
-                case None: { }
-            };
-        }
-        for (isize a = 0; a < this.json.accessorCount(); a = a + 1) {
-            Result<Placed, GLTFError> placed = this.placeOf(i: a);
-            match (give placed) {
-                case Ok(value: _): { }
-                case Err(error: e): { return Optional::Some(value: give e); }
-            };
-        }
-        return Optional::None;
-    }
-
     // Primitive `j` of mesh `m` as a geometry, as r187's `addPrimitiveAttributes` and `loadGeometries` make it: each
     // attribute its accessor under three.js's name, in the file's order, its `indices` its index, and a strip or a fan
     // made triangles. Refused where it cannot be drawn as the file means it: attributes of different counts, or an index
@@ -3437,8 +3133,8 @@ type resource GLTFParser {
         BufferGeometry g = BufferGeometry.make();
         isize vertices = -1;
         string first = "";
-        foreach (string name in this.json.meshAt(at: m).primitiveList()[j].attributeMap()) {
-            int64 a = match (this.json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
+        foreach (string name in this.f.document().meshAt(at: m).primitiveList()[j].attributeMap()) {
+            int64 a = match (this.f.document().meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
                 case Some(value: v): v;
                 case None: -1;
             };
@@ -3456,27 +3152,27 @@ type resource GLTFParser {
                     detail: "its accessor ${a} has ${n} elements, where ${first}'s has ${vertices}: a primitive's attributes have one count"));
             }
             string family = formatFamily(name: name);
-            string shape = this.json.accessorAt(at: cast<isize>(a)).typeName();
-            int64 component = this.json.accessorAt(at: cast<isize>(a)).component();
-            bool normalized = this.json.accessorAt(at: cast<isize>(a)).isNormalized();
+            string shape = this.f.document().accessorAt(at: cast<isize>(a)).typeName();
+            int64 component = this.f.document().accessorAt(at: cast<isize>(a)).component();
+            bool normalized = this.f.document().accessorAt(at: cast<isize>(a)).isNormalized();
             bool allowed = hasFormats(family: family)
                 && formatAllowed(family: family, shape: shape, component: component, normalized: normalized);
-            if (filled(accessor: this.json.accessorAt(at: cast<isize>(a)))) {
+            if (filled(accessor: this.f.document().accessorAt(at: cast<isize>(a)))) {
                 dataBreaches(name: name, a: attribute, allowed: allowed, floating: component == 5126, into: ref breaches);
-                data.check(a: cast<isize>(a), accessor: this.json.accessorAt(at: cast<isize>(a)), values: attribute);
+                data.check(a: cast<isize>(a), accessor: this.f.document().accessorAt(at: cast<isize>(a)), values: attribute);
             }
             g.setAttribute(name: threeName(name: name), attribute: give attribute);
         }
         if (vertices < 0) { vertices = 0; }
-        match (this.json.meshAt(at: m).primitiveList()[j].indexAccessor()) {
+        match (this.f.document().meshAt(at: m).primitiveList()[j].indexAccessor()) {
             case Some(value: x): {
                 Result<BufferAttribute, GLTFError> read = this.loadAccessor(accessorIndex: cast<isize>(x));
                 BufferAttribute index = match (give read) {
                     case Ok(value: v): give v;
                     case Err(error: e): { return Result::Err(error: give e); }
                 };
-                if (filled(accessor: this.json.accessorAt(at: cast<isize>(x)))) {
-                    data.check(a: cast<isize>(x), accessor: this.json.accessorAt(at: cast<isize>(x)), values: index);
+                if (filled(accessor: this.f.document().accessorAt(at: cast<isize>(x)))) {
+                    data.check(a: cast<isize>(x), accessor: this.f.document().accessorAt(at: cast<isize>(x)), values: index);
                 }
                 // refused as `setIndex` refuses it, in the loader's own words
                 Result<Unit, GeometryError> set = g.setIndex(index: give index);
@@ -3503,7 +3199,7 @@ type resource GLTFParser {
             }
             case None: { }
         };
-        int64 mode = this.json.meshAt(at: m).primitiveList()[j].modeNumber();
+        int64 mode = this.f.document().meshAt(at: m).primitiveList()[j].modeNumber();
         if (mode == 5) { toTrianglesDrawMode(geometry: ref g, drawMode: TrianglesDrawMode::TriangleStrip); }
         if (mode == 6) { toTrianglesDrawMode(geometry: ref g, drawMode: TrianglesDrawMode::TriangleFan); }
         return Result::Ok(value: give g);
@@ -3515,8 +3211,8 @@ type resource GLTFParser {
     // draws has `vertexColors` on, where r187 draws a copy of it: a geometry with no colour draws as with it off.
     unsafe const fn Result<BuiltMeshes, GLTFError> buildMeshes(ref Uses uses, ref AccessorData data, ref DynamicArray<GLTFIssue> issues) {
         DynamicArray<Shared<MeshStandardMaterial>> materials = DynamicArray.empty();
-        for (isize i = 0; i < this.json.materialCount(); i = i + 1) {
-            Result<Shared<MeshStandardMaterial>, Refusal> made = materialOf(json: this.json.materialAt(at: i), index: i);
+        for (isize i = 0; i < this.f.document().materialCount(); i = i + 1) {
+            Result<Shared<MeshStandardMaterial>, Refusal> made = materialOf(json: this.f.document().materialAt(at: i), index: i);
             match (give made) {
                 case Ok(value: x): { materials.add(item: give x); }
                 case Err(error: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
@@ -3530,10 +3226,10 @@ type resource GLTFParser {
         DynamicArray<int64> users = DynamicArray.empty();     // and that accessor, a pair a use
 
         DynamicArray<GLTFMesh> meshes = DynamicArray.empty();
-        for (isize m = 0; m < this.json.meshCount(); m = m + 1) {
+        for (isize m = 0; m < this.f.document().meshCount(); m = m + 1) {
             DynamicArray<GLTFPrimitive> prims = DynamicArray.empty();
-            for (isize j = 0; j < this.json.meshAt(at: m).primitiveList().length(); j = j + 1) {
-                string key = primitiveKey(p: this.json.meshAt(at: m).primitiveList()[j]);
+            for (isize j = 0; j < this.f.document().meshAt(at: m).primitiveList().length(); j = j + 1) {
+                string key = primitiveKey(p: this.f.document().meshAt(at: m).primitiveList()[j]);
                 isize slot = match (keys.get(key: key)) { case Some(value: k): k; case None: -1; };
                 if (slot < 0) {
                     DynamicArray<Breach> found = DynamicArray.empty();
@@ -3552,10 +3248,10 @@ type resource GLTFParser {
                 Shared<BufferGeometry> geometry = copy geometries[slot];
                 // a TRIANGLES primitive's degenerate triangles, each primitive's, its geometry's indices as written, read
                 // only where the notes are checked and the indices hold data of their own
-                if (data.noting && this.json.meshAt(at: m).primitiveList()[j].modeNumber() == 4) {
-                    match (this.json.meshAt(at: m).primitiveList()[j].indexAccessor()) {
+                if (data.noting && this.f.document().meshAt(at: m).primitiveList()[j].modeNumber() == 4) {
+                    match (this.f.document().meshAt(at: m).primitiveList()[j].indexAccessor()) {
                         case Some(value: x): {
-                            if (filled(accessor: this.json.accessorAt(at: cast<isize>(x)))) {
+                            if (filled(accessor: this.f.document().accessorAt(at: cast<isize>(x)))) {
                                 isize total = geometry.deref().indexCount() / 3;
                                 isize flat = 0;
                                 for (isize t = 0; t < total; t = t + 1) {
@@ -3572,18 +3268,18 @@ type resource GLTFParser {
                 }
                 this.attributeIssues(m: m, j: j, breaches: breached[slot], notes: data.noting, views: ref views, users: ref users, uses: ref uses,
                                      data: ref data, issues: ref issues);
-                bool coloured = this.json.meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "COLOR_0");
-                Optional<int64> named = this.json.meshAt(at: m).primitiveList()[j].materialIndex();
+                bool coloured = this.f.document().meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "COLOR_0");
+                Optional<int64> named = this.f.document().meshAt(at: m).primitiveList()[j].materialIndex();
                 if (named.isNone() && fallback.isNone()) { fallback = Optional::Some(value: defaultMaterialOf()); }
                 Shared<MeshStandardMaterial> material = match (named) {
                     case Some(value: x): copy materials[cast<isize>(x)];
                     case None: match (fallback) { case Some(value: d): copy d; case None: defaultMaterialOf(); };
                 };
                 if (coloured) { material.vertexColorsMut() = true; }
-                GLTFMode mode = modeOf(mode: this.json.meshAt(at: m).primitiveList()[j].modeNumber());
+                GLTFMode mode = modeOf(mode: this.f.document().meshAt(at: m).primitiveList()[j].modeNumber());
                 prims.add(item: GLTFPrimitive.holding(geometry: give geometry, material: give material, mode: mode));
             }
-            string name = match (this.json.meshAt(at: m).nameText()) { case Some(value: t): give t; case None: ""; };
+            string name = match (this.f.document().meshAt(at: m).nameText()) { case Some(value: t): give t; case None: ""; };
             meshes.add(item: GLTFMesh.holding(name: give name, primitives: give prims));
         }
         return Result::Ok(value: BuiltMeshes.holding(meshes: give meshes, materials: give materials, fallback: give fallback));
@@ -3608,21 +3304,21 @@ type resource GLTFParser {
         string where = "/meshes/${m}/primitives/${j}/attributes";
         DynamicArray<int64> counts = DynamicArray.empty();
         DynamicArray<int64> highest = DynamicArray.empty();
-        setsOf(primitive: this.json.meshAt(at: m).primitiveList()[j], counts: ref counts, highest: ref highest);
+        setsOf(primitive: this.f.document().meshAt(at: m).primitiveList()[j], counts: ref counts, highest: ref highest);
         int64 sets = highest[3] + 1 == counts[3] ? counts[3] : 0;
         DynamicArray<int64> mapped = DynamicArray.empty();   // the sets its KHR_materials_variants mappings' materials read
-        variantCoordIssues(json: this.json, m: m, j: j, sets: sets, read: ref mapped, out: ref issues);
-        foreach (string name in this.json.meshAt(at: m).primitiveList()[j].attributeMap()) {
+        variantCoordIssues(json: this.f.document(), m: m, j: j, sets: sets, read: ref mapped, out: ref issues);
+        foreach (string name in this.f.document().meshAt(at: m).primitiveList()[j].attributeMap()) {
             string at = "/meshes/${m}/primitives/${j}/attributes/" + keyed(key: name);
-            isize a = match (this.json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
+            isize a = match (this.f.document().meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
                 case Some(value: v): cast<isize>(v);
                 case None: 0;
             };
-            bool bounded = boundsKept(accessor: this.json.accessorAt(at: a));
-            string shape = this.json.accessorAt(at: a).typeName();
-            int64 component = this.json.accessorAt(at: a).component();
-            bool normalized = this.json.accessorAt(at: a).isNormalized();
-            Optional<int64> view = this.json.accessorAt(at: a).view();
+            bool bounded = boundsKept(accessor: this.f.document().accessorAt(at: a));
+            string shape = this.f.document().accessorAt(at: a).typeName();
+            int64 component = this.f.document().accessorAt(at: a).component();
+            bool normalized = this.f.document().accessorAt(at: a).isNormalized();
+            Optional<int64> view = this.f.document().accessorAt(at: a).view();
             // its accessor's use, then its view's, as the validator's link
             uses.useAccessor(a: cast<int64>(a), use: 1, at: at, out: ref issues);
             match (view) {
@@ -3660,15 +3356,15 @@ type resource GLTFParser {
             }
         }
         // its indices' use, then their view's, then that view's byteStride, as the validator's link
-        match (this.json.meshAt(at: m).primitiveList()[j].indexAccessor()) {
+        match (this.f.document().meshAt(at: m).primitiveList()[j].indexAccessor()) {
             case Some(value: i): {
                 string ip = "/meshes/${m}/primitives/${j}/indices";
                 data.use(a: cast<isize>(i));
                 uses.useAccessor(a: i, use: 2, at: ip, out: ref issues);
-                match (this.json.accessorAt(at: cast<isize>(i)).view()) {
+                match (this.f.document().accessorAt(at: cast<isize>(i)).view()) {
                     case Some(value: v): {
                         uses.useView(v: v, use: 2, at: ip, subject: "its bufferView, ${v},", out: ref issues);
-                        if (this.json.viewAt(at: cast<isize>(v)).strideOf().isSome()) {
+                        if (this.f.document().viewAt(at: cast<isize>(v)).strideOf().isSome()) {
                             issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveIndicesAccessorWithByteStride, pointer: copy ip,
                                                                what: "its bufferView, ${v}, has a byteStride, which glTF gives vertex data alone"));
                         }
@@ -3681,21 +3377,21 @@ type resource GLTFParser {
         // the count its mode draws, the indices' where it has them and else its first attribute's, as the validator's link
         int64 count = -1;
         string what = "vertices";
-        match (this.json.meshAt(at: m).primitiveList()[j].indexAccessor()) {
-            case Some(value: i): { count = this.json.accessorAt(at: cast<isize>(i)).elements(); what = "indices"; }
+        match (this.f.document().meshAt(at: m).primitiveList()[j].indexAccessor()) {
+            case Some(value: i): { count = this.f.document().accessorAt(at: cast<isize>(i)).elements(); what = "indices"; }
             case None: {
-                foreach (string name in this.json.meshAt(at: m).primitiveList()[j].attributeMap()) {
+                foreach (string name in this.f.document().meshAt(at: m).primitiveList()[j].attributeMap()) {
                     if (count < 0) {
-                        int64 a = match (this.json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
+                        int64 a = match (this.f.document().meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
                             case Some(value: v): v;
                             case None: 0;
                         };
-                        count = this.json.accessorAt(at: cast<isize>(a)).elements();
+                        count = this.f.document().accessorAt(at: cast<isize>(a)).elements();
                     }
                 }
             }
         };
-        int64 mode = this.json.meshAt(at: m).primitiveList()[j].modeNumber();
+        int64 mode = this.f.document().meshAt(at: m).primitiveList()[j].modeNumber();
         string named = mode == 2 ? "LINE_LOOP" : mode == 3 ? "LINE_STRIP" : mode == 5 ? "TRIANGLE_STRIP" : "TRIANGLE_FAN";
         string words = "";
         if (count >= 0) {
@@ -3716,16 +3412,16 @@ type resource GLTFParser {
         // its material's tangent space, as the validator's link (40a561d, `lib/src/base/mesh.dart:529-535`): where a map
         // of its material needs one, `tangentMapOf`'s, and the primitive has not both a NORMAL and a TANGENT, named at its
         // material, generated where its material has a normalTexture to generate it from, else missing
-        bool normal = this.json.meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "NORMAL");
-        bool tangent = this.json.meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "TANGENT");
+        bool normal = this.f.document().meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "NORMAL");
+        bool tangent = this.f.document().meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "TANGENT");
         string needing = "";
-        match (this.json.meshAt(at: m).primitiveList()[j].materialIndex()) {
+        match (this.f.document().meshAt(at: m).primitiveList()[j].materialIndex()) {
             case Some(value: x): {
-                needing = tangentMapOf(json: this.json, material: this.json.materialAt(at: cast<isize>(x)), index: cast<isize>(x));
+                needing = tangentMapOf(json: this.f.document(), material: this.f.document().materialAt(at: cast<isize>(x)), index: cast<isize>(x));
                 if (!needing.isEmpty() && !(normal && tangent)) {
                     string lacks = !normal && !tangent ? "NORMAL or TANGENT" : !normal ? "NORMAL" : "TANGENT";
                     string space = "/meshes/${m}/primitives/${j}/material";
-                    if (this.json.materialAt(at: cast<isize>(x)).normalMap().isSome()) {
+                    if (this.f.document().materialAt(at: cast<isize>(x)).normalMap().isSome()) {
                         issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveGeneratedTangentSpace, pointer: copy space,
                                                            what: "its texture map at ${needing} needs a tangent space and the primitive has no ${lacks}, so one is generated, which may differ between renderers"));
                     } else {
@@ -3743,11 +3439,11 @@ type resource GLTFParser {
         DynamicArray<bool> read = DynamicArray.empty();
         for (int64 n = 0; n < sets; n = n + 1) { read.add(item: false); }
         for (isize k = 0; k < mapped.length(); k = k + 1) { read[cast<isize>(mapped[k])] = true; }
-        match (this.json.meshAt(at: m).primitiveList()[j].materialIndex()) {
+        match (this.f.document().meshAt(at: m).primitiveList()[j].materialIndex()) {
             case Some(value: x): {
                 DynamicArray<string> bindings = DynamicArray.empty();
                 DynamicArray<int64> coords = DynamicArray.empty();
-                texCoordsOf(json: this.json, material: this.json.materialAt(at: cast<isize>(x)), index: cast<isize>(x), bindings: ref bindings,
+                texCoordsOf(json: this.f.document(), material: this.f.document().materialAt(at: cast<isize>(x)), index: cast<isize>(x), bindings: ref bindings,
                             sets: ref coords);
                 for (isize k = 0; k < bindings.length(); k = k + 1) {
                     int64 c = coords[k];
@@ -3768,7 +3464,7 @@ type resource GLTFParser {
         DynamicArray<string> subjects = DynamicArray.empty();
         DynamicArray<string> lacks = DynamicArray.empty();
         DynamicArray<int64> wants = DynamicArray.empty();
-        dataCoordsOf(json: this.json, primitive: this.json.meshAt(at: m).primitiveList()[j], at: "/meshes/${m}/primitives/${j}",
+        dataCoordsOf(json: this.f.document(), primitive: this.f.document().meshAt(at: m).primitiveList()[j], at: "/meshes/${m}/primitives/${j}",
                      places: ref places, subjects: ref subjects, lacks: ref lacks, sets: ref wants);
         for (isize k = 0; k < places.length(); k = k + 1) {
             int64 c = wants[k];
@@ -3794,7 +3490,7 @@ type resource GLTFParser {
                 }
             }
         }
-        match (this.json.meshAt(at: m).primitiveList()[j].targetsOf()) {
+        match (this.f.document().meshAt(at: m).primitiveList()[j].targetsOf()) {
             case Some(value: list): {
                 if (targetsLinked(list: list)) {
                     for (isize t = 0; t < list.length(); t = t + 1) {
@@ -3802,14 +3498,14 @@ type resource GLTFParser {
                             string at = "/meshes/${m}/primitives/${j}/targets/${t}/" + keyed(key: name);
                             isize a = match (list[t].get(key: name)) { case Some(value: v): cast<isize>(v); case None: 0; };
                             uses.useAccessor(a: cast<int64>(a), use: 1, at: at, out: ref issues);
-                            match (this.json.accessorAt(at: a).view()) {
+                            match (this.f.document().accessorAt(at: a).view()) {
                                 case Some(value: v): { uses.useView(v: v, use: 1, at: at, subject: "its bufferView, ${v},", out: ref issues); }
                                 case None: { }
                             };
-                            int64 own = this.json.accessorAt(at: a).elements();
-                            match (this.json.meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
+                            int64 own = this.f.document().accessorAt(at: a).elements();
+                            match (this.f.document().meshAt(at: m).primitiveList()[j].attributeMap().get(key: name)) {
                                 case Some(value: b): {
-                                    int64 under = this.json.accessorAt(at: cast<isize>(b)).elements();
+                                    int64 under = this.f.document().accessorAt(at: cast<isize>(b)).elements();
                                     if (own != under) {
                                         issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitiveMorphTargetInvalidAttributeCount, pointer: copy at,
                                             what: "its accessor has ${own} elements and its primitive's ${name} ${under}, where a morph target gives one for each vertex"));
@@ -3820,14 +3516,14 @@ type resource GLTFParser {
                                                                        what: "its primitive has no ${name} attribute for it to offset"));
                                 }
                             };
-                            if (name == "POSITION" && !boundsKept(accessor: this.json.accessorAt(at: a))) {
+                            if (name == "POSITION" && !boundsKept(accessor: this.f.document().accessorAt(at: a))) {
                                 issues.add(item: GLTFIssue.holding(rule: GLTFRule::MeshPrimitivePositionAccessorWithoutBounds, pointer: copy at,
                                                                    what: "its accessor has no min and max, which glTF requires of a POSITION"));
                             }
                             string family = formatFamily(name: name);
-                            string shape = this.json.accessorAt(at: a).typeName();
-                            int64 component = this.json.accessorAt(at: a).component();
-                            bool normalized = this.json.accessorAt(at: a).isNormalized();
+                            string shape = this.f.document().accessorAt(at: a).typeName();
+                            int64 component = this.f.document().accessorAt(at: a).component();
+                            bool normalized = this.f.document().accessorAt(at: a).isNormalized();
                             if (hasMorphFormats(family: family) && !morphFormatAllowed(family: family, shape: shape, component: component, normalized: normalized)) {
                                 string is = formatWords(shape: shape, component: component, normalized: normalized);
                                 string allows = morphAllowedWords(family: family);
@@ -3849,15 +3545,15 @@ type resource GLTFParser {
     // `users` hold across the file's primitives as pairs.
     const fn void strideIssues(isize a, const ref string at, ref DynamicArray<int64> views, ref DynamicArray<int64> users,
                                ref DynamicArray<GLTFIssue> issues) {
-        string shape = this.json.accessorAt(at: a).typeName();
-        int64 component = this.json.accessorAt(at: a).component();
-        int64 offset = this.json.accessorAt(at: a).offset();
-        Optional<int64> view = this.json.accessorAt(at: a).view();
+        string shape = this.f.document().accessorAt(at: a).typeName();
+        int64 component = this.f.document().accessorAt(at: a).component();
+        int64 offset = this.f.document().accessorAt(at: a).offset();
+        Optional<int64> view = this.f.document().accessorAt(at: a).view();
         // as the validator: a byteOffset off 4, or elements of a length off 4 packed in a view with no byteStride
         int64 element = componentBytes(componentType: component) * valuesOf(shape: shape);
         bool packed = match (view) {
-            case Some(value: v): v >= 0 && v < cast<int64>(this.json.viewCount())
-                                  && this.json.viewAt(at: cast<isize>(v)).strideOf().isNone();
+            case Some(value: v): v >= 0 && v < cast<int64>(this.f.document().viewCount())
+                                  && this.f.document().viewAt(at: cast<isize>(v)).strideOf().isNone();
             case None: false;
         };
         if (offset % 4 != 0) {
@@ -3889,102 +3585,6 @@ type resource GLTFParser {
         }
     }
 
-    // Bufferview `v` held to its buffer: Some(why not) when it does not fit.
-    const fn Optional<GLTFError> viewRefusal(isize v) {
-        borrow this.json.viewAt(at: v) as view {
-            string where = "/bufferViews/${v}";
-            isize n = this.buffers.length();
-            int64 b = view.bufferIndex();
-            if (b < 0 || b >= cast<int64>(n)) {
-                return Optional::Some(value: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/buffer",
-                                                    detail: "there is no buffer ${b}: the file has ${n}"));
-            }
-            int64 offset = view.offset();
-            int64 length = view.length();
-            if (offset < 0) {
-                return Optional::Some(value: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/byteOffset",
-                                                    detail: "its byteOffset is ${offset}"));
-            }
-            if (length < 1) {
-                return Optional::Some(value: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/byteLength",
-                                                    detail: "its byteLength is ${length}: a bufferView holds at least 1 byte"));
-            }
-            int64 have = cast<int64>(this.lengths[cast<isize>(b)]);
-            if (length > have - offset) {
-                return Optional::Some(value: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/byteLength",
-                    detail: "its ${length} bytes from byteOffset ${offset} run past buffer ${b}'s end, ${have} bytes"));
-            }
-            match (view.strideOf()) {
-                case Some(value: stride): {
-                    if (stride < 4 || stride > 252 || stride % 4 != 0) {
-                        return Optional::Some(value: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/byteStride",
-                                                            detail: "its byteStride is ${stride}: a multiple of 4 from 4 to 252"));
-                    }
-                }
-                case None: { }
-            };
-            match (view.meshoptBuffer()) {
-                case Some(value: x): {
-                    if (x < 0 || x >= cast<int64>(n)) {
-                        return Optional::Some(value: failed(kind: GLTFErrorKind::Invalid, pointer: where + "/extensions/EXT_meshopt_compression/buffer",
-                                                            detail: "there is no buffer ${x}: the file has ${n}"));
-                    }
-                }
-                case None: { }
-            };
-            return Optional::None;
-        }
-    }
-
-    // Where `count` elements of `element` bytes are, `offset` into bufferView `view`, their values `component` bytes,
-    // as part of accessor `accessor` at `pointer`: each a stride apart when `strided` and the view gives one, else
-    // tightly packed. Refused at `pointer`'s bufferView or byteOffset, or at `fitAt` when they run past the view.
-    const fn Result<Run, GLTFError> runOf(int64 view, int64 offset, int64 component, int64 count, int64 element,
-                                          isize accessor, string pointer, string fitAt, string what, bool strided) {
-        isize views = this.json.viewCount();
-        if (view < 0 || view >= cast<int64>(views)) {
-            return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: pointer + "/bufferView",
-                                             detail: "there is no bufferView ${view}: the file has ${views}"));
-        }
-        isize v = cast<isize>(view);
-        Optional<GLTFError> bad = this.viewRefusal(v: v);
-        match (give bad) {
-            case Some(value: e): { return Result::Err(error: give e); }
-            case None: { }
-        };
-        if (offset < 0 || offset % component != 0) {
-            return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: pointer + "/byteOffset",
-                detail: "its byteOffset is ${offset}: a multiple of its component's ${component} bytes, from 0"));
-        }
-        borrow this.json.viewAt(at: v) as bv {
-            int64 stride = element;
-            if (strided) {
-                match (bv.strideOf()) { case Some(value: s): { stride = s; } case None: { } };
-            }
-            if (stride < element) {
-                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/bufferViews/${view}/byteStride",
-                    detail: "its byteStride is ${stride}, less than accessor ${accessor}'s element of ${element} bytes"));
-            }
-            int64 length = bv.length();
-            if (offset > length) {
-                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: pointer + "/byteOffset",
-                    detail: "its byteOffset is ${offset}, past bufferView ${view}'s end, ${length} bytes"));
-            }
-            int64 start = bv.offset() + offset;
-            if (start % component != 0) {
-                int64 b = bv.bufferIndex();
-                int64 vo = bv.offset();
-                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: pointer + "/byteOffset",
-                    detail: "with bufferView ${view}'s byteOffset ${vo}, it starts ${start} bytes into buffer ${b}, not a multiple of its component's ${component} bytes"));
-            }
-            int64 room = length - offset;
-            if (element > room || count - 1 > (room - element) / stride) {
-                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: give fitAt,
-                    detail: "its ${count} ${what} of ${element} bytes, ${stride} apart from byteOffset ${offset}, run past bufferView ${view}'s end, ${length} bytes"));
-            }
-            return Result::Ok(value: Run.of(buffer: cast<isize>(bv.bufferIndex()), start: cast<isize>(start), stride: cast<isize>(stride)));
-        }
-    }
 }
 
 // An orthographic camera's projection, as glTF's `cameras[i].orthographic` gives it: half its width and half its
@@ -6292,7 +5892,6 @@ unsafe fn BuiltScenes scenesOf(const ref GltfJson json, ref BuiltMeshes meshes, 
 
 // What `parse` gives, as three.js's: the asset, the parser that read it, and the scenes.
 type resource GLTF {
-    GLTFAsset a;
     GLTFParser p;
     BuiltScenes s;
     BuiltMeshes ms;
@@ -6301,9 +5900,8 @@ type resource GLTF {
 
     friend built[made];
 
-    ctor made(GLTFAsset asset, GLTFParser parser, BuiltScenes scenes, BuiltMeshes meshes, DynamicArray<GLTFNotDrawn> notDrawn,
+    ctor made(GLTFParser parser, BuiltScenes scenes, BuiltMeshes meshes, DynamicArray<GLTFNotDrawn> notDrawn,
               DynamicArray<GLTFIssue> issues) {
-        this.a = give asset;
         this.p = give parser;
         this.s = give scenes;
         this.ms = give meshes;
@@ -6311,7 +5909,7 @@ type resource GLTF {
         this.broken = give issues;
     }
 
-    public const fn const ref GLTFAsset asset() { return this.a; }
+    public const fn const ref GLTFAsset asset() { return this.p.asset(); }
     public const fn const ref GLTFParser parser() { return this.p; }
 
     // The scene the file's `scene` names, or with none its first, as three.js's `gltf.scene`; None for a file with no
@@ -6372,57 +5970,11 @@ type resource GLTF {
     public const fn const ref DynamicArray<GLTFIssue> issues() { return this.broken; }
 }
 
-// The file as a `GLTF`, once its nodes and scenes are held to glTF's rules: a refusal is `Invalid` at its pointer.
-unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray<uint8>> buffers, DynamicArray<isize> lengths,
-                                        DynamicArray<ImageBytes> images, bool cameras, bool lights, bool notes,
-                                        DynamicArray<GlbBreach> framing, bool glb, isize binLength) {
-    Result<DynamicArray<isize>, Refusal> held = parentsOf(json: json);
-    DynamicArray<isize> parents = match (give held) {
-        case Ok(value: p): give p;
-        case Err(error: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
-    };
-    Optional<Refusal> bad = scenesRefusal(json: json, parents: parents);
-    match (give bad) {
-        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
-        case None: { }
-    };
-    Optional<Refusal> badMesh = meshesRefusal(json: json);
-    match (give badMesh) {
-        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
-        case None: { }
-    };
-    // the cameras and lights are held to their rules whether or not they are built, so a file loads alike either way
-    Optional<Refusal> badCamera = camerasRefusal(json: json);
-    match (give badCamera) {
-        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
-        case None: { }
-    };
-    Optional<Refusal> badLight = lightsRefusal(json: json);
-    match (give badLight) {
-        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
-        case None: { }
-    };
-    Optional<Refusal> badSkin = skinsRefusal(json: json);
-    match (give badSkin) {
-        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
-        case None: { }
-    };
-    Optional<Refusal> badAnimation = animationsRefusal(json: json);
-    match (give badAnimation) {
-        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
-        case None: { }
-    };
-    Optional<Refusal> badTexture = texturesRefusal(json: json);
-    match (give badTexture) {
-        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
-        case None: { }
-    };
-    Optional<Refusal> badMetadata = metadataRefusal(json: json);
-    match (give badMetadata) {
-        case Some(value: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
-        case None: { }
-    };
-    GLTFAsset asset = GLTFAsset.from(json: json.asset());
+// The `GLTF` built from `file`, read as a document, and its images' bytes `images`: its meshes and materials, its scenes,
+// what it does not draw and the rules it breaks, `cameras` and `lights` saying whether its cameras and lights are built
+// and `notes` whether its notes are checked; refused where building finds what the document cannot say, a material's,
+// a primitive's or a skin's data at fault.
+unsafe fn Result<GLTF, GLTFError> built(GltfFile file, DynamicArray<ImageBytes> images, bool cameras, bool lights, bool notes) {
     // the rules the file breaks, in glTF-Validator's order (40a561d, `lib/src/base/gltf.dart`'s `fromMap`): a .glb's
     // framing; then what it finds as it reads the file, the file's own, its accessors', its animations', its buffers',
     // its views', its cameras', its images', its materials', its meshes', its nodes', its samplers', its scenes', its
@@ -6433,20 +5985,15 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     // read; then each skinned primitive's influences; then the textures' sources; and last each PNG a base color map
     // names that does not decode, which the validator does not decode
     DynamicArray<GLTFIssue> issues = DynamicArray.empty();
-    framingIssues(found: framing, notes: notes, out: ref issues);
-    fileIssues(json: json, notes: notes, out: ref issues);
-    accessorReadIssues(json: json, out: ref issues);
-    animationReadIssues(json: json, out: ref issues);
-    bufferIssues(json: json, glb: glb, notes: notes, out: ref issues);
-    viewIssues(json: json, out: ref issues);
-    cameraIssues(json: json, cameras: cameras, out: ref issues);
-    imageReadIssues(json: json, held: images, glb: glb, notes: notes, out: ref issues);
-    GLTFParser parser = GLTFParser.holding(json: give json, buffers: give buffers, lengths: give lengths, images: give images);
-    Optional<GLTFError> unheld = parser.heldRefusal();
-    match (give unheld) {
-        case Some(value: e): { return Result::Err(error: give e); }
-        case None: { }
-    };
+    framingIssues(found: file.framing(), notes: notes, out: ref issues);
+    fileIssues(json: file.document(), notes: notes, out: ref issues);
+    accessorReadIssues(json: file.document(), out: ref issues);
+    animationReadIssues(json: file.document(), out: ref issues);
+    bufferIssues(json: file.document(), glb: file.fromGlb(), notes: notes, out: ref issues);
+    viewIssues(json: file.document(), out: ref issues);
+    cameraIssues(json: file.document(), cameras: cameras, out: ref issues);
+    imageReadIssues(json: file.document(), held: images, glb: file.fromGlb(), notes: notes, out: ref issues);
+    GLTFParser parser = GLTFParser.holding(file: give file, images: give images);
     materialIssues(json: parser.document(), notes: notes, out: ref issues);
     meshReadIssues(json: parser.document(), out: ref issues);
     nodeIssues(json: parser.document(), lights: lights, notes: notes, out: ref issues);
@@ -6467,7 +6014,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
         case Err(error: e): { return Result::Err(error: give e); }
     };
     nodeLinkIssues(json: parser.document(), out: ref issues);
-    Optional<GLTFError> unbound = skinLinkIssues(json: parser.document(), parser: parser, parents: parents, uses: ref uses,
+    Optional<GLTFError> unbound = skinLinkIssues(json: parser.document(), parser: parser, parents: parser.file().parents(), uses: ref uses,
                                                  data: ref data, out: ref issues);
     match (give unbound) {
         case Some(value: e): { return Result::Err(error: give e); }
@@ -6475,10 +6022,10 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     };
     unusedSamplerIssues(json: parser.document(), notes: notes, out: ref issues);
     pointerNoteIssues(json: parser.document(), notes: notes, out: ref issues);
-    linkedNodeIssues(json: parser.document(), parents: parents, notes: notes, out: ref issues);
+    linkedNodeIssues(json: parser.document(), parents: parser.file().parents(), notes: notes, out: ref issues);
     unusedIssues(json: parser.document(), cameras: cameras, lights: lights, notes: notes, out: ref issues);
     unusedWeightsIssues(json: parser.document(), notes: notes, out: ref issues);
-    chunkPadding(json: parser.document(), binLength: binLength, out: ref issues);
+    chunkPadding(json: parser.document(), binLength: parser.file().binLength(), out: ref issues);
     DynamicArray<string> types = parser.imageIssues(notes: notes, out: ref issues);
     data.listed(out: ref issues);
     Optional<GLTFError> uninfluenced = influenceIssues(json: parser.document(), parser: parser, out: ref issues);
@@ -6490,91 +6037,8 @@ unsafe fn Result<GLTF, GLTFError> built(GltfJson json, DynamicArray<DynamicArray
     DynamicArray<DrawnMaps> drawn = parser.textureMaps(types: types, meshes: kept, out: ref issues);
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: parser.document(), cameras: cameras, lights: lights, drawn: drawn);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
-    return Result::Ok(value: GLTF.made(asset: give asset, parser: give parser, scenes: give scenes, meshes: give kept,
+    return Result::Ok(value: GLTF.made(parser: give parser, scenes: give scenes, meshes: give kept,
                                        notDrawn: give undrawn, issues: give issues));
-}
-
-// Why a URI was refused, in words, which the loader gives with the URI's pointer.
-type resource Reason implements Error {
-    string why;
-
-    public ctor because(string why) { this.why = give why; }
-    public const fn string message() { return copy this.why; }
-}
-
-// A data URI's bytes: base64 after `;base64,`, else its text as `iriDecode` reads it.
-fn Result<DynamicArray<uint8>, Reason> dataOf(const ref string uri) {
-    Optional<isize> comma = uri.find(substring: ",");
-    isize at = match (comma) { case Some(value: c): c; case None: -1; };
-    if (at < 0) { return Result::Err(error: Reason.because(why: "its data URI has no `,` before its data")); }
-    string header = uri.substring(start: 5, end: at);
-    string payload = uri.substring(start: at + 1, end: uri.length());
-    if (header.endsWith(suffix: ";base64")) {
-        Result<DynamicArray<uint8>, Base64Error> b = base64Decode(text: payload);
-        return match (give b) {
-            case Ok(value: bytes): Result::Ok(value: give bytes);
-            case Err(error: e): Result::Err(error: Reason.because(why: "its data URI is not base64: " + e.message()));
-        };
-    }
-    Result<DynamicArray<uint8>, PercentError> p = iriDecode(text: payload);
-    return match (give p) {
-        case Ok(value: bytes): Result::Ok(value: give bytes);
-        case Err(error: e): Result::Err(error: Reason.because(why: "its data URI's percent-escapes do not decode: " + e.message()));
-    };
-}
-
-// One hex digit's value, 255 where `c` is not one.
-fn uint8 hexDigit(uint8 c) {
-    if (c >= 0x30 && c <= 0x39) { return c - 0x30; }
-    if (c >= 0x41 && c <= 0x46) { return c - 0x41 + 10; }
-    if (c >= 0x61 && c <= 0x66) { return c - 0x61 + 10; }
-    return 255;
-}
-
-// A uri's bytes as glTF's IRI holds them (its schema's `"format": "iri-reference"`), as three.js r187 reads one: each
-// `%XX` decoded, a `%` without two hex digits after it refused, and every other byte standing for itself, a byte past
-// ASCII or a space among them, as the URL Standard's parser escapes such a byte rather than refusing it.
-fn Result<DynamicArray<uint8>, PercentError> iriDecode(const ref string text) {
-    isize n = text.length();
-    DynamicArray<uint8> bytes = DynamicArray.empty();
-    isize i = 0;
-    while (i < n) {
-        uint8 c = text[i];
-        if (c == 0x25) {
-            if (i + 2 >= n) { return Result::Err(error: PercentError::InvalidEscape(at: i)); }
-            uint8 hi = hexDigit(c: text[i + 1]);
-            uint8 lo = hexDigit(c: text[i + 2]);
-            if (hi == 255 || lo == 255) { return Result::Err(error: PercentError::InvalidEscape(at: i)); }
-            bytes.add(item: (hi << 4) | lo);
-            i = i + 3;
-        } else {
-            bytes.add(item: c);
-            i = i + 1;
-        }
-    }
-    return Result::Ok(value: give bytes);
-}
-
-// Whether `uri` is a data uri: its scheme `data`, in any case, as RFC 3986 § 3.1 holds a scheme and r187's
-// `LoaderUtils.resolveURL` tests it, `/^data:.*,.*$/i`.
-fn bool isDataUri(const ref string uri) {
-    if (uri.length() < 5) { return false; }
-    string scheme = uri.substring(start: 0, end: 5);
-    return scheme.toLower() == "data:";
-}
-
-// A relative URI as the path a resolver is asked for: its bytes as `iriDecode` reads them, which must give UTF-8.
-fn Result<string, Reason> pathOf(const ref string uri) {
-    Result<DynamicArray<uint8>, PercentError> p = iriDecode(text: uri);
-    DynamicArray<uint8> bytes = match (give p) {
-        case Ok(value: b): give b;
-        case Err(error: e): { return Result::Err(error: Reason.because(why: "its uri's percent-escapes do not decode: " + e.message())); }
-    };
-    Result<string, Utf8Error> s = utf8Decode(bytes: bytes.view());
-    return match (give s) {
-        case Ok(value: text): Result::Ok(value: give text);
-        case Err(error: e): Result::Err(error: Reason.because(why: "its uri does not decode to UTF-8: " + e.message()));
-    };
 }
 
 // What reads glTF, as three.js's `GLTFLoader`.
@@ -6628,148 +6092,18 @@ type resource GLTFLoader {
         return this.parse(bytes: bytes.view(), resolver: files);
     }
 
-    // The `.gltf` JSON or `.glb` in `bytes`, its files read through `resolver`, as three.js's `parse`.
+    // The `.gltf` JSON or `.glb` in `bytes`, its files read through `resolver`, as three.js's `parse`: the document as
+    // `GLTFDocument.read` reads it, then its images' bytes, then its meshes, materials and scenes built from it.
     public fn Result<GLTF, GLTFError> parse(ConstView<uint8> bytes, Resolver resolver) {
-        // the container: a .glb's chunks, or the whole file as JSON
-        bool glb = bytes.length() >= 4 && readU32(b: bytes, at: 0) == GLB_MAGIC;
-        GlbLayout lay = GlbLayout.none();
-        DynamicArray<GlbBreach> framing = DynamicArray.empty();
-        if (glb) {
-            Result<GlbLayout, GlbRefusal> framed = readGlb(bytes: bytes, found: ref framing);
-            match (framed) {
-                case Ok(value: l): { lay = l; }
-                case Err(error: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Container, pointer: "", detail: e.message())); }
-            };
-        } else {
-            lay.jsonLength = bytes.length();
-        }
-        Result<string, Utf8Error> text = utf8Decode(bytes: bytes.slice(from: lay.jsonStart, count: lay.jsonLength));
-        string source = match (give text) {
-            case Ok(value: s): give s;
-            case Err(error: e): {
-                return Result::Err(error: failed(kind: GLTFErrorKind::Json, pointer: "",
-                                                 detail: "the JSON is not UTF-8: " + e.message()));
-            }
+        Result<GltfFile, GLTFError> read = readFile(bytes: bytes, resolver: resolver);
+        GltfFile file = match (give read) {
+            case Ok(value: f): give f;
+            case Err(error: e): { return Result::Err(error: give e); }
         };
-        // the document
-        Result<GltfJson, Owned<Error>> read = deserializeJsonBuffer::<GltfJson>(src: give source, strict: false);
-        GltfJson json = match (give read) {
-            case Ok(value: j): give j;
-            case Err(error: e): {
-                Optional<DeError> de = e.as<DeError>();
-                return match (give de) {
-                    case Some(value: d): {
-                        string path = match (d.field()) { case Some(value: f): give f; case None: ""; };
-                        string what = d.kind().message();
-                        if (path.isEmpty()) {
-                            return Result::Err(error: failed(kind: GLTFErrorKind::Json, pointer: "",
-                                                             detail: "the file is not a glTF document's JSON: " + what));
-                        }
-                        return Result::Err(error: failed(kind: GLTFErrorKind::Json, pointer: pointerOf(path: path), detail: give what));
-                    }
-                    case None: Result::Err(error: failed(kind: GLTFErrorKind::Json, pointer: "",
-                                                         detail: "the file is not a glTF document's JSON: " + e.message()));
-                };
-            }
-        };
-        // its version: glTF 2, any minor version with no minVersion past 2.0
-        string version = json.asset().versionText();
-        Optional<int64> major = versionPart(text: version, minor: false);
-        Optional<int64> minor = versionPart(text: version, minor: true);
-        bool two = match (major) { case Some(value: m): m == 2; case None: false; };
-        bool parsed = match (minor) { case Some(value: _): true; case None: false; };
-        if (!two || !parsed) {
-            return Result::Err(error: failed(kind: GLTFErrorKind::Version, pointer: "/asset/version",
-                                             detail: "the asset's version is '${version}': this loader reads glTF 2"));
-        }
-        match (json.asset().minVersionText()) {
-            case Some(value: least): {
-                Optional<int64> leastMajor = versionPart(text: least, minor: false);
-                Optional<int64> leastMinor = versionPart(text: least, minor: true);
-                bool fits = match (leastMajor) { case Some(value: m): m == 2; case None: false; }
-                    && match (leastMinor) { case Some(value: m): m == 0; case None: false; };
-                if (!fits) {
-                    return Result::Err(error: failed(kind: GLTFErrorKind::Version, pointer: "/asset/minVersion",
-                                                     detail: "the asset's minVersion is '${least}': this loader reads glTF 2.0"));
-                }
-            }
-            case None: { }
-        };
-        // the extensions it requires
-        for (isize i = 0; i < json.requiredCount(); i = i + 1) {
-            string name = json.requiredAt(at: i);
-            if (!reads(extension: name)) {
-                return Result::Err(error: failed(kind: GLTFErrorKind::Extension, pointer: "/extensionsRequired/${i}",
-                                                 detail: "the file requires ${name}, which this loader does not read"));
-            }
-        }
-        // its buffers
-        DynamicArray<DynamicArray<uint8>> buffers = DynamicArray.empty();
-        DynamicArray<isize> lengths = DynamicArray.empty();
-        for (isize i = 0; i < json.bufferCount(); i = i + 1) {
-            int64 declared = json.bufferAt(at: i).length();
-            if (declared < 0) {
-                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${i}/byteLength",
-                                                 detail: "its byteLength is ${declared}"));
-            }
-            DynamicArray<uint8> data = DynamicArray.empty();
-            string origin = "";
-            match (json.bufferAt(at: i).uriText()) {
-                case None: {
-                    if (!glb || i != 0) {
-                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${i}",
-                                                         detail: "buffer ${i} has no uri: only a .glb's first buffer may be its BIN chunk"));
-                    }
-                    if (!lay.hasBin) {
-                        return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/0",
-                                                         detail: "buffer 0 has no uri, and the .glb has no BIN chunk"));
-                    }
-                    data.addAll(items: bytes.slice(from: lay.binStart, count: lay.binLength));
-                    origin = "the BIN chunk";
-                }
-                case Some(value: uri): {
-                    if (isDataUri(uri: uri)) {
-                        Result<DynamicArray<uint8>, Reason> decoded = dataOf(uri: uri);
-                        match (give decoded) {
-                            case Ok(value: d): { data = give d; }
-                            case Err(error: why): {
-                                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${i}/uri", detail: why.message()));
-                            }
-                        };
-                        origin = "its data";
-                    } else {
-                        Result<string, Reason> path = pathOf(uri: uri);
-                        string file = match (give path) {
-                            case Ok(value: p): give p;
-                            case Err(error: why): {
-                                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${i}/uri", detail: why.message()));
-                            }
-                        };
-                        Result<DynamicArray<uint8>, IoError> got = resolver.read(uri: file);
-                        match (give got) {
-                            case Ok(value: d): { data = give d; }
-                            case Err(error: e): {
-                                return Result::Err(error: failed(kind: GLTFErrorKind::File, pointer: "/buffers/${i}/uri",
-                                                                 detail: "the resolver could not read '${file}': " + e.message()));
-                            }
-                        };
-                        origin = "its file";
-                    }
-                }
-            };
-            isize have = data.length();
-            if (declared > cast<int64>(have)) {
-                return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: "/buffers/${i}/byteLength",
-                                                 detail: "its byteLength is ${declared}, and ${origin} is ${have} bytes"));
-            }
-            buffers.add(item: give data);
-            lengths.add(item: cast<isize>(declared));
-        }
         // its images' bytes, its data uris' and its files'; a file the resolver cannot read is an issue, not a refusal
-        DynamicArray<ImageBytes> images = imageBytesOf(json: json, resolver: resolver);
-        Result<GLTF, GLTFError> made = built(json: give json, buffers: give buffers, lengths: give lengths,
-                                             images: give images, cameras: this.withCameras, lights: this.withLights,
-                                             notes: this.noting, framing: give framing, glb: glb, binLength: lay.binLength);
+        DynamicArray<ImageBytes> images = imageBytesOf(json: file.document(), resolver: resolver);
+        Result<GLTF, GLTFError> made = built(file: give file, images: give images, cameras: this.withCameras,
+                                             lights: this.withLights, notes: this.noting);
         if (this.printing) {
             match (made) {
                 case Ok(value: g): {

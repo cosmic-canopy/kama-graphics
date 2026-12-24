@@ -6,14 +6,13 @@
 
 import {
     std::collections::DynamicArray, std::collections::OrderedMap,
-    graphics::MeshStandardMaterial, graphics::Color, graphics::Side,
     GltfJson, GltfMaterialJson, GltfPbrJson, GltfPrimitiveJson, GltfTextureInfoJson, GltfTextureJson, GltfImageJson, textureSourceExtension,
     GltfDataTextureJson, GltfTablePropertyJson,
-    materialExtensionMapCount, materialExtensionMapPath, factorNumbered,
+    materialExtensionMapCount, materialExtensionMapPath,
     Refusal, refused, fitsFloat32,
 };
 export {
-    threeName, keyed, primitiveKey, meshesRefusal, texturesRefusal, metadataRefusal, materialOf, defaultMaterialOf, validAttributeName,
+    threeName, keyed, primitiveKey, meshesRefusal, texturesRefusal, metadataRefusal, validAttributeName,
     formatFamily, hasFormats, formatAllowed, formatWords, allowedWords, semanticIndex, componentName, validMorphName, hasMorphFormats,
     morphFormatAllowed, morphAllowedWords, targetsLinked, targetsRead, emptyTargetHeld,
 };
@@ -377,114 +376,6 @@ unsafe fn Optional<Refusal> meshesRefusal(const ref GltfJson json) {
         };
     }
     return Optional::None;
-}
-
-// A factor's numbers, `want` of them, each within float32's range: Some(why not) when they are not.
-fn Optional<Refusal> factorRefusal(const ref DynamicArray<float64> values, isize want, string at, string member) {
-    isize n = values.length();
-    if (n != want) { return refused(pointer: give at, why: "its ${member} has ${n} numbers: glTF gives it ${want}"); }
-    for (isize i = 0; i < n; i = i + 1) {
-        float64 v = values[i];
-        if (!fitsFloat32(v: v)) {
-            return refused(pointer: at + "/${i}", why: "its ${member}'s number ${i} is ${v}, past float32's range");
-        }
-    }
-    return Optional::None;
-}
-
-// glTF's default material, as r187's `createDefaultMaterial`: white, metalness 1, roughness 1, no emission, front faces.
-unsafe fn Shared<MeshStandardMaterial> defaultMaterialOf() {
-    Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
-    m.colorMut() = Color.fromLinear(r: 1.0, g: 1.0, b: 1.0);
-    m.metalnessMut() = 1.0;
-    m.roughnessMut() = 1.0;
-    m.emissiveMut() = Color.fromLinear(r: 0.0, g: 0.0, b: 0.0);
-    return m;
-}
-
-// Material `index` as r187's `loadMaterial` makes it, of glTF's factors, linear, each absent one glTF's default:
-// `baseColorFactor` its colour, `metallicFactor` and `roughnessFactor`, 1 each by default, `emissiveFactor`, its
-// `KHR_materials_emissive_strength`'s `emissiveStrength` its `emissiveIntensity`, as r187's extension reads it
-// (`GLTFLoader.js:877-891`), whether or not `extensionsUsed` lists it, as r187's `getMaterialExtension` reads one
-// (`:627-639`; kyoten's rendering.md § Decided, 2026-12-23), and `doubleSided` both sides. Each is read as it is written,
-// one outside its range an issue and drawn. Its alpha is read with the alpha modes. Refused at a factor of the wrong
-// length or past float32's range, and at an alpha mode glTF does not have.
-unsafe fn Result<Shared<MeshStandardMaterial>, Refusal> materialOf(const ref GltfMaterialJson json, isize index) {
-    string at = "/materials/${index}";
-    Shared<MeshStandardMaterial> m = defaultMaterialOf();
-    match (json.pbr()) {
-        case Some(value: pbr): {
-            match (pbr.baseColor()) {
-                case Some(value: f): {
-                    Optional<Refusal> bad = factorRefusal(values: f, want: 4, at: at + "/pbrMetallicRoughness/baseColorFactor",
-                                                          member: "baseColorFactor");
-                    match (give bad) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
-                    m.colorMut() = Color.fromLinear(r: cast<float32>(f[0]), g: cast<float32>(f[1]), b: cast<float32>(f[2]));
-                }
-                case None: { }
-            };
-            match (pbr.metallic()) {
-                case Some(value: v): {
-                    if (!fitsFloat32(v: v)) {
-                        return Result::Err(error: Refusal.refusing(pointer: at + "/pbrMetallicRoughness/metallicFactor",
-                                                                   why: "its metallicFactor is ${v}, past float32's range"));
-                    }
-                    m.metalnessMut() = cast<float32>(v);
-                }
-                case None: { }
-            };
-            match (pbr.roughness()) {
-                case Some(value: v): {
-                    if (!fitsFloat32(v: v)) {
-                        return Result::Err(error: Refusal.refusing(pointer: at + "/pbrMetallicRoughness/roughnessFactor",
-                                                                   why: "its roughnessFactor is ${v}, past float32's range"));
-                    }
-                    m.roughnessMut() = cast<float32>(v);
-                }
-                case None: { }
-            };
-        }
-        case None: { }
-    };
-    match (json.emissive()) {
-        case Some(value: f): {
-            Optional<Refusal> bad = factorRefusal(values: f, want: 3, at: at + "/emissiveFactor", member: "emissiveFactor");
-            match (give bad) { case Some(value: e): { return Result::Err(error: give e); } case None: { } };
-            m.emissiveMut() = Color.fromLinear(r: cast<float32>(f[0]), g: cast<float32>(f[1]), b: cast<float32>(f[2]));
-        }
-        case None: { }
-    };
-    match (json.extensionFactor(f: factorNumbered(path: "KHR_materials_emissive_strength/emissiveStrength"))) {
-        case Some(value: s): {
-            float64 v = s[0];
-            if (!fitsFloat32(v: v)) {
-                return Result::Err(error: Refusal.refusing(pointer: at + "/extensions/KHR_materials_emissive_strength/emissiveStrength",
-                                                           why: "its emissiveStrength is ${v}, past float32's range"));
-            }
-            m.emissiveIntensityMut() = cast<float32>(v);
-        }
-        case None: { }
-    };
-    match (json.alphaModeText()) {
-        case Some(value: mode): {
-            if (mode != "OPAQUE" && mode != "MASK" && mode != "BLEND") {
-                return Result::Err(error: Refusal.refusing(pointer: at + "/alphaMode",
-                                                           why: "its alphaMode is '${mode}': glTF's are OPAQUE, MASK and BLEND"));
-            }
-        }
-        case None: { }
-    };
-    match (json.alphaCutoffValue()) {
-        case Some(value: v): {
-            if (!fitsFloat32(v: v)) {
-                return Result::Err(error: Refusal.refusing(pointer: at + "/alphaCutoff",
-                                                           why: "its alphaCutoff is ${v}, past float32's range"));
-            }
-        }
-        case None: { }
-    };
-    if (json.isDoubleSided()) { m.sideMut() = Side::Double; }
-    return Result::Ok(value: give m);
 }
 
 // Where a material's texture map at `at` names a texture the file does not have, of its `textures`: Some(why).

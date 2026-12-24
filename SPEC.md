@@ -1257,6 +1257,18 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     rules its bytes break (`issues()`, below), and kept with a data URI's bytes as the buffers are, each read once,
     its decode reading them from there (kyoten's rendering.md § Decided, 2026-12-22). A file the resolver cannot give
     is named there, and refuses nothing.
+- **`GLTFDocument.read(bytes:, resolver:)` reads a file as a document alone, with no GPU** (kyoten's
+  content-delivery-tool.md § Decided, 2026-12-23), for a program that only needs to know what a model holds, such as a
+  build tool checking the mesh a record names, as gltf-rs's `Gltf::from_slice` and glTF-Transform's `NodeIO.read` read
+  one. It reads the file as `parse` does before building anything: its `.glb`'s chunks, its JSON, its version,
+  `extensionsRequired` and its buffers, as above, then each reference and bound the file is held to before it is built,
+  its nodes' and scenes', its meshes', cameras', lights', skins', animations', textures' and metadata's references, and
+  each bufferView and accessor held to what it points into. A file it refuses `parse` refuses in the same words, since
+  `parse` is this read, then its images' files, then the build. It reads none of the file's images, prints nothing and
+  lists no issue. A `GLTFDocument` gives `asset()`, as `GLTF.asset()` gives it, and `meshNames()`, each mesh's name in
+  the file's order, "" where it gives none, mesh i's at i as `GLTF.meshes()[i].name()` gives the mesh `parse` builds from
+  it, a name two meshes give at each. A program that reads documents alone builds with no `webgpu`: the read and every
+  file it imports name no GPU type, since kama reaches a package's files by what each imports (`examples/inspect`).
 - **`GLTF` is what `parse` gives:** `asset()`, the asset's `version()`, `generator()`, `copyright()` and `minVersion()`
   as three.js's `gltf.asset`, "" where the file gives none; and `parser()`, the `GLTFParser` that read it.
   `loadBuffer(bufferIndex:)` gives a copy of a buffer's `byteLength` bytes, as three.js's gives its buffer.
@@ -1974,6 +1986,21 @@ tick; Escape or the close button quits. It reaches the GPU only through the libr
   another scale fails its golden, saying both sizes. They are the example's own assets, since kama refuses an `assets`
   folder outside a package. `goldens/README.md` keeps the folder from being empty, which emscripten's file packager
   refuses. They are left out of the published package.
+
+## The example, `examples/inspect`
+
+What a glTF model holds, said as a build tool or an asset pipeline reads a model, where no GPU is: its asset and each
+mesh's name, read as a document alone (`GLTFDocument.read`), a package of its own naming `@kama/graphics` by path. Its
+manifest names no `webgpu`, and it is built natively. The files a model names are read beside it, through a resolver of
+its own on `std::fs`.
+
+- **`inspect <model>`** reads the `.gltf` or `.glb` at the path `model` and prints `asset: glTF <version>, generator
+  '<generator>'`, `meshes: <n>`, then `mesh <i>: '<name>'` for each mesh in the file's order. A model it cannot read is
+  `inspect: <model> cannot be read: <why>`, and one the loader refuses `inspect: <model> is refused: <the GLTFError's
+  message>`, each exiting 1. Given anything but one path it prints its usage and exits 2.
+- **The gate** builds it natively, debug and release, and holds its manifest to naming no `webgpu` and the C it compiles
+  to naming none of `@kama/gpu`'s or `@kama/window`'s code, then runs it on `NegativeScaleTest`'s `.glb` and `.gltf`,
+  eight meshes each, on the Draco `Box`, refused, and with no model.
 
 ## Tests
 

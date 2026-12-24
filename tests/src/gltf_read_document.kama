@@ -1,0 +1,296 @@
+// The glTF document read alone, with no GPU (kyoten's content-delivery-tool.md § Decided, 2026-12-23, question 43):
+// `GLTFDocument.read(bytes:, resolver:)` reads a file as `parse` reads it up to building anything, its images aside, and
+// gives each mesh's name, so a program that only needs to know what a model holds, such as a build tool checking the mesh a record
+// names, reads it with no GPU, as gltf-rs's `Gltf::from_slice`, glTF-Transform's `NodeIO.read` and three.js's
+// `GLTFParser` before its `parse()` read a document with no renderer. `parse` is the read and then the build, so the two
+// refuse a file in the same words. examples/inspect holds the read to linking no GPU, built with no `"webgpu"`.
+
+import {
+    std::collections::DynamicArray,
+    graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFDocument,
+    graphics::loaders::GLTFError, graphics::loaders::NoFiles,
+    Verdicts, Bin, positions, glb, textBytes, kindName, FakeFiles,
+};
+export { gltfReadDocumentCases, documentAlike };
+
+// Each name in `names`, `|` between two.
+fn string barred(const ref DynamicArray<string> names) {
+    string all = "";
+    for (isize i = 0; i < names.length(); i = i + 1) { all = i == 0 ? copy names[i] : all + "|" + names[i]; }
+    return all;
+}
+
+// The names of the meshes `g` built, in the file's order, `|` between two.
+fn string builtNames(const ref GLTF g) {
+    string all = "";
+    for (isize i = 0; i < g.meshes().length(); i = i + 1) {
+        string name = g.meshes()[i].name();
+        all = i == 0 ? copy name : all + "|" + name;
+    }
+    return all;
+}
+
+// "" when the document `d` read and the GLTF `p` parsed from one file agree: both refused, as the same kind at the same
+// pointer in the same words, or both read, with the same asset and each mesh named alike; else how they differ.
+fn string documentAlike(const ref Result<GLTFDocument, GLTFError> d, const ref Result<GLTF, GLTFError> p) {
+    match (d) {
+        case Ok(value: doc): {
+            match (p) {
+                case Ok(value: g): {
+                    string read = barred(names: doc.meshNames());
+                    string made = builtNames(g: g);
+                    string why = "";
+                    if (read != made) { why = "the document names its meshes '${read}', where parse names them '${made}'; "; }
+                    string dv = doc.asset().version();
+                    string pv = g.asset().version();
+                    string dg = doc.asset().generator();
+                    string pg = g.asset().generator();
+                    if (dv != pv || dg != pg) {
+                        why = why + "the document's asset is '${dv}' by '${dg}', where parse's is '${pv}' by '${pg}'; ";
+                    }
+                    return why;
+                }
+                case Err(error: e): {
+                    string said = e.message();
+                    return "the document was read, and parse refused it before building: ${said}; ";
+                }
+            };
+        }
+        case Err(error: de): {
+            match (p) {
+                case Ok(value: _): {
+                    string said = de.message();
+                    return "the document was refused, and parse read it: ${said}; ";
+                }
+                case Err(error: pe): {
+                    string dk = kindName(k: de.kind());
+                    string pk = kindName(k: pe.kind());
+                    string dp = de.pointer();
+                    string pp = pe.pointer();
+                    string dm = de.message();
+                    string pm = pe.message();
+                    if (dk != pk || dp != pp || dm != pm) {
+                        return "the document was refused as ${dk} at '${dp}', '${dm}', where parse refused it as ${pk} at '${pp}', '${pm}'; ";
+                    }
+                    return "";
+                }
+            };
+        }
+    };
+}
+
+// "" when `d` and `p` were refused alike; else how they differ, or that neither refused.
+fn string refusedAlike(const ref Result<GLTFDocument, GLTFError> d, const ref Result<GLTF, GLTFError> p) {
+    if (d.isOk()) { return "the document was read; "; }
+    return documentAlike(d: d, p: p);
+}
+
+// "" when the document `d` was read and the GLTF `p` refused; else what each was.
+fn string readThenRefused(const ref Result<GLTFDocument, GLTFError> d, const ref Result<GLTF, GLTFError> p) {
+    string why = "";
+    match (d) {
+        case Ok(value: _): { }
+        case Err(error: e): { why = "the document was refused: " + e.message() + "; "; }
+    };
+    if (p.isOk()) { why = why + "parse read it; "; }
+    return why;
+}
+
+// A triangle's file with `meshes`, each mesh a `{"name": …, "primitives": …}` or `{"primitives": …}` over the
+// triangle's accessor 0.
+fn DynamicArray<uint8> triangleFile(const ref string meshes) {
+    Bin bin = Bin.make();
+    isize p = bin.floatsBounded(values: positions(n: 3), shape: "VEC3", size: 3);
+    return bin.file(rest: "\"meshes\": [" + meshes + "]");
+}
+
+unsafe fn void gltfReadDocumentCases(ref Verdicts found) {
+    gltfDocumentNamesCases(found: ref found);
+    gltfDocumentRefusalCases(found: ref found);
+    gltfDocumentBuildCases(found: ref found);
+}
+
+// What a document gives: its asset, and each mesh's name in the file's order, "" where the file gives none.
+unsafe fn void gltfDocumentNamesCases(ref Verdicts found) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    NoFiles none = NoFiles.make();
+    string prim = "\"primitives\": [{\"attributes\": {\"POSITION\": 0}}]";
+    DynamicArray<uint8> file = triangleFile(meshes: "{\"name\": \"crate\", " + prim + "}, {" + prim + "}, {\"name\": \"barrel\", "
+                                                    + prim + "}, {\"name\": \"crate\", " + prim + "}");
+    {
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: file.view(), resolver: none);
+        string why = "";
+        match (d) {
+            case Ok(value: doc): {
+                string names = barred(names: doc.meshNames());
+                isize n = doc.meshNames().length();
+                if (names != "crate||barrel|crate" || n != 4) { why = "its meshes are named '${names}', ${n} of them"; }
+                string v = doc.asset().version();
+                if (v != "2.0") { why = why + "; its asset's version is '${v}'"; }
+            }
+            case Err(error: e): { why = "it was refused: " + e.message(); }
+        };
+        found.add(name: "glTF document read: a document gives its asset and each mesh's name in the file's order, \"\" where it gives none, a repeat kept",
+                  why: give why);
+    }
+    {
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: file.view(), resolver: none);
+        Result<GLTF, GLTFError> p = loader.parse(bytes: file.view(), resolver: none);
+        found.add(name: "glTF document read: a document names each mesh as parse names the mesh it builds", why: documentAlike(d: d, p: p));
+    }
+    {
+        string json = "{\"asset\": {\"version\": \"2.0\", \"generator\": \"kama tests\"}}";
+        DynamicArray<uint8> bytes = textBytes(s: json);
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: bytes.view(), resolver: none);
+        string why = "";
+        match (d) {
+            case Ok(value: doc): {
+                isize n = doc.meshNames().length();
+                string by = doc.asset().generator();
+                if (n != 0 || by != "kama tests") { why = "it names ${n} meshes, its generator '${by}'"; }
+            }
+            case Err(error: e): { why = "it was refused: " + e.message(); }
+        };
+        found.add(name: "glTF document read: a file of no meshes gives none", why: give why);
+    }
+    // its buffers' files, through the resolver, as parse reads them, and none of its images', which parse reads after
+    // them, an image the resolver cannot give refusing nothing
+    {
+        FakeFiles read = FakeFiles.make();
+        FakeFiles parsed = FakeFiles.make();
+        DynamicArray<uint8> four = DynamicArray.empty();
+        for (isize i = 0; i < 4; i = i + 1) { four.add(item: cast<uint8>(i)); }
+        read.hold(name: "a.bin", bytes: copy four);
+        parsed.hold(name: "a.bin", bytes: give four);
+        string json = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 4, \"uri\": \"a.bin\"}],"
+            + " \"images\": [{\"uri\": \"i.png\"}]}";
+        DynamicArray<uint8> bytes = textBytes(s: json);
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: bytes.view(), resolver: read);
+        Result<GLTF, GLTFError> p = loader.parse(bytes: bytes.view(), resolver: parsed);
+        string why = documentAlike(d: d, p: p);
+        string a = read.askedFor();
+        string b = parsed.askedFor();
+        if (a != "a.bin" || b != "a.bin|i.png") { why = why + "the document asked for '${a}', and parse for '${b}'"; }
+        found.add(name: "glTF document read: a document's buffers are read through the resolver as parse reads them, and none of its images, which parse reads after them",
+                  why: give why);
+    }
+}
+
+// Every way a file is refused before anything is built, each refused by the document as parse refuses it: the same kind,
+// at the same pointer, in the same words.
+unsafe fn void gltfDocumentRefusalCases(ref Verdicts found) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    NoFiles none = NoFiles.make();
+    DynamicArray<string> labels = DynamicArray.empty();
+    DynamicArray<DynamicArray<uint8>> files = DynamicArray.empty();
+    string v2 = "\"asset\": {\"version\": \"2.0\"}";
+    string four = "\"buffers\": [{\"byteLength\": 4, \"uri\": \"data:application/octet-stream;base64,AQIDBA==\"}]";
+    // the container
+    {
+        DynamicArray<uint8> empty = DynamicArray.empty();
+        DynamicArray<uint8> b = glb(json: "{" + v2 + "}", bin: empty);
+        b[8] = b[8] + 4;
+        labels.add(item: "a .glb's length not its file's");
+        files.add(item: give b);
+    }
+    // the JSON
+    {
+        DynamicArray<uint8> b = DynamicArray.empty();
+        b.add(item: 0x7B);
+        b.add(item: 0xFF);
+        b.add(item: 0x7D);
+        labels.add(item: "JSON that is not UTF-8");
+        files.add(item: give b);
+    }
+    labels.add(item: "text that is not JSON");
+    files.add(item: textBytes(s: "{\"asset\": "));
+    labels.add(item: "a member of the wrong type");
+    files.add(item: textBytes(s: "{\"asset\": {\"version\": 2}}"));
+    // the version and the extensions required
+    labels.add(item: "glTF 1.0");
+    files.add(item: textBytes(s: "{\"asset\": {\"version\": \"1.0\"}}"));
+    labels.add(item: "a minVersion past 2.0");
+    files.add(item: textBytes(s: "{\"asset\": {\"version\": \"2.1\", \"minVersion\": \"2.1\"}}"));
+    labels.add(item: "an extension required that the loader does not read");
+    files.add(item: textBytes(s: "{" + v2 + ", \"extensionsUsed\": [\"KHR_draco_mesh_compression\"],"
+                                + " \"extensionsRequired\": [\"KHR_draco_mesh_compression\"]}"));
+    // the buffers
+    labels.add(item: "a .gltf's buffer of no uri");
+    files.add(item: textBytes(s: "{" + v2 + ", \"buffers\": [{\"byteLength\": 4}]}"));
+    labels.add(item: "a buffer's file the resolver cannot give");
+    files.add(item: textBytes(s: "{" + v2 + ", \"buffers\": [{\"byteLength\": 4, \"uri\": \"gone.bin\"}]}"));
+    labels.add(item: "a buffer's data URI that is not base64");
+    files.add(item: textBytes(s: "{" + v2 + ", \"buffers\": [{\"byteLength\": 4, \"uri\": \"data:application/octet-stream;base64,*\"}]}"));
+    labels.add(item: "a byteLength past its data");
+    files.add(item: textBytes(s: "{" + v2 + ", \"buffers\": [{\"byteLength\": 8, \"uri\": \"data:application/octet-stream;base64,AQIDBA==\"}]}"));
+    // what the JSON names that it does not have
+    labels.add(item: "a node its own child");
+    files.add(item: textBytes(s: "{" + v2 + ", \"nodes\": [{\"children\": [0]}]}"));
+    labels.add(item: "a scene's node the file does not have");
+    files.add(item: textBytes(s: "{" + v2 + ", \"scenes\": [{\"nodes\": [3]}]}"));
+    labels.add(item: "a mesh's attribute naming an accessor the file does not have");
+    files.add(item: textBytes(s: "{" + v2 + ", \"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": 5}}]}]}"));
+    labels.add(item: "a camera of a type glTF does not have");
+    files.add(item: textBytes(s: "{" + v2 + ", \"cameras\": [{\"type\": \"fisheye\"}]}"));
+    labels.add(item: "a light of a type KHR_lights_punctual does not have");
+    files.add(item: textBytes(s: "{" + v2 + ", \"extensionsUsed\": [\"KHR_lights_punctual\"],"
+                                + " \"extensions\": {\"KHR_lights_punctual\": {\"lights\": [{\"type\": \"area\"}]}}}"));
+    labels.add(item: "a skin's joint the file does not have");
+    files.add(item: textBytes(s: "{" + v2 + ", \"skins\": [{\"joints\": [4]}]}"));
+    labels.add(item: "an animation's channel naming a sampler it does not have");
+    files.add(item: textBytes(s: "{" + v2 + ", \"nodes\": [{}], \"animations\": [{\"channels\": [{\"sampler\": 2,"
+                                + " \"target\": {\"node\": 0, \"path\": \"translation\"}}], \"samplers\": []}]}"));
+    labels.add(item: "a texture's image the file does not have");
+    files.add(item: textBytes(s: "{" + v2 + ", \"textures\": [{\"source\": 3}]}"));
+    // each bufferView and accessor held to what it points into
+    labels.add(item: "a bufferView past its buffer");
+    files.add(item: textBytes(s: "{" + v2 + ", " + four + ", \"bufferViews\": [{\"buffer\": 0, \"byteLength\": 8}]}"));
+    labels.add(item: "an accessor past its bufferView");
+    files.add(item: textBytes(s: "{" + v2 + ", " + four + ", \"bufferViews\": [{\"buffer\": 0, \"byteLength\": 4}],"
+                                + " \"accessors\": [{\"bufferView\": 0, \"componentType\": 5126, \"count\": 3, \"type\": \"VEC3\"}]}"));
+    string why = "";
+    for (isize i = 0; i < files.length(); i = i + 1) {
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: files[i].view(), resolver: none);
+        Result<GLTF, GLTFError> p = loader.parse(bytes: files[i].view(), resolver: none);
+        string differs = refusedAlike(d: d, p: p);
+        if (p.isOk()) { differs = differs + "parse read it; "; }
+        if (!differs.isEmpty()) { why = why + labels[i] + ": " + differs; }
+    }
+    isize n = files.length();
+    found.add(name: "glTF document read: each of ${n} files refused before building is refused by the document as parse refuses it, in its words",
+              why: give why);
+}
+
+// What only building a file finds: the document reads it, and parse refuses it.
+unsafe fn void gltfDocumentBuildCases(ref Verdicts found) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    NoFiles none = NoFiles.make();
+    {
+        Bin bin = Bin.make();
+        isize p = bin.floatsBounded(values: positions(n: 3), shape: "VEC3", size: 3);
+        DynamicArray<uint16> past = DynamicArray.empty();
+        past.add(item: 0);
+        past.add(item: 1);
+        past.add(item: 5);
+        isize x = bin.u16s(values: past, shape: "SCALAR", size: 1, normalized: false);
+        DynamicArray<uint8> file = bin.file(rest: "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}, \"indices\": ${x}}]}]");
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: file.view(), resolver: none);
+        Result<GLTF, GLTFError> r = loader.parse(bytes: file.view(), resolver: none);
+        found.add(name: "glTF document read: an index past its primitive's last vertex, which building finds, is read by the document and refused by parse",
+                  why: readThenRefused(d: d, p: r));
+    }
+    {
+        string prim = "\"primitives\": [{\"attributes\": {\"POSITION\": 0}, \"material\": 0}]";
+        Bin bin = Bin.make();
+        isize p = bin.floatsBounded(values: positions(n: 3), shape: "VEC3", size: 3);
+        DynamicArray<uint8> file = bin.file(rest: "\"meshes\": [{" + prim + "}], \"materials\": [{\"pbrMetallicRoughness\":"
+                                                  + " {\"baseColorFactor\": [1, 1, 1]}}]");
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: file.view(), resolver: none);
+        Result<GLTF, GLTFError> r = loader.parse(bytes: file.view(), resolver: none);
+        found.add(name: "glTF document read: a material's baseColorFactor of three numbers, which building finds, is read by the document and refused by parse",
+                  why: readThenRefused(d: d, p: r));
+    }
+}

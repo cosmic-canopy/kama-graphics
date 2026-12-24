@@ -18,6 +18,7 @@ import {
     graphics::Texture, graphics::TextureSource, graphics::ColorSpace, graphics::Wrapping,
     graphics::MagnificationTextureFilter, graphics::MinificationTextureFilter,
     graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFLoader, graphics::loaders::GLTFSeverity,
+    graphics::loaders::GLTFMaterial,
     Verdicts, Bin, parsedFile, quad,
 };
 export { gltfTextureCases, fourPng, gltfUvs, upQuad, fourFlipped };
@@ -122,19 +123,34 @@ fn string texelOf(const ref Optional<Image> held, isize x, isize y) {
     };
 }
 
+// Material `m`'s colour map, `map()`, which a standard and an unlit material both have.
+unsafe fn Optional<Shared<Texture>> colourMap(const ref GLTF g, isize m) {
+    return match (g.materials()[m]) { case Standard(material: s): s.map(); case Basic(material: b): b.map(); };
+}
+// Material `m`'s roughness, metalness and emissive maps; None for an unlit material, which has none.
+unsafe fn Optional<Shared<Texture>> roughMap(const ref GLTF g, isize m) {
+    return match (g.materials()[m]) { case Standard(material: s): s.roughnessMap(); case Basic(material: _): Optional::None; };
+}
+unsafe fn Optional<Shared<Texture>> metalMap(const ref GLTF g, isize m) {
+    return match (g.materials()[m]) { case Standard(material: s): s.metalnessMap(); case Basic(material: _): Optional::None; };
+}
+unsafe fn Optional<Shared<Texture>> glowMap(const ref GLTF g, isize m) {
+    return match (g.materials()[m]) { case Standard(material: s): s.emissiveMap(); case Basic(material: _): Optional::None; };
+}
+
 // Material `m`'s map, its settings in words: its name, colour space, flipY, filters, wraps, mip levels and size; "none"
 // where it has none.
 unsafe fn string mapOf(const ref GLTF g, isize m) {
     if (m >= g.materials().length()) { return "no material ${m}"; }
-    Optional<Shared<Texture>> map = g.materials()[m].map();
+    Optional<Shared<Texture>> map = colourMap(g: g, m: m);
     return described(map: map);
 }
 // Material `m`'s roughness and metalness maps: "none" where it has neither, "both" and the one texture's settings as
 // `described` gives them where both are one Texture, else each in turn.
 unsafe fn string dataMapsOf(const ref GLTF g, isize m) {
     if (m >= g.materials().length()) { return "no material ${m}"; }
-    Optional<Shared<Texture>> rough = g.materials()[m].roughnessMap();
-    Optional<Shared<Texture>> metal = g.materials()[m].metalnessMap();
+    Optional<Shared<Texture>> rough = roughMap(g: g, m: m);
+    Optional<Shared<Texture>> metal = metalMap(g: g, m: m);
     if (rough.isNone() && metal.isNone()) { return "none"; }
     bool one = match (rough) {
         case Some(value: r): match (metal) { case Some(value: x): sameObject(a: copy r, b: copy x); case None: false; };
@@ -146,7 +162,7 @@ unsafe fn string dataMapsOf(const ref GLTF g, isize m) {
 // Material `m`'s emissive map, its settings as `described` gives them; "none" where it has none.
 unsafe fn string glowOf(const ref GLTF g, isize m) {
     if (m >= g.materials().length()) { return "no material ${m}"; }
-    Optional<Shared<Texture>> map = g.materials()[m].emissiveMap();
+    Optional<Shared<Texture>> map = glowMap(g: g, m: m);
     return described(map: map);
 }
 // A texture's settings in words: its name, colour space, flipY, filters, wraps, mip levels and size; "none" for none.
@@ -172,7 +188,7 @@ unsafe fn string described(const ref Optional<Shared<Texture>> map) {
 
 // The texel at (`x`, `y`) of material `m`'s map's image, as `texelOf` gives it.
 unsafe fn string mapTexel(const ref GLTF g, isize m, isize x, isize y) {
-    Optional<Shared<Texture>> map = g.materials()[m].map();
+    Optional<Shared<Texture>> map = colourMap(g: g, m: m);
     match (map) {
         case Some(value: t): {
             Shared<TextureSource> src = t.source();
@@ -251,7 +267,36 @@ fn string eachTextureMaterial(isize n) {
     return out + "]";
 }
 
+// An unlit material's textures (kyoten's rendering.md § Decided, 2026-12-24, the owner's entry on unlit): its base
+// color texture of a PNG is its map, in sRGB, as r187 gives a MeshBasicMaterial its map (GLTFLoader.js:827-855); its
+// metallic-roughness, normal, occlusion and emissive textures, which the unlit model ignores, are neither made nor
+// decoded, r187 assigning none of them to it (:3772-3809), nor listed as undrawn.
+unsafe fn void unlitTextureCases(ref Verdicts found) {
+    Bin bin = Bin.make();
+    isize four = bin.rawView(data: fourPng(), members: "");
+    string broken = "data:image/png;base64," + brokenPngText();
+    string rest = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}, \"metallicRoughnessTexture\": {\"index\": 1}}, "
+        + "\"normalTexture\": {\"index\": 1}, \"occlusionTexture\": {\"index\": 1}, \"emissiveTexture\": {\"index\": 1}, "
+        + "\"extensions\": {\"KHR_materials_unlit\": {}}}], "
+        + "\"textures\": [{\"source\": 0, \"sampler\": 0}, {\"source\": 1}], \"samplers\": [{\"magFilter\": 9728, \"minFilter\": 9728}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}, {\"uri\": \"" + broken + "\"}]";
+    string why = "";
+    match (parsedFile(file: bin.file(rest: rest))) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            bool unlit = match (g.materials()[0]) { case Basic(material: _): true; case Standard(material: _): false; };
+            if (!unlit) { why = "its material is not unlit; "; }
+            why = why + expect(got: mapOf(g: g, m: 0), want: "'' srgb upright nearest nearest repeat repeat no-mips 2x2")
+                + expect(got: issuesNamed(g: g, code: "IMAGE_DATA_INVALID"), want: "")
+                + expect(got: pointersOf(g: g), want: "");
+        }
+    };
+    found.add(name: "glTF textures: an unlit material's base color texture of a PNG is its map, in sRGB, and its metallic-roughness, normal, occlusion and emissive textures, which the unlit model ignores, are neither decoded nor listed as undrawn",
+              why: give why);
+}
+
 unsafe fn void gltfTextureCases(ref Verdicts found) {
+    unlitTextureCases(found: ref found);
     found.add(name: "glTF textures: a base color texture of a PNG is its material's map, as r187's loadTexture makes it: in sRGB, its rows not flipped, sampled as its sampler says, named by its file, and not listed as undrawn",
               why: simpleTexture(path: "gltf/SimpleTexture/glTF/SimpleTexture.gltf", name: "testTexture.png"));
     found.add(name: "glTF textures: a base color texture of a PNG in a data uri is drawn alike, its name empty, as r187 names no data:image/ uri",
@@ -297,10 +342,10 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
             why = expect(got: mapOf(g: g, m: 0), want: "'first' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2")
                 + expect(got: mapOf(g: g, m: 2), want: "'four' srgb upright nearest linear-mipmap-linear repeat repeat mips 2x2")
                 + expect(got: mapTexel(g: g, m: 2, x: 1, y: 1), want: "255 255 255 255");
-            Optional<Shared<Texture>> a = g.materials()[0].map();
-            Optional<Shared<Texture>> b = g.materials()[1].map();
-            Optional<Shared<Texture>> c = g.materials()[2].map();
-            Optional<Shared<Texture>> d = g.materials()[3].map();
+            Optional<Shared<Texture>> a = colourMap(g: g, m: 0);
+            Optional<Shared<Texture>> b = colourMap(g: g, m: 1);
+            Optional<Shared<Texture>> c = colourMap(g: g, m: 2);
+            Optional<Shared<Texture>> d = colourMap(g: g, m: 3);
             match (a) {
                 case Some(value: ta): {
                     bool oneB = match (b) { case Some(value: tb): sameObject(a: copy ta, b: copy tb); case None: false; };
@@ -409,7 +454,7 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
             held = expect(got: dataMapsOf(g: g, m: 0), want: "both '' none upright nearest nearest repeat repeat no-mips 2x2")
                  + expect(got: mapOf(g: g, m: 0), want: "none")
                  + expect(got: pointersOf(g: g), want: "");
-            Optional<Shared<Texture>> rough = g.materials()[0].roughnessMap();
+            Optional<Shared<Texture>> rough = roughMap(g: g, m: 0);
             match (rough) {
                 case Some(value: t): {
                     Shared<TextureSource> src = t.source();
@@ -456,11 +501,11 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
                   + expect(got: dataMapsOf(g: g, m: 1), want: "both '' none upright linear linear-mipmap-linear repeat repeat mips 2x2")
                   + expect(got: dataMapsOf(g: g, m: 2), want: "both '' none upright linear linear-mipmap-linear repeat repeat mips 2x2")
                   + expect(got: pointersOf(g: g), want: "");
-            Optional<Shared<Texture>> colour = g.materials()[0].map();
-            Optional<Shared<Texture>> data1 = g.materials()[1].roughnessMap();
-            Optional<Shared<Texture>> data2 = g.materials()[2].metalnessMap();
-            Optional<Shared<Texture>> colour3 = g.materials()[3].map();
-            Optional<Shared<Texture>> data3 = g.materials()[3].roughnessMap();
+            Optional<Shared<Texture>> colour = colourMap(g: g, m: 0);
+            Optional<Shared<Texture>> data1 = roughMap(g: g, m: 1);
+            Optional<Shared<Texture>> data2 = metalMap(g: g, m: 2);
+            Optional<Shared<Texture>> colour3 = colourMap(g: g, m: 3);
+            Optional<Shared<Texture>> data3 = roughMap(g: g, m: 3);
             match (colour) {
                 case Some(value: c): {
                     match (data1) {
@@ -516,7 +561,7 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
                      + expect(got: mapOf(g: g, m: 0), want: "none")
                      + expect(got: dataMapsOf(g: g, m: 0), want: "none")
                      + expect(got: pointersOf(g: g), want: "");
-            Optional<Shared<Texture>> glow = g.materials()[0].emissiveMap();
+            Optional<Shared<Texture>> glow = glowMap(g: g, m: 0);
             match (glow) {
                 case Some(value: t): {
                     Shared<TextureSource> src = t.source();
@@ -543,10 +588,10 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
             sharedHeld = expect(got: glowOf(g: g, m: 0), want: "'' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2")
                        + expect(got: glowOf(g: g, m: 1), want: "'' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2")
                        + expect(got: pointersOf(g: g), want: "");
-            Optional<Shared<Texture>> colour = g.materials()[0].map();
-            Optional<Shared<Texture>> glow0 = g.materials()[0].emissiveMap();
-            Optional<Shared<Texture>> rough1 = g.materials()[1].roughnessMap();
-            Optional<Shared<Texture>> glow1 = g.materials()[1].emissiveMap();
+            Optional<Shared<Texture>> colour = colourMap(g: g, m: 0);
+            Optional<Shared<Texture>> glow0 = glowMap(g: g, m: 0);
+            Optional<Shared<Texture>> rough1 = roughMap(g: g, m: 1);
+            Optional<Shared<Texture>> glow1 = glowMap(g: g, m: 1);
             match (glow0) {
                 case Some(value: e0): {
                     bool one = match (colour) { case Some(value: c): sameObject(a: copy c, b: copy e0); case None: false; };

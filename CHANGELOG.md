@@ -5,6 +5,17 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Changed: the glTF loader's materials are a `GLTFMaterial`, and glTF's `KHR_materials_unlit` is drawn** (the owner,
+  kyoten's rendering.md § Decided, 2026-12-24, "Type in library, flag in kyoten"). `GLTF.materials()`,
+  `defaultMaterial()` and `GLTFPrimitive.material()` give a `GLTFMaterial`, typed, `Standard(material:)` a
+  `MeshStandardMaterial` or `Basic(material:)` a `MeshBasicMaterial`, its `material()` the `Shared<Material>` it draws
+  with, so a reader takes each case and none draws an unlit file lit; a program that held a
+  `Shared<MeshStandardMaterial>` from them matches on it. A material giving `KHR_materials_unlit`, whether or not
+  `extensionsUsed` lists it, is `Basic`, as three.js r187's loader makes it: its base colour, its base color texture as
+  its `map`, its sides and its vertex colours; its other textures are not decoded, and `notDrawn()` names none of them
+  nor its other material extensions, which the unlit model ignores. **A file requiring `KHR_materials_unlit` or
+  `KHR_materials_emissive_strength` is read,** as r187 and Godot read one. `GLTFMaterialExtension::Unlit` is gone,
+  `notDrawn()` naming twelve, and FEATURES.md's Unlit material row is built.
 - **Changed: `Material`'s `settings(into:)` is no `const fn`** (2026-12-24, kama 0.9.1126 and 0.9.1232; kyoten's
   FIRST-SLICE, question 44), so the package compiles on kama 0.9.1156 and later, whose KR-531 makes `const` deep through
   a copied `Shared`. A program's own material writes `fn void settings(ref MaterialSettings into)`. The renderer keeps

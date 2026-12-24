@@ -1250,7 +1250,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **the JSON, read into a typed schema.** What the loader does not read (`extras`, an unknown extension or member)
     is skipped;
   - **the asset's version:** glTF 2, of any minor version, with no `minVersion` past 2.0;
-  - **`extensionsRequired`:** each must be one the loader reads, `KHR_lights_punctual` so far;
+  - **`extensionsRequired`:** each must be one the loader reads: `KHR_lights_punctual`, `KHR_materials_unlit` and
+    `KHR_materials_emissive_strength` so far, as three.js r187 and Godot read a required one (kyoten's rendering.md
+    § Decided, 2026-12-24, the owner's entry on unlit);
   - **its buffers,** each from the BIN chunk, a data URI (base64, or its text with each `%XX` decoded) or a file
     through the resolver,
     and each at least its `byteLength`;
@@ -1359,8 +1361,17 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **`GLTF` gives the file's meshes and materials, each at the file's index,** as Bevy's `Gltf.meshes` and
   `Gltf.materials`, Godot's `GLTFState.get_meshes()` and `get_materials()`, and glTFast's `GetMeshes()` and
   `GetMaterial(index)` give them:
-  - **`materials()`:** material i at i, a `MeshStandardMaterial` of its factors as three.js's `loadMaterial` makes it,
-    each the one object every primitive naming it draws, so a change to it reaches each. `baseColorFactor` is its
+  - **`materials()`:** material i at i, a `GLTFMaterial`, typed, as `AttributeArray` holds a typed array, so a reader
+    takes each case and none draws an unlit file lit (kyoten's rendering.md § Decided, 2026-12-24, the owner's entry on
+    unlit): `Standard(material:)`, a `MeshStandardMaterial`, or `Basic(material:)`, the `MeshBasicMaterial` an unlit
+    material is drawn as. Its `material()` is the `Shared<Material>` it draws with, as a `Mesh` holds it. **A material
+    giving `KHR_materials_unlit`** (`{}` included, whether or not `extensionsUsed` lists it, as its other extensions are
+    read) is `Basic`, as r187's `GLTFMaterialsUnlitExtension` makes it (`GLTFLoader.js:821-855`): its `color` the
+    `baseColorFactor`, linear, its `map` its base color texture as below, its side as `doubleSided` says and its
+    `vertexColors` as below; the rest of the material, which the extension's spec makes "only fallbacks", is read for
+    its refusals and issues alone, and its metallic-roughness and emissive textures are not decoded. **Every other is
+    `Standard`,** a `MeshStandardMaterial` of its factors as three.js's `loadMaterial` makes it. Each is the one object
+    every primitive naming it draws, so a change to it reaches each. `baseColorFactor` is its
     `color` and `emissiveFactor` its `emissive`, both linear, as `Color.fromLinear` takes them; `metallicFactor` and
     `roughnessFactor` are its `metalness` and `roughness`, 1 each where the file gives none; its
     `KHR_materials_emissive_strength`'s `emissiveStrength` is its `emissiveIntensity`, 1 where it gives none, as r187's
@@ -1391,11 +1402,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     other than 0, or under a `KHR_texture_transform` the file lists in `extensionsUsed`, where r187 reads one, is no
     map, and `notDrawn()` lists it, as it lists every other map, a PNG that does not decode `IMAGE_DATA_INVALID` at the
     image in `issues()`;
-  - **`defaultMaterial()`:** glTF's default material, as three.js's `createDefaultMaterial` makes it (white, metalness
-    1, roughness 1, no emission, front faces), one for the file, which every primitive naming no material draws.
-    `None` when every primitive names one;
-  - **`meshes()`:** mesh i at i, a `GLTFMesh`: its `name()` as the file gives it, "" where none, and its
-    `primitives()` in order. Each `GLTFPrimitive` gives its `geometry()`, its `material()` and its `mode()`, a
+  - **`defaultMaterial()`:** glTF's default material, `Standard`, as three.js's `createDefaultMaterial` makes it (white,
+    metalness 1, roughness 1, no emission, front faces), one for the file, which every primitive naming no material
+    draws. `None` when every primitive names one;
+  - **`meshes()`:** mesh i at i, a `GLTFMesh`: its `name()` as the file gives it, "" where none, and its `primitives()`
+    in order. Each `GLTFPrimitive` gives its `geometry()`, its `material()`, a `GLTFMaterial`, and its `mode()`, a
     `GLTFMode` of glTF's seven, `Points` to `TriangleFan`.
 
   A primitive's geometry is made as three.js's `addPrimitiveAttributes` makes it: each attribute its accessor, read by
@@ -1480,10 +1491,13 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   draws, named, and then its extensions the loader does not draw, named, in the order the file first gives each, its
   point and spot lights, its skins and its animations, named, in that order, each once, whether or not a scene reaches
   it. The material extensions named are glTF-Validator's, but `KHR_materials_emissive_strength`, drawn as the
-  material's `emissiveIntensity`, and glTF-Transform's `KHR_materials_diffuse_transmission`, each whether or not
-  `extensionsUsed` lists it and its own texture maps named with it; one `extensionsRequired` lists refuses the file at
-  it, as every extension required but `KHR_lights_punctual` does. A camera or light `loadCameras()` or `loadLights()`
-  turned off is not listed. Each item is a `GLTFNotDrawn`:
+  material's `emissiveIntensity`, and `KHR_materials_unlit`, drawn as a `MeshBasicMaterial`, and glTF-Transform's
+  `KHR_materials_diffuse_transmission`, each whether or not `extensionsUsed` lists it and its own texture maps named
+  with it; one `extensionsRequired` lists refuses the file at it, as every extension required but the three the loader
+  reads does. **An unlit material names its alpha mode and a base color map not drawn alone:** its other texture maps
+  and material extensions, which the unlit model ignores, are drawn as the file means them, r187 drawing none of them
+  on a `MeshBasicMaterial` (`GLTFLoader.js:3690-3700`, `:3772-3809`) and Filament none of the extensions' lobes. A
+  camera or light `loadCameras()` or `loadLights()` turned off is not listed. Each item is a `GLTFNotDrawn`:
   - **`item()`, what it is, typed, a `GLTFUndrawn`,** with the file's index of it: `OrthographicCamera`, its
     `GLTFOrthographic` projection (`xmag`, `ymag`, `znear`, `zfar`); `PointLight` and `SpotLight`, its `GLTFPunctual`
     (`color`, linear, `intensity` and `range`, `None` where it reaches to infinity, white at 1 where the file gives
@@ -1493,7 +1507,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `GLTFTextureSlot` in glTF's order, `BaseColor`, `MetallicRoughness`, `Normal`, `Occlusion` or `Emissive`, and the
     texture it names; `MaterialExtension`, a material's, which, a `GLTFMaterialExtension` in the order of their names,
     `Anisotropy`, `Clearcoat`, `DiffuseTransmission`, `Dispersion`, `Ior`, `Iridescence`, `PbrSpecularGlossiness`,
-    `Retroreflection`, `Sheen`, `Specular`, `Transmission`, `Unlit` or `Volume`; `Skin` and `Animation`, its index
+    `Retroreflection`, `Sheen`, `Specular`, `Transmission` or `Volume`; `Skin` and `Animation`, its index
     alone;
   - **`pointer()`,** where the file holds it: `/cameras/i`, `/meshes/m/primitives/p`, `/meshes/m/primitives/p/targets`,
     `/materials/i`, a texture map's own, such as `/materials/i/normalTexture`, a material extension's, such as
@@ -1501,8 +1515,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `/animations/i`;
   - **`feature()`,** the test name of the FEATURES row that will draw it: `camera-ortho`, `light-point`, `light-spot`,
     `points`, `lines`, `morph-targets`, `alpha`, `texture-maps`, `normal-maps`, `material-physical`,
-    `material-specgloss`, `transmission` (a transmission, a volume or a diffuse transmission), `material-unlit`,
-    `skinning` or `clips`;
+    `material-specgloss`, `transmission` (a transmission, a volume or a diffuse transmission), `skinning` or `clips`;
   - **`what()` and `message()`:** "an orthographic camera" or "a material's KHR_materials_clearcoat", and the line the
     loader prints for it,
     `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`.
@@ -2476,7 +2489,9 @@ Firefox's WebGPU does.
   each node's glTF index, and each way a scene or a node can be wrong refused at its pointer); `glTF meshes:` and `glTF
   materials:` (the meshes and materials, `tests/src/gltf_meshes.kama`, on files it writes: each attribute under its
   name in its own type, an index, a strip and a fan made triangles, point and line primitives kept, each factor or its
-  default, a `KHR_materials_emissive_strength` its `emissiveIntensity`, listed or not, glTF's default material,
+  default, a `KHR_materials_emissive_strength` its `emissiveIntensity`, listed or not, a `KHR_materials_unlit` a
+  `MeshBasicMaterial` of its colour, its sides and its vertex colours, listed or not, a file requiring either read,
+  glTF's default material,
   `vertexColors` on where `COLOR_0` is drawn, a geometry and a material shared, each
   way a mesh or a material cannot be drawn as the file means it refused at its pointer, and what only breaks the
   validator's rules read as three.js reads it); `glTF mesh nodes:` and `glTF draws:` (a node's mesh in its scene,
@@ -2485,9 +2500,12 @@ Firefox's WebGPU does.
   and `primitiveIndexOf`; then on the GPU, a loaded quad drawn byte for byte as the same quad built by hand, plain and
   in vertex colours, a mesh two nodes use drawn at each, a mesh of a triangle list and a strip drawn each in its
   material, front faces alone, beside a point primitive that draws nothing yet, and a fan drawn as both its triangles
-  beside a line, a line loop and a line strip that draw nothing yet, and a PNG's base color texture drawn upright at
-  glTF's uvs byte for byte as the same quad built by hand with three.js's uvs and its rows flipped); `glTF textures:`
-  (a material's base color, metallic-roughness and emissive maps, `tests/src/gltf_textures.kama`: SimpleTexture of glTF's
+  beside a line, a line loop and a line strip that draw nothing yet, a PNG's base color texture drawn upright at
+  glTF's uvs byte for byte as the same quad built by hand with three.js's uvs and its rows flipped, and an unlit
+  material under a sun, its emissive white, drawn byte for byte as the same quad built by hand with a
+  `MeshBasicMaterial` of its colour); `glTF textures:` (a material's base color, metallic-roughness and emissive maps,
+  `tests/src/gltf_textures.kama`: an unlit material's base color map its `map`, its other textures neither decoded nor
+  listed; SimpleTexture of glTF's
   sample models, from its file and from a data URI, its settings, its texels and its name; each GL code of a sampler's
   and its defaults; one `Texture` for one image and one sampler and two sharing a source for two; a metallic-roughness
   map both the roughness and the metalness map, one `Texture` in no colour space, and TwoSidedPlane's; one image and
@@ -2570,8 +2588,7 @@ Firefox's WebGPU does.
     file's issues to glTF-Validator's npm build (`GLTF_VALIDATOR` names the package, 2.0.0-dev.3.10) and refuses the
     record of any that differ, but for four departures, each named as it is written:
     - `UNSUPPORTED_EXTENSION`, which each side names for what it does not read;
-    - a refusal at an extension the file requires and the loader does not read (KHR_draco_mesh_compression and
-      KHR_materials_unlit here);
+    - a refusal at an extension the file requires and the loader does not read (KHR_draco_mesh_compression here);
     - `NODE_SKINNED_MESH_PARENT_TRANSFORMS`, and `NODE_SKINNED_MESH_NON_ROOT` as a note, which the npm build predates
       (the validator's 2be17ea);
     - the `UNUSED_OBJECT` the npm build names at the accessors of `EXT_mesh_gpu_instancing`, which its source at

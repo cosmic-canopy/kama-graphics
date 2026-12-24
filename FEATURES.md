@@ -156,7 +156,7 @@ that kind needs.
 | Physical material | `MeshPhysicalMaterial`; glTF's `KHR_materials_*` | clearcoat, sheen, transmission, iridescence, anisotropy, dispersion, specular, IOR, volume, retroreflection | planned | viewer | material-physical | — |
 | Specular-glossiness | glTF's archived `KHR_materials_pbrSpecularGlossiness`; Godot's and glTFast's importers | converted to metal-roughness as it loads, as Godot's importer converts it | planned | viewer | material-specgloss | — |
 | Shadow catcher | `ShadowMaterial` | — | planned | viewer | material-shadow | — |
-| Unlit material | `MeshBasicMaterial`; glTF's `KHR_materials_unlit` | `MeshBasicMaterial`, its colour and map drawn unlit ✓ · glTF's `KHR_materials_unlit`, a glTF material drawn unlit | partial | editor | material-unlit | with editor |
+| Unlit material | `MeshBasicMaterial`; glTF's `KHR_materials_unlit` | `MeshBasicMaterial`, its colour and map drawn unlit · glTF's `KHR_materials_unlit`, a glTF material drawn unlit, `GLTFMaterial::Basic`, as three.js r187's loader makes it | built | editor | material-unlit | with editor |
 | Debug materials | `MeshNormalMaterial`, `MeshDepthMaterial`, `MeshDistanceMaterial`, `MeshMatcapMaterial` | — | planned | editor | material-debug | — |
 | Lambert and Phong materials | `MeshLambertMaterial`, `MeshPhongMaterial` | — | planned | headset | material-classic | — |
 | Toon material and outlines | `MeshToonMaterial`, `OutlineEffect` | outlines in screen space · inverted hulls | planned | asked | material-toon | — |

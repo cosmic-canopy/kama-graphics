@@ -7,11 +7,12 @@
 // scenes: each a `Group` of its nodes, each node a `Group` placed and named as three.js's `loadNode` and
 // `createUniqueName` make it, with which node each object came from. Its second part reads the meshes and materials,
 // typed by the file's index (kyoten's rendering.md § Decided, 2026-12-16): each primitive a `BufferGeometry` of its
-// accessors under three.js's names, and a `MeshStandardMaterial` of glTF's factors. An error names its kind and the
-// JSON pointer of the value at fault (RFC 6901), so a broken export is fixed where it is broken. A mesh is refused only
-// where it cannot be drawn as the file means it (rendering.md § Decided, 2026-12-16), and the rest is drawn as three.js
-// draws it. The rules that keep a hostile file harmless are the-mallow-man's: every length and index the document gives
-// is held to what it points into before anything is read through it, and a wrong one is refused, never a trap.
+// accessors under three.js's names, and a `GLTFMaterial`, a `MeshStandardMaterial` of glTF's factors or, unlit, a
+// `MeshBasicMaterial` (2026-12-24). An error names its kind and the JSON pointer of the value at fault (RFC 6901), so a
+// broken export is fixed where it is broken. A mesh is refused only where it cannot be drawn as the file means it
+// (rendering.md § Decided, 2026-12-16), and the rest is drawn as three.js draws it. The rules that keep a hostile file
+// harmless are the-mallow-man's: every length and index the document gives is held to what it points into before
+// anything is read through it, and a wrong one is refused, never a trap.
 
 import {
     std::collections::DynamicArray, std::collections::ConstView, std::collections::Map,
@@ -29,7 +30,8 @@ import {
     graphics::loaders::gltf::GltfAnimationJson, graphics::loaders::gltf::threeName, graphics::loaders::gltf::keyed, graphics::loaders::gltf::primitiveKey,
     graphics::loaders::gltf::meshesRefusal, graphics::loaders::gltf::materialOf,
     graphics::loaders::gltf::defaultMaterialOf,
-    graphics::BufferGeometry, graphics::MeshStandardMaterial, graphics::Mesh, graphics::TrianglesDrawMode, graphics::toTrianglesDrawMode,
+    graphics::BufferGeometry, graphics::MeshStandardMaterial, graphics::MeshBasicMaterial, graphics::Material, graphics::Mesh,
+    graphics::TrianglesDrawMode, graphics::toTrianglesDrawMode,
     graphics::BufferAttribute, graphics::AttributeArray, graphics::GeometryError, graphics::Group, graphics::Object3D,
     graphics::loaders::gltf::Refusal, graphics::loaders::gltf::parentsOf, graphics::loaders::gltf::scenesRefusal,
     graphics::loaders::gltf::skinsRefusal, graphics::loaders::gltf::animationsRefusal,
@@ -76,7 +78,7 @@ import {
     Resolver, AssetFiles, std::asset::read as readAsset,
 };
 export {
-    GLTFLoader, GLTF, GLTFParser, GLTFMesh, GLTFPrimitive, GLTFMode, GLTFNotDrawn,
+    GLTFLoader, GLTF, GLTFParser, GLTFMesh, GLTFPrimitive, GLTFMaterial, GLTFMode, GLTFNotDrawn,
     GLTFUndrawn, GLTFOrthographic, GLTFPunctual, GLTFRule, GLTFIssue, GLTFSeverity, GLTFTextureSlot,
     GLTFMaterialExtension,
 };
@@ -182,20 +184,34 @@ fn GLTFMode modeOf(int64 mode) {
 // change reaches each of them.
 type resource GLTFPrimitive {
     Shared<BufferGeometry> geo;
-    Shared<MeshStandardMaterial> look;
+    GLTFMaterial look;
     GLTFMode m;
 
     friend GLTFParser[holding];
 
-    unsafe ctor holding(Shared<BufferGeometry> geometry, Shared<MeshStandardMaterial> material, GLTFMode mode) {
+    unsafe ctor holding(Shared<BufferGeometry> geometry, GLTFMaterial material, GLTFMode mode) {
         this.geo = geometry;
         this.look = material;
         this.m = mode;
     }
 
     public unsafe const fn Shared<BufferGeometry> geometry() { return copy this.geo; }
-    public unsafe const fn Shared<MeshStandardMaterial> material() { return copy this.look; }
+    public unsafe const fn GLTFMaterial material() { return copy this.look; }
     public const fn GLTFMode mode() { return this.m; }
+}
+
+// A glTF material as the loader draws it (kyoten's rendering.md § Decided, 2026-12-24, the owner's entry on unlit):
+// `Standard`, a `MeshStandardMaterial` of glTF's metal-roughness, or `Basic`, the `MeshBasicMaterial` a material marked
+// `KHR_materials_unlit` is drawn as, as three.js r187's loader makes it (`GLTFLoader.js:821-825`). Typed, as
+// `AttributeArray` holds a typed array, so a reader takes each case and none draws an unlit file lit.
+type enum GLTFMaterial {
+    Standard(Shared<MeshStandardMaterial> material),
+    Basic(Shared<MeshBasicMaterial> material);
+
+    // The material it draws with, the object itself, as a `Mesh` holds it.
+    public unsafe const fn Shared<Material> material() {
+        return match (this) { case Standard(material: m): copy m; case Basic(material: m): copy m; };
+    }
 }
 
 // One glTF mesh, as Bevy's `GltfMesh`: its name as the file gives it, "" where none, and its primitives in order.
@@ -2740,15 +2756,14 @@ fn void dataBreaches(const ref string name, const ref BufferAttribute a, bool al
 // A file's meshes and materials as the loader built them, and glTF's default material where a primitive names none.
 type resource BuiltMeshes {
     DynamicArray<GLTFMesh> meshes;
-    DynamicArray<Shared<MeshStandardMaterial>> materials;
-    Optional<Shared<MeshStandardMaterial>> fallback;
+    DynamicArray<GLTFMaterial> materials;
+    Optional<GLTFMaterial> fallback;
 
     friend GLTFParser[holding, materialListMut];
     friend GLTF[meshList, materialList, defaultOne];
     friend scenesOf[meshList, objectOf];
 
-    ctor holding(DynamicArray<GLTFMesh> meshes, DynamicArray<Shared<MeshStandardMaterial>> materials,
-                 Optional<Shared<MeshStandardMaterial>> fallback) {
+    ctor holding(DynamicArray<GLTFMesh> meshes, DynamicArray<GLTFMaterial> materials, Optional<GLTFMaterial> fallback) {
         this.meshes = give meshes;
         this.materials = give materials;
         this.fallback = give fallback;
@@ -2771,16 +2786,16 @@ type resource BuiltMeshes {
         };
         if (triangles) {
             Shared<Mesh> made = new Mesh.make(geometry: this.meshes[mesh].primitivesHeld()[primitive].geometry(),
-                                              material: this.meshes[mesh].primitivesHeld()[primitive].material());
+                                              material: this.meshes[mesh].primitivesHeld()[primitive].material().material());
             return made;
         }
         Shared<Group> standing = new Group.make();
         return standing;
     }
-    const fn const ref DynamicArray<Shared<MeshStandardMaterial>> materialList() { return this.materials; }
+    const fn const ref DynamicArray<GLTFMaterial> materialList() { return this.materials; }
     // Its materials, to be written: the loader sets each one's maps once its textures are made.
-    fn ref DynamicArray<Shared<MeshStandardMaterial>> materialListMut() { return this.materials; }
-    unsafe const fn Optional<Shared<MeshStandardMaterial>> defaultOne() { return copy this.fallback; }
+    fn ref DynamicArray<GLTFMaterial> materialListMut() { return this.materials; }
+    unsafe const fn Optional<GLTFMaterial> defaultOne() { return copy this.fallback; }
 }
 
 // The largest value an index of this type holds, which glTF reserves for primitive restart: of an index `setIndex` took,
@@ -2949,36 +2964,46 @@ type resource GLTFParser {
                 map = this.textureFor(texture: t, space: TextureColorSpace::SRGB, types: types, sources: ref sources,
                                       tried: ref tried, keys: ref keys, made: ref made, out: ref out);
             }
-            Optional<Shared<Texture>> both = Optional::None;
-            if (drawable(info: data, transforms: transforms)) {
-                isize t = match (data) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
-                both = this.textureFor(texture: t, space: TextureColorSpace::None, types: types, sources: ref sources,
-                                       tried: ref tried, keys: ref keys, made: ref made, out: ref out);
-            }
-            Optional<Shared<Texture>> glow = Optional::None;
-            if (drawable(info: emission, transforms: transforms)) {
-                isize t = match (emission) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
-                glow = this.textureFor(texture: t, space: TextureColorSpace::SRGB, types: types, sources: ref sources,
-                                       tried: ref tried, keys: ref keys, made: ref made, out: ref out);
-            }
-            DrawnMaps these = DrawnMaps.of(baseColor: map.isSome(), metallicRoughness: both.isSome(), emissive: glow.isSome());
-            Shared<MeshStandardMaterial> material = copy meshes.materialListMut()[m];
-            match (give map) {
-                case Some(value: x): { material.mapMut() = Optional::Some(value: give x); }
-                case None: { }
-            };
-            match (give both) {
-                case Some(value: x): {
-                    material.roughnessMapMut() = Optional::Some(value: copy x);
-                    material.metalnessMapMut() = Optional::Some(value: give x);
+            bool madeColour = map.isSome();
+            match (meshes.materialListMut()[m]) {
+                case Standard(material: s): {
+                    Optional<Shared<Texture>> both = Optional::None;
+                    if (drawable(info: data, transforms: transforms)) {
+                        isize t = match (data) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
+                        both = this.textureFor(texture: t, space: TextureColorSpace::None, types: types, sources: ref sources,
+                                               tried: ref tried, keys: ref keys, made: ref made, out: ref out);
+                    }
+                    Optional<Shared<Texture>> glow = Optional::None;
+                    if (drawable(info: emission, transforms: transforms)) {
+                        isize t = match (emission) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
+                        glow = this.textureFor(texture: t, space: TextureColorSpace::SRGB, types: types, sources: ref sources,
+                                               tried: ref tried, keys: ref keys, made: ref made, out: ref out);
+                    }
+                    drawn.add(item: DrawnMaps.of(baseColor: madeColour, metallicRoughness: both.isSome(), emissive: glow.isSome()));
+                    match (give map) {
+                        case Some(value: x): { s.mapMut() = Optional::Some(value: give x); }
+                        case None: { }
+                    };
+                    match (give both) {
+                        case Some(value: x): {
+                            s.roughnessMapMut() = Optional::Some(value: copy x);
+                            s.metalnessMapMut() = Optional::Some(value: give x);
+                        }
+                        case None: { }
+                    };
+                    match (give glow) {
+                        case Some(value: x): { s.emissiveMapMut() = Optional::Some(value: give x); }
+                        case None: { }
+                    };
                 }
-                case None: { }
+                case Basic(material: b): {
+                    drawn.add(item: DrawnMaps.of(baseColor: madeColour, metallicRoughness: false, emissive: false));
+                    match (give map) {
+                        case Some(value: x): { b.mapMut() = Optional::Some(value: give x); }
+                        case None: { }
+                    };
+                }
             };
-            match (give glow) {
-                case Some(value: x): { material.emissiveMapMut() = Optional::Some(value: give x); }
-                case None: { }
-            };
-            drawn.add(item: these);
         }
         return drawn;
     }
@@ -3216,15 +3241,15 @@ type resource GLTFParser {
     // glTF's default material, one for the file, where a primitive names none. A material a primitive with `COLOR_0`
     // draws has `vertexColors` on, where r187 draws a copy of it: a geometry with no colour draws as with it off.
     unsafe const fn Result<BuiltMeshes, GLTFError> buildMeshes(ref Uses uses, ref AccessorData data, ref DynamicArray<GLTFIssue> issues) {
-        DynamicArray<Shared<MeshStandardMaterial>> materials = DynamicArray.empty();
+        DynamicArray<GLTFMaterial> materials = DynamicArray.empty();
         for (isize i = 0; i < this.f.document().materialCount(); i = i + 1) {
-            Result<Shared<MeshStandardMaterial>, Refusal> made = materialOf(json: this.f.document().materialAt(at: i), index: i);
+            Result<GLTFMaterial, Refusal> made = materialOf(json: this.f.document().materialAt(at: i), index: i);
             match (give made) {
                 case Ok(value: x): { materials.add(item: give x); }
                 case Err(error: e): { return Result::Err(error: failed(kind: GLTFErrorKind::Invalid, pointer: e.pointer(), detail: e.message())); }
             };
         }
-        Optional<Shared<MeshStandardMaterial>> fallback = Optional::None;
+        Optional<GLTFMaterial> fallback = Optional::None;
         Map<string, isize> keys = Map.empty();
         DynamicArray<Shared<BufferGeometry>> geometries = DynamicArray.empty();
         DynamicArray<DynamicArray<Breach>> breached = DynamicArray.empty();
@@ -3276,12 +3301,19 @@ type resource GLTFParser {
                                      data: ref data, issues: ref issues);
                 bool coloured = this.f.document().meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "COLOR_0");
                 Optional<int64> named = this.f.document().meshAt(at: m).primitiveList()[j].materialIndex();
-                if (named.isNone() && fallback.isNone()) { fallback = Optional::Some(value: defaultMaterialOf()); }
-                Shared<MeshStandardMaterial> material = match (named) {
+                if (named.isNone() && fallback.isNone()) {
+                    fallback = Optional::Some(value: GLTFMaterial::Standard(material: defaultMaterialOf()));
+                }
+                GLTFMaterial material = match (named) {
                     case Some(value: x): copy materials[cast<isize>(x)];
-                    case None: match (fallback) { case Some(value: d): copy d; case None: defaultMaterialOf(); };
+                    case None: match (fallback) { case Some(value: d): copy d; case None: GLTFMaterial::Standard(material: defaultMaterialOf()); };
                 };
-                if (coloured) { material.vertexColorsMut() = true; }
+                if (coloured) {
+                    match (material) {
+                        case Standard(material: s): { s.vertexColorsMut() = true; }
+                        case Basic(material: b): { b.vertexColorsMut() = true; }
+                    };
+                }
                 GLTFMode mode = modeOf(mode: this.f.document().meshAt(at: m).primitiveList()[j].modeNumber());
                 prims.add(item: GLTFPrimitive.holding(geometry: give geometry, material: give material, mode: mode));
             }
@@ -3618,10 +3650,11 @@ type enum GLTFTextureSlot { BaseColor, MetallicRoughness, Normal, Occlusion, Emi
 
 // Which of the material extensions the loader reads and does not draw yet one is, in the order of their names (kyoten's
 // rendering.md § Decided, 2026-12-24): glTF-Validator's, but `KHR_materials_emissive_strength`, drawn as the material's
-// `emissiveIntensity`, and glTF-Transform's `KHR_materials_diffuse_transmission`.
+// `emissiveIntensity`, and `KHR_materials_unlit`, drawn as a `MeshBasicMaterial`, and glTF-Transform's
+// `KHR_materials_diffuse_transmission`.
 type enum GLTFMaterialExtension {
     Anisotropy, Clearcoat, DiffuseTransmission, Dispersion, Ior, Iridescence, PbrSpecularGlossiness, Retroreflection,
-    Sheen, Specular, Transmission, Unlit, Volume
+    Sheen, Specular, Transmission, Volume
 }
 
 // What the loader read that the library does not draw yet, typed, each with the file's index of what it is: an
@@ -5356,7 +5389,8 @@ fn void mapNamed(const ref Optional<GltfTextureInfoJson> info, isize material, G
 
 // The material extension named `name` that the loader reads and does not draw yet, where it is one (kyoten's
 // rendering.md § Decided, 2026-12-24): each of glTF-Validator's but `KHR_materials_emissive_strength`, drawn as the
-// material's `emissiveIntensity`, and glTF-Transform's `KHR_materials_diffuse_transmission`.
+// material's `emissiveIntensity`, and `KHR_materials_unlit`, drawn as a `MeshBasicMaterial`, and glTF-Transform's
+// `KHR_materials_diffuse_transmission`.
 fn Optional<GLTFMaterialExtension> undrawnExtensionNamed(const ref string name) {
     if (name == "KHR_materials_anisotropy") { return Optional::Some(value: GLTFMaterialExtension::Anisotropy); }
     if (name == "KHR_materials_clearcoat") { return Optional::Some(value: GLTFMaterialExtension::Clearcoat); }
@@ -5369,14 +5403,13 @@ fn Optional<GLTFMaterialExtension> undrawnExtensionNamed(const ref string name) 
     if (name == "KHR_materials_sheen") { return Optional::Some(value: GLTFMaterialExtension::Sheen); }
     if (name == "KHR_materials_specular") { return Optional::Some(value: GLTFMaterialExtension::Specular); }
     if (name == "KHR_materials_transmission") { return Optional::Some(value: GLTFMaterialExtension::Transmission); }
-    if (name == "KHR_materials_unlit") { return Optional::Some(value: GLTFMaterialExtension::Unlit); }
     if (name == "KHR_materials_volume") { return Optional::Some(value: GLTFMaterialExtension::Volume); }
     return Optional::None;
 }
 
 // The test name of the FEATURES row that will draw material extension `e`: `transmission` for the transmission, the
-// volume and the diffuse transmission, `material-unlit` for the unlit, `material-specgloss` for the archived
-// specular-glossiness, and `material-physical` for the rest.
+// volume and the diffuse transmission, `material-specgloss` for the archived specular-glossiness, and
+// `material-physical` for the rest.
 fn string extensionRow(GLTFMaterialExtension e) {
     return match (e) {
         case Anisotropy: "material-physical";
@@ -5390,7 +5423,6 @@ fn string extensionRow(GLTFMaterialExtension e) {
         case Sheen: "material-physical";
         case Specular: "material-physical";
         case Transmission: "transmission";
-        case Unlit: "material-unlit";
         case Volume: "transmission";
     };
 }
@@ -5469,16 +5501,21 @@ fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, 
             out.add(item: GLTFNotDrawn.holding(item: GLTFUndrawn::AlphaBlend(material: i), pointer: "/materials/${i}",
                                                feature: "alpha", what: "a material of alphaMode BLEND"));
         }
+        // an unlit material's other maps and extensions are not named: the unlit model ignores them, r187 drawing none
+        // of them on a MeshBasicMaterial (GLTFLoader.js:3690-3700, :3772-3809) and Filament none of the extensions'
+        // lobes (AssetLoader.cpp:1610-1619), so each is drawn as the file means it (2026-12-24)
+        bool unlit = json.materialAt(at: i).isUnlit();
         match (json.materialAt(at: i).pbr()) {
             case Some(value: pbr): {
                 if (!drawn[i].baseColor) { mapNamed(info: pbr.baseColorMap(), material: i, slot: GLTFTextureSlot::BaseColor, out: ref out); }
-                if (!drawn[i].metallicRoughness) {
+                if (!unlit && !drawn[i].metallicRoughness) {
                     mapNamed(info: pbr.metallicRoughnessMap(), material: i, slot: GLTFTextureSlot::MetallicRoughness,
                              out: ref out);
                 }
             }
             case None: { }
         };
+        if (unlit) { continue; }
         mapNamed(info: json.materialAt(at: i).normalMap(), material: i, slot: GLTFTextureSlot::Normal, out: ref out);
         mapNamed(info: json.materialAt(at: i).occlusionMap(), material: i, slot: GLTFTextureSlot::Occlusion,
                  out: ref out);
@@ -6009,10 +6046,10 @@ type resource GLTF {
     public const fn const ref DynamicArray<GLTFMesh> meshes() { return this.ms.meshList(); }
     // The file's materials, material i at i, each the object every primitive naming it draws, as Bevy's
     // `Gltf.materials` and three.js's `parser.getDependency( 'material', i )` give them.
-    public const fn const ref DynamicArray<Shared<MeshStandardMaterial>> materials() { return this.ms.materialList(); }
+    public const fn const ref DynamicArray<GLTFMaterial> materials() { return this.ms.materialList(); }
     // glTF's default material, which every primitive naming no material draws, as r187's `createDefaultMaterial` and
     // glTFast's `GetDefaultMaterial()`; None when every primitive names one.
-    public unsafe const fn Optional<Shared<MeshStandardMaterial>> defaultMaterial() { return this.ms.defaultOne(); }
+    public unsafe const fn Optional<GLTFMaterial> defaultMaterial() { return this.ms.defaultOne(); }
 
     // Each camera the file's scenes hold that the library draws, a `PerspectiveCamera`: one for each node that uses a
     // camera, and in each scene that holds the node, in the order the scenes are walked, each node before its children,

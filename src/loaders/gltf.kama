@@ -2742,7 +2742,7 @@ type resource BuiltMeshes {
     DynamicArray<Shared<MeshStandardMaterial>> materials;
     Optional<Shared<MeshStandardMaterial>> fallback;
 
-    friend GLTFParser[holding, materialList];
+    friend GLTFParser[holding, materialListMut];
     friend GLTF[meshList, materialList, defaultOne];
     friend scenesOf[meshList, objectOf];
 
@@ -2777,6 +2777,8 @@ type resource BuiltMeshes {
         return standing;
     }
     const fn const ref DynamicArray<Shared<MeshStandardMaterial>> materialList() { return this.materials; }
+    // Its materials, to be written: the loader sets each one's maps once its textures are made.
+    fn ref DynamicArray<Shared<MeshStandardMaterial>> materialListMut() { return this.materials; }
     unsafe const fn Optional<Shared<MeshStandardMaterial>> defaultOne() { return copy this.fallback; }
 }
 
@@ -2917,9 +2919,11 @@ type resource GLTFParser {
     // and an image of another type, or a PNG that does not decode, makes no map. Nor does a map of a TEXCOORD other
     // than 0, or under a KHR_texture_transform where the file lists it in extensionsUsed, as r187 reads one, which the
     // renderer does not draw yet. A PNG that does not decode is IMAGE_DATA_INVALID at its image, once, added to `out`,
-    // and the load goes on, as r187's and Godot's do (the owner, kyoten's rendering.md § Decided, 2026-12-22).
-    unsafe const fn DynamicArray<DrawnMaps> textureMaps(const ref DynamicArray<string> types, const ref BuiltMeshes meshes,
-                                                        ref DynamicArray<GLTFIssue> out) {
+    // and the load goes on, as r187's and Godot's do (the owner, kyoten's rendering.md § Decided, 2026-12-22). It writes
+    // the materials, so it takes the meshes by `ref` and is no `const fn`: since kama 0.9.1156 (KR-531) a handle copied
+    // out of a `const` place is read-only, and a map set through one is refused.
+    unsafe fn DynamicArray<DrawnMaps> textureMaps(const ref DynamicArray<string> types, ref BuiltMeshes meshes,
+                                                  ref DynamicArray<GLTFIssue> out) {
         DynamicArray<DrawnMaps> drawn = DynamicArray.empty();
         DynamicArray<Optional<Shared<TextureSource>>> sources = DynamicArray.empty();
         DynamicArray<bool> tried = DynamicArray.empty();
@@ -2957,7 +2961,7 @@ type resource GLTFParser {
                                        tried: ref tried, keys: ref keys, made: ref made, out: ref out);
             }
             DrawnMaps these = DrawnMaps.of(baseColor: map.isSome(), metallicRoughness: both.isSome(), emissive: glow.isSome());
-            Shared<MeshStandardMaterial> material = copy meshes.materialList()[m];
+            Shared<MeshStandardMaterial> material = copy meshes.materialListMut()[m];
             match (give map) {
                 case Some(value: x): { material.mapMut() = Optional::Some(value: give x); }
                 case None: { }
@@ -2987,11 +2991,12 @@ type resource GLTFParser {
     // texture, else its image, else its image's uri but a data:image/ one, its sampler's filters and wraps as
     // `magnifyOf`, `minifyOf` and `wrapOf` read them, its mip levels made where its minFilter reads them, and read in
     // `space`, as `assignTexture` sets a map's. None where its image is not a PNG that decodes, one that does not
-    // IMAGE_DATA_INVALID at it in `out`.
-    unsafe const fn Optional<Shared<Texture>> textureFor(isize texture, TextureColorSpace space, const ref DynamicArray<string> types,
-                                                         ref DynamicArray<Optional<Shared<TextureSource>>> sources,
-                                                         ref DynamicArray<bool> tried, ref DynamicArray<int64> keys,
-                                                         ref DynamicArray<Shared<Texture>> made, ref DynamicArray<GLTFIssue> out) {
+    // IMAGE_DATA_INVALID at it in `out`. No `const fn`, so the texture it gives is writable, as the material it is set
+    // on takes it.
+    unsafe fn Optional<Shared<Texture>> textureFor(isize texture, TextureColorSpace space, const ref DynamicArray<string> types,
+                                                   ref DynamicArray<Optional<Shared<TextureSource>>> sources,
+                                                   ref DynamicArray<bool> tried, ref DynamicArray<int64> keys,
+                                                   ref DynamicArray<Shared<Texture>> made, ref DynamicArray<GLTFIssue> out) {
         Optional<int64> source = this.f.document().textureAt(at: texture).sourceIndex();
         Optional<int64> sampler = this.f.document().textureAt(at: texture).samplerIndex();
         int64 s = match (source) { case Some(value: x): x; case None: { return Optional::None; } };
@@ -6034,7 +6039,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfFile file, DynamicArray<ImageBytes> 
         case None: { }
     };
     textureTypeIssues(json: parser.document(), types: types, out: ref issues);
-    DynamicArray<DrawnMaps> drawn = parser.textureMaps(types: types, meshes: kept, out: ref issues);
+    DynamicArray<DrawnMaps> drawn = parser.textureMaps(types: types, meshes: ref kept, out: ref issues);
     DynamicArray<GLTFNotDrawn> undrawn = notDrawnOf(json: parser.document(), cameras: cameras, lights: lights, drawn: drawn);
     BuiltScenes scenes = scenesOf(json: parser.document(), meshes: ref kept, cameras: cameras, lights: lights);
     return Result::Ok(value: GLTF.made(parser: give parser, scenes: give scenes, meshes: give kept,

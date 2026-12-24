@@ -74,6 +74,30 @@ for the queue after each render held the same run at 335 MB: a queue, not a leak
 - **Done:** 10,000 frames drawn with no surface, natively, debug and release, at memory that stops growing, red first
   without the bound; and kyoten's long `--no-window` run ending with 0.
 
+<a id="arrays-let-go"></a>
+## GFX-23: a geometry's arrays let go once uploaded
+
+**What drives it:** kyoten's hundredth session (its `docs/design/content-delivery-tool.md` § Decided, 2026-12-24,
+question 45, (A); its owner: "Go with the event list as recommended, plus the four rows"). kyoten's platform builds a
+geometry for each primitive of a model from a copy the render list carries, while the world keeps its own copy, so a
+model is held twice on the CPU and once on the GPU. A geometry keeps its arrays once uploaded (`BufferGeometry`'s
+`attrs`, `GeometryGpu` beside them), as three.js r188's does by default, and the platform reads them no more.
+
+- **What it builds:** a geometry's switch, kept by default and turned off as a texture source's `keepsImageMut()` is
+  (SPEC § Textures), which lets each array go once every device drawing the geometry has it uploaded. Whatever the
+  library reads from the positions, such as GFX-2's bounds for frustum culling, is computed before they go. A renderer
+  that would upload it again, on another device or laid out another way, draws nothing with it and says so once, as a
+  texture whose image was let go does (SPEC § Misuse), until the program gives it new arrays.
+- **The peers:** three.js r188 keeps them and offers `onUpload` to free them (`src/core/BufferAttribute.js:640-653`);
+  Filament's gltfio frees its copy with `releaseSourceData()` (`libs/gltfio/include/gltfio/FilamentAsset.h:236`), and
+  a vertex buffer takes a moved `BufferDescriptor`, freed once uploaded; Bevy's mesh with
+  `RenderAssetUsages::RENDER_WORLD` alone keeps only its metadata (`crates/bevy_asset/src/render_asset.rs`); Unity's
+  mesh with Read/Write off, its importer's default, is "removed from CPU-addressable memory" once uploaded; Godot's
+  `ArrayMesh` keeps none and reads the GPU back (`servers/rendering/renderer_rd/storage_rd/mesh_storage.cpp:670-681`).
+- **Done:** a geometry with the switch off holds no array once drawn, natively and on the web, debug and release, red
+  first, and one drawn again on a second device draws nothing and says so once; kyoten's platform turns it off for a
+  model's meshes.
+
 <a id="viewer"></a>
 ## GFX-3: a product viewer
 

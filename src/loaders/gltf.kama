@@ -78,6 +78,7 @@ import {
 export {
     GLTFLoader, GLTF, GLTFParser, GLTFMesh, GLTFPrimitive, GLTFMode, GLTFNotDrawn,
     GLTFUndrawn, GLTFOrthographic, GLTFPunctual, GLTFRule, GLTFIssue, GLTFSeverity, GLTFTextureSlot,
+    GLTFMaterialExtension,
 };
 
 // Where an accessor's values are in a buffer: from `first`, an element each `stride` bytes, its `size` values in
@@ -3615,13 +3616,22 @@ type value GLTFPunctual {
 // metallic-roughness textures, then its normal, occlusion and emissive textures.
 type enum GLTFTextureSlot { BaseColor, MetallicRoughness, Normal, Occlusion, Emissive }
 
+// Which of the material extensions the loader reads and does not draw yet one is, in the order of their names (kyoten's
+// rendering.md § Decided, 2026-12-24): glTF-Validator's, but `KHR_materials_emissive_strength`, drawn as the material's
+// `emissiveIntensity`, and glTF-Transform's `KHR_materials_diffuse_transmission`.
+type enum GLTFMaterialExtension {
+    Anisotropy, Clearcoat, DiffuseTransmission, Dispersion, Ior, Iridescence, PbrSpecularGlossiness, Retroreflection,
+    Sheen, Specular, Transmission, Unlit, Volume
+}
+
 // What the loader read that the library does not draw yet, typed, each with the file's index of what it is: an
 // orthographic camera, its projection; a point or spot light, its colour, intensity and range, and a spot's cone, 0 to
 // π/4 where the file gives none, in radians from its axis; a POINTS primitive, and a LINES, LINE_LOOP or LINE_STRIP one
 // with its mode, whose geometry `GLTF.meshes()` gives; a MASK material, its `alphaCutoff`, 0.5 where the file gives
 // none, and a BLEND one, each material drawn opaque until the renderer draws alpha; and, each named alone until the
-// step that draws it reads it whole (kyoten's rendering.md § Decided, 2026-12-17), a primitive's morph targets, how
-// many, a material's texture map, which and the texture it names, a skin and an animation.
+// step that draws it reads it whole (kyoten's rendering.md § Decided, 2026-12-17 and 2026-12-24), a primitive's morph
+// targets, how many, a material's texture map, which and the texture it names, a material's extension, which, its own
+// texture maps named with it, a skin and an animation.
 type enum GLTFUndrawn {
     OrthographicCamera(isize camera, GLTFOrthographic projection),
     PointLight(isize light, GLTFPunctual punctual),
@@ -3632,6 +3642,7 @@ type enum GLTFUndrawn {
     AlphaMask(isize material, float32 alphaCutoff),
     AlphaBlend(isize material),
     TextureMap(isize material, GLTFTextureSlot slot, isize texture),
+    MaterialExtension(isize material, GLTFMaterialExtension extension),
     Skin(isize skin),
     Animation(isize animation)
 }
@@ -3647,6 +3658,7 @@ type resource GLTFNotDrawn {
 
     friend notDrawnOf[holding];
     friend mapNamed[holding];
+    friend extensionsNamed[holding];
 
     ctor holding(GLTFUndrawn item, string pointer, string feature, string what) {
         this.it = item;
@@ -5342,13 +5354,71 @@ fn void mapNamed(const ref Optional<GltfTextureInfoJson> info, isize material, G
     };
 }
 
+// The material extension named `name` that the loader reads and does not draw yet, where it is one (kyoten's
+// rendering.md § Decided, 2026-12-24): each of glTF-Validator's but `KHR_materials_emissive_strength`, drawn as the
+// material's `emissiveIntensity`, and glTF-Transform's `KHR_materials_diffuse_transmission`.
+fn Optional<GLTFMaterialExtension> undrawnExtensionNamed(const ref string name) {
+    if (name == "KHR_materials_anisotropy") { return Optional::Some(value: GLTFMaterialExtension::Anisotropy); }
+    if (name == "KHR_materials_clearcoat") { return Optional::Some(value: GLTFMaterialExtension::Clearcoat); }
+    if (name == "KHR_materials_diffuse_transmission") { return Optional::Some(value: GLTFMaterialExtension::DiffuseTransmission); }
+    if (name == "KHR_materials_dispersion") { return Optional::Some(value: GLTFMaterialExtension::Dispersion); }
+    if (name == "KHR_materials_ior") { return Optional::Some(value: GLTFMaterialExtension::Ior); }
+    if (name == "KHR_materials_iridescence") { return Optional::Some(value: GLTFMaterialExtension::Iridescence); }
+    if (name == "KHR_materials_pbrSpecularGlossiness") { return Optional::Some(value: GLTFMaterialExtension::PbrSpecularGlossiness); }
+    if (name == "KHR_materials_retroreflection") { return Optional::Some(value: GLTFMaterialExtension::Retroreflection); }
+    if (name == "KHR_materials_sheen") { return Optional::Some(value: GLTFMaterialExtension::Sheen); }
+    if (name == "KHR_materials_specular") { return Optional::Some(value: GLTFMaterialExtension::Specular); }
+    if (name == "KHR_materials_transmission") { return Optional::Some(value: GLTFMaterialExtension::Transmission); }
+    if (name == "KHR_materials_unlit") { return Optional::Some(value: GLTFMaterialExtension::Unlit); }
+    if (name == "KHR_materials_volume") { return Optional::Some(value: GLTFMaterialExtension::Volume); }
+    return Optional::None;
+}
+
+// The test name of the FEATURES row that will draw material extension `e`: `transmission` for the transmission, the
+// volume and the diffuse transmission, `material-unlit` for the unlit, `material-specgloss` for the archived
+// specular-glossiness, and `material-physical` for the rest.
+fn string extensionRow(GLTFMaterialExtension e) {
+    return match (e) {
+        case Anisotropy: "material-physical";
+        case Clearcoat: "material-physical";
+        case DiffuseTransmission: "transmission";
+        case Dispersion: "material-physical";
+        case Ior: "material-physical";
+        case Iridescence: "material-physical";
+        case PbrSpecularGlossiness: "material-specgloss";
+        case Retroreflection: "material-physical";
+        case Sheen: "material-physical";
+        case Specular: "material-physical";
+        case Transmission: "transmission";
+        case Unlit: "material-unlit";
+        case Volume: "transmission";
+    };
+}
+
+// Material `material`'s extensions the loader reads and does not draw yet, `names` in the order the file first gives
+// each, added to `out` at its pointer, each named alone, its own texture maps with it.
+fn void extensionsNamed(const ref DynamicArray<GltfExtensionName> names, isize material,
+                        ref DynamicArray<GLTFNotDrawn> out) {
+    for (isize k = 0; k < names.length(); k = k + 1) {
+        match (undrawnExtensionNamed(name: names[k].name())) {
+            case Some(value: e): {
+                string name = copy names[k].name();
+                out.add(item: GLTFNotDrawn.holding(item: GLTFUndrawn::MaterialExtension(material: material, extension: e),
+                                                   pointer: "/materials/${material}/extensions/${name}",
+                                                   feature: extensionRow(e: e), what: "a material's ${name}"));
+            }
+            case None: { }
+        };
+    }
+}
+
 // What the file holds that the library does not draw yet, each once, whether or not a scene reaches it, so nothing is
 // dropped silently (kyoten's rendering.md § Decided, 2026-12-14): its orthographic cameras where `cameras` says the
 // file's cameras are built, then its meshes' POINTS, LINES, LINE_LOOP and LINE_STRIP primitives, each primitive's morph
 // targets after it, then its MASK and BLEND materials, each material's texture maps after it but those `drawn` says
-// were made, then its point and spot
-// lights where `lights` says its lights are, then its skins, then its animations. For a file the refusals have held to
-// glTF's rules, so an orthographic camera has its projection and every number fits a float32.
+// were made, and then its extensions the loader does not draw (2026-12-24), then its point and spot lights where
+// `lights` says its lights are, then its skins, then its animations. For a file the refusals have held to glTF's rules,
+// so an orthographic camera has its projection and every number fits a float32.
 fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, bool lights, const ref DynamicArray<DrawnMaps> drawn) {
     DynamicArray<GLTFNotDrawn> out = DynamicArray.empty();
     if (cameras) {
@@ -5416,6 +5486,7 @@ fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, 
             mapNamed(info: json.materialAt(at: i).emissiveMap(), material: i, slot: GLTFTextureSlot::Emissive,
                      out: ref out);
         }
+        extensionsNamed(names: json.materialAt(at: i).extensionNameList(), material: i, out: ref out);
     }
     if (lights) {
         for (isize i = 0; i < json.lightCount(); i = i + 1) {

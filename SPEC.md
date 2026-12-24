@@ -1474,12 +1474,16 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   Each is read for these alone until the step that draws it reads it whole, and `notDrawn()` names it.
 - **`GLTF.notDrawn()` lists what the file holds that the library does not draw yet,** each read whole and kept, or
   named by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
-  rendering.md § Decided, 2026-12-14 and 2026-12-17): its orthographic cameras, its `POINTS`, `LINES`, `LINE_LOOP` and
-  `LINE_STRIP` primitives, each primitive's morph targets after it, named, its `MASK` and `BLEND` materials, each
-  material's texture maps after it but a base color, metallic-roughness or emissive map `materials()` draws, named, its point
-  and spot lights, its
-  skins and its animations, named, in that order, each once, whether or not a scene reaches it. A camera or light
-  `loadCameras()` or `loadLights()` turned off is not listed. Each item is a `GLTFNotDrawn`:
+  rendering.md § Decided, 2026-12-14, 2026-12-17 and 2026-12-24): its orthographic cameras, its `POINTS`, `LINES`,
+  `LINE_LOOP` and `LINE_STRIP` primitives, each primitive's morph targets after it, named, its `MASK` and `BLEND`
+  materials, each material's texture maps after it but a base color, metallic-roughness or emissive map `materials()`
+  draws, named, and then its extensions the loader does not draw, named, in the order the file first gives each, its
+  point and spot lights, its skins and its animations, named, in that order, each once, whether or not a scene reaches
+  it. The material extensions named are glTF-Validator's, but `KHR_materials_emissive_strength`, drawn as the
+  material's `emissiveIntensity`, and glTF-Transform's `KHR_materials_diffuse_transmission`, each whether or not
+  `extensionsUsed` lists it and its own texture maps named with it; one `extensionsRequired` lists refuses the file at
+  it, as every extension required but `KHR_lights_punctual` does. A camera or light `loadCameras()` or `loadLights()`
+  turned off is not listed. Each item is a `GLTFNotDrawn`:
   - **`item()`, what it is, typed, a `GLTFUndrawn`,** with the file's index of it: `OrthographicCamera`, its
     `GLTFOrthographic` projection (`xmag`, `ymag`, `znear`, `zfar`); `PointLight` and `SpotLight`, its `GLTFPunctual`
     (`color`, linear, `intensity` and `range`, `None` where it reaches to infinity, white at 1 where the file gives
@@ -1487,13 +1491,20 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `Lines` with its `GLTFMode`, whose geometry `meshes()` gives; `AlphaMask`, its `alphaCutoff`, 0.5 where the file
     gives none, and `AlphaBlend`; `MorphTargets`, a primitive's, how many it has; `TextureMap`, a material's, which, a
     `GLTFTextureSlot` in glTF's order, `BaseColor`, `MetallicRoughness`, `Normal`, `Occlusion` or `Emissive`, and the
-    texture it names; `Skin` and `Animation`, its index alone;
+    texture it names; `MaterialExtension`, a material's, which, a `GLTFMaterialExtension` in the order of their names,
+    `Anisotropy`, `Clearcoat`, `DiffuseTransmission`, `Dispersion`, `Ior`, `Iridescence`, `PbrSpecularGlossiness`,
+    `Retroreflection`, `Sheen`, `Specular`, `Transmission`, `Unlit` or `Volume`; `Skin` and `Animation`, its index
+    alone;
   - **`pointer()`,** where the file holds it: `/cameras/i`, `/meshes/m/primitives/p`, `/meshes/m/primitives/p/targets`,
-    `/materials/i`, a texture map's own, such as `/materials/i/normalTexture`,
-    `/extensions/KHR_lights_punctual/lights/i`, `/skins/i` or `/animations/i`;
+    `/materials/i`, a texture map's own, such as `/materials/i/normalTexture`, a material extension's, such as
+    `/materials/i/extensions/KHR_materials_clearcoat`, `/extensions/KHR_lights_punctual/lights/i`, `/skins/i` or
+    `/animations/i`;
   - **`feature()`,** the test name of the FEATURES row that will draw it: `camera-ortho`, `light-point`, `light-spot`,
-    `points`, `lines`, `morph-targets`, `alpha`, `texture-maps`, `normal-maps`, `skinning` or `clips`;
-  - **`what()` and `message()`:** "an orthographic camera", and the line the loader prints for it,
+    `points`, `lines`, `morph-targets`, `alpha`, `texture-maps`, `normal-maps`, `material-physical`,
+    `material-specgloss`, `transmission` (a transmission, a volume or a diffuse transmission), `material-unlit`,
+    `skinning` or `clips`;
+  - **`what()` and `message()`:** "an orthographic camera" or "a material's KHR_materials_clearcoat", and the line the
+    loader prints for it,
     `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`.
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
   once, at its JSON pointer, or a .glb's framing at its byte, as glTF-Validator would report it (its `main` at 40a561d;

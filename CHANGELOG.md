@@ -53,6 +53,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   does not decode is `IMAGE_DATA_INVALID` at its image. **glTF's `KHR_materials_emissive_strength` is read,** its
   `emissiveStrength` the material's `emissiveIntensity`, as r187's loader reads it, whether or not `extensionsUsed`
   lists it (the owner, kyoten's rendering.md § Decided, 2026-12-23); one past float32's range refuses the file at it.
+- **Added: `GLTF.notDrawn()` names each material extension the loader reads and does not draw** (the owner, kyoten's
+  rendering.md § Decided, 2026-12-23 and 2026-12-24): a `GLTFUndrawn::MaterialExtension`, the material's index and
+  which, a `GLTFMaterialExtension`, at `/materials/i/extensions/<name>`, after the material's texture maps, in the order
+  the file first gives each, each whether or not `extensionsUsed` lists it and its own maps named with it. They are
+  glTF-Validator's material extensions but `KHR_materials_emissive_strength`, drawn, and glTF-Transform's
+  `KHR_materials_diffuse_transmission`: thirteen, under FEATURES' `material-physical`, `material-specgloss`,
+  `transmission` and `material-unlit` rows. FEATURES.md gains the Specular-glossiness row, and its Unlit material row
+  is partial until glTF's `KHR_materials_unlit` is drawn.
 - **Added: a glTF sampler's `magFilter`, `minFilter`, `wrapS` and `wrapT` read, each outside the GL enums glTF allows it
   `VALUE_NOT_IN_LIST`, a Warning, as glTF-Validator names it,** read as none, for the step that draws texture maps.
 - **Added: `TextureSource.keepsImage()`/`keepsImageMut()`,** true by default: false lets a source's image go once a

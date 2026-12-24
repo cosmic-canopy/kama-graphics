@@ -775,7 +775,8 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     `emissive` black and `emissiveIntensity` 1.
   - Its settings are those five, in that order, in 48 bytes: `color` at 0, `roughness` at 12, `metalness` at 16,
     `emissive` at 32 and `emissiveIntensity` at 44; then its maps, in three.js' order, each where it has one and no
-    slot's node takes its place: `map`, `roughnessMap` and `metalnessMap`.
+    slot's node takes its place, in the order three.js r187's `MeshStandardNodeMaterial` builds them: `map`,
+    `roughnessMap`, `metalnessMap` and `emissiveMap`.
   - **Its roughness and metalness maps are `roughnessMap()`/`roughnessMapMut()` and
     `metalnessMap()`/`metalnessMapMut()`, three.js's, each an `Optional<Shared<Texture>>`, `None` by default** (kyoten's
     rendering.md § Decided, 2026-12-22, "the other maps following one at a time under three.js' names"). Each is sampled
@@ -787,11 +788,18 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     read as it is, its `colorSpace` `ColorSpace::None`. A `roughnessNode` takes the place of the roughness and its map,
     and a `metalnessNode` of the metalness and its, as r187's `MeshStandardNodeMaterial.setupVariants`, the map then not
     bound. A change moves `version()` and `graphVersion()`, as `map`'s does.
+  - **Its emissive map is `emissiveMap()`/`emissiveMapMut()`, three.js's, an `Optional<Shared<Texture>>`, `None` by
+    default** (kyoten's rendering.md § Decided, 2026-12-22, "the other maps following one at a time under three.js'
+    names"). It is sampled at the geometry's `uv` by its texture's own sampler, as `map` is, and its colour multiplies
+    `emissive` × `emissiveIntensity`, as three.js r187's `MaterialNode` (`emissiveNode.mul( this.getTexture( scope ) )`),
+    added after the lights, as r187's `NodeMaterial.setupLighting` adds it. An emissive map's `colorSpace` is
+    `ColorSpace::SRGB`, as three.js's loaders set one. An `emissiveNode` takes the place of the emissive, its intensity
+    and its map, the map then not bound. A change moves `version()` and `graphVersion()`, as `map`'s does.
   - Four slots replace a value with a node of the program's, as three.js's do, each an `Optional`, `None` giving the
     value back, and setting or clearing one moving `graphVersion()`:
     - `colorNode()`/`colorNodeMut()`, a `Vec3Node`, its diffuse colour, linear;
     - `roughnessNode()`/`roughnessNodeMut()` and `metalnessNode()`/`metalnessNodeMut()`, each a `FloatNode`;
-    - `emissiveNode()`/`emissiveNodeMut()`, a `Vec3Node`, in place of emissive × emissiveIntensity.
+    - `emissiveNode()`/`emissiveNodeMut()`, a `Vec3Node`, in place of emissive × emissiveIntensity × its `emissiveMap`.
   - **It is lit by three.js r187's physical model,** `PhysicalLightingModel` (§ Typed nodes), at the surface's normal in
     world space, plus its emissive, opaque: as r187's `MeshStandardNodeMaterial`. With no light it draws its emissive
     alone, as three.js's does with none.
@@ -1341,8 +1349,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **`materials()`:** material i at i, a `MeshStandardMaterial` of its factors as three.js's `loadMaterial` makes it,
     each the one object every primitive naming it draws, so a change to it reaches each. `baseColorFactor` is its
     `color` and `emissiveFactor` its `emissive`, both linear, as `Color.fromLinear` takes them; `metallicFactor` and
-    `roughnessFactor` are its `metalness` and `roughness`, 1 each where the file gives none; `doubleSided` makes its
-    side `Double`, else `Front`. Its alpha, `alphaMode` and `alphaCutoff` are read and not yet drawn: every material
+    `roughnessFactor` are its `metalness` and `roughness`, 1 each where the file gives none; its
+    `KHR_materials_emissive_strength`'s `emissiveStrength` is its `emissiveIntensity`, 1 where it gives none, as r187's
+    extension reads it (`GLTFLoader.js:877-891`), whether or not `extensionsUsed` lists it, as r187's
+    `getMaterialExtension` reads one (kyoten's rendering.md § Decided, 2026-12-23); `doubleSided` makes its side
+    `Double`, else `Front`. Each is read as it is written, one outside its range an issue and drawn. Its alpha, `alphaMode` and `alphaCutoff` are read and not yet drawn: every material
     draws opaque until the renderer draws transparency. **`vertexColors` is on** for a material a primitive with
     `COLOR_0` draws, where three.js draws a copy of it made for that primitive's flags (`assignFinalMaterial`). A
     geometry with no `color` draws as with it off, so one material serves both. **Its base color texture is its
@@ -1355,10 +1366,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     backend samples it; its mip levels made where its minFilter reads them; and named by its texture, else its image,
     else its image's uri but a `data:image/` one. **Its metallic-roughness texture is both its `roughnessMap` and its
     `metalnessMap`,** one `Texture`, as r187's `assignTexture` makes both (`GLTFLoader.js:3724-3727`), made as a base
-    color map is but read in no colour space, as r187 sets none for it. A texture of one image, one sampler and one
-    colour space is one `Texture`, whichever textures and materials name it, and an image of two samplers two
-    `Texture`s sharing its `TextureSource`, as r187's caches give them; an image and sampler named as a base color map
-    and as a metallic-roughness map is a `Texture` for each colour space, sharing its source, as Filament's caches
+    color map is but read in no colour space, as r187 sets none for it. **Its emissive texture is its `emissiveMap`,**
+    made as a base color map is, in sRGB, as `assignTexture` makes it (`GLTFLoader.js:3807-3809`). A texture of one
+    image, one sampler and one colour space is one `Texture`, whichever textures and materials name it, so a base color
+    map and an emissive map of one image and sampler share it, and an image of two samplers two `Texture`s sharing its
+    `TextureSource`, as r187's caches give them; an image and sampler named as a colour map and as a
+    metallic-roughness map is a `Texture` for each colour space, sharing its source, as Filament's caches
     give them, so each map reads its bytes as glTF means them (the owner, kyoten's rendering.md § Decided,
     2026-12-23), where r187 shares one `Texture` in sRGB. The image is the texture's `source`, the one glTF gives a
     client that reads none of its extensions. A map of another image, of a PNG that does not decode, of a TEXCOORD
@@ -1392,9 +1405,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - an index that is not one unsigned integer an item (uint8, uint16 or uint32, not normalized), an index holding its
     type's largest value, which glTF reserves for primitive restart, or an index past the last vertex;
   - a `mode` outside glTF's 0 to 6;
-  - a material's `baseColorFactor` of other than four numbers or `emissiveFactor` of other than three, a factor or its
-    `alphaCutoff` past float32's range, as a node's transform is refused, and an `alphaMode` other than `OPAQUE`, `MASK`
-    and `BLEND`.
+  - a material's `baseColorFactor` of other than four numbers or `emissiveFactor` of other than three, a factor, its
+    `KHR_materials_emissive_strength`'s `emissiveStrength` or its `alphaCutoff` past float32's range, as a node's
+    transform is refused, and an `alphaMode` other than `OPAQUE`, `MASK` and `BLEND`.
 
   What only breaks a rule glTF-Validator holds is read as three.js reads it: a normal off unit length, a colour outside
   0 to 1, a `POSITION` with no `min` and `max` or none at all, data not aligned to 4 bytes, an attribute name glTF does
@@ -1450,7 +1463,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   named by its pointer and kind until the step that draws it reads it whole, so nothing is dropped silently (kyoten's
   rendering.md § Decided, 2026-12-14 and 2026-12-17): its orthographic cameras, its `POINTS`, `LINES`, `LINE_LOOP` and
   `LINE_STRIP` primitives, each primitive's morph targets after it, named, its `MASK` and `BLEND` materials, each
-  material's texture maps after it but a base color or metallic-roughness map `materials()` draws, named, its point
+  material's texture maps after it but a base color, metallic-roughness or emissive map `materials()` draws, named, its point
   and spot lights, its
   skins and its animations, named, in that order, each once, whether or not a scene reaches it. A camera or light
   `loadCameras()` or `loadLights()` turned off is not listed. Each item is a `GLTFNotDrawn`:
@@ -1864,7 +1877,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     2026-12-20, the owner's entry on the image rules). An `EXT_texture_avif`'s source is not held, as the validator
     loads none. The type held is the one the image declares, as the validator holds it first, else the one its bytes
     give where they were read; an image whose type neither gives is not held;
-  - **and last each PNG a base color or metallic-roughness map `materials()` draws whose data does not decode,**
+  - **and last each PNG a base color, metallic-roughness or emissive map `materials()` draws whose data does not decode,**
     `IMAGE_DATA_INVALID`, an
     Error, at the image, once however many maps name it, with @kama/image's words, the load going on and the map
     listed in `notDrawn()`, as three.js r187 and Godot go on and say so (the owner, kyoten's rendering.md § Decided,
@@ -2424,7 +2437,8 @@ Firefox's WebGPU does.
   each node's glTF index, and each way a scene or a node can be wrong refused at its pointer); `glTF meshes:` and `glTF
   materials:` (the meshes and materials, `tests/src/gltf_meshes.kama`, on files it writes: each attribute under its
   name in its own type, an index, a strip and a fan made triangles, point and line primitives kept, each factor or its
-  default, glTF's default material, `vertexColors` on where `COLOR_0` is drawn, a geometry and a material shared, each
+  default, a `KHR_materials_emissive_strength` its `emissiveIntensity`, listed or not, glTF's default material,
+  `vertexColors` on where `COLOR_0` is drawn, a geometry and a material shared, each
   way a mesh or a material cannot be drawn as the file means it refused at its pointer, and what only breaks the
   validator's rules read as three.js reads it); `glTF mesh nodes:` and `glTF draws:` (a node's mesh in its scene,
   `tests/src/gltf_mesh_nodes.kama`: a node that is its mesh's `Mesh` or `Group`, a point primitive's stand-in, each
@@ -2434,14 +2448,16 @@ Firefox's WebGPU does.
   material, front faces alone, beside a point primitive that draws nothing yet, and a fan drawn as both its triangles
   beside a line, a line loop and a line strip that draw nothing yet, and a PNG's base color texture drawn upright at
   glTF's uvs byte for byte as the same quad built by hand with three.js's uvs and its rows flipped); `glTF textures:`
-  (a material's base color and metallic-roughness maps, `tests/src/gltf_textures.kama`: SimpleTexture of glTF's
+  (a material's base color, metallic-roughness and emissive maps, `tests/src/gltf_textures.kama`: SimpleTexture of glTF's
   sample models, from its file and from a data URI, its settings, its texels and its name; each GL code of a sampler's
   and its defaults; one `Texture` for one image and one sampler and two sharing a source for two; a metallic-roughness
   map both the roughness and the metalness map, one `Texture` in no colour space, and TwoSidedPlane's; one image and
-  sampler as both kinds of map a `Texture` for each colour space, of one source; a JPEG's map, a TEXCOORD_1's, one
-  under a listed `KHR_texture_transform`, first among its extensions or not, one of a PNG that does not decode, of
-  either kind, and each other map still listed, and one under an unlisted transform drawn; a PNG that does not decode
-  `IMAGE_DATA_INVALID` at its image, once, named by a base color or a metallic-roughness map; and a texture's and an
+  sampler as both kinds of map a `Texture` for each colour space, of one source; an emissive map its `emissiveMap` in
+  sRGB, one `Texture` with a base color map of its image and sampler and a `Texture` of its own beside a
+  metallic-roughness map's; a JPEG's map, a TEXCOORD_1's, one under a listed `KHR_texture_transform`, first among its
+  extensions or not, one of a PNG that does not decode, of each kind, and each other map still listed, and one under an
+  unlisted transform drawn; a PNG that does not decode `IMAGE_DATA_INVALID` at its image, once, named by a base color,
+  a metallic-roughness or an emissive map; and a texture's and an
   image's name read as strings); `glTF cameras:`, `glTF lights:` and `glTF view:` (a
   node's camera and light, `tests/src/gltf_cameras_lights.kama`: a node that is its camera or its light, a `Group` of a
   mesh, a camera and a light in three.js's order, each named as three.js names it, `_instance_` copies counted on at
@@ -2480,7 +2496,9 @@ Firefox's WebGPU does.
   (`tests/src/textures.kama`; kyoten's rendering.md § Decided, 2026-12-22): a `Texture`'s defaults, each setting's pair
   and its version, two textures of one source, a map's default and its two numbers, a `MeshStandardMaterial`'s
   roughness and metalness maps, their defaults, each set alone, their numbers, their bindings after `map` and alone, the
-  channel each reads and a slot's node in each one's place, a geometry's `uv` in its layout, and what a builder writes
+  channel each reads and a slot's node in each one's place, its emissive map, its default, set alone, its numbers, its
+  binding after the metalness map and alone, the emissive times its intensity times the map, and an `emissiveNode` in
+  its place, a geometry's `uv` in its layout, and what a builder writes
   for a texture and refuses, with no GPU; then a quad with uvs drawn and read back on each leg: a
   2 x 2 image of four colours sampled nearest, its rows flipped and not, magnified linearly, repeated, clamped and
   mirrored past 1, a grey of 128 read as it is and in sRGB, a map times the material's colour, a map's flip, filter and
@@ -2495,7 +2513,8 @@ Firefox's WebGPU does.
   keeps its image holding it once uploaded, and one that lets it go drawn, holding none after with its size kept,
   drawing nothing laid out another way and reported once, and uploaded and let go again once given a new image; and a
   lit orange `MeshStandardMaterial` whose roughness and metalness maps are one texel of three unlike channels, within a
-  step of the same material with no maps and the values they make of its settings.
+  step of the same material with no maps and the values they make of its settings; and an unlit black one whose
+  emissive map is a texel in sRGB, within a step of the same with no map and the product as its emissive.
 - **Khronos' sample models, `glTF corpus:`** (`tests/src/gltf_corpus.kama`; kyoten's rendering.md § Decided,
   2026-12-21). Twenty-five models of glTF-Sample-Assets, one for each feature the loader reads, are kept in every form
   Khronos gives, 57 files in `tests/assets/gltf/<model>/<form>/`, with each model's licence and its credits in that

@@ -39,7 +39,8 @@ import {
     graphics::loaders::gltf::materialExtensionMapCount, graphics::loaders::gltf::materialExtensionMapPath,
     graphics::loaders::gltf::materialExtensionOfMap, graphics::loaders::gltf::GltfMaterialJson,
     graphics::loaders::gltf::materialExtensionFactorCount, graphics::loaders::gltf::materialExtensionFactorBefore,
-    graphics::loaders::gltf::materialExtensionFactorPath, graphics::loaders::gltf::materialExtensionFactorLength,
+    graphics::loaders::gltf::materialExtensionFactorPath, graphics::loaders::gltf::factorNumbered,
+    graphics::loaders::gltf::materialExtensionFactorLength,
     graphics::loaders::gltf::materialExtensionFactorOf, graphics::loaders::gltf::materialExtensionFactorRange,
     graphics::loaders::gltf::GltfFactorRange,
     graphics::loaders::gltf::materialExtensionNumber, graphics::loaders::gltf::materialExtensionName,
@@ -3071,11 +3072,12 @@ type resource GLTFParser {
         };
     }
 
-    // Each material's base color texture made its `map` and its metallic-roughness texture both its `roughnessMap` and
-    // its `metalnessMap`, where its image is a PNG, as three.js r187's `assignTexture` makes them
-    // (`GLTFLoader.js:3521-3562`, `:3717`, `:3724-3727`), and which were, material i's at i. The base color map is read
-    // in sRGB and the metallic-roughness map in no colour space, as r187 sets them, one image and sampler as both a
-    // Texture for each (the owner, kyoten's rendering.md § Decided, 2026-12-23). A texture's image is its `source`, the
+    // Each material's base color texture made its `map`, its metallic-roughness texture both its `roughnessMap` and its
+    // `metalnessMap`, and its emissive texture its `emissiveMap`, where its image is a PNG, as three.js r187's
+    // `assignTexture` makes them (`GLTFLoader.js:3521-3562`, `:3717`, `:3724-3727`, `:3807-3809`), and which were,
+    // material i's at i. The base color and emissive maps are read in sRGB and the metallic-roughness map in no colour
+    // space, as r187 sets them, one image and sampler as a colour map and a data map a Texture for each (the owner,
+    // kyoten's rendering.md § Decided, 2026-12-23). A texture's image is its `source`, the
     // one glTF gives a client that reads none of its extensions; `types` is each image's type as `imageIssues` read it,
     // and an image of another type, or a PNG that does not decode, makes no map. Nor does a map of a TEXCOORD other
     // than 0, or under a KHR_texture_transform where the file lists it in extensionsUsed, as r187 reads one, which the
@@ -3100,6 +3102,7 @@ type resource GLTFParser {
                 case Some(value: pbr): { colour = copy pbr.baseColorMap(); data = copy pbr.metallicRoughnessMap(); }
                 case None: { }
             };
+            Optional<GltfTextureInfoJson> emission = copy this.json.materialAt(at: m).emissiveMap();
             Optional<Shared<Texture>> map = Optional::None;
             if (drawable(info: colour, transforms: transforms)) {
                 isize t = match (colour) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
@@ -3112,7 +3115,13 @@ type resource GLTFParser {
                 both = this.textureFor(texture: t, space: TextureColorSpace::None, types: types, sources: ref sources,
                                        tried: ref tried, keys: ref keys, made: ref made, out: ref out);
             }
-            DrawnMaps these = DrawnMaps.of(baseColor: map.isSome(), metallicRoughness: both.isSome());
+            Optional<Shared<Texture>> glow = Optional::None;
+            if (drawable(info: emission, transforms: transforms)) {
+                isize t = match (emission) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
+                glow = this.textureFor(texture: t, space: TextureColorSpace::SRGB, types: types, sources: ref sources,
+                                       tried: ref tried, keys: ref keys, made: ref made, out: ref out);
+            }
+            DrawnMaps these = DrawnMaps.of(baseColor: map.isSome(), metallicRoughness: both.isSome(), emissive: glow.isSome());
             Shared<MeshStandardMaterial> material = copy meshes.materialList()[m];
             match (give map) {
                 case Some(value: x): { material.mapMut() = Optional::Some(value: give x); }
@@ -3123,6 +3132,10 @@ type resource GLTFParser {
                     material.roughnessMapMut() = Optional::Some(value: copy x);
                     material.metalnessMapMut() = Optional::Some(value: give x);
                 }
+                case None: { }
+            };
+            match (give glow) {
+                case Some(value: x): { material.emissiveMapMut() = Optional::Some(value: give x); }
                 case None: { }
             };
             drawn.add(item: these);
@@ -4484,14 +4497,17 @@ type value ImageSpan {
     }
 }
 
-// Which of a material's texture maps the loader made: its base color map and its metallic-roughness map.
+// Which of a material's texture maps the loader made: its base color map, its metallic-roughness map and its emissive
+// map.
 type value DrawnMaps {
     public bool baseColor = false;
     public bool metallicRoughness = false;
+    public bool emissive = false;
 
-    public ctor of(bool baseColor, bool metallicRoughness) {
+    public ctor of(bool baseColor, bool metallicRoughness, bool emissive) {
         this.baseColor = baseColor;
         this.metallicRoughness = metallicRoughness;
+        this.emissive = emissive;
     }
 }
 
@@ -5164,14 +5180,6 @@ fn void factorRangeIssues(isize f, const ref Optional<DynamicArray<float64>> giv
     };
 }
 
-// The number of the material extensions' factor at `path`, as `materialExtensionFactorPath` gives it.
-fn isize factorNumbered(const ref string path) {
-    for (isize f = 0; f < materialExtensionFactorCount(); f = f + 1) {
-        if (materialExtensionFactorPath(f: f) == path) { return f; }
-    }
-    return -1;
-}
-
 // The number of the material extensions' texture map at `path`, as `materialExtensionMapPath` gives it.
 fn isize mapNumbered(const ref string path) {
     for (isize k = 0; k < materialExtensionMapCount(); k = k + 1) {
@@ -5799,8 +5807,10 @@ fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, 
         mapNamed(info: json.materialAt(at: i).normalMap(), material: i, slot: GLTFTextureSlot::Normal, out: ref out);
         mapNamed(info: json.materialAt(at: i).occlusionMap(), material: i, slot: GLTFTextureSlot::Occlusion,
                  out: ref out);
-        mapNamed(info: json.materialAt(at: i).emissiveMap(), material: i, slot: GLTFTextureSlot::Emissive,
-                 out: ref out);
+        if (!drawn[i].emissive) {
+            mapNamed(info: json.materialAt(at: i).emissiveMap(), material: i, slot: GLTFTextureSlot::Emissive,
+                     out: ref out);
+        }
     }
     if (lights) {
         for (isize i = 0; i < json.lightCount(); i = i + 1) {

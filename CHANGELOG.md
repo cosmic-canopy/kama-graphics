@@ -29,6 +29,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and as a metallic-roughness map is a `Texture` for each colour space, sharing its source, where r187 shares one in sRGB
   (the owner, 2026-12-23). A metallic-roughness map not drawn yet is listed in `notDrawn()` as a base color map is, and
   a PNG only it names that does not decode is `IMAGE_DATA_INVALID` at its image.
+- **Added: `MeshStandardMaterial`'s `emissiveMap()`/`emissiveMapMut()`,** three.js r187's (kyoten's rendering.md §
+  Decided, 2026-12-22): sampled at the geometry's `uv`, its colour times `emissive` and `emissiveIntensity`, declared
+  after the metalness map, an `emissiveNode` taking the place of the three. **glTF's emissive textures of PNG are
+  drawn,** each its material's `emissiveMap` in sRGB, as r187's `assignTexture` makes it, one `Texture` with a base
+  color map of the same image and sampler; one not drawn yet is listed in `notDrawn()`, and a PNG only it names that
+  does not decode is `IMAGE_DATA_INVALID` at its image. **glTF's `KHR_materials_emissive_strength` is read,** its
+  `emissiveStrength` the material's `emissiveIntensity`, as r187's loader reads it, whether or not `extensionsUsed`
+  lists it (the owner, kyoten's rendering.md § Decided, 2026-12-23); one past float32's range refuses the file at it.
 - **Added: a glTF sampler's `magFilter`, `minFilter`, `wrapS` and `wrapT` read, each outside the GL enums glTF allows it
   `VALUE_NOT_IN_LIST`, a Warning, as glTF-Validator names it,** read as none, for the step that draws texture maps.
 - **Added: `TextureSource.keepsImage()`/`keepsImageMut()`,** true by default: false lets a source's image go once a

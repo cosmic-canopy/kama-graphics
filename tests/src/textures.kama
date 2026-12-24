@@ -1,8 +1,8 @@
 // GFX-2's second part, the texture path's first piece (kyoten's rendering.md § Decided, 2026-12-22, the texture path's
 // first four questions): a `Texture` of an `@kama/image` `Image`, its settings three.js r187's, uploaded the first time
 // it is drawn, sampled by its own sampler at the geometry's `uv` as a material's `map`. With no GPU: a texture's
-// defaults and its settings, a standard material's roughness and metalness maps, together and each alone, a geometry's
-// `uv` in its layout, and what a builder writes for a texture and refuses. Then, a step a tick on the device the check
+// defaults and its settings, a standard material's roughness and metalness maps, together and each alone, its emissive
+// map, alone and after them, a geometry's `uv` in its layout, and what a builder writes for a texture and refuses. Then, a step a tick on the device the check
 // opened, a quad with uvs drawn over black, unlit, from z = 2, read back:
 // - a 2 x 2 image of four colours, its top row red and green and its bottom row blue and white, sampled nearest, its
 //   rows flipped as three.js's `flipY`, and not flipped; filtered linearly; repeated, clamped and mirrored past its edge;
@@ -28,7 +28,9 @@
 //   each leg's adapter, with no golden;
 // - an orange `MeshStandardMaterial` lit, its `roughnessMap` and `metalnessMap` one texture whose red, green and blue
 //   differ, within a step of the same material with no maps and the values the maps make of its settings, as three.js
-//   r187's `MaterialNode` makes them: the roughness times the map's green, the metalness times its blue.
+//   r187's `MaterialNode` makes them: the roughness times the map's green, the metalness times its blue;
+// - a black `MeshStandardMaterial` unlit, its `emissiveMap` a texel in sRGB, within a step of the same material with no
+//   map whose emissive is the emissive times its intensity times the texel's colour, as r187's `MaterialNode` makes it.
 
 import {
     std::collections::DynamicArray, std::collections::FixedArray,
@@ -441,6 +443,47 @@ unsafe fn void textureCases(ref Verdicts found) {
               why: metalOnly.contains(substring: "@group(1) @binding(1) var metalnessMap: texture_2d<f32>;\n")
                    && metalOnly.contains(substring: "(material.metalness * textureSample(metalnessMap, metalnessMap_sampler, ")
                    && !metalOnly.contains(substring: "roughnessMap") && problems.length() == 0 ? "" : "its WGSL is " + metalOnly);
+
+    // a standard material's emissive map, as three.js r187's MaterialNode: none by default, a change moving both its
+    // numbers, declared after the metalness map, in the order r187's MeshStandardNodeMaterial builds them, the emissive
+    // times its intensity times the map's colour, and an emissiveNode in the place of all three
+    Shared<MeshStandardMaterial> glow = new MeshStandardMaterial.make();
+    found.add(name: "texture-maps: a MeshStandardMaterial has no emissiveMap by default, as three.js's",
+              why: glow.emissiveMap().isNone() ? "" : "it has one");
+    uint32 ev = glow.version();
+    uint32 eg = glow.graphVersion();
+    glow.emissiveMapMut() = Optional::Some(value: copy t);
+    found.add(name: "texture-maps: an emissiveMap set alone is the emissiveMap, and the map, roughnessMap and metalnessMap are still none",
+              why: glow.emissiveMap().isSome() && glow.map().isNone() && glow.roughnessMap().isNone() && glow.metalnessMap().isNone()
+                   ? "" : "it is crossed with another");
+    found.add(name: "texture-maps: setting an emissiveMap moves version() and graphVersion(), since its WGSL samples it",
+              why: glow.version() != ev && glow.graphVersion() != eg ? "" : "one did not move");
+    string glowOnly = wgslOf::<MeshStandardMaterial>(material: ref glow.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: an emissiveMap alone is binding 1 and sampled, and no other map is bound",
+              why: glowOnly.contains(substring: "@group(1) @binding(1) var emissiveMap: texture_2d<f32>;\n@group(1) @binding(2) var emissiveMap_sampler: sampler;\n")
+                   && !glowOnly.contains(substring: "var map") && !glowOnly.contains(substring: "roughnessMap")
+                   && !glowOnly.contains(substring: "metalnessMap") && problems.length() == 0 ? "" : "its WGSL is " + glowOnly);
+    found.add(name: "NodeBuilder: its emissive is the emissive times emissiveIntensity times the emissiveMap's colour, sampled at the uv, as three.js r187's MaterialNode",
+              why: glowOnly.contains(substring: "((material.emissive * material.emissiveIntensity) * textureSample(emissiveMap, emissiveMap_sampler, v.v2).xyz)")
+                   ? "" : "its WGSL is " + glowOnly);
+    rough.emissiveMapMut() = Optional::Some(value: copy t);
+    string fourMaps = wgslOf::<MeshStandardMaterial>(material: ref rough.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: a MeshStandardMaterial's map, roughnessMap, metalnessMap and emissiveMap are bindings 1, 3, 5 and 7, in the order three.js r187 builds them, each its sampler after it",
+              why: fourMaps.contains(substring: "@group(1) @binding(1) var map: texture_2d<f32>;\n@group(1) @binding(2) var map_sampler: sampler;\n"
+                                                + "@group(1) @binding(3) var roughnessMap: texture_2d<f32>;\n@group(1) @binding(4) var roughnessMap_sampler: sampler;\n"
+                                                + "@group(1) @binding(5) var metalnessMap: texture_2d<f32>;\n@group(1) @binding(6) var metalnessMap_sampler: sampler;\n"
+                                                + "@group(1) @binding(7) var emissiveMap: texture_2d<f32>;\n@group(1) @binding(8) var emissiveMap_sampler: sampler;\n")
+                   && problems.length() == 0 ? "" : "its WGSL is " + fourMaps);
+    Shared<MeshStandardMaterial> glowSlot = new MeshStandardMaterial.make();
+    glowSlot.emissiveMapMut() = Optional::Some(value: copy t);
+    glowSlot.roughnessMapMut() = Optional::Some(value: copy t);
+    glowSlot.emissiveNodeMut() = Optional::Some(value: vec3(x: constant(value: 0.25), y: constant(value: 0.5), z: constant(value: 0.75)));
+    string glowNode = wgslOf::<MeshStandardMaterial>(material: ref glowSlot.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: an emissiveNode takes the place of a MeshStandardMaterial's emissive, its emissiveIntensity and its emissiveMap, which is then not bound, and its roughnessMap is binding 1",
+              why: !glowNode.contains(substring: "emissiveMap") && !glowNode.contains(substring: "material.emissiveIntensity *")
+                   && !glowNode.contains(substring: "* material.emissiveIntensity")
+                   && glowNode.contains(substring: "@group(1) @binding(1) var roughnessMap: texture_2d<f32>;\n")
+                   && problems.length() == 0 ? "" : "its WGSL is " + glowNode);
     Sampling pair = Sampling.make(declares: names2(a: "base", b: "detail"), samples: "detail", function: "", held: copy t);
     string both = wgslOf::<Sampling>(material: ref pair, uvs: true, problems: ref problems, warnings: ref warnings);
     found.add(name: "NodeBuilder: two textures are bindings 1 and 2, then 3 and 4, each declared whether it is sampled or not",
@@ -605,6 +648,28 @@ type resource TexturesRun {
         }
         m.roughnessMut() = roughness;
         m.metalnessMut() = metalness;
+        return m;
+    }
+    // A black MeshStandardMaterial whose emissive is 0xffc080 at an intensity of 0.8: with `map`, its emissiveMap one
+    // texel of red 230, green 180 and blue 140, in sRGB as a colour map is, sampled nearest; without, no map, and its
+    // emissive the product, linear, at an intensity of 1. Drawn unlit, so its emissive alone. Each mistake draws at
+    // least 14 steps from the twin: the map read as it is and not as sRGB, its red alone for every channel, the map,
+    // the emissive or its intensity dropped.
+    unsafe fn Shared<MeshStandardMaterial> glowing(bool map) {
+        Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
+        m.colorMut() = Color.fromHex(hex: 0x000000);
+        Color emissive = Color.fromHex(hex: 0xffc080);
+        if (map) {
+            m.emissiveMut() = emissive;
+            m.emissiveIntensityMut() = 0.8;
+            Shared<Texture> t = textureOf(image: one(r: 230, g: 180, b: 140), mag: MagnificationTextureFilter::Nearest);
+            t.colorSpaceMut() = ColorSpace::SRGB;
+            m.emissiveMapMut() = Optional::Some(value: give t);
+        } else {
+            Color texel = Color.fromHex(hex: 0xe6b48c);
+            m.emissiveMut() = Color.fromLinear(r: emissive.linearR() * texel.linearR() * 0.8, g: emissive.linearG() * texel.linearG() * 0.8,
+                                               b: emissive.linearB() * texel.linearB() * 0.8);
+        }
         return m;
     }
     // The four colours on a quad with uvs from 0 to `scale`, sampled nearest and wrapped by `wrap`; flipped with `flip`.
@@ -1322,11 +1387,26 @@ type resource TexturesRun {
             }
             this.found.add(name: "texture-maps: an orange MeshStandardMaterial lit, its roughnessMap and metalnessMap one texture of red 255, green 230 and blue 64 under a roughness of 0.8 and a metalness of 0.9, is drawn", why: give why);
             this.draw(geometry: mapped(scale: 1.0), look: this.roughMetal(maps: false), lit: true);
-        } else {
+        } else if (this.stage == 63) {
             if (why.isEmpty() && this.litBytes.length() == 3) {
                 why = this.centreIs(frame: frame, r: cast<int32>(this.litBytes[0]), g: cast<int32>(this.litBytes[1]), b: cast<int32>(this.litBytes[2]), slack: 1);
             }
             this.found.add(name: "texture-maps: ...within a step of one with no maps whose roughness is 0.8 x 230/255 and metalness 0.9 x 64/255: the roughness the map's green times the setting and the metalness its blue, as three.js r187's MaterialNode", why: give why);
+            this.draw(geometry: mapped(scale: 1.0), look: this.glowing(map: true), lit: false);
+        } else if (this.stage == 64) {
+            this.litBytes = DynamicArray.empty();
+            if (why.isEmpty() && frame.length() > (16 * 32 + 16) * 4 + 2) {
+                isize at = (16 * 32 + 16) * 4;
+                this.litBytes.add(item: frame[at]); this.litBytes.add(item: frame[at + 1]); this.litBytes.add(item: frame[at + 2]);
+                if (frame[at] < 20) { why = "the quad is dark"; }
+            }
+            this.found.add(name: "texture-maps: a black MeshStandardMaterial unlit, its emissive 0xffc080 at an intensity of 0.8 and its emissiveMap one texel of 230, 180 and 140 in sRGB, is drawn", why: give why);
+            this.draw(geometry: mapped(scale: 1.0), look: this.glowing(map: false), lit: false);
+        } else {
+            if (why.isEmpty() && this.litBytes.length() == 3) {
+                why = this.centreIs(frame: frame, r: cast<int32>(this.litBytes[0]), g: cast<int32>(this.litBytes[1]), b: cast<int32>(this.litBytes[2]), slack: 1);
+            }
+            this.found.add(name: "texture-maps: ...within a step of one with no map whose emissive is their product, linear: the emissive times its intensity times the map's colour, as three.js r187's MaterialNode", why: give why);
             return true;
         }
         this.stage = this.stage + 1;

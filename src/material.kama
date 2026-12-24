@@ -306,12 +306,16 @@ fn Vec3Node tinted(ref NodeBuilder builder, Vec3Node colour, MaterialState state
 }
 
 // The light a standard material gives off: the program's `own` node when it set one, else emissive × emissiveIntensity
-// read from its settings, as three.js r187's `materialEmissive` (MaterialNode.js) and `NodeMaterial.setupLighting`.
-fn Vec3Node emitted(ref NodeBuilder builder, Optional<Vec3Node> own) {
+// read from its settings, times its emissive map's colour at the geometry's `uv` where it has one, as three.js r187's
+// `materialEmissive` (`MaterialNode.js`: `emissiveNode.mul( this.getTexture( scope ) )`) and `NodeMaterial.setupLighting`.
+fn Vec3Node emitted(ref NodeBuilder builder, Optional<Vec3Node> own, const ref Optional<Shared<Texture>> map) {
     match (own) { case Some(value: node): { return copy node; } case None: { } };
     Vec3Node colour = builder.uniformVec3(name: "emissive");
     FloatNode intensity = builder.uniformFloat(name: "emissiveIntensity");
-    return colour * intensity;
+    Vec3Node glow = colour * intensity;
+    if (map.isNone()) { return glow; }
+    Vec4Node texel = texture(name: "emissiveMap", at: uv());
+    return glow * texel.xyz();
 }
 
 // Physically based, as three.js's `MeshStandardMaterial`: glTF's metal-roughness, with three.js r187's defaults, lit by
@@ -329,6 +333,7 @@ type resource MeshStandardMaterial implements Material {
     Optional<Shared<Texture>> metalMap = Optional::None;
     Color glow = Color.fromHex(hex: 0x000000);
     float32 glowIntensity = 1.0;
+    Optional<Shared<Texture>> glowMap = Optional::None;
     Optional<Vec3Node> glowNode = Optional::None;
     Optional<Vec3Node> tintNode = Optional::None;
     Optional<FloatNode> roughNode = Optional::None;
@@ -384,6 +389,15 @@ type resource MeshStandardMaterial implements Material {
     // How strong its emissive is, a factor on its linear value.
     public const fn float32 emissiveIntensity() { return this.glowIntensity; }
     public fn ref float32 emissiveIntensityMut() { this.changes = this.changes + 1; return this.glowIntensity; }
+    // Its emissive map, as three.js's `emissiveMap`: sampled at the geometry's `uv`, its colour times `emissive` times
+    // `emissiveIntensity`, None by default; an `emissiveNode` takes the place of all three. An emissive map's
+    // `colorSpace` is `ColorSpace::SRGB`, as three.js's loaders set it. A change compiles it again, as `map`'s does.
+    public const fn Optional<Shared<Texture>> emissiveMap() { return copy this.glowMap; }
+    public fn ref Optional<Shared<Texture>> emissiveMapMut() {
+        this.changes = this.changes + 1;
+        this.graphs = this.graphs + 1;
+        return this.glowMap;
+    }
     // A node of the program's giving the light it gives off, in place of emissive × emissiveIntensity, as three.js's
     // `emissiveNode`; `None` gives the values back.
     public const fn Optional<Vec3Node> emissiveNode() { return copy this.glowNode; }
@@ -416,7 +430,8 @@ type resource MeshStandardMaterial implements Material {
     public const fn uint32 version() { return this.changes; }
     public const fn uint32 graphVersion() { return this.graphs; }
     // Its five values, linear, in three.js's order: 48 bytes by WGSL's uniform rules; then its maps where it has them
-    // and no slot's node takes their place, in three.js' order, `map`, `roughnessMap` and `metalnessMap`.
+    // and no slot's node takes their place, in the order three.js r187's `MeshStandardNodeMaterial` builds them, `map`,
+    // `roughnessMap`, `metalnessMap` and `emissiveMap`.
     public const fn void settings(ref MaterialSettings into) {
         into.addColor(name: "color", value: this.tint);
         into.addFloat(name: "roughness", value: this.rough);
@@ -426,12 +441,14 @@ type resource MeshStandardMaterial implements Material {
         if (this.tintNode.isNone()) { declareMap(into: ref into, map: this.colorMap); }
         if (this.roughNode.isNone()) { declared(into: ref into, name: "roughnessMap", map: this.roughMap); }
         if (this.metalNode.isNone()) { declared(into: ref into, name: "metalnessMap", map: this.metalMap); }
+        if (this.glowNode.isNone()) { declared(into: ref into, name: "emissiveMap", map: this.glowMap); }
     }
     // As three.js r187's `MeshStandardNodeMaterial`: its colour, roughness and metalness, each its slot's node or its
     // setting, the colour times its map's, the two of them a `colorNode`'s place, times the vertex's where it takes
     // vertex colours; the roughness times its map's green and the metalness times its map's blue, as r187's
     // `MaterialNode`, each slot's node in the place of its value and its map; lit by the physical model at the
-    // surface's normal in world space, plus its emissive, opaque.
+    // surface's normal in world space, plus its emissive times its emissive map's colour, an `emissiveNode` in the place
+    // of the three, opaque.
     public fn void shade(ref NodeBuilder builder) {
         Vec3Node own = match (this.tintNode) {
             case Some(value: n): copy n;
@@ -448,7 +465,7 @@ type resource MeshStandardMaterial implements Material {
         };
         PhysicalLightingModel model = PhysicalLightingModel.make(diffuseColor: colour, roughness: roughness, metalness: metalness,
                                                                  normal: normalWorld());
-        Vec3Node light = lit(model: ref model) + emitted(builder: ref builder, own: copy this.glowNode);
+        Vec3Node light = lit(model: ref model) + emitted(builder: ref builder, own: copy this.glowNode, map: this.glowMap);
         builder.fragmentColor(node: vec4(xyz: light, w: constant(value: 1.0)));
     }
 }

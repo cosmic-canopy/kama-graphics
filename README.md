@@ -18,7 +18,7 @@ its status, is [FEATURES.md](FEATURES.md), and exactly what is built is [SPEC.md
 
 ## Using it
 
-It needs kama 0.9.1126 or later. A program names it, `@kama/window` for its window, `@kama/gpu` when it uses a device
+It needs kama 0.9.1232 or later. A program names it, `@kama/window` for its window, `@kama/gpu` when it uses a device
 itself, and `@kama/image` when it reads frames back, and sets `"webgpu": true` in its own `kama.json` (kama reads that
 key from the root manifest only):
 

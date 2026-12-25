@@ -13,10 +13,12 @@ them:
 - KY-60: a chained operator's left operand was never freed. Fixed in 0.9.962;
 - KY-61: across packages, an operator's result was untyped unless its type was imported. Fixed in 0.9.964;
 - KY-62: a generic's type argument inferred from an operator expression was its left operand's type. Fixed in 0.9.964;
-- KY-85: a `string` assigned through a `ref`-returning method is copied bit for bit, so a named local is dropped under
-  it and the string it replaces is never dropped. Open, reproduced on 0.9.1152. Every other type tried is right, a
-  `Shared` among them, so of this library's places `nameMut()` alone meets it: the glTF loader hands it a call's result,
-  which is moved in.
+- KY-85: a `string` assigned through a `ref`-returning method was copied bit for bit, so a named local was dropped
+  under it and the string it replaced never dropped. Fixed in 0.9.1157 (kama's `861748ed`), where such a store must say
+  `give` or `copy`; the glTF loader's `copied` workaround went with the move to 0.9.1232.
+- KY-97: a named `Shared` of a contract stored with `give` through a `ref` method's place is refused as a give out of a
+  field. Open on 0.9.1232, this package's pin since 2026-12-25; 0.9.1126 and kama's dev at 0.9.1332 store it. The tests'
+  `setStandIn` hands the stand-in through `handedOn`, whose result is moved in, until the bump past it.
 
 Ids are `KGFX-<n>` and are permanent. **Next id: KGFX-1**
 

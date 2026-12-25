@@ -1339,7 +1339,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - sparse indices that are not unsigned, or that do not increase, or that reach past the accessor's count;
   - sparse indices or values that run past their bufferView's end.
 - **`GLTF` gives the file's scenes, as three.js's `gltf.scene` and `gltf.scenes`.** `scenes()` gives each scene in the
-  file's order as a `Group` holding its root nodes, since three.js's `loadScene` gives a `Group`, not a `Scene`.
+  file's order as a `Group` holding its root nodes, since three.js's `loadScene` gives a `Group`, not a `Scene`, by
+  value, each the file's own `Group`, so a program changes what it reaches through it, as `cameras()` gives its cameras.
   `scene()` gives the scene the file's `scene` names, or with none the first, and `None` for a file with no scenes. A
   program adds one to its own `Scene`. Only nodes a scene reaches are built, as in three.js. A node is built as
   three.js's `_loadNodeShallow` builds it, its children under it in the file's order, of its objects in three.js's
@@ -1401,7 +1402,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **`GLTF` gives the file's meshes and materials, each at the file's index,** as Bevy's `Gltf.meshes` and
   `Gltf.materials`, Godot's `GLTFState.get_meshes()` and `get_materials()`, and glTFast's `GetMeshes()` and
   `GetMaterial(index)` give them:
-  - **`materials()`:** material i at i, a `GLTFMaterial`, typed, as `AttributeArray` holds a typed array, so a reader
+  - **`materials()`:** material i at i, by value, each the file's own material, so a program changes it, as
+    `cameras()` gives its cameras; a `GLTFMaterial`, typed, as `AttributeArray` holds a typed array, so a reader
     takes each case and none draws an unlit file lit (kyoten's rendering.md § Decided, 2026-12-24, the owner's entry on
     unlit): `Standard(material:)`, a `MeshStandardMaterial`, or `Basic(material:)`, the `MeshBasicMaterial` an unlit
     material is drawn as. Its `material()` is the `Shared<Material>` it draws with, as a `Mesh` holds it. **A material

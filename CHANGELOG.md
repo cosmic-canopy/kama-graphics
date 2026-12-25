@@ -5,6 +5,15 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Changed: it needs kama 0.9.1232 and `@kama/gpu` 0.1.1** (the owner, kyoten's rendering.md § Decided, 2026-12-25,
+  "0.9.1232, first"), kyoten's compiler, on which `@kama/gpu` 0.1.0 does not build.
+- **Changed: `GLTF.scenes()` and `materials()` give their lists by value,** each handle the file's own, writable on a
+  `GLTF` the program holds writable, as `cameras()` gives its cameras: since kama 0.9.1156 a handle copied out of a
+  `const` place is read-only (its KR-531), so a program reached nothing it could change through the `const ref` lists
+  they gave. `meshes()` keeps its `const
+  ref` list, since a `GLTFMesh` is a resource that is not copied, and each primitive's `geometry()` and `material()`
+  give writable handles.
+
 - **Added: a texture's `channel()`/`channelMut()`, and each library material's map sampled at its own texture's
   channel, any texture coordinate set, as three.js r187's** (the owner, kyoten's rendering.md § Decided, 2026-12-25,
   "Any set, as three.js"): `channel` 0, the default, reads the geometry's `uv` and channel n its `uv<n>`, as r187's

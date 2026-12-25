@@ -81,6 +81,29 @@ unsafe fn void withUvs(Shared<BufferGeometry> into, float32 across, float32 alon
     for (isize i = 0; i < 4; i = i + 1) { u.add(item: corners[2 * i] * across); u.add(item: corners[2 * i + 1] * along); }
     into.setAttribute(name: "uv", attribute: taken(made: BufferAttribute.ofFloat32(array: give u, itemSize: 2)));
 }
+// `into`'s attribute `name`, (`u`, `v`) at each of its four vertices.
+unsafe fn void constantUv(Shared<BufferGeometry> into, string name, float32 u, float32 v) {
+    DynamicArray<float32> at = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) { at.add(item: u); at.add(item: v); }
+    into.setAttribute(name: give name, attribute: taken(made: BufferAttribute.ofFloat32(array: give at, itemSize: 2)));
+}
+// A quad with normals whose uv reads (0.25, 0.5) everywhere, the left texel of a texture two wide, and whose uv1
+// reads (0.75, 0.5), the right.
+unsafe fn Shared<BufferGeometry> twoSets() {
+    Shared<BufferGeometry> q = quad(normals: true);
+    constantUv(into: copy q, name: "uv", u: 0.25, v: 0.5);
+    constantUv(into: copy q, name: "uv1", u: 0.75, v: 0.5);
+    return q;
+}
+// A texture two texels wide and one high, red on the left and blue on the right, sampled nearest at channel `set`.
+unsafe fn Shared<Texture> redBlue(uint32 set) {
+    DynamicArray<uint8> rgba = DynamicArray.empty();
+    put(into: ref rgba, r: 255, g: 0, b: 0);
+    put(into: ref rgba, r: 0, g: 0, b: 255);
+    Shared<Texture> t = textureOf(image: imageOf(width: 2, height: 1, rgba: rgba), mag: MagnificationTextureFilter::Nearest);
+    t.channelMut() = set;
+    return t;
+}
 // A quad with normals and uvs from 0 to `scale`.
 unsafe fn Shared<BufferGeometry> mapped(float32 scale) {
     Shared<BufferGeometry> q = quad(normals: true);
@@ -207,7 +230,7 @@ type resource Sampling implements Material {
         for (isize i = 0; i < this.declares.length(); i = i + 1) { into.addTexture(name: copy this.declares[i], texture: copy this.held); }
     }
     public fn void shade(ref NodeBuilder builder) {
-        Vec4Node texel = texture(name: copy this.samples, at: uv());
+        Vec4Node texel = texture(name: copy this.samples, at: uv(index: 0));
         if (this.function.isEmpty()) { builder.fragmentColor(node: texel); return; }
         Shared<ShaderFunction> f = new ShaderFunction.make(name: copy this.function);
         FloatNode k = param(function: f, name: "k", value: constant(value: 1.0));
@@ -233,7 +256,7 @@ type resource Recounted implements Material {
         into.addTexture(name: "map", texture: copy this.held);
         if (this.twice) { into.addTexture(name: "more", texture: copy this.held); }
     }
-    public fn void shade(ref NodeBuilder builder) { builder.fragmentColor(node: texture(name: "map", at: uv())); }
+    public fn void shade(ref NodeBuilder builder) { builder.fragmentColor(node: texture(name: "map", at: uv(index: 0))); }
 }
 
 // A program's own material that draws its map's alpha as a grey.
@@ -247,7 +270,7 @@ type resource AlphaOf implements Material {
     public const fn uint32 graphVersion() { return 0; }
     public fn void settings(ref MaterialSettings into) { into.addTexture(name: "map", texture: copy this.held); }
     public fn void shade(ref NodeBuilder builder) {
-        Vec4Node texel = texture(name: "map", at: uv());
+        Vec4Node texel = texture(name: "map", at: uv(index: 0));
         builder.fragmentColor(node: vec4(xyz: vec3(x: texel.w(), y: texel.w(), z: texel.w()), w: constant(value: 1.0)));
     }
 }
@@ -262,12 +285,81 @@ fn string wgslOf<M: Material>(ref M material, bool uvs, ref DynamicArray<string>
     MaterialSettings declared = MaterialSettings.make();
     material.settings(into: ref declared);
     NodeBuilder b = NodeBuilder.drawing(settings: give declared, state: material.state(),
-                                        layout: VertexLayout.of(normal: true, color: false, uv: uvs));
+                                        layout: VertexLayout.of(normal: true, color: false, uvs: firstSet(has: uvs)));
     material.shade(builder: ref b);
     string all = b.wgsl();
     problems = b.problems();
     warnings = b.warnings();
     return all;
+}
+// The texture coordinate sets of a layout with the first, `uv`, or none.
+fn DynamicArray<uint32> firstSet(bool has) {
+    DynamicArray<uint32> sets = DynamicArray.empty();
+    if (has) { sets.add(item: 0); }
+    return sets;
+}
+// The texture coordinate sets from `from` to `to`, both included.
+fn DynamicArray<uint32> setRange(uint32 from, uint32 to) {
+    DynamicArray<uint32> sets = DynamicArray.empty();
+    for (uint32 n = from; n <= to; n = n + 1) { sets.add(item: n); }
+    return sets;
+}
+// Sets as words, "0 1 3".
+fn string setWords(const ref DynamicArray<uint32> sets) {
+    string words = "";
+    for (isize i = 0; i < sets.length(); i = i + 1) {
+        uint32 n = sets[i];
+        words = words + (i == 0 ? "" : " ") + "${n}";
+    }
+    return words;
+}
+// `material`'s WGSL for a geometry with a position, a normal and the texture coordinate sets `sets`, and what the
+// compile refused and warned of.
+fn string wgslOver<M: Material>(ref M material, DynamicArray<uint32> sets, ref DynamicArray<string> problems, ref DynamicArray<string> warnings) {
+    MaterialSettings declared = MaterialSettings.make();
+    material.settings(into: ref declared);
+    NodeBuilder b = NodeBuilder.drawing(settings: give declared, state: material.state(),
+                                        layout: VertexLayout.of(normal: true, color: false, uvs: give sets));
+    material.shade(builder: ref b);
+    string all = b.wgsl();
+    problems = b.problems();
+    warnings = b.warnings();
+    return all;
+}
+// What `wgsl` samples the texture `named` at: the attribute its varying carries, `uv` or `uv<n>`, else the
+// coordinate as written; "" where it samples it nowhere.
+fn string sampledAt(const ref string wgsl, const ref string named) {
+    string opener = "textureSample(" + named + ", " + named + "_sampler, ";
+    isize at = firstAfter(hay: wgsl, needle: opener, from: 0);
+    if (at < 0) { return ""; }
+    isize from = at + opener.length();
+    isize end = firstAfter(hay: wgsl, needle: ")", from: from);
+    if (end < 0) { return ""; }
+    string coordinate = wgsl.substring(start: from, end: end);
+    if (!coordinate.startsWith(prefix: "v.v")) { return coordinate; }
+    string written = "  " + coordinate + " = ";
+    isize set = firstAfter(hay: wgsl, needle: written, from: 0);
+    if (set < 0) { return coordinate; }
+    isize value = set + written.length();
+    isize ends = firstAfter(hay: wgsl, needle: ";", from: value);
+    return ends < 0 ? copy coordinate : wgsl.substring(start: value, end: ends);
+}
+// Where `needle` first occurs in `hay` after `from`, or -1.
+fn isize firstAfter(const ref string hay, const ref string needle, isize from) {
+    string rest = hay.substring(start: from, end: hay.length());
+    return match (rest.find(substring: needle)) { case Some(value: at): from + at; case None: -1; };
+}
+// A texture of four colours sampled at set `set`.
+unsafe fn Shared<Texture> onSet(uint32 set) {
+    Shared<Texture> t = new Texture.make(image: fourColours());
+    t.channelMut() = set;
+    return t;
+}
+// `into`'s attribute `name`, `size` zeros a vertex for its four.
+unsafe fn void withZeros(Shared<BufferGeometry> into, string name, isize size) {
+    DynamicArray<float32> zeros = DynamicArray.empty();
+    for (isize i = 0; i < 4 * size; i = i + 1) { zeros.add(item: 0.0); }
+    into.setAttribute(name: give name, attribute: taken(made: BufferAttribute.ofFloat32(array: give zeros, itemSize: size)));
 }
 fn string firstOf(const ref DynamicArray<string> words) { return words.length() > 0 ? copy words[0] : ""; }
 // How many `words` are, and the first.
@@ -340,27 +432,27 @@ unsafe fn void textureCases(ref Verdicts found) {
     // a geometry's uv in its layout
     Shared<BufferGeometry> plain = quad(normals: true);
     Shared<BufferGeometry> uvs = mapped(scale: 1.0);
-    VertexLayout none = plain.vertexLayout();
-    VertexLayout two = uvs.vertexLayout();
+    VertexLayout none = copy plain.vertexLayout();
+    VertexLayout two = copy uvs.vertexLayout();
     found.add(name: "geometry-buffer: a uv of two values a vertex is in a geometry's layout, and none is not",
-              why: two.uv && !none.uv && two.key() != none.key() ? "" : "the layouts do not say so");
+              why: two.uv(set: 0) && !none.uv(set: 0) && !two.sameAs(other: none) ? "" : "the layouts do not say so");
     Shared<BufferGeometry> odd = quad(normals: true);
     DynamicArray<float32> threes = DynamicArray.empty();
     for (isize i = 0; i < 12; i = i + 1) { threes.add(item: 0.0); }
     odd.setAttribute(name: "uv", attribute: taken(made: BufferAttribute.ofFloat32(array: give threes, itemSize: 3)));
-    VertexLayout three = odd.vertexLayout();
+    VertexLayout three = copy odd.vertexLayout();
     DynamicArray<float32> fewer = DynamicArray.empty();
     for (isize i = 0; i < 6; i = i + 1) { fewer.add(item: 0.0); }
     odd.setAttribute(name: "uv", attribute: taken(made: BufferAttribute.ofFloat32(array: give fewer, itemSize: 2)));
-    VertexLayout short3 = odd.vertexLayout();
+    VertexLayout short3 = copy odd.vertexLayout();
     found.add(name: "geometry-buffer: a uv of three values a vertex, or for fewer vertices than the positions, is not in its layout",
-              why: !three.uv && !short3.uv ? "" : "one is");
+              why: !three.uv(set: 0) && !short3.uv(set: 0) ? "" : "one is");
     uvs.deleteAttribute(name: "uv");
-    VertexLayout gone = uvs.vertexLayout();
-    found.add(name: "geometry-buffer: a uv deleted leaves its layout", why: !gone.uv ? "" : "it is still there");
+    VertexLayout gone = copy uvs.vertexLayout();
+    found.add(name: "geometry-buffer: a uv deleted leaves its layout", why: !gone.uv(set: 0) ? "" : "it is still there");
     NodeBuilder alone = NodeBuilder.make(settings: MaterialSettings.make());
     NodeBuilder laid = NodeBuilder.drawing(settings: MaterialSettings.make(), state: MaterialState.defaults(),
-                                           layout: VertexLayout.of(normal: true, color: false, uv: true));
+                                           layout: VertexLayout.of(normal: true, color: false, uvs: firstSet(has: true)));
     found.add(name: "NodeBuilder: a builder for a geometry with a uv says it has one, and one with no renderer says it has none",
               why: laid.hasGeometryAttribute(name: "uv") && !alone.hasGeometryAttribute(name: "uv") ? "" : "one says otherwise");
 
@@ -626,6 +718,97 @@ unsafe fn void textureCases(ref Verdicts found) {
     found.add(name: "NodeBuilder: a texture named as a WGSL built-in the compiler writes, `max`, is refused",
               why: problems.length() == 1 && said == "the texture `max` would hide WGSL's built-in `max`, which this shader calls"
                   ? "" : told(words: problems));
+    Sampling hidingUv1 = Sampling.make(declares: names1(a: "map"), samples: "map", function: "uv1", held: copy t);
+    string hiddenUv1 = wgslOf::<Sampling>(material: ref hidingUv1, uvs: true, problems: ref problems, warnings: ref warnings);
+    said = firstOf(words: problems);
+    found.add(name: "NodeBuilder: a shader function named `uv1` is refused too, since a vertex stage's uv1 input would hide it",
+              why: problems.length() == 1 && said == "the shader function `uv1` is a name the compiler writes" ? "" : told(words: problems));
+
+    // a texture's channel, three.js r187's: the texture coordinate set a material samples it at, any set (the owner,
+    // kyoten's rendering.md § Decided, 2026-12-25), each map at its own texture's
+    Shared<Texture> chosen = new Texture.make(image: fourColours());
+    uint32 unchanged = chosen.version();
+    bool zero = chosen.channel() == 0;
+    chosen.channelMut() = 3;
+    found.add(name: "texture: a Texture's channel is 0 by default, as three.js's, and channelMut writes it and moves its version",
+              why: zero && chosen.channel() == 3 && chosen.version() != unchanged ? "" : "it reads otherwise");
+    Shared<MeshBasicMaterial> second = new MeshBasicMaterial.make();
+    second.mapMut() = Optional::Some(value: onSet(set: 1));
+    string atOne = wgslOver::<MeshBasicMaterial>(material: ref second.derefMut(), sets: setRange(from: 0, to: 1), problems: ref problems,
+                                                 warnings: ref warnings);
+    found.add(name: "NodeBuilder: a map of channel 1 is sampled at uv1, which the vertex stage takes at location 3, and uv is not taken",
+              why: sampledAt(wgsl: atOne, named: "map") == "uv1"
+                   && atOne.contains(substring: "@location(0) position: vec3f, @location(3) uv1: vec2f) -> Varyings")
+                   && problems.length() == 0 && warnings.length() == 0 ? "" : "its WGSL is " + atOne);
+    Shared<MeshBasicMaterial> paired = new MeshBasicMaterial.make();
+    paired.mapMut() = Optional::Some(value: onSet(set: 0));
+    paired.aoMapMut() = Optional::Some(value: onSet(set: 1));
+    string sets01 = wgslOver::<MeshBasicMaterial>(material: ref paired.derefMut(), sets: setRange(from: 0, to: 1), problems: ref problems,
+                                                   warnings: ref warnings);
+    found.add(name: "NodeBuilder: a map of channel 0 and an aoMap of channel 1 are sampled at uv and uv1, which the vertex stage takes at locations 3 and 4",
+              why: sampledAt(wgsl: sets01, named: "map") == "uv" && sampledAt(wgsl: sets01, named: "aoMap") == "uv1"
+                   && sets01.contains(substring: "@location(0) position: vec3f, @location(3) uv: vec2f, @location(4) uv1: vec2f) -> Varyings")
+                   && problems.length() == 0 ? "" : "its WGSL is " + sets01);
+    Shared<MeshBasicMaterial> far = new MeshBasicMaterial.make();
+    far.mapMut() = Optional::Some(value: onSet(set: 5));
+    string atFive = wgslOver::<MeshBasicMaterial>(material: ref far.derefMut(), sets: setRange(from: 5, to: 5), problems: ref problems,
+                                                  warnings: ref warnings);
+    found.add(name: "NodeBuilder: a map of channel 5 over a geometry whose one set is uv5 is sampled at it, taken at location 3: any set, as three.js",
+              why: sampledAt(wgsl: atFive, named: "map") == "uv5"
+                   && atFive.contains(substring: "@location(0) position: vec3f, @location(3) uv5: vec2f) -> Varyings")
+                   && problems.length() == 0 && warnings.length() == 0 ? "" : "its WGSL is " + atFive);
+    string lacking = wgslOver::<MeshBasicMaterial>(material: ref second.derefMut(), sets: setRange(from: 0, to: 0), problems: ref problems,
+                                                   warnings: ref warnings);
+    found.add(name: "NodeBuilder: a map of channel 1 over a geometry with no uv1 samples at zeros, and warns once, naming uv1, as three.js r187's AttributeNode",
+              why: lacking.contains(substring: "textureSample(map, map_sampler, vec2f())") && warnings.length() == 1
+                   && firstOf(words: warnings) == "a material reads the vertex attribute `uv1`, which a geometry it draws does not have: it reads zeros in its place"
+                   && !lacking.contains(substring: "@location(3)") ? "" : told(words: warnings));
+    Shared<MeshStandardMaterial> every = new MeshStandardMaterial.make();
+    every.mapMut() = Optional::Some(value: onSet(set: 5));
+    every.aoMapMut() = Optional::Some(value: onSet(set: 4));
+    every.metalnessMapMut() = Optional::Some(value: onSet(set: 3));
+    every.roughnessMapMut() = Optional::Some(value: onSet(set: 2));
+    every.emissiveMapMut() = Optional::Some(value: onSet(set: 1));
+    string spread = wgslOver::<MeshStandardMaterial>(material: ref every.derefMut(), sets: setRange(from: 1, to: 5), problems: ref problems,
+                                                     warnings: ref warnings);
+    string where = sampledAt(wgsl: spread, named: "map") + " " + sampledAt(wgsl: spread, named: "aoMap") + " "
+        + sampledAt(wgsl: spread, named: "metalnessMap") + " " + sampledAt(wgsl: spread, named: "roughnessMap") + " "
+        + sampledAt(wgsl: spread, named: "emissiveMap");
+    found.add(name: "NodeBuilder: each of a MeshStandardMaterial's maps, map, aoMap, metalnessMap, roughnessMap and emissiveMap, is sampled at its own texture's channel, each a set of its own past 0, the sets taken at locations 3 to 7 in the order of their numbers",
+              why: where == "uv5 uv4 uv3 uv2 uv1"
+                   && spread.contains(substring: "@location(3) uv1: vec2f, @location(4) uv2: vec2f, @location(5) uv3: vec2f, @location(6) uv4: vec2f, @location(7) uv5: vec2f) -> Varyings")
+                   && problems.length() == 0 ? "" : "they are sampled at " + where + "; its WGSL is " + spread);
+
+    // a geometry's texture coordinate sets in its layout: `uv` and each `uv<n>` of two values a vertex, any set, in the
+    // order of their numbers, `uv0` none, since TSL's `uv( 0 )` reads `uv`
+    Shared<BufferGeometry> many = quad(normals: true);
+    withZeros(into: copy many, name: "uv3", size: 2);
+    withZeros(into: copy many, name: "uv", size: 2);
+    withZeros(into: copy many, name: "uv1", size: 2);
+    withZeros(into: copy many, name: "uv0", size: 2);
+    withZeros(into: copy many, name: "uv01", size: 2);
+    withZeros(into: copy many, name: "uv05", size: 2);
+    withZeros(into: copy many, name: "uw2", size: 2);
+    withZeros(into: copy many, name: "uv2", size: 3);
+    withZeros(into: copy many, name: "uv12", size: 2);
+    withZeros(into: copy many, name: "uv4294967296", size: 2);
+    withZeros(into: copy many, name: "uv4294967295", size: 2);
+    VertexLayout manyLaid = copy many.vertexLayout();
+    found.add(name: "geometry-buffer: a geometry's layout holds uv and each uv<n> of two values a vertex, in the order of their numbers, up to a uint32's last, and no uv0, uv01, uv05, uw2, set of three values or set past a uint32's",
+              why: setWords(sets: manyLaid.uvSets()) == "0 1 3 12 4294967295" && manyLaid.uv(set: 12) && !manyLaid.uv(set: 2)
+                  ? "" : "its sets are " + setWords(sets: manyLaid.uvSets()));
+    DynamicArray<uint32> unordered = DynamicArray.empty();
+    unordered.add(item: 3); unordered.add(item: 1); unordered.add(item: 3); unordered.add(item: 0);
+    VertexLayout given = VertexLayout.of(normal: false, color: false, uvs: give unordered);
+    VertexLayout ordered = VertexLayout.of(normal: false, color: false, uvs: setRange(from: 0, to: 1));
+    VertexLayout alsoOrdered = VertexLayout.of(normal: false, color: false, uvs: setRange(from: 0, to: 1));
+    DynamicArray<uint32> skipping = DynamicArray.empty();
+    skipping.add(item: 0); skipping.add(item: 2);
+    VertexLayout other = VertexLayout.of(normal: false, color: false, uvs: give skipping);
+    found.add(name: "geometry-buffer: a VertexLayout made of sets in any order holds each once, in the order of their numbers, and is the same as another only with the same sets",
+              why: setWords(sets: given.uvSets()) == "0 1 3" && !given.sameAs(other: ordered) && ordered.sameAs(other: alsoOrdered)
+                   && !ordered.sameAs(other: other)
+                  ? "" : "its sets are " + setWords(sets: given.uvSets()));
 }
 
 // The quads drawn each way, read back, a step a tick.
@@ -642,6 +825,8 @@ type resource TexturesRun {
     Optional<Shared<MeshBasicMaterial>> kept = Optional::None;   // the material whose map is changed after a render
     Optional<Shared<Recounted>> recounted = Optional::None;      // the material that declares a texture more after a render
     Optional<Shared<Texture>> keptMap = Optional::None;          // ...and its map
+    Optional<Shared<Texture>> channelled = Optional::None;       // the map whose channel moves between two renders
+    Optional<Shared<MeshBasicMaterial>> remapped = Optional::None; // the material whose map is replaced between two
     DynamicArray<uint8> litBytes;     // the centre texel of the lit quad whose colour is the map's
     bool floatTarget = false;         // whether the next draw is into a 16-bit float target
     DynamicArray<float32> floatsRead; // ...and what its read gave, its samples as floats
@@ -1579,11 +1764,70 @@ type resource TexturesRun {
             }
             this.found.add(name: "texture-maps: a white MeshBasicMaterial, its aoMap the same texel at the same intensity, is drawn", why: give why);
             this.draw(geometry: mapped(scale: 1.0), look: this.occludedFlat(map: false), lit: false);
-        } else {
+        } else if (this.stage == 71) {
             if (why.isEmpty() && this.litBytes.length() == 3) {
                 why = this.centreIs(frame: frame, r: cast<int32>(this.litBytes[0]), g: cast<int32>(this.litBytes[1]), b: cast<int32>(this.litBytes[2]), slack: 1);
             }
             this.found.add(name: "texture-maps: ...within a step of one with no map whose colour is the occlusion, linear: its colour times the map's red less 1, times its intensity, plus 1, as three.js r187's BasicLightingModel", why: give why);
+            this.draw(geometry: twoSets(), look: this.showing(map: redBlue(set: 0), colour: 0xffffff), lit: false);
+        } else if (this.stage == 72) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 0, b: 0, slack: 0); }
+            this.found.add(name: "texture-maps: a map of channel 0, a red texel and a blue, over a quad whose uv reads the red and whose uv1 the blue, draws the red", why: give why);
+            Shared<Texture> second = redBlue(set: 1);
+            this.channelled = Optional::Some(value: copy second);
+            this.draw(geometry: twoSets(), look: this.showing(map: give second, colour: 0xffffff), lit: false);
+        } else if (this.stage == 73) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 0, g: 0, b: 255, slack: 0); }
+            this.found.add(name: "texture-maps: ...and a map of channel 1 over it draws the blue, its uv1's, as three.js r187's TextureNode samples at uv( channel )", why: give why);
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            this.found.add(name: "texture-maps: ...and the renderer reports nothing", why: count == 0 ? "" : "it reported ${count}, the first: " + first);
+            match (this.channelled) { case Some(value: t): { t.channelMut() = 0; } case None: { } };
+            this.again();
+        } else if (this.stage == 74) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 0, b: 0, slack: 0); }
+            this.found.add(name: "texture-maps: ...and that map's channel set to 0 after a render draws the red at the next, the material compiled again with no change of its own, where three.js r187 reads its cache key's channel once the material's version moved", why: give why);
+            Shared<BufferGeometry> far = quad(normals: true);
+            constantUv(into: copy far, name: "uv6", u: 0.75, v: 0.5);
+            this.draw(geometry: give far, look: this.showing(map: redBlue(set: 6), colour: 0xffffff), lit: false);
+        } else if (this.stage == 75) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 0, g: 0, b: 255, slack: 0); }
+            this.found.add(name: "texture-maps: a map of channel 6 over a quad whose one set is uv6, reading the blue, draws the blue: any set, as three.js", why: give why);
+            Shared<BufferGeometry> first = quad(normals: true);
+            constantUv(into: copy first, name: "uv", u: 0.75, v: 0.5);
+            Shared<MeshBasicMaterial> m = this.showing(map: redBlue(set: 0), colour: 0xffffff);
+            this.remapped = Optional::Some(value: copy m);
+            this.draw(geometry: give first, look: give m, lit: false);
+        } else if (this.stage == 76) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 0, g: 0, b: 255, slack: 0); }
+            this.found.add(name: "texture-maps: a map of channel 0 over a quad whose one set is uv, reading the blue, draws the blue", why: give why);
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            match (this.remapped) { case Some(value: m): { m.mapMut() = Optional::Some(value: redBlue(set: 1)); } case None: { } };
+            this.again();
+        } else if (this.stage == 77) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 0, b: 0, slack: 0); }
+            this.found.add(name: "texture-maps: ...and its map replaced after a render by one of channel 1, which the quad lacks, it draws the texel at zeros, the red",
+                           why: give why);
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            this.found.add(name: "texture-maps: ...and the renderer reports the missing uv1 once",
+                           why: count == 1 && first == "a material reads the vertex attribute `uv1`, which a geometry it draws does not have: it reads zeros in its place"
+                               ? "" : "it reported ${count}, the first: " + first);
+            this.again();
+        } else if (this.stage == 78) {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 255, g: 0, b: 0, slack: 0); }
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            if (why.isEmpty() && count != 0) { why = "it reported ${count}, the first: " + first; }
+            this.found.add(name: "texture-maps: ...and at the next render it draws the same and reports nothing, the map compiled from at the render it arrived for alone, not again at the next", why: give why);
+            Shared<MeshBasicMaterial> both = this.showing(map: redBlue(set: 1), colour: 0xffffff);
+            both.aoMapMut() = Optional::Some(value: redBlue(set: 0));
+            this.draw(geometry: twoSets(), look: give both, lit: false);
+        } else {
+            if (why.isEmpty()) { why = this.centreIs(frame: frame, r: 0, g: 0, b: 255, slack: 0); }
+            this.found.add(name: "texture-maps: a MeshBasicMaterial whose map is of channel 1 and its aoMap of channel 0, each the red and blue texture, over the quad whose uv reads the red and uv1 the blue, draws the blue unoccluded: both sets bound in one draw, each its own buffer, the map's blue at uv1 and the occlusion's red, 1, at uv",
+                           why: give why);
             return true;
         }
         this.stage = this.stage + 1;

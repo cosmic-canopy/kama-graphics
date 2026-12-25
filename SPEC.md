@@ -689,17 +689,22 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
       `setIndex` of an array (`arrayNeedsUint32`).
   - **Every change moves its `version()`,** and a renderer writes its buffers again before the next draw on each device
     that drew it.
-  - **A renderer binds its position, its normal, its colour and its uv for now, each read as floats through `getComponent`;**
+  - **A renderer binds its position, its normal, its colour and its texture coordinate sets for now, each read as floats
+    through `getComponent`;**
     every attribute is drawn in its own WebGPU format with GFX-2's next step. `positionAt`, `normalAt` and `uvAt` read
     a vertex.
   - **`vertexLayout()` says which of them it has beside its positions, a `VertexLayout`** (kyoten's rendering.md §
-    Decided, area 3, item 3; 2026-12-14, the owner's entry on vertex colours): `normal`, when its `normal` is three
-    values for each vertex, `color`, when its `color` is three or four for each, and `uv`, when its `uv` is two for
-    each, three.js's first texture coordinate, where a material samples its textures (kyoten's rendering.md § Decided,
-    2026-12-22, the texture path's first four questions). One of another size, or for another number of vertices than
-    the positions', is none the renderer can bind. `key()` is one number for a layout. A material is compiled for each
-    layout it draws (§ Materials), and a geometry uploads only what its layout has: its colours as four floats a vertex,
-    a colour of three values taking an alpha of 1, as three.js binds an RGB colour to a `vec4` input, and its uvs as two.
+    Decided, area 3, item 3; 2026-12-14, the owner's entry on vertex colours): `normal()`, when its `normal` is three
+    values for each vertex, `color()`, when its `color` is three or four for each, and `uv(set:)` and `uvSets()`, its
+    texture coordinate sets, three.js's `uv` for set 0 and `uv<n>` for set n, each two values for each vertex, any set,
+    in the order of their numbers, where a material samples its textures at their channels (§ Textures; kyoten's
+    rendering.md § Decided, 2026-12-22, the texture path's first four questions, and 2026-12-25, a texture's
+    `channel`). A `uv0`, or a set's number written with a leading zero, is no set, as TSL's `uv( 0 )` reads `uv`. One
+    of another size, or for another number of vertices than the positions', is none the renderer can bind.
+    `VertexLayout.of(normal:, color:, uvs:)` makes one, its sets given in any order and each held once, and
+    `sameAs(other:)` says whether two are one layout. A material is compiled for each layout it draws (§ Materials),
+    and a geometry uploads only what its layout has: its colours as four floats a vertex, a colour of three values
+    taking an alpha of 1, as three.js binds an RGB colour to a `vec4` input, and each set as two, a buffer of its own.
 - **`BoxGeometry.make(width:, height:, depth:)` is three.js's box,** centred on the origin, and
   `BoxGeometry.withSegments(…)` cuts each face into a grid, a count below 1 taken as 1. Its faces are +X, -X, +Y, -Y,
   +Z, -Z, a group each with material indices 0 to 5, each vertex's UV 0 to 1 across its face, every triangle wound
@@ -767,18 +772,19 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   every mesh's vertex stage. Part 2's golden holds them to the bytes its hand-written WGSL drew. Its settings are its
   colour, then its `aoMapIntensity` where its `aoMap` is drawn; its maps `map`, then `aoMap`.
 - **A library material's colour map is `map()`/`mapMut()`, three.js's `map`, an `Optional<Shared<Texture>>`, `None` by
-  default** (§ Textures; kyoten's rendering.md § Decided, 2026-12-22). It is sampled at the geometry's `uv` by its
-  texture's own sampler, and its colour multiplies the material's `color`, as three.js r187's `MaterialNode`
-  (`colorNode.mul( this.getTexture( 'map' ) )`); a `colorNode` takes the place of both, as r187's `NodeMaterial`, and the
-  map is then not bound; the vertex colours multiply what that gives. A colour map's `colorSpace` is
-  `ColorSpace::SRGB`, as three.js's loaders set one. A change moves `version()` and `graphVersion()`, since the WGSL
-  samples it; another texture in the place of one compiles to the same WGSL, and draws by the same pipelines.
+  default** (§ Textures; kyoten's rendering.md § Decided, 2026-12-22). It is sampled at its texture's channel (§
+  Textures) by its texture's own sampler, and its colour multiplies the material's `color`, as three.js r187's
+  `MaterialNode` (`colorNode.mul( this.getTexture( 'map' ) )`); a `colorNode` takes the place of both, as r187's
+  `NodeMaterial`, and the map is then not bound; the vertex colours multiply what that gives. A colour map's
+  `colorSpace` is `ColorSpace::SRGB`, as three.js's loaders set one. A change moves `version()` and `graphVersion()`,
+  since the WGSL samples it; another texture in the place of one compiles to the same WGSL, and draws by the same
+  pipelines.
 - **A library material's ambient occlusion map is `aoMap()`/`aoMapMut()`, three.js's `aoMap`, an
   `Optional<Shared<Texture>>`, `None` by default, with `aoMapIntensity()`/`aoMapIntensityMut()`, 1 by default, and
   `aoNode()`/`aoNodeMut()`, an `Optional<FloatNode>`** (kyoten's rendering.md § Decided, 2026-12-25), on
   `MeshStandardMaterial` and `MeshBasicMaterial` alike. The occlusion, how much of the indirect light reaches the
-  surface, is the map's red less 1, times `aoMapIntensity`, plus 1, sampled at the geometry's `uv` by its texture's own
-  sampler, as r187's `MaterialNode` (`this.getTexture( scope ).r.sub( 1.0 ).mul( this.getFloat( 'aoMapIntensity' )
+  surface, is the map's red less 1, times `aoMapIntensity`, plus 1, sampled at its texture's channel by its texture's
+  own sampler, as r187's `MaterialNode` (`this.getTexture( scope ).r.sub( 1.0 ).mul( this.getFloat( 'aoMapIntensity' )
   ).add( 1.0 )`); an `aoNode` takes the place of the map and its intensity, as r187's
   `NodeMaterial.setupAmbientOcclusion`, the map then neither bound nor its intensity declared. The map is declared
   after the colour map, as r187's `NodeMaterial.setup` builds the diffuse colour, then the occlusion, then the
@@ -796,7 +802,7 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   - **Its roughness and metalness maps are `roughnessMap()`/`roughnessMapMut()` and
     `metalnessMap()`/`metalnessMapMut()`, three.js's, each an `Optional<Shared<Texture>>`, `None` by default** (kyoten's
     rendering.md § Decided, 2026-12-22, "the other maps following one at a time under three.js' names"). Each is sampled
-    at the geometry's `uv` by its texture's own sampler, as `map` is: its `roughness` times the roughness map's green,
+    at its texture's channel by its texture's own sampler, as `map` is: its `roughness` times the roughness map's green,
     and its `metalness` times the metalness map's blue, as three.js r187's `MaterialNode`
     (`roughnessNode.mul( this.getTexture( scope ).g )`, `metalnessNode.mul( this.getTexture( scope ).b )`). glTF's
     metallic-roughness texture is both, one texture, as r187's loader assigns it, and each is bound on its own, as r187
@@ -806,7 +812,7 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     bound. A change moves `version()` and `graphVersion()`, as `map`'s does.
   - **Its emissive map is `emissiveMap()`/`emissiveMapMut()`, three.js's, an `Optional<Shared<Texture>>`, `None` by
     default** (kyoten's rendering.md § Decided, 2026-12-22, "the other maps following one at a time under three.js'
-    names"). It is sampled at the geometry's `uv` by its texture's own sampler, as `map` is, and its colour multiplies
+    names"). It is sampled at its texture's channel by its texture's own sampler, as `map` is, and its colour multiplies
     `emissive` × `emissiveIntensity`, as three.js r187's `MaterialNode` (`emissiveNode.mul( this.getTexture( scope ) )`),
     added after the lights, as r187's `NodeMaterial.setupLighting` adds it. An emissive map's `colorSpace` is
     `ColorSpace::SRGB`, as three.js's loaders set one. An `emissiveNode` takes the place of the emissive, its intensity
@@ -842,6 +848,13 @@ kyoten's rendering.md § Decided, 2026-12-22, the texture path's first four ques
   - `colorSpace()`/`colorSpaceMut()`, a `ColorSpace`, `None` (the default), `SRGB` or `LinearSRGB`;
   - `flipY()`/`flipYMut()`, true by default: its image's rows flipped as it is uploaded, so the image's top is at
     v = 1 on three.js's uvs. glTF's loader turns it off, since glTF's v = 0 is an image's top;
+  - `channel()`/`channelMut()`, a `uint32`, 0 by default: the texture coordinate set a library material samples it at,
+    the geometry's `uv` at 0 and its `uv<n>` at n, any set, as r187's `Texture.channel` (`Texture.js:114-118`) and
+    `TextureNode.getDefaultUV()` (`return uv( this.value.channel );`) (kyoten's rendering.md § Decided, 2026-12-25).
+    Each map follows its own texture's. A material is compiled again before its next draw once one of its textures'
+    channels moved, as r187's `RenderObject.getMaterialCacheKey` holds each texture's `channel`; r187 reads that key
+    only once the material's version moved (`RenderObjects.js:156-158`), where here the channel moving is enough, as a
+    texture's other settings are for its group. A program's own `texture(name:, at:)` samples where `at` says;
   - `generateMipmaps()`/`generateMipmapsMut()`, true by default: its mip levels made where its `minFilter` reads them
     (below); `name()`/`nameMut()`, "" by default, which moves nothing.
 - **Its image is its `TextureSource`, three.js's `Source`:** `source()`; `image()`, an `Optional<Image>`, and
@@ -918,8 +931,9 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
     normal, `normalLocal()` reads (0, 1, 0), as r187's, which the renderer reports (§ Misuse);
   - `vertexColor()`, the vertex's colour, TSL's: the geometry's `color`, linear, a `Vec4Node`, its alpha 1 where the
     geometry holds three values a vertex; white over a geometry with none, as r187's `VertexColorNode`;
-  - `uv()`, the geometry's first texture coordinate, TSL's: its `uv`, a `Vec2Node`; zeros over a geometry with none, as
-    r187's `AttributeNode`, which the renderer reports (§ Misuse);
+  - `uv(index:)`, one of the geometry's texture coordinate sets, TSL's `uv( index )`: its `uv` at 0 and its `uv<n>` at
+    n, any set, a `Vec2Node`; zeros over a geometry without it, as r187's `AttributeNode`, which the renderer reports (§
+    Misuse). kama has no default parameter values, so TSL's `uv()` is `uv(index: 0)`;
   - `texture(name:, at:)`, a texture the material declares (§ The compiler) sampled at `at` by its own sampler, as TSL's
     `texture( map, uv() )`: a `Vec4Node`, linear where the texture is in sRGB, in the fragment stage alone;
   - `modelWorldMatrix()` and `modelNormalMatrix()`, the object's world matrix, relative to the camera's cell (§ The flat
@@ -1024,19 +1038,23 @@ the material's nodes: `vertexPosition(node:)` and `fragmentColor(node:)`, as TSL
 
   A material that samples nothing, or reads no light, declares neither;
 - **the vertex's inputs:** its `position` at location 0, and its `normal` at location 1, its `color`, a vec4f, at
-  location 2 and its `uv`, a vec2f, at location 3, each only where the vertex stage reads it and the geometry compiled for has it (§ Geometry's layout), as
-  r187 takes an attribute where a node uses it. `reads()` says which, a `VertexLayout`, once `wgsl()` has run: what a
-  pipeline of it binds;
+  location 2, and each texture coordinate set, a vec2f named as the geometry's attribute, at the next location from 3 in
+  the order of their numbers, so a material reading `uv1` and `uv5` takes them at 3 and 4, each only where the vertex
+  stage reads it and the geometry compiled for has it (§ Geometry's layout), as r187 takes an attribute where a node
+  uses it. The sets have no bound of the library's: the device's `maxVertexBuffers`, 8 by default, is theirs, a pipeline
+  past it refused by the device and reported (§ Misuse), which no library material reaches, its five maps on five sets
+  and its position, normal and colour taking eight. `reads()` says which, a `VertexLayout`, once `wgsl()` has run: what
+  a pipeline of it binds;
 - **the state and the geometry compiled for:** the renderer makes a builder for each layout a material draws,
   `NodeBuilder.drawing(settings:, state:, layout:)`, the material's `MaterialState` and the geometry's `VertexLayout`;
-  `NodeBuilder.make(settings:)` is one for three.js's default state over a geometry with a position and a normal, and
-  no colour. `isFlatShading()` says whether the surface is shaded flat, as TSL's `builder.isFlatShading()`: the state's
+  `NodeBuilder.make(settings:)` is one for three.js's default state over a geometry with a position and a normal, and no
+  colour. `isFlatShading()` says whether the surface is shaded flat, as TSL's `builder.isFlatShading()`: the state's
   `flatShading` is on, or the layout has no normal. `hasGeometryAttribute(name:)` answers for the layout, as TSL's, of
-  the attributes the renderer binds: `position` always, `normal`, `color` and `uv` by the layout. An attribute read that
-  the geometry does not have is written as a constant in either stage,
-  as r187's: `vec4f(1.0)` for the colour; `vec3f(0.0, 1.0, 0.0)` for the normal; zeros for the uv; and zeros of its type
-  for one the renderer binds of no geometry, which a program's own `Expr` is. All but the colour are said in
-  `warnings()`, each once, where r187 warns, and the WGSL is still the material's;
+  the attributes the renderer binds: `position` always, `normal`, `color`, `uv` and each `uv<n>` by the layout. An
+  attribute read that the geometry does not have is written as a constant in either stage, as r187's: `vec4f(1.0)` for
+  the colour; `vec3f(0.0, 1.0, 0.0)` for the normal; zeros for a texture coordinate set; and zeros of its type for one
+  the renderer binds of no geometry, which a program's own `Expr` is. All but the colour are said in `warnings()`, each
+  once, where r187 warns, and the WGSL is still the material's;
 - **group 1, the material's settings and its textures:** one uniform block, `material`, which both stages may read, and
   each texture with its sampler, which a fragment stage samples.
   - `MaterialSettings` declares each setting with its value: `addFloat`, `addVec3` and `addColor` (linear).
@@ -1142,7 +1160,8 @@ digits, which a float64 holds exactly. Measured over every float32 (kyoten's `.s
 - a vertex attribute or a varying read inside a function;
 - two different functions of one name;
 - a function that would hide a WGSL built-in the shader calls, a node's or the compiler's own, `max`, `select` and
-  `textureSample`, whatever the nodes call, and one named `color` or `uv`, which the vertex stage's inputs would hide;
+  `textureSample`, whatever the nodes call, and one named `color`, `uv` or `uv<n>`, which the vertex stage's inputs
+  would hide;
 - a function, parameter or setting name that is not a WGSL name (a letter, then letters, digits and `_`), is a WGSL
   keyword, or is a name the compiler writes;
 - a setting read that the material never declared, or read as another type, and a setting declared twice;
@@ -1393,42 +1412,43 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     its refusals and issues alone, and its metallic-roughness, occlusion and emissive textures are not decoded, nor its
     occlusion's `strength` its `aoMapIntensity`, as r187 gives a `MeshBasicMaterial` no `aoMap`. **Every other is
     `Standard`,** a `MeshStandardMaterial` of its factors as three.js's `loadMaterial` makes it. Each is the one object
-    every primitive naming it draws, so a change to it reaches each. `baseColorFactor` is its
-    `color` and `emissiveFactor` its `emissive`, both linear, as `Color.fromLinear` takes them; `metallicFactor` and
+    every primitive naming it draws, so a change to it reaches each. `baseColorFactor` is its `color` and
+    `emissiveFactor` its `emissive`, both linear, as `Color.fromLinear` takes them; `metallicFactor` and
     `roughnessFactor` are its `metalness` and `roughness`, 1 each where the file gives none; its occlusion texture's
     `strength` is its `aoMapIntensity`, 1 where it gives none, set whether or not the map is drawn, as r187 sets it
     beside the map it assigns (`GLTFLoader.js:3788-3796`; kyoten's rendering.md § Decided, 2026-12-25); its
     `KHR_materials_emissive_strength`'s `emissiveStrength` is its `emissiveIntensity`, 1 where it gives none, as r187's
     extension reads it (`GLTFLoader.js:877-891`), whether or not `extensionsUsed` lists it, as r187's
     `getMaterialExtension` reads one (kyoten's rendering.md § Decided, 2026-12-23); `doubleSided` makes its side
-    `Double`, else `Front`. Each is read as it is written, one outside its range an issue and drawn. Its alpha, `alphaMode` and `alphaCutoff` are read and not yet drawn: every material
-    draws opaque until the renderer draws transparency. **`vertexColors` is on** for a material a primitive with
-    `COLOR_0` draws, where three.js draws a copy of it made for that primitive's flags (`assignFinalMaterial`). A
-    geometry with no `color` draws as with it off, so one material serves both. **Its base color texture is its
-    `map`** where the texture's image is a PNG, as three.js r187's `loadTexture` and `assignTexture` make it (kyoten's
-    rendering.md § Decided, 2026-12-22): the image decoded by @kama/image at its default limits from the bytes its
-    issues are read from, its file's, its data URI's or its view's; its rows not flipped (`flipY` off), as glTF's
-    images are; in sRGB; filtered and wrapped as its sampler's `magFilter`, `minFilter`, `wrapS` and `wrapT` say, read
-    as r187's `WEBGL_FILTERS` and `WEBGL_WRAPPINGS` read their GL codes, a member left out or outside them `Linear`,
-    `LinearMipmapLinear` and `Repeat`, and a magFilter of a mipmap filter's code nearest or linear as r187's WebGPU
-    backend samples it; its mip levels made where its minFilter reads them; and named by its texture, else its image,
-    else its image's uri but a `data:image/` one. **Its metallic-roughness texture is both its `roughnessMap` and its
-    `metalnessMap`,** one `Texture`, as r187's `assignTexture` makes both (`GLTFLoader.js:3724-3727`), made as a base
-    color map is but read in no colour space, as r187 sets none for it. **Its occlusion texture is its `aoMap`,** made
-    as a base color map is, in no colour space, as `assignTexture` makes it (`GLTFLoader.js:3788-3796`), so a packed
-    occlusion-roughness-metallic image of one sampler is one `Texture` for the three maps. **Its emissive texture is its
-    `emissiveMap`,**
-    made as a base color map is, in sRGB, as `assignTexture` makes it (`GLTFLoader.js:3807-3809`). A texture of one
-    image, one sampler and one colour space is one `Texture`, whichever textures and materials name it, so a base color
-    map and an emissive map of one image and sampler share it, and an image of two samplers two `Texture`s sharing its
-    `TextureSource`, as r187's caches give them; an image and sampler named as a colour map and as a
-    metallic-roughness map is a `Texture` for each colour space, sharing its source, as Filament's caches
-    give them, so each map reads its bytes as glTF means them (the owner, kyoten's rendering.md § Decided,
-    2026-12-23), where r187 shares one `Texture` in sRGB. The image is the texture's `source`, the one glTF gives a
-    client that reads none of its extensions. A map of another image, of a PNG that does not decode, of a TEXCOORD
-    other than 0, or under a `KHR_texture_transform` the file lists in `extensionsUsed`, where r187 reads one, is no
-    map, and `notDrawn()` lists it, as it lists every other map, a PNG that does not decode `IMAGE_DATA_INVALID` at the
-    image in `issues()`;
+    `Double`, else `Front`. Each is read as it is written, one outside its range an issue and drawn. Its alpha,
+    `alphaMode` and `alphaCutoff` are read and not yet drawn: every material draws opaque until the renderer draws
+    transparency. **`vertexColors` is on** for a material a primitive with `COLOR_0` draws, where three.js draws a copy
+    of it made for that primitive's flags (`assignFinalMaterial`). A geometry with no `color` draws as with it off, so
+    one material serves both. **Its base color texture is its `map`** where the texture's image is a PNG, as three.js
+    r187's `loadTexture` and `assignTexture` make it (kyoten's rendering.md § Decided, 2026-12-22): the image decoded by
+    @kama/image at its default limits from the bytes its issues are read from, its file's, its data URI's or its view's;
+    its rows not flipped (`flipY` off), as glTF's images are; in sRGB; filtered and wrapped as its sampler's
+    `magFilter`, `minFilter`, `wrapS` and `wrapT` say, read as r187's `WEBGL_FILTERS` and `WEBGL_WRAPPINGS` read their
+    GL codes, a member left out or outside them `Linear`, `LinearMipmapLinear` and `Repeat`, and a magFilter of a mipmap
+    filter's code nearest or linear as r187's WebGPU backend samples it; its mip levels made where its minFilter reads
+    them; and named by its texture, else its image, else its image's uri but a `data:image/` one. **Its
+    metallic-roughness texture is both its `roughnessMap` and its `metalnessMap`,** one `Texture`, as r187's
+    `assignTexture` makes both (`GLTFLoader.js:3724-3727`), made as a base color map is but read in no colour space, as
+    r187 sets none for it. **Its occlusion texture is its `aoMap`,** made as a base color map is, in no colour space, as
+    `assignTexture` makes it (`GLTFLoader.js:3788-3796`), so a packed occlusion-roughness-metallic image of one sampler
+    is one `Texture` for the three maps. **Its emissive texture is its `emissiveMap`,** made as a base color map is, in
+    sRGB, as `assignTexture` makes it (`GLTFLoader.js:3807-3809`). A map's `texCoord` is its texture's `channel`, any
+    set, as `assignTexture` sets it (`:3529-3532`, kyoten's rendering.md § Decided, 2026-12-25). A texture of one image,
+    one sampler, one colour space and one set is one `Texture`, whichever textures and materials name it, so a base
+    color map and an emissive map of one image and sampler share it, and an image of two samplers two `Texture`s sharing
+    its `TextureSource`, as r187's caches give them; an image and sampler named as a colour map and as a
+    metallic-roughness map is a `Texture` for each colour space, sharing its source, as Filament's caches give them, so
+    each map reads its bytes as glTF means them (the owner, kyoten's rendering.md § Decided, 2026-12-23), where r187
+    shares one `Texture` in sRGB; and one image and sampler on two sets is two `Texture`s sharing its source, as r187
+    clones one for a set past 0. The image is the texture's `source`, the one glTF gives a client that reads none of its
+    extensions. A map of another image, of a PNG that does not decode, of a `texCoord` no `uint32` holds, or under a
+    `KHR_texture_transform` the file lists in `extensionsUsed`, where r187 reads one, is no map, and `notDrawn()` lists
+    it, as it lists every other map, a PNG that does not decode `IMAGE_DATA_INVALID` at the image in `issues()`;
   - **`defaultMaterial()`:** glTF's default material, `Standard`, as three.js's `createDefaultMaterial` makes it (white,
     metalness 1, roughness 1, no emission, front faces), one for the file, which every primitive naming no material
     draws. `None` when every primitive names one;
@@ -1438,8 +1458,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 
   A primitive's geometry is made as three.js's `addPrimitiveAttributes` makes it: each attribute its accessor, read by
   `loadAccessor`, under three.js's name (`POSITION` `position`, `NORMAL` `normal`, `TANGENT` `tangent`, `TEXCOORD_0`
-  `uv`, `TEXCOORD_1` to `TEXCOORD_3` `uv1` to `uv3`, `COLOR_0` `color`, `WEIGHTS_0` `skinWeight`, `JOINTS_0`
-  `skinIndex`, and any other name lowercased, its ASCII letters alone, where JavaScript lowers every letter); and its
+  `uv` and each other `TEXCOORD_n` `uv<n>`, `COLOR_0` `color`, `WEIGHTS_0` `skinWeight`, `JOINTS_0` `skinIndex`, and
+  any other name lowercased, its ASCII letters alone, where JavaScript lowers every letter); r187 names `TEXCOORD_1` to
+  `TEXCOORD_3` so and lowercases a later set, which its own `uv( n )` never reads, so a map on it draws zeros there,
+  where here a map reads any set (kyoten's rendering.md § Decided, 2026-12-25); and its
   `indices` its index. Two names three.js names alike are both
   set, so the later in the file is kept, as three.js sets each once its accessor loads. A strip or a fan is made
   triangles by `toTrianglesDrawMode`, and its `mode()` still says what the file gave. A point or line primitive is read

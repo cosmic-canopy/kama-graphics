@@ -10,6 +10,7 @@ import {
     std::memory::replace,
     std::math::F32Vec2, std::math::F32Vec3, std::math::sqrt,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::IndexFormat,
+    graphics::attributes::uvSetOf, graphics::attributes::uvName,
     Renderer,
 };
 export {
@@ -51,23 +52,54 @@ type value GeometryGroup {
 
 // Which of a geometry's attributes the renderer binds beside its positions, the layout a material is compiled for and a
 // pipeline is keyed on (kyoten's rendering.md § Decided, area 3, item 3; 2026-12-14, the owner's entries on vertex
-// colours and flat normals): its `normal`, three values a vertex, its `color`, three or four, and its `uv`, two, where
-// a material samples its textures (2026-12-22, the texture path's first four questions). A geometry's own
-// (`BufferGeometry.vertexLayout()`) says what it has, one for each vertex; a compiled material's says what its vertex
-// stage takes. A later attribute the renderer binds is a field added here.
-@generate(of)
-type value VertexLayout {
-    public bool normal;
-    public bool color;
-    public bool uv;
+// colours and flat normals): its `normal`, three values a vertex, its `color`, three or four, and its texture
+// coordinates, two, where a material samples its textures (2026-12-22, the texture path's first four questions): its
+// sets, each a number, `uv` set 0 and `uv<n>` set n, as TSL's `uv( index )` names them, any set (the owner, 2026-12-25:
+// "Any set, as three.js"), held sorted, each once. A geometry's own (`BufferGeometry.vertexLayout()`) says what it has,
+// one for each vertex; a compiled material's says what its vertex stage takes, each set it reads bound at the next
+// location after the colour's, in the order of their numbers. A later attribute the renderer binds is a field added
+// here.
+type resource VertexLayout implements Copyable<This>(bare: copy) {
+    bool normals;
+    bool colors;
+    DynamicArray<uint32> sets;
 
-    // One number for it, the same for two layouts alike and for no others.
-    public const fn uint32 key() {
-        uint32 k = 0;
-        if (this.normal) { k = k | 1; }
-        if (this.color) { k = k | 2; }
-        if (this.uv) { k = k | 4; }
-        return k;
+    // One with a `normal` or none, a `color` or none, and the texture coordinate sets `uvs`, in any order, each once.
+    public ctor of(bool normal, bool color, DynamicArray<uint32> uvs) {
+        this.normals = normal;
+        this.colors = color;
+        this.sets = DynamicArray.empty();
+        for (isize i = 0; i < uvs.length(); i = i + 1) { this.addSet(set: uvs[i]); }
+    }
+    public ctor copy(ref VertexLayout source) {
+        this.normals = source.normals;
+        this.colors = source.colors;
+        this.sets = copy source.sets;
+    }
+    // Set `set` among its sets, in order, once.
+    fn void addSet(uint32 set) {
+        isize at = 0;
+        while (at < this.sets.length() && this.sets[at] < set) { at = at + 1; }
+        if (at < this.sets.length() && this.sets[at] == set) { return; }
+        this.sets.add(item: set);
+        for (isize j = this.sets.length() - 1; j > at; j = j - 1) { this.sets[j] = this.sets[j - 1]; }
+        this.sets[at] = set;
+    }
+
+    public const fn bool normal() { return this.normals; }
+    public const fn bool color() { return this.colors; }
+    // Whether it has texture coordinate set `set`: `uv` at 0, `uv<n>` at n.
+    public const fn bool uv(uint32 set) {
+        for (isize i = 0; i < this.sets.length(); i = i + 1) { if (this.sets[i] == set) { return true; } }
+        return false;
+    }
+    // Its texture coordinate sets, in the order of their numbers.
+    public const fn const ref DynamicArray<uint32> uvSets() { return this.sets; }
+    // Whether it says what `other` says, so a material compiled for one is compiled for the other.
+    public const fn bool sameAs(const ref VertexLayout other) {
+        if (this.normals != other.normals || this.colors != other.colors || this.sets.length() != other.sets.length()) { return false; }
+        for (isize i = 0; i < this.sets.length(); i = i + 1) { if (this.sets[i] != other.sets[i]) { return false; } }
+        return true;
     }
 }
 
@@ -213,14 +245,15 @@ fn DynamicArray<T> gathered<T: Copyable<T>>(const ref DynamicArray<T> from, isiz
 }
 
 // A geometry's buffers on each device that drew it, and the version each holds: its positions and its index, and its
-// normals, its colours and its uvs where its layout has them.
+// normals and its colours where its layout has them, and a buffer for each of its layout's texture coordinate sets, in
+// the layout's order.
 type resource GeometryGpu {
     DynamicArray<UnsafePtr> devices;
     DynamicArray<uint32> written;
     DynamicArray<Buffer> positionBuffers;
     DynamicArray<Optional<Buffer>> normalBuffers;
     DynamicArray<Optional<Buffer>> colorBuffers;
-    DynamicArray<Optional<Buffer>> uvBuffers;
+    DynamicArray<DynamicArray<Buffer>> uvBuffers;
     DynamicArray<Buffer> indexBuffers;
 
     friend BufferGeometry[devices, written, positionBuffers, normalBuffers, colorBuffers, uvBuffers, indexBuffers];
@@ -243,7 +276,7 @@ type resource BufferGeometry implements Geometry {
     bool indexed = false;
     DynamicArray<GeometryGroup> groupList;
     uint32 changes = 0;
-    VertexLayout laidOut = VertexLayout.of(normal: false, color: false, uv: false);
+    VertexLayout laidOut = VertexLayout.of(normal: false, color: false, uvs: DynamicArray.empty());
     GeometryGpu gpu;
 
     friend Renderer::gatherFlat[entryOn, positionsOn, normalsOn, colorsOn, uvsOn, indicesOn, indexFormat, drawCount];
@@ -297,19 +330,22 @@ type resource BufferGeometry implements Geometry {
     }
 
     // Which of its attributes the renderer binds beside its positions: its `normal` when that is three values for each
-    // vertex, its `color` when that is three or four for each, and its `uv` when that is two for each, as three.js's
-    // `uv`, the first of its texture coordinates. One of another size, or for another number of
-    // vertices than the positions', is none the renderer can bind, and a material is compiled as for a geometry with none.
-    public const fn VertexLayout vertexLayout() { return this.laidOut; }
+    // vertex, its `color` when that is three or four for each, and each texture coordinate set, `uv` and `uv<n>` as
+    // TSL's `uv( index )` names them, when that is two for each. One of another size, or for another number of vertices
+    // than the positions', is none the renderer can bind, and a material is compiled as for a geometry with none.
+    public const fn const ref VertexLayout vertexLayout() { return this.laidOut; }
     fn void relayout() {
         isize n = this.vertexCount();
         isize ns = this.slotOf(name: "normal");
         isize cs = this.slotOf(name: "color");
-        isize us = this.slotOf(name: "uv");
         bool normal = ns >= 0 && this.attrs[ns].itemSize() == 3 && this.attrs[ns].count() == n;
         bool color = cs >= 0 && (this.attrs[cs].itemSize() == 3 || this.attrs[cs].itemSize() == 4) && this.attrs[cs].count() == n;
-        bool uv = us >= 0 && this.attrs[us].itemSize() == 2 && this.attrs[us].count() == n;
-        this.laidOut = VertexLayout.of(normal: normal, color: color, uv: uv);
+        DynamicArray<uint32> uvs = DynamicArray.empty();
+        for (isize i = 0; i < this.names.length(); i = i + 1) {
+            int64 set = uvSetOf(name: this.names[i]);
+            if (set >= 0 && this.attrs[i].itemSize() == 2 && this.attrs[i].count() == n) { uvs.add(item: cast<uint32>(set)); }
+        }
+        this.laidOut = VertexLayout.of(normal: normal, color: color, uvs: give uvs);
     }
     // Its attributes' names, in the order they were first set.
     public const fn DynamicArray<string> attributeNames() { return copy this.names; }
@@ -505,8 +541,9 @@ type resource BufferGeometry implements Geometry {
         return indices;
     }
 
-    // Its buffers on `device`, made the first time and written again once it has changed: the positions, the normals,
-    // the colours and the uvs where its layout has them, and the index at 16 bits where it fits.
+    // Its buffers on `device`, made the first time and written again once it has changed: the positions, the normals
+    // and the colours where its layout has them, each of its texture coordinate sets, and the index at 16 bits where it
+    // fits.
     unsafe fn isize entryOn(ref Device device, ref Queue queue) {
         UnsafePtr at = device.raw();
         isize found = -1;
@@ -515,19 +552,19 @@ type resource BufferGeometry implements Geometry {
         Buffer p = holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "position", size: 3),
                            usage: BufferUsage::Vertex, name: "a geometry's positions");
         Optional<Buffer> n = Optional::None;
-        if (this.laidOut.normal) {
+        if (this.laidOut.normal()) {
             n = Optional::Some(value: holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "normal", size: 3),
                                               usage: BufferUsage::Vertex, name: "a geometry's normals"));
         }
         Optional<Buffer> c = Optional::None;
-        if (this.laidOut.color) {
+        if (this.laidOut.color()) {
             c = Optional::Some(value: holding(device: ref device, queue: ref queue, bytes: this.colorBytes(),
                                               usage: BufferUsage::Vertex, name: "a geometry's colours"));
         }
-        Optional<Buffer> u = Optional::None;
-        if (this.laidOut.uv) {
-            u = Optional::Some(value: holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "uv", size: 2),
-                                              usage: BufferUsage::Vertex, name: "a geometry's uvs"));
+        DynamicArray<Buffer> u = DynamicArray.empty();
+        for (isize s = 0; s < this.laidOut.uvSets().length(); s = s + 1) {
+            u.add(item: holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: uvName(set: this.laidOut.uvSets()[s]), size: 2),
+                                usage: BufferUsage::Vertex, name: "a geometry's uvs"));
         }
         Buffer x = holding(device: ref device, queue: ref queue, bytes: this.indexBytes(), usage: BufferUsage::Index,
                            name: "a geometry's index");
@@ -553,7 +590,8 @@ type resource BufferGeometry implements Geometry {
         isize i = this.entryOn(device: ref device, queue: ref queue);
         return copy this.gpu.positionBuffers[i];
     }
-    // Its normals' buffer, its colours' and its uvs', each None where its layout has none.
+    // Its normals' buffer and its colours', each None where its layout has none, and the buffer of its texture
+    // coordinate set `set`, None where its layout has no such set.
     unsafe fn Optional<Buffer> normalsOn(ref Device device, ref Queue queue) {
         isize i = this.entryOn(device: ref device, queue: ref queue);
         return copy this.gpu.normalBuffers[i];
@@ -562,9 +600,12 @@ type resource BufferGeometry implements Geometry {
         isize i = this.entryOn(device: ref device, queue: ref queue);
         return copy this.gpu.colorBuffers[i];
     }
-    unsafe fn Optional<Buffer> uvsOn(ref Device device, ref Queue queue) {
+    unsafe fn Optional<Buffer> uvsOn(uint32 set, ref Device device, ref Queue queue) {
         isize i = this.entryOn(device: ref device, queue: ref queue);
-        return copy this.gpu.uvBuffers[i];
+        for (isize s = 0; s < this.laidOut.uvSets().length(); s = s + 1) {
+            if (this.laidOut.uvSets()[s] == set) { return Optional::Some(value: copy this.gpu.uvBuffers[i][s]); }
+        }
+        return Optional::None;
     }
     unsafe fn Buffer indicesOn(ref Device device, ref Queue queue) {
         isize i = this.entryOn(device: ref device, queue: ref queue);

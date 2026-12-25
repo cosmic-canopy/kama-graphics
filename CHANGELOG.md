@@ -5,6 +5,27 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a texture's `channel()`/`channelMut()`, and each library material's map sampled at its own texture's
+  channel, any texture coordinate set, as three.js r187's** (the owner, kyoten's rendering.md § Decided, 2026-12-25,
+  "Any set, as three.js"): `channel` 0, the default, reads the geometry's `uv` and channel n its `uv<n>`, as r187's
+  `TextureNode.getDefaultUV()`, the library setting no bound of its own; the device's `maxVertexBuffers` is the bound,
+  a pipeline past it refused and reported. A material is compiled again before its next draw once one of its textures'
+  channels moved, with no change of its own, where r187 reads its cache key's channels only once the material's
+  version moved.
+- **Changed: TSL's `uv()` is `uv(index:)`,** any texture coordinate set: `uv(index: 0)` reads `uv` and `uv(index: n)`
+  `uv<n>`, zeros and a warning naming the attribute over a geometry without it. kama has no default parameter values,
+  so a program's own `uv()` becomes `uv(index: 0)`. A shader function named `uv<n>` is refused, as one named `uv` is.
+- **Changed: `VertexLayout` holds a geometry's texture coordinate sets, and is a resource:** `normal()`, `color()`,
+  `uv(set:)` and `uvSets()` where it had the fields `normal`, `color` and `uv`, `VertexLayout.of(normal:, color:,
+  uvs:)` taking the sets in any order, and `sameAs(other:)` where `key()` gave one number. A geometry's layout holds
+  `uv` and each `uv<n>` of two values a vertex; a compiled vertex stage takes each set it reads at the next location
+  from 3, in the order of their numbers, each a vertex buffer of its own.
+- **Changed: the glTF loader draws a map on any `texCoord`, and names each `TEXCOORD_n` `uv<n>`:** a map's `texCoord`
+  is its texture's `channel`, as r187's `assignTexture` sets it, so a map on `TEXCOORD_1`, which `notDrawn()` listed,
+  is drawn, and one image and sampler on two sets is two `Texture`s over one `TextureSource`, uploaded once.
+  `TEXCOORD_4` and later are `uv4` and on, where they were `texcoord_4`, as r187 lowercases them for a `uv( n )` that
+  never reads them.
+
 - **Changed: `LightingModel.indirect` takes one typed input, `IndirectInputs`, and `lit` takes it too** (the owner,
   kyoten's rendering.md § Decided, 2026-12-25, "One typed input"): `indirect(inputs: IndirectInputs)` where it took
   `indirect(irradiance: Vec3Node)`, and `lit(model:, inputs:)` where it took `lit(model:)`. `IndirectInputs.make()`

@@ -62,7 +62,7 @@ type contract Material for resource {
 // which of the geometry's attributes its vertex stage takes, how many textures its group binds, and whether its compile
 // refused it.
 type resource CompiledForm {
-    uint32 layout;      // the layout it was compiled for, by its key
+    VertexLayout layout;   // the layout it was compiled for
     string wgsl;
     string general;
     VertexLayout reads;
@@ -71,21 +71,24 @@ type resource CompiledForm {
 
     friend MaterialGpu[make, layout, wgsl, general, reads, textures, refused];
 
-    ctor make(uint32 layout, string wgsl, string general, VertexLayout reads, isize textures, bool refused) {
-        this.layout = layout;
+    ctor make(VertexLayout layout, string wgsl, string general, VertexLayout reads, isize textures, bool refused) {
+        this.layout = give layout;
         this.wgsl = give wgsl;
         this.general = give general;
-        this.reads = reads;
+        this.reads = give reads;
         this.textures = textures;
         this.refused = refused;
     }
 }
 
 // What a renderer keeps of a material: its nodes compiled for each vertex layout it drew (`CompiledForm`), from the
-// graph its `graphVersion()` named then, all let go when the graph moves; the textures its settings declared when they
-// were last read; and its settings on each device that drew it, a uniform buffer and its bind group, written again when
-// the material's version moved, the group made again when one of its textures or their images changed, each texture's
-// stamp kept. Only a renderer reaches it.
+// graph its `graphVersion()` named then and its textures' channels then, all let go when either moves, as three.js
+// r187's `RenderObject.getMaterialCacheKey` holds each texture's `channel` (`valueKey += value.channel;`), where r187
+// reads that key only once the material's version moved (`RenderObjects.js:156-158`) and a channel moving is enough
+// here, as a texture's other settings are for its group; the textures its settings declared when they were last read,
+// and the version they were read at; and its settings on each device that drew it, a uniform buffer and its bind group,
+// written again when the material's version moved, the group made again when one of its textures or their images
+// changed, each texture's stamp kept. Only a renderer reaches it.
 type resource MaterialGpu {
     DynamicArray<UnsafePtr> devices;
     DynamicArray<Buffer> uniforms;
@@ -94,7 +97,12 @@ type resource MaterialGpu {
     DynamicArray<DynamicArray<uint64>> stamps;   // each device's group's textures, as they were when it was made
     DynamicArray<CompiledForm> forms;
     DynamicArray<Shared<Texture>> held;
+    uint32 heldVersion = 0;     // the material's version its settings were read at, while...
+    bool heldOnce = false;      // ...they were read once
+    DynamicArray<uint32> sets;  // its held textures' channels, as they were last looked at, numbered...
+    uint32 setsSeen = 0;        // ...each time they changed
     uint32 compiledGraph = 0;
+    uint32 compiledSets = 0;
     bool told = false;          // that its settings and its WGSL bind other numbers of textures, said at...
     uint32 toldAt = 0;          // ...its version then
 
@@ -102,6 +110,7 @@ type resource MaterialGpu {
     friend Renderer::compileNodes[store];
     friend Renderer::drawEntry[formAt, source, generalSource, reads, textures, refused];
     friend Renderer::standInEntry[formAt, generalSource, reads, textures, refused];
+    friend Renderer::channelsOf[heldFor, hold, channels];
 
     public unsafe ctor make() {
         this.devices = DynamicArray.empty();
@@ -111,33 +120,56 @@ type resource MaterialGpu {
         this.stamps = DynamicArray.empty();
         this.forms = DynamicArray.empty();
         this.held = DynamicArray.empty();
+        this.sets = DynamicArray.empty();
     }
 
-    // Its form compiled from the graph numbered `graph` for the layout whose key is `layout`; -1 when there is none, so
-    // it is to be compiled.
-    const fn isize formAt(uint32 graph, uint32 layout) {
-        if (this.compiledGraph != graph) { return -1; }
-        for (isize i = 0; i < this.forms.length(); i = i + 1) { if (this.forms[i].layout == layout) { return i; } }
+    // Its form compiled from the graph numbered `graph`, its textures' channels numbered `channels` (`channels()`), for
+    // a geometry laid out as `layout`; -1 when there is none, so it is to be compiled.
+    const fn isize formAt(uint32 graph, uint32 channels, const ref VertexLayout layout) {
+        if (this.compiledGraph != graph || this.compiledSets != channels) { return -1; }
+        for (isize i = 0; i < this.forms.length(); i = i + 1) { if (this.forms[i].layout.sameAs(other: layout)) { return i; } }
         return -1;
     }
-    // A form compiled from the graph numbered `graph`, kept; those of another graph are let go first.
-    fn void store(uint32 graph, uint32 layout, string wgsl, string general, VertexLayout reads, isize textures, bool refused) {
-        if (this.compiledGraph != graph) { this.forms = DynamicArray.empty(); }
+    // A form compiled from the graph numbered `graph` and its textures' channels numbered `channels`, kept; those of
+    // another graph or other channels are let go first.
+    fn void store(uint32 graph, uint32 channels, VertexLayout layout, string wgsl, string general, VertexLayout reads, isize textures,
+                  bool refused) {
+        if (this.compiledGraph != graph || this.compiledSets != channels) { this.forms = DynamicArray.empty(); }
         this.compiledGraph = graph;
-        this.forms.add(item: CompiledForm.make(layout: layout, wgsl: give wgsl, general: give general, reads: reads,
+        this.compiledSets = channels;
+        this.forms.add(item: CompiledForm.make(layout: give layout, wgsl: give wgsl, general: give general, reads: give reads,
                                                textures: textures, refused: refused));
     }
     const fn string source(isize form) { return copy this.forms[form].wgsl; }
     const fn string generalSource(isize form) { return copy this.forms[form].general; }
-    const fn VertexLayout reads(isize form) { return this.forms[form].reads; }
+    const fn VertexLayout reads(isize form) { return copy this.forms[form].reads; }
     const fn isize textures(isize form) { return this.forms[form].textures; }
     const fn bool refused(isize form) { return this.forms[form].refused; }
 
-    // The textures `settings` declares, kept until its settings are read again, writable, since the renderer lets each
-    // one's image go once it is uploaded: by `ref`, as a handle copied out of a `const` place is read-only (KR-531).
-    fn void hold(ref MaterialSettings settings) {
+    // The textures `settings` declares, read at the material's `version`, kept until its settings are read again,
+    // writable, since the renderer lets each one's image go once it is uploaded: by `ref`, as a handle copied out of a
+    // `const` place is read-only (KR-531).
+    fn void hold(ref MaterialSettings settings, uint32 version) {
         this.held = DynamicArray.empty();
         for (isize i = 0; i < settings.textureCount(); i = i + 1) { this.held.add(item: settings.textureAt(i: i)); }
+        this.heldVersion = version;
+        this.heldOnce = true;
+    }
+    // Whether the textures it holds are those its settings declared at the material's `version`.
+    const fn bool heldFor(uint32 version) { return this.heldOnce && this.heldVersion == version; }
+    // The number of its held textures' channels: the same while each texture's channel is, and another once one moved,
+    // so a texture's channel set after a draw compiles its material again before the next. A texture added or taken
+    // away moves the graph instead, and one that does not is reported as the misuse it is, so a number of textures
+    // other than the last moves no number of its own.
+    fn uint32 channels() {
+        bool counted = this.sets.length() == this.held.length();
+        bool same = counted;
+        for (isize k = 0; same && k < this.held.length(); k = k + 1) { same = this.sets[k] == this.held[k].channel(); }
+        if (same) { return this.setsSeen; }
+        this.sets = DynamicArray.empty();
+        for (isize k = 0; k < this.held.length(); k = k + 1) { this.sets.add(item: this.held[k].channel()); }
+        if (counted) { this.setsSeen = this.setsSeen + 1; }
+        return this.setsSeen;
     }
     const fn isize heldCount() { return this.held.length(); }
     const fn Shared<Texture> heldAt(isize k) { return copy this.held[k]; }
@@ -307,21 +339,27 @@ fn void declareMap(ref MaterialSettings into, ref Optional<Shared<Texture>> map)
 fn void declared(ref MaterialSettings into, string name, ref Optional<Shared<Texture>> map) {
     match (map) { case Some(value: t): { into.addTexture(name: copy name, texture: copy t); } case None: { } };
 }
-// `value` times one channel of the map it declares as `name`, at the geometry's `uv`, where it has one: its green at
-// `channel` 1 and its blue at 2, as three.js r187's `MaterialNode` reads `roughnessMap`'s `.g` and `metalnessMap`'s
-// `.b`; else `value` as it is.
-fn FloatNode scaled(FloatNode value, string name, const ref Optional<Shared<Texture>> map, int32 channel) {
+// The texture coordinate set `map` is sampled at: its texture's channel, as three.js r187's
+// `TextureNode.getDefaultUV()` (`return uv( this.value.channel );`), any set (kyoten's rendering.md § Decided,
+// 2026-12-25); 0 where it has none.
+fn uint32 channelOf(const ref Optional<Shared<Texture>> map) {
+    return match (map) { case Some(value: t): t.channel(); case None: 0; };
+}
+// `value` times one component of the map it declares as `name`, at its channel's coordinates, where it has one: its
+// green at `component` 1 and its blue at 2, as three.js r187's `MaterialNode` reads `roughnessMap`'s `.g` and
+// `metalnessMap`'s `.b`; else `value` as it is.
+fn FloatNode scaled(FloatNode value, string name, const ref Optional<Shared<Texture>> map, int32 component) {
     if (map.isNone()) { return value; }
-    Vec4Node texel = texture(name: give name, at: uv());
+    Vec4Node texel = texture(name: give name, at: uv(index: channelOf(map: map)));
     Vec3Node rgb = texel.xyz();
-    if (channel == 1) { return value * rgb.y(); }
+    if (component == 1) { return value * rgb.y(); }
     return value * rgb.z();
 }
-// `colour` times its colour map's at the geometry's `uv`, where it has one, as three.js r187's `MaterialNode` (`COLOR`:
-// `colorNode.mul( this.getTexture( 'map' ) )`); else `colour` as it is.
+// `colour` times its colour map's at its channel's coordinates, where it has one, as three.js r187's `MaterialNode`
+// (`COLOR`: `colorNode.mul( this.getTexture( 'map' ) )`); else `colour` as it is.
 fn Vec3Node mapped(Vec3Node colour, const ref Optional<Shared<Texture>> map) {
     if (map.isNone()) { return colour; }
-    Vec4Node texel = texture(name: "map", at: uv());
+    Vec4Node texel = texture(name: "map", at: uv(index: channelOf(map: map)));
     return colour * texel.xyz();
 }
 
@@ -336,29 +374,30 @@ fn Vec3Node tinted(ref NodeBuilder builder, Vec3Node colour, MaterialState state
 }
 
 // A material's occlusion, how much of the indirect light reaches the surface: the program's `own` node when it set one,
-// else its occlusion map's red less 1, times `aoMapIntensity` read from its settings, plus 1, at the geometry's `uv`,
-// as three.js r187's `materialAO` (`MaterialNode.js:420-424`) and `NodeMaterial.setupAmbientOcclusion` (:1056-1078);
-// None where it has neither, which leaves it at 1.
+// else its occlusion map's red less 1, times `aoMapIntensity` read from its settings, plus 1, at its channel's
+// coordinates, as three.js r187's `materialAO` (`MaterialNode.js:420-424`) and `NodeMaterial.setupAmbientOcclusion`
+// (:1056-1078); None where it has neither, which leaves it at 1.
 fn Optional<FloatNode> occluded(ref NodeBuilder builder, Optional<FloatNode> own,
                                const ref Optional<Shared<Texture>> map) {
     match (own) { case Some(value: node): { return Optional::Some(value: copy node); } case None: { } };
     if (map.isNone()) { return Optional::None; }
-    Vec4Node texel = texture(name: "aoMap", at: uv());
+    Vec4Node texel = texture(name: "aoMap", at: uv(index: channelOf(map: map)));
     Vec3Node rgb = texel.xyz();
     FloatNode intensity = builder.uniformFloat(name: "aoMapIntensity");
     return Optional::Some(value: (rgb.x() - 1.0) * intensity + 1.0);
 }
 
 // The light a standard material gives off: the program's `own` node when it set one, else emissive × emissiveIntensity
-// read from its settings, times its emissive map's colour at the geometry's `uv` where it has one, as three.js r187's
-// `materialEmissive` (`MaterialNode.js`: `emissiveNode.mul( this.getTexture( scope ) )`) and `NodeMaterial.setupLighting`.
+// read from its settings, times its emissive map's colour at its channel's coordinates where it has one, as three.js
+// r187's `materialEmissive` (`MaterialNode.js`: `emissiveNode.mul( this.getTexture( scope ) )`) and
+// `NodeMaterial.setupLighting`.
 fn Vec3Node emitted(ref NodeBuilder builder, Optional<Vec3Node> own, const ref Optional<Shared<Texture>> map) {
     match (own) { case Some(value: node): { return copy node; } case None: { } };
     Vec3Node colour = builder.uniformVec3(name: "emissive");
     FloatNode intensity = builder.uniformFloat(name: "emissiveIntensity");
     Vec3Node glow = colour * intensity;
     if (map.isNone()) { return glow; }
-    Vec4Node texel = texture(name: "emissiveMap", at: uv());
+    Vec4Node texel = texture(name: "emissiveMap", at: uv(index: channelOf(map: map)));
     return glow * texel.xyz();
 }
 
@@ -527,11 +566,11 @@ type resource MeshStandardMaterial implements Material {
         Vec3Node colour = tinted(builder: ref builder, colour: own, state: this.drawn);
         FloatNode roughness = match (this.roughNode) {
             case Some(value: n): copy n;
-            case None: scaled(value: builder.uniformFloat(name: "roughness"), name: "roughnessMap", map: this.roughMap, channel: 1);
+            case None: scaled(value: builder.uniformFloat(name: "roughness"), name: "roughnessMap", map: this.roughMap, component: 1);
         };
         FloatNode metalness = match (this.metalNode) {
             case Some(value: n): copy n;
-            case None: scaled(value: builder.uniformFloat(name: "metalness"), name: "metalnessMap", map: this.metalMap, channel: 2);
+            case None: scaled(value: builder.uniformFloat(name: "metalness"), name: "metalnessMap", map: this.metalMap, component: 2);
         };
         PhysicalLightingModel model = PhysicalLightingModel.make(diffuseColor: colour, roughness: roughness, metalness: metalness,
                                                                  normal: normalWorld());

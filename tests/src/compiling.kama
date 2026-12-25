@@ -46,7 +46,7 @@ import {
     graphics::NodeBuilder, graphics::MeshBasicMaterial, graphics::MeshStandardMaterial, graphics::PixelRead, graphics::PixelStatus, graphics::ToneMapping,
     graphics::Antialiasing, graphics::WhileCompiling, graphics::CompileRequest, graphics::CompileStatus,
     graphics::GraphicsErrorKind, graphics::RendererErrors, graphics::FloatNode, graphics::vec3, graphics::vec4,
-    graphics::constant, graphics::varying,
+    graphics::constant, graphics::varying, graphics::uv, graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError,
     Verdicts,
 };
 export { CompilingRun };
@@ -89,6 +89,46 @@ type resource OverflowingBy implements Material {
         for (int32 i = 1; i <= 40 + this.extra; i = i + 1) { sum = sum + varying(value: constant(value: cast<float32>(i))); }
         builder.fragmentColor(node: vec4(xyz: vec3(x: sum, y: sum, z: sum), w: constant(value: 1.0)));
     }
+}
+
+// A program's own material reading the texture coordinate sets 0 to 7, each a vertex buffer of its own, so with its
+// position nine where a device takes 8 by default: its WGSL is valid, and the device refuses its pipeline, since a
+// texture coordinate set has no bound but the device's (kyoten's rendering.md § Decided, 2026-12-25).
+type resource EightSets implements Material {
+    public const fn MaterialState state() { return MaterialState.defaults(); }
+    MaterialGpu cache;
+    public ctor make() { this.cache = MaterialGpu.make(); }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return 0; }
+    public const fn uint32 graphVersion() { return 0; }
+    public fn void settings(ref MaterialSettings into) { into.addFloat(name: "k", value: 1.0); }
+    public fn void shade(ref NodeBuilder builder) {
+        FloatNode sum = builder.uniformFloat(name: "k");
+        for (uint32 n = 0; n < 8; n = n + 1) { sum = sum + uv(index: n).x(); }
+        builder.fragmentColor(node: vec4(xyz: vec3(x: sum, y: sum, z: sum), w: constant(value: 1.0)));
+    }
+}
+
+// A triangle 2 metres ahead with the texture coordinate sets 0 to 7, `uv` and `uv1` to `uv7`.
+unsafe fn Shared<BufferGeometry> eightSets() {
+    DynamicArray<float32> p = DynamicArray.empty();
+    p.add(item: -0.5); p.add(item: -0.5); p.add(item: -2.0);
+    p.add(item: 0.5); p.add(item: -0.5); p.add(item: -2.0);
+    p.add(item: 0.0); p.add(item: 0.5); p.add(item: -2.0);
+    Shared<BufferGeometry> made = new BufferGeometry.make();
+    made.setAttribute(name: "position", attribute: accepted(made: BufferAttribute.ofFloat32(array: give p, itemSize: 3)));
+    for (uint32 n = 0; n < 8; n = n + 1) {
+        DynamicArray<float32> at = DynamicArray.empty();
+        for (isize i = 0; i < 6; i = i + 1) { at.add(item: 0.5); }
+        made.setAttribute(name: n == 0 ? "uv" : "uv${n}", attribute: accepted(made: BufferAttribute.ofFloat32(array: give at, itemSize: 2)));
+    }
+    return made;
+}
+fn BufferAttribute accepted(Result<BufferAttribute, GeometryError> made) {
+    return match (give made) {
+        case Ok(value: a): give a;
+        case Err(error: e): { panic(msg: "an attribute was refused: " + e.message()); }
+    };
 }
 
 fn string infoIs(RenderInfo got, int32 misses, int32 skipped, int32 waited, int32 calls) {
@@ -514,9 +554,40 @@ type resource CompilingRun {
                            why: n == 12 && settled ? "" : settled ? "they are ${n} reports" : "the compile never came to Ready");
             this.compiling = Optional::None;
             this.renderer = Optional::None;
+            this.fresh(way: WhileCompiling::General);
+            this.stageScene(two: false);
+            Shared<Scene> sets = new Scene.make();
+            sets.add(object: new Mesh.make(geometry: eightSets(), material: new EightSets.make()));
+            this.scene = Optional::Some(value: give sets);
+            this.startCompile();
             this.stage = 15;
+            return false;
+        }
+        if (this.stage == 15) {
+            int32 c = this.compiled();
+            if (c == 0) { return false; }
+            this.found.add(name: "pipeline-cache, a material reading more texture coordinate sets than the device has vertex buffers for: the request comes to Ready, the refusal an answer",
+                           why: c == 1 ? "" : "it is still pending");
+            this.found.add(name: "pipeline-cache, a material reading more texture coordinate sets than the device has vertex buffers for: takeErrors() reports it, as Material, in the device's words, its vertex buffers refused, any set having no bound but the device's",
+                           why: this.buffersRefused());
+            this.compiling = Optional::None;
+            this.renderer = Optional::None;
+            this.stage = 16;
         }
         return true;
+    }
+
+    // The renderer's errors drained: "" when they are one Material report in the device's words, `@kama/gpu`'s on every
+    // leg, since wgpu-native leaves the slots uncounted: nine vertex buffer slots past a device's 8.
+    unsafe fn string buffersRefused() {
+        RendererErrors e = match (this.renderer) { case Some(value: r): r.takeErrors(); case None: { panic(msg: "made first"); } };
+        isize n = e.reports().length();
+        if (n != 1) { return "it reports ${n}"; }
+        bool material = match (e.reports()[0].kind()) { case Material: true; case _: false; };
+        string words = e.reports()[0].message();
+        if (!material) { return "it is not Material: " + words; }
+        return words == "a material's pipeline was refused by the device, so nothing draws with it: the render pipeline 'a mesh' has 9 vertex buffer slots, past the device's maxVertexBuffers of 8 (a device asks for more in DeviceOptions.limits, up to its adapter's): WebGPU refuses it"
+            ? "" : "its words are: " + words;
     }
 
     // A scene of twelve boxes in a grid ahead of the camera, each a refused material of its own (`OverflowingBy`).

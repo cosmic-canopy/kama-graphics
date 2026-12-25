@@ -22,10 +22,12 @@
 // A material is compiled for the vertex layout of the geometry it draws (kyoten's rendering.md § Decided, area 3, item
 // 3; 2026-12-14, the owner's entry on vertex colours), which the renderer hands the builder beside the material's state,
 // as three.js r187 keys a compile on the geometry's attributes. The vertex stage takes the position, and the normal, the
-// colour and the uv only where a node reads one and the geometry has it, each at its own location (0, 1, 2 and 3). An attribute
-// read that the geometry does not have is written as a constant, as r187's: white for the colour, and (0, 1, 0) for the
-// normal, and zeros for the uv, which is said in `warnings()`, where r187 warns. A builder made with no renderer
-// compiles for a geometry with a position and a normal, and no colour and no uv.
+// colour and each texture coordinate set only where a node reads one and the geometry has it: the position at location
+// 0, the normal at 1 and the colour at 2, and each set read at the next location from 3, in the order of their numbers,
+// so a stage reading `uv1` alone takes it at 3. An attribute read that the geometry does not have is written as a
+// constant, as r187's: white for the colour, and (0, 1, 0) for the normal, and zeros for a texture coordinate set,
+// which is said in `warnings()`, where r187 warns. A builder made with no renderer compiles for a geometry with a
+// position and a normal, and no colour and no texture coordinates.
 //
 // A material's textures are declared with its settings (`MaterialSettings.addTexture`), each by a name its nodes sample
 // it by (`texture`), and written in the order declared after the settings' block: the `i`th at group 1's
@@ -37,6 +39,7 @@ import {
     std::fmt::ParseError, std::fmt::Parseable,
     Expr, ExprKind, ShaderFunction, FloatNode, Vec3Node, Vec4Node, Mat4Node, Color, Side, MaterialState, VertexLayout,
     Texture, vec3, vec4, constant, positionLocal, modelWorldMatrix, cameraViewProjectionMatrix,
+    graphics::attributes::uvSetOf, graphics::attributes::uvName,
 };
 export { MaterialSettings, NodeBuilder, wgslNumber };
 
@@ -788,10 +791,10 @@ type resource NodeBuilder {
     Side drawn = Side::Front;          // the material's side: which faces it draws
     bool flatShaded = false;           // the material's `flatShading`
     bool facingRead = false;           // the fragment stage reads which face it draws (`faceDirection`)
-    VertexLayout laidOut = VertexLayout.of(normal: true, color: false, uv: false);   // what the geometry drawn has beside its positions
+    VertexLayout laidOut = VertexLayout.of(normal: true, color: false, uvs: DynamicArray.empty());   // what the geometry drawn has beside its positions
     bool normalRead = false;           // the vertex stage takes the geometry's normal...
     bool colorRead = false;            // ...and its colour
-    bool uvRead = false;               // ...and its uv
+    DynamicArray<uint32> uvsRead;      // ...and these texture coordinate sets, each as often as it is met
     DynamicArray<string> warned;       // what the compile wrote a constant for and says so, each once
 
     public ctor make(MaterialSettings settings) {
@@ -799,6 +802,7 @@ type resource NodeBuilder {
         this.varyingSources = DynamicArray.empty();
         this.functionNames = DynamicArray.empty(); this.functionTexts = DynamicArray.empty(); this.found = DynamicArray.empty();
         this.sums = DynamicArray.empty(); this.warned = DynamicArray.empty(); this.steady = DynamicArray.empty();
+        this.uvsRead = DynamicArray.empty();
     }
     // A builder for a material drawn in `state` over a geometry laid out as `layout`, as the renderer makes one for
     // each layout a material draws: its side, whether it is shaded flat, and which attributes the geometry has. `make`
@@ -808,15 +812,16 @@ type resource NodeBuilder {
         this.varyingSources = DynamicArray.empty();
         this.functionNames = DynamicArray.empty(); this.functionTexts = DynamicArray.empty(); this.found = DynamicArray.empty();
         this.sums = DynamicArray.empty(); this.warned = DynamicArray.empty(); this.steady = DynamicArray.empty();
+        this.uvsRead = DynamicArray.empty();
         this.drawn = state.side;
         this.flatShaded = state.flatShading;
-        this.laidOut = layout;
+        this.laidOut = give layout;
     }
 
     // Whether the surface is shaded flat, each face by its own normal, as three.js r187's `builder.isFlatShading()`
     // (`material.flatShading === true || geometry.hasAttribute( 'normal' ) === false`): the material's `flatShading` is
     // on, or the geometry has no normal. `normalWorld()` is then the face's normal in the fragment stage.
-    public const fn bool isFlatShading() { return this.flatShaded || !this.laidOut.normal; }
+    public const fn bool isFlatShading() { return this.flatShaded || !this.laidOut.normal(); }
     // The normal a `SurfaceNormal` is in `where`: the face's in the fragment stage of a surface shaded flat, else the
     // vertices'.
     const fn Shared<Expr> surface(Shared<Expr> e, Scope where) {
@@ -825,18 +830,22 @@ type resource NodeBuilder {
     }
 
     // Whether the geometry this compile is for has the attribute `name`, as TSL's `builder.hasGeometryAttribute`, of
-    // those the renderer binds: `position`, always; `normal`, `color` and `uv`, by the geometry's layout. A material asks
-    // before it reads one, as three.js's materials ask before they multiply by the vertex colour.
+    // those the renderer binds: `position`, always; `normal`, `color` and each texture coordinate set, `uv` and
+    // `uv<n>`, by the geometry's layout. A material asks before it reads one, as three.js's materials ask before they
+    // multiply by the vertex colour.
     public const fn bool hasGeometryAttribute(const ref string name) {
         if (name == "position") { return true; }
-        if (name == "normal") { return this.laidOut.normal; }
-        if (name == "color") { return this.laidOut.color; }
-        if (name == "uv") { return this.laidOut.uv; }
+        if (name == "normal") { return this.laidOut.normal(); }
+        if (name == "color") { return this.laidOut.color(); }
+        int64 set = uvSetOf(name: name);
+        if (set >= 0) { return this.laidOut.uv(set: cast<uint32>(set)); }
         return false;
     }
     // Which of the geometry's attributes the vertex stage takes beside the position, once `wgsl()` has run: what the
     // renderer binds for a pipeline of it.
-    public const fn VertexLayout reads() { return VertexLayout.of(normal: this.normalRead, color: this.colorRead, uv: this.uvRead); }
+    public const fn VertexLayout reads() {
+        return VertexLayout.of(normal: this.normalRead, color: this.colorRead, uvs: copy this.uvsRead);
+    }
 
     // ---- what a material's nodes read and set ----
 
@@ -1283,8 +1292,8 @@ type resource NodeBuilder {
                 this.warning(words: "a material reads the vertex attribute `normal`, which a geometry it draws does not have: it reads (0, 1, 0) in its place");
                 out = "vec3f(0.0, 1.0, 0.0)"; return;
             }
-            if (text == "uv") {
-                this.warning(words: "a material reads the vertex attribute `uv`, which a geometry it draws does not have: it reads zeros in its place");
+            if (uvSetOf(name: text) >= 0) {
+                this.warning(words: "a material reads the vertex attribute `" + text + "`, which a geometry it draws does not have: it reads zeros in its place");
                 out = "vec2f()"; return;
             }
             this.warning(words: "a material reads the vertex attribute `" + text + "`, which the renderer binds of no geometry: it reads zeros in its place");
@@ -1293,7 +1302,8 @@ type resource NodeBuilder {
         if (stageOf(where: where) == Scope::Fragment) { isize at = this.varyingOf(e: copy e); out = "v.v${at}"; return; }
         if (text == "normal") { this.normalRead = true; }
         if (text == "color") { this.colorRead = true; }
-        if (text == "uv") { this.uvRead = true; }
+        int64 set = uvSetOf(name: text);
+        if (set >= 0) { this.uvsRead.add(item: cast<uint32>(set)); }
         out = give text;
     }
     fn void lightText(ref string out, Shared<Expr> e, Scope where) {
@@ -1449,9 +1459,9 @@ type resource NodeBuilder {
         if (held.isNone()) { this.problem(words: "the shader function `" + name + "` has no body"); return give held; }
         string named = nameProblem(name: name, what: "the shader function");
         if (!named.isEmpty()) { this.problem(words: copy named); }
-        // the vertex stage's colour and uv inputs, which a function of its name would be hidden by; a setting may take
-        // the name
-        if (name == "color" || name == "uv") { this.problem(words: "the shader function `" + name + "` is a name the compiler writes"); }
+        // the vertex stage's colour and texture coordinate inputs, which a function of its name would be hidden by; a
+        // setting may take the name
+        if (name == "color" || uvSetOf(name: name) >= 0) { this.problem(words: "the shader function `" + name + "` is a name the compiler writes"); }
         return give held;
     }
     // `f` written, of type `returns`, its body's lets `letsWritten` and its value `result`. A second function of the
@@ -1607,14 +1617,19 @@ type resource NodeBuilder {
         }
         for (isize i = 0; i < this.functionTexts.length(); i = i + 1) { head.writeStr(s: this.functionTexts[i]); }
         string written = head.finish();
-        // the clip position @invariant: the depth prepass runs this vertex stage with no fragment stage, and the main pass
-        // tests Equal against what it wrote, so both must compute it bit for bit (kyoten's rendering.md § Decided, part 4)
-        // the vertex stage's inputs: the position, and the normal, the colour and the uv where the stage reads one, each
-        // at its own location whatever the others
+        // the clip position @invariant: the depth prepass runs this vertex stage with no fragment stage, and the main
+        // pass tests Equal against what it wrote, so both must compute it bit for bit (kyoten's rendering.md § Decided,
+        // part 4) the vertex stage's inputs: the position, and the normal and the colour where the stage reads one,
+        // each at its own location whatever the others, then each texture coordinate set it reads at the next from 3,
+        // in the order of their numbers, as the renderer binds them
         string inputs = "@location(0) position: vec3f";
         if (this.normalRead) { inputs = inputs + ", @location(1) normal: vec3f"; }
         if (this.colorRead) { inputs = inputs + ", @location(2) color: vec4f"; }
-        if (this.uvRead) { inputs = inputs + ", @location(3) uv: vec2f"; }
+        VertexLayout taken = this.reads();
+        for (isize i = 0; i < taken.uvSets().length(); i = i + 1) {
+            isize at = 3 + i;
+            inputs = inputs + ", @location(${at}) " + uvName(set: taken.uvSets()[i]) + ": vec2f";
+        }
         string vertex = "@vertex fn vs(@builtin(instance_index) object: u32, " + inputs + ") -> Varyings {\n"
             + "  var v: Varyings;\n" + vertLets + vertLoop + vertRest + "  v.clip = " + vertOut + ";\n" + varyingWrites;
         // every output kept at 0 or above, as three.js r187's (`vec4( outgoingLight, diffuseColor.a ).max( 0 )`, "force

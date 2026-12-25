@@ -762,8 +762,10 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   compiles to the same WGSL for, as a material that reads neither the normal nor the colour does for every layout, share
   one pair of pipelines. A material whose compile is refused draws nothing (§ Misuse).
 - **`MeshBasicMaterial` is unlit:** every fragment its `color()`/`colorMut()`, white by default, opaque, times its map
-  where it has one. Its nodes are three.js's: the colour setting as the fragment's colour, on every mesh's vertex stage.
-  Part 2's golden holds them to the bytes its hand-written WGSL drew.
+  where it has one, times its occlusion where it has an `aoMap` or an `aoNode` (below), as three.js r187's
+  `BasicLightingModel.indirect` multiplies it. Its nodes are three.js's: the colour setting as the fragment's colour, on
+  every mesh's vertex stage. Part 2's golden holds them to the bytes its hand-written WGSL drew. Its settings are its
+  colour, then its `aoMapIntensity` where its `aoMap` is drawn; its maps `map`, then `aoMap`.
 - **A library material's colour map is `map()`/`mapMut()`, three.js's `map`, an `Optional<Shared<Texture>>`, `None` by
   default** (§ Textures; kyoten's rendering.md § Decided, 2026-12-22). It is sampled at the geometry's `uv` by its
   texture's own sampler, and its colour multiplies the material's `color`, as three.js r187's `MaterialNode`
@@ -771,13 +773,24 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   map is then not bound; the vertex colours multiply what that gives. A colour map's `colorSpace` is
   `ColorSpace::SRGB`, as three.js's loaders set one. A change moves `version()` and `graphVersion()`, since the WGSL
   samples it; another texture in the place of one compiles to the same WGSL, and draws by the same pipelines.
+- **A library material's ambient occlusion map is `aoMap()`/`aoMapMut()`, three.js's `aoMap`, an
+  `Optional<Shared<Texture>>`, `None` by default, with `aoMapIntensity()`/`aoMapIntensityMut()`, 1 by default, and
+  `aoNode()`/`aoNodeMut()`, an `Optional<FloatNode>`** (kyoten's rendering.md § Decided, 2026-12-25), on
+  `MeshStandardMaterial` and `MeshBasicMaterial` alike. The occlusion, how much of the indirect light reaches the
+  surface, is the map's red less 1, times `aoMapIntensity`, plus 1, sampled at the geometry's `uv` by its texture's own
+  sampler, as r187's `MaterialNode` (`this.getTexture( scope ).r.sub( 1.0 ).mul( this.getFloat( 'aoMapIntensity' )
+  ).add( 1.0 )`); an `aoNode` takes the place of the map and its intensity, as r187's
+  `NodeMaterial.setupAmbientOcclusion`, the map then neither bound nor its intensity declared. The map is declared
+  after the colour map, as r187's `NodeMaterial.setup` builds the diffuse colour, then the occlusion, then the
+  variants. An occlusion map's `colorSpace` is `ColorSpace::None`, as three.js's loaders set one. A change to the map
+  moves `version()` and `graphVersion()`, to the intensity `version()` alone, and to the node `graphVersion()`.
 - **`MeshStandardMaterial` is three.js's, glTF's metal-roughness.**
   - Its five values are property pairs with three.js r187's defaults: `color` white, `roughness` 1, `metalness` 0,
     `emissive` black and `emissiveIntensity` 1.
   - Its settings are those five, in that order, in 48 bytes: `color` at 0, `roughness` at 12, `metalness` at 16,
-    `emissive` at 32 and `emissiveIntensity` at 44; then its maps, in three.js' order, each where it has one and no
-    slot's node takes its place, in the order three.js r187's `MeshStandardNodeMaterial` builds them: `map`,
-    `roughnessMap`, `metalnessMap` and `emissiveMap`.
+    `emissive` at 32 and `emissiveIntensity` at 44, and `aoMapIntensity` after them where its `aoMap` is drawn; then its
+    maps, in three.js' order, each where it has one and no slot's node takes its place, in the order three.js r187's
+    `MeshStandardNodeMaterial` builds them: `map`, `aoMap`, `roughnessMap`, `metalnessMap` and `emissiveMap`.
   - **Its roughness and metalness maps are `roughnessMap()`/`roughnessMapMut()` and
     `metalnessMap()`/`metalnessMapMut()`, three.js's, each an `Optional<Shared<Texture>>`, `None` by default** (kyoten's
     rendering.md § Decided, 2026-12-22, "the other maps following one at a time under three.js' names"). Each is sampled
@@ -802,8 +815,9 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     - `roughnessNode()`/`roughnessNodeMut()` and `metalnessNode()`/`metalnessNodeMut()`, each a `FloatNode`;
     - `emissiveNode()`/`emissiveNodeMut()`, a `Vec3Node`, in place of emissive × emissiveIntensity × its `emissiveMap`.
   - **It is lit by three.js r187's physical model,** `PhysicalLightingModel` (§ Typed nodes), at the surface's normal in
-    world space, plus its emissive, opaque: as r187's `MeshStandardNodeMaterial`. With no light it draws its emissive
-    alone, as three.js's does with none.
+    world space, its occlusion handed to the model's `indirect`, so it darkens the ambient light alone and never a
+    directional light's, plus its emissive, opaque: as r187's `MeshStandardNodeMaterial`. With no light it draws its
+    emissive alone, as three.js's does with none.
 
 ## Textures
 
@@ -953,7 +967,8 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
       reflects, and GGX's specular with F0 mixed from 0.04 toward the colour by metalness, compensated for the energy
       multiple scattering loses;
     - `indirect`: the ambient irradiance through Lambert, less what the specular lobe reflects, singly and multiply
-      scattered. Its indirect specular is the environment's, and none is lit yet.
+      scattered, times the occlusion it is handed, as r187's `ambientOcclusion` step. Its indirect specular is the
+      environment's, and none is lit yet, so r187's specular occlusion of it comes with environment maps.
 
     It lights in world space, where the lights are; r187 lights in view space, and the two agree but for rounding. A
     program's own material lights with it too. In the fragment stage alone, since it reads the DFG table.
@@ -972,11 +987,15 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
   specular:)`):
   - `direct(lightDirection:, lightColor:)`, what ONE directional light gives: its direction, towards the light and of
     length 1 in world space, and its linear colour × intensity;
-  - `indirect(irradiance:)`, what the ambient light gives, from the scene's ambient lights' sum.
+  - `indirect(inputs:)`, what the indirect light gives, from one `IndirectInputs` (kyoten's rendering.md § Decided,
+    2026-12-25, "One typed input"), as r187's lighting context hands each model its indirect inputs: `irradiance()`, the
+    scene's ambient lights' sum, and `occlusion()`, how much of the indirect light reaches the surface, 1 unless the
+    material sets `occlusionMut()`. Each later indirect input, an environment's radiance, a light map's irradiance,
+    joins the type, so a model that does not read one is unchanged. `IndirectInputs.make()` makes one.
 
-  `lit(model:)` is the light leaving the surface under the scene's lights, as r187's `LightsNode` sums it: the direct and
-  indirect diffuse parts, plus the direct and indirect specular parts, the direct ones summed over the scene's
-  directional lights. The compiler writes `direct` once, inside a loop over them (§ The compiler), so the number of
+  `lit(model:, inputs:)` is the light leaving the surface under the scene's lights, as r187's `LightsNode` sums it: the
+  direct and indirect diffuse parts, plus the direct and indirect specular parts, the direct ones summed over the
+  scene's directional lights and the indirect ones from `inputs`. The compiler writes `direct` once, inside a loop over them (§ The compiler), so the number of
   lights is the scene's, read as the shader runs. A program's own model, a toon look or a vertex-lit one, is checked
   exactly as the library's, and `MeshStandardMaterial`'s physical model is built on it.
 - **Programs write nodes in safe kama.** Only the compile is `unsafe`, since it tells nodes apart by where their
@@ -1369,11 +1388,14 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     read) is `Basic`, as r187's `GLTFMaterialsUnlitExtension` makes it (`GLTFLoader.js:821-855`): its `color` the
     `baseColorFactor`, linear, its `map` its base color texture as below, its side as `doubleSided` says and its
     `vertexColors` as below; the rest of the material, which the extension's spec makes "only fallbacks", is read for
-    its refusals and issues alone, and its metallic-roughness and emissive textures are not decoded. **Every other is
+    its refusals and issues alone, and its metallic-roughness, occlusion and emissive textures are not decoded, nor its
+    occlusion's `strength` its `aoMapIntensity`, as r187 gives a `MeshBasicMaterial` no `aoMap`. **Every other is
     `Standard`,** a `MeshStandardMaterial` of its factors as three.js's `loadMaterial` makes it. Each is the one object
     every primitive naming it draws, so a change to it reaches each. `baseColorFactor` is its
     `color` and `emissiveFactor` its `emissive`, both linear, as `Color.fromLinear` takes them; `metallicFactor` and
-    `roughnessFactor` are its `metalness` and `roughness`, 1 each where the file gives none; its
+    `roughnessFactor` are its `metalness` and `roughness`, 1 each where the file gives none; its occlusion texture's
+    `strength` is its `aoMapIntensity`, 1 where it gives none, set whether or not the map is drawn, as r187 sets it
+    beside the map it assigns (`GLTFLoader.js:3788-3796`; kyoten's rendering.md § Decided, 2026-12-25); its
     `KHR_materials_emissive_strength`'s `emissiveStrength` is its `emissiveIntensity`, 1 where it gives none, as r187's
     extension reads it (`GLTFLoader.js:877-891`), whether or not `extensionsUsed` lists it, as r187's
     `getMaterialExtension` reads one (kyoten's rendering.md § Decided, 2026-12-23); `doubleSided` makes its side
@@ -1390,7 +1412,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     backend samples it; its mip levels made where its minFilter reads them; and named by its texture, else its image,
     else its image's uri but a `data:image/` one. **Its metallic-roughness texture is both its `roughnessMap` and its
     `metalnessMap`,** one `Texture`, as r187's `assignTexture` makes both (`GLTFLoader.js:3724-3727`), made as a base
-    color map is but read in no colour space, as r187 sets none for it. **Its emissive texture is its `emissiveMap`,**
+    color map is but read in no colour space, as r187 sets none for it. **Its occlusion texture is its `aoMap`,** made
+    as a base color map is, in no colour space, as `assignTexture` makes it (`GLTFLoader.js:3788-3796`), so a packed
+    occlusion-roughness-metallic image of one sampler is one `Texture` for the three maps. **Its emissive texture is its
+    `emissiveMap`,**
     made as a base color map is, in sRGB, as `assignTexture` makes it (`GLTFLoader.js:3807-3809`). A texture of one
     image, one sampler and one colour space is one `Texture`, whichever textures and materials name it, so a base color
     map and an emissive map of one image and sampler share it, and an image of two samplers two `Texture`s sharing its
@@ -1652,7 +1677,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     rules that read an image, 2026-12-21). A `mimeType` or a `uri` that is not a string is refused at it;
   - **a material's,** in the validator's order: a `baseColorFactor` number outside 0 to 1, its base color map's
     `texCoord` below 0, a `metallicFactor` or `roughnessFactor` outside 0 to 1, its metallic-roughness, normal,
-    occlusion and emissive maps' `texCoord` below 0, an `emissiveFactor` number outside 0 to 1, and an `alphaCutoff`
+    occlusion and emissive maps' `texCoord` below 0, its occlusion map's `strength` outside 0 to 1 after its `texCoord`,
+    as the validator's `OcclusionTextureInfo` reads it, an `emissiveFactor` number outside 0 to 1, and an `alphaCutoff`
     below 0, `VALUE_NOT_IN_RANGE` at it, a map's `KHR_texture_transform`'s `texCoord`, where `extensionsUsed` lists the
     transform, before its own, after the transform's `offset`, then its `scale`, empty, `EMPTY_ENTITY` at each, or not
     of 2 numbers, `ARRAY_LENGTH_NOT_IN_LIST` (the owner's "Name it now", 2026-12-22); an `alphaCutoff` where its

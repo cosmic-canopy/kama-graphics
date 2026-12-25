@@ -2,7 +2,7 @@
 // first four questions): a `Texture` of an `@kama/image` `Image`, its settings three.js r187's, uploaded the first time
 // it is drawn, sampled by its own sampler at the geometry's `uv` as a material's `map`. With no GPU: a texture's
 // defaults and its settings, a standard material's roughness and metalness maps, together and each alone, its emissive
-// map, alone and after them, a geometry's `uv` in its layout, and what a builder writes for a texture and refuses. Then, a step a tick on the device the check
+// map, alone and after them, its ambient occlusion map and an unlit material's, a geometry's `uv` in its layout, and what a builder writes for a texture and refuses. Then, a step a tick on the device the check
 // opened, a quad with uvs drawn over black, unlit, from z = 2, read back:
 // - a 2 x 2 image of four colours, its top row red and green and its bottom row blue and white, sampled nearest, its
 //   rows flipped as three.js's `flipY`, and not flipped; filtered linearly; repeated, clamped and mirrored past its edge;
@@ -30,7 +30,13 @@
 //   differ, within a step of the same material with no maps and the values the maps make of its settings, as three.js
 //   r187's `MaterialNode` makes them: the roughness times the map's green, the metalness times its blue;
 // - a black `MeshStandardMaterial` unlit, its `emissiveMap` a texel in sRGB, within a step of the same material with no
-//   map whose emissive is the emissive times its intensity times the texel's colour, as r187's `MaterialNode` makes it.
+//   map whose emissive is the emissive times its intensity times the texel's colour, as r187's `MaterialNode` makes it;
+// - a white `MeshStandardMaterial`, its `aoMap` a texel as it is (kyoten's rendering.md § Decided, 2026-12-25): under an
+//   ambient light alone, within a step of the same material with no map under an ambient light the occlusion times as
+//   strong, the map's red less 1, times its intensity, plus 1, as r187's `MaterialNode` makes it; and under a sun alone,
+//   within a step of the material with no map, as r187's physical model occludes the indirect light alone; and a white
+//   `MeshBasicMaterial` with the same map, within a step of one whose colour is the occlusion, as r187's
+//   `BasicLightingModel` draws it.
 
 import {
     std::collections::DynamicArray, std::collections::FixedArray,
@@ -40,7 +46,7 @@ import {
     image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace as ImageColorSpace, image::Transfer,
     graphics::Color, graphics::Renderer, graphics::RenderTarget, graphics::Scene, graphics::Mesh, graphics::Material,
     graphics::PerspectiveCamera, graphics::ToneMapping, graphics::MeshBasicMaterial, graphics::MeshStandardMaterial,
-    graphics::DirectionalLight, graphics::PixelRead, graphics::PixelStatus, graphics::BufferGeometry, graphics::BufferAttribute,
+    graphics::DirectionalLight, graphics::AmbientLight, graphics::PixelRead, graphics::PixelStatus, graphics::BufferGeometry, graphics::BufferAttribute,
     graphics::GeometryError, graphics::VertexLayout, graphics::MaterialState, graphics::MaterialGpu, graphics::MaterialSettings,
     graphics::NodeBuilder, graphics::Vec3Node, graphics::Vec4Node, graphics::ShaderFunction, graphics::FloatNode,
     graphics::vec3, graphics::vec4, graphics::constant, graphics::param, graphics::called,
@@ -484,6 +490,93 @@ unsafe fn void textureCases(ref Verdicts found) {
                    && !glowNode.contains(substring: "* material.emissiveIntensity")
                    && glowNode.contains(substring: "@group(1) @binding(1) var roughnessMap: texture_2d<f32>;\n")
                    && problems.length() == 0 ? "" : "its WGSL is " + glowNode);
+
+    // an ambient occlusion map, as three.js r187's MaterialNode (`AO`: the map's red less 1, times aoMapIntensity, plus
+    // 1), on a standard and an unlit material alike (kyoten's rendering.md § Decided, 2026-12-25): none by default, its
+    // intensity 1, a change to the map moving both numbers and to the intensity its version alone, declared after the
+    // colour map, in the order r187's NodeMaterial builds them, its intensity a setting only where the map is drawn,
+    // and an aoNode in the place of both
+    Shared<MeshStandardMaterial> shade = new MeshStandardMaterial.make();
+    found.add(name: "texture-maps: a MeshStandardMaterial has no aoMap and no aoNode by default and its aoMapIntensity is 1, as three.js's",
+              why: shade.aoMap().isNone() && shade.aoNode().isNone() && shade.aoMapIntensity() == 1.0 ? "" : "it has one, or another intensity");
+    string noShade = wgslOf::<MeshStandardMaterial>(material: ref shade.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: a MeshStandardMaterial with no aoMap binds none and declares no aoMapIntensity",
+              why: !noShade.contains(substring: "aoMap") && problems.length() == 0 ? "" : "its WGSL is " + noShade);
+    uint32 av = shade.version();
+    uint32 ag = shade.graphVersion();
+    shade.aoMapMut() = Optional::Some(value: copy t);
+    found.add(name: "texture-maps: an aoMap set alone is the aoMap, and the map, roughnessMap, metalnessMap and emissiveMap are still none",
+              why: shade.aoMap().isSome() && shade.map().isNone() && shade.roughnessMap().isNone() && shade.metalnessMap().isNone()
+                   && shade.emissiveMap().isNone() ? "" : "it is crossed with another");
+    found.add(name: "texture-maps: setting an aoMap moves version() and graphVersion(), since its WGSL samples it",
+              why: shade.version() != av && shade.graphVersion() != ag ? "" : "one did not move");
+    uint32 iv = shade.version();
+    uint32 ig = shade.graphVersion();
+    shade.aoMapIntensityMut() = 0.5;
+    found.add(name: "texture-maps: setting an aoMapIntensity moves version() alone, since it is a setting",
+              why: shade.aoMapIntensity() == 0.5 && shade.version() != iv && shade.graphVersion() == ig ? "" : "it moved otherwise");
+    string shadeOnly = wgslOf::<MeshStandardMaterial>(material: ref shade.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: an aoMap alone is binding 1 and sampled, its aoMapIntensity a setting, and no other map is bound",
+              why: shadeOnly.contains(substring: "@group(1) @binding(1) var aoMap: texture_2d<f32>;\n@group(1) @binding(2) var aoMap_sampler: sampler;\n")
+                   && shadeOnly.contains(substring: "aoMapIntensity: f32")
+                   && !shadeOnly.contains(substring: "var map") && !shadeOnly.contains(substring: "roughnessMap")
+                   && !shadeOnly.contains(substring: "emissiveMap") && problems.length() == 0 ? "" : "its WGSL is " + shadeOnly);
+    found.add(name: "NodeBuilder: its occlusion is the aoMap's red less 1, times aoMapIntensity, plus 1, sampled at the uv, as three.js r187's MaterialNode",
+              why: shadeOnly.contains(substring: "(((textureSample(aoMap, aoMap_sampler, v.v2).xyz.x - 1.0) * material.aoMapIntensity) + 1.0)")
+                   ? "" : "its WGSL is " + shadeOnly);
+    rough.aoMapMut() = Optional::Some(value: copy t);
+    string fiveMaps = wgslOf::<MeshStandardMaterial>(material: ref rough.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: a MeshStandardMaterial's map, aoMap, roughnessMap, metalnessMap and emissiveMap are bindings 1, 3, 5, 7 and 9, in the order three.js r187's NodeMaterial builds them, each its sampler after it",
+              why: fiveMaps.contains(substring: "@group(1) @binding(1) var map: texture_2d<f32>;\n@group(1) @binding(2) var map_sampler: sampler;\n"
+                                                + "@group(1) @binding(3) var aoMap: texture_2d<f32>;\n@group(1) @binding(4) var aoMap_sampler: sampler;\n"
+                                                + "@group(1) @binding(5) var roughnessMap: texture_2d<f32>;\n@group(1) @binding(6) var roughnessMap_sampler: sampler;\n"
+                                                + "@group(1) @binding(7) var metalnessMap: texture_2d<f32>;\n@group(1) @binding(8) var metalnessMap_sampler: sampler;\n"
+                                                + "@group(1) @binding(9) var emissiveMap: texture_2d<f32>;\n@group(1) @binding(10) var emissiveMap_sampler: sampler;\n")
+                   && problems.length() == 0 ? "" : "its WGSL is " + fiveMaps);
+    Shared<MeshStandardMaterial> shadeSlot = new MeshStandardMaterial.make();
+    shadeSlot.aoMapMut() = Optional::Some(value: copy t);
+    shadeSlot.roughnessMapMut() = Optional::Some(value: copy t);
+    uint32 slotGraph = shadeSlot.graphVersion();
+    shadeSlot.aoNodeMut() = Optional::Some(value: constant(value: 0.375));
+    found.add(name: "texture-maps: setting an aoNode moves graphVersion(), since it is a new graph",
+              why: shadeSlot.graphVersion() != slotGraph && shadeSlot.aoNode().isSome() ? "" : "it did not move");
+    string shadeNode = wgslOf::<MeshStandardMaterial>(material: ref shadeSlot.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: an aoNode takes the place of a MeshStandardMaterial's aoMap and its aoMapIntensity, which are then neither bound nor declared, and its roughnessMap is binding 1",
+              why: !shadeNode.contains(substring: "aoMap") && shadeNode.contains(substring: "0.375")
+                   && shadeNode.contains(substring: "@group(1) @binding(1) var roughnessMap: texture_2d<f32>;\n")
+                   && problems.length() == 0 ? "" : "its WGSL is " + shadeNode);
+    Shared<MeshBasicMaterial> flatShade = new MeshBasicMaterial.make();
+    found.add(name: "texture-maps: a MeshBasicMaterial has no aoMap and no aoNode by default and its aoMapIntensity is 1, as three.js's",
+              why: flatShade.aoMap().isNone() && flatShade.aoNode().isNone() && flatShade.aoMapIntensity() == 1.0 ? "" : "it has one, or another intensity");
+    uint32 bv = flatShade.version();
+    uint32 bg = flatShade.graphVersion();
+    flatShade.aoMapMut() = Optional::Some(value: copy t);
+    bool flatMoved = flatShade.version() != bv && flatShade.graphVersion() != bg;
+    bool flatAlone = flatShade.aoMap().isSome() && flatShade.map().isNone();
+    flatShade.mapMut() = Optional::Some(value: copy t);
+    found.add(name: "texture-maps: setting a MeshBasicMaterial's aoMap moves version() and graphVersion(), its map none until set, then its own",
+              why: flatMoved && flatAlone && flatShade.aoMap().isSome() && flatShade.map().isSome()
+                   ? "" : "one did not move, or they are crossed");
+    string flatOnly = wgslOf::<MeshBasicMaterial>(material: ref flatShade.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: a MeshBasicMaterial's map and aoMap are bindings 1 and 3, and its colour times its map's is times the occlusion, the aoMap's red less 1, times aoMapIntensity, plus 1",
+              why: flatOnly.contains(substring: "@group(1) @binding(1) var map: texture_2d<f32>;\n@group(1) @binding(2) var map_sampler: sampler;\n"
+                                                + "@group(1) @binding(3) var aoMap: texture_2d<f32>;\n@group(1) @binding(4) var aoMap_sampler: sampler;\n")
+                   && flatOnly.contains(substring: "((material.color * textureSample(map, map_sampler, v.v0).xyz) * (((textureSample(aoMap, aoMap_sampler, v.v0).xyz.x - 1.0) * material.aoMapIntensity) + 1.0))")
+                   && problems.length() == 0 ? "" : "its WGSL is " + flatOnly);
+    uint32 flatV = flatShade.version();
+    uint32 flatG = flatShade.graphVersion();
+    flatShade.aoMapIntensityMut() = 0.5;
+    found.add(name: "texture-maps: setting a MeshBasicMaterial's aoMapIntensity moves version() alone, since it is a setting",
+              why: flatShade.aoMapIntensity() == 0.5 && flatShade.version() != flatV && flatShade.graphVersion() == flatG
+                   ? "" : "it moved otherwise");
+    uint32 flatNodeGraph = flatShade.graphVersion();
+    flatShade.aoNodeMut() = Optional::Some(value: constant(value: 0.375));
+    bool flatNodeMoved = flatShade.graphVersion() != flatNodeGraph && flatShade.aoNode().isSome();
+    string flatNode = wgslOf::<MeshBasicMaterial>(material: ref flatShade.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "NodeBuilder: setting a MeshBasicMaterial's aoNode moves graphVersion(), and it takes the place of its aoMap and aoMapIntensity, which are then neither bound nor declared",
+              why: flatNodeMoved && !flatNode.contains(substring: "aoMap")
+                   && flatNode.contains(substring: "((material.color * textureSample(map, map_sampler, v.v0).xyz) * 0.375)")
+                   && problems.length() == 0 ? "" : "its WGSL is " + flatNode);
     Sampling pair = Sampling.make(declares: names2(a: "base", b: "detail"), samples: "detail", function: "", held: copy t);
     string both = wgslOf::<Sampling>(material: ref pair, uvs: true, problems: ref problems, warnings: ref warnings);
     found.add(name: "NodeBuilder: two textures are bindings 1 and 2, then 3 and 4, each declared whether it is sampled or not",
@@ -671,6 +764,45 @@ type resource TexturesRun {
                                                b: emissive.linearB() * texel.linearB() * 0.8);
         }
         return m;
+    }
+    // A white MeshStandardMaterial, a dielectric of roughness 1: with `map`, its aoMap one texel of red 64, green 200 and
+    // blue 128, as it is and sampled nearest, at an aoMapIntensity of 0.75; without, no map. Its channels apart, so a
+    // map read from another channel, or with its intensity dropped, draws otherwise.
+    unsafe fn Shared<MeshStandardMaterial> occluded(bool map) {
+        Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
+        m.colorMut() = Color.fromHex(hex: 0xffffff);
+        m.roughnessMut() = 1.0;
+        m.metalnessMut() = 0.0;
+        if (map) {
+            Shared<Texture> t = textureOf(image: one(r: 64, g: 200, b: 128), mag: MagnificationTextureFilter::Nearest);
+            m.aoMapMut() = Optional::Some(value: give t);
+            m.aoMapIntensityMut() = 0.75;
+        }
+        return m;
+    }
+    // A white MeshBasicMaterial: with `map`, the aoMap `occluded` takes, at the same intensity; without, no map, and its
+    // colour the occlusion, linear.
+    unsafe fn Shared<MeshBasicMaterial> occludedFlat(bool map) {
+        Shared<MeshBasicMaterial> m = new MeshBasicMaterial.make();
+        if (map) {
+            m.colorMut() = Color.fromHex(hex: 0xffffff);
+            Shared<Texture> t = textureOf(image: one(r: 64, g: 200, b: 128), mag: MagnificationTextureFilter::Nearest);
+            m.aoMapMut() = Optional::Some(value: give t);
+            m.aoMapIntensityMut() = 0.75;
+        } else {
+            float32 o = occlusionDrawn();
+            m.colorMut() = Color.fromLinear(r: o, g: o, b: o);
+        }
+        return m;
+    }
+    // One mesh of `geometry` and `look` at the origin under an ambient light of intensity `ambient` alone.
+    unsafe fn void drawAmbient(Shared<BufferGeometry> geometry, Shared<Material> look, float32 ambient) {
+        Shared<Scene> s = new Scene.make();
+        s.add(object: new Mesh.make(geometry: give geometry, material: give look));
+        Shared<AmbientLight> sky = new AmbientLight.make();
+        sky.intensityMut() = ambient;
+        s.add(object: sky);
+        this.drawScene(s: s);
     }
     // The four colours on a quad with uvs from 0 to `scale`, sampled nearest and wrapped by `wrap`; flipped with `flip`.
     unsafe fn void four(bool flip, Wrapping wrap, float32 scale) {
@@ -1402,11 +1534,56 @@ type resource TexturesRun {
             }
             this.found.add(name: "texture-maps: a black MeshStandardMaterial unlit, its emissive 0xffc080 at an intensity of 0.8 and its emissiveMap one texel of 230, 180 and 140 in sRGB, is drawn", why: give why);
             this.draw(geometry: mapped(scale: 1.0), look: this.glowing(map: false), lit: false);
-        } else {
+        } else if (this.stage == 65) {
             if (why.isEmpty() && this.litBytes.length() == 3) {
                 why = this.centreIs(frame: frame, r: cast<int32>(this.litBytes[0]), g: cast<int32>(this.litBytes[1]), b: cast<int32>(this.litBytes[2]), slack: 1);
             }
             this.found.add(name: "texture-maps: ...within a step of one with no map whose emissive is their product, linear: the emissive times its intensity times the map's colour, as three.js r187's MaterialNode", why: give why);
+            this.drawAmbient(geometry: mapped(scale: 1.0), look: this.occluded(map: true), ambient: 2.0);
+        } else if (this.stage == 66) {
+            this.litBytes = DynamicArray.empty();
+            if (why.isEmpty() && frame.length() > (16 * 32 + 16) * 4 + 2) {
+                isize at = (16 * 32 + 16) * 4;
+                this.litBytes.add(item: frame[at]); this.litBytes.add(item: frame[at + 1]); this.litBytes.add(item: frame[at + 2]);
+                if (frame[at] < 20) { why = "the quad is dark"; }
+            }
+            this.found.add(name: "texture-maps: a white MeshStandardMaterial under an ambient light of 2 alone, its aoMap one texel of red 64, green 200 and blue 128 at an aoMapIntensity of 0.75, is drawn", why: give why);
+            this.drawAmbient(geometry: mapped(scale: 1.0), look: this.occluded(map: false), ambient: 2.0 * occlusionDrawn());
+        } else if (this.stage == 67) {
+            if (why.isEmpty() && this.litBytes.length() == 3) {
+                why = this.centreIs(frame: frame, r: cast<int32>(this.litBytes[0]), g: cast<int32>(this.litBytes[1]), b: cast<int32>(this.litBytes[2]), slack: 1);
+            }
+            this.found.add(name: "texture-maps: ...within a step of one with no map under an ambient light of 2 times its occlusion: the ambient light times the map's red less 1, times its intensity, plus 1, as three.js r187's MaterialNode", why: give why);
+            this.draw(geometry: mapped(scale: 1.0), look: this.occluded(map: true), lit: true);
+        } else if (this.stage == 68) {
+            this.litBytes = DynamicArray.empty();
+            if (why.isEmpty() && frame.length() > (16 * 32 + 16) * 4 + 2) {
+                isize at = (16 * 32 + 16) * 4;
+                this.litBytes.add(item: frame[at]); this.litBytes.add(item: frame[at + 1]); this.litBytes.add(item: frame[at + 2]);
+                if (frame[at] < 20) { why = "the lit quad is dark"; }
+            }
+            this.found.add(name: "texture-maps: the same white MeshStandardMaterial and its aoMap under a sun alone is drawn", why: give why);
+            this.draw(geometry: mapped(scale: 1.0), look: this.occluded(map: false), lit: true);
+        } else if (this.stage == 69) {
+            if (why.isEmpty() && this.litBytes.length() == 3) {
+                why = this.centreIs(frame: frame, r: cast<int32>(this.litBytes[0]), g: cast<int32>(this.litBytes[1]), b: cast<int32>(this.litBytes[2]), slack: 1);
+            }
+            this.found.add(name: "texture-maps: ...within a step of one with no map: a sun's light is not occluded, as three.js r187's physical model occludes the indirect light alone", why: give why);
+            this.draw(geometry: mapped(scale: 1.0), look: this.occludedFlat(map: true), lit: false);
+        } else if (this.stage == 70) {
+            this.litBytes = DynamicArray.empty();
+            if (why.isEmpty() && frame.length() > (16 * 32 + 16) * 4 + 2) {
+                isize at = (16 * 32 + 16) * 4;
+                this.litBytes.add(item: frame[at]); this.litBytes.add(item: frame[at + 1]); this.litBytes.add(item: frame[at + 2]);
+                if (frame[at] < 20) { why = "the quad is dark"; }
+            }
+            this.found.add(name: "texture-maps: a white MeshBasicMaterial, its aoMap the same texel at the same intensity, is drawn", why: give why);
+            this.draw(geometry: mapped(scale: 1.0), look: this.occludedFlat(map: false), lit: false);
+        } else {
+            if (why.isEmpty() && this.litBytes.length() == 3) {
+                why = this.centreIs(frame: frame, r: cast<int32>(this.litBytes[0]), g: cast<int32>(this.litBytes[1]), b: cast<int32>(this.litBytes[2]), slack: 1);
+            }
+            this.found.add(name: "texture-maps: ...within a step of one with no map whose colour is the occlusion, linear: its colour times the map's red less 1, times its intensity, plus 1, as three.js r187's BasicLightingModel", why: give why);
             return true;
         }
         this.stage = this.stage + 1;
@@ -1415,3 +1592,10 @@ type resource TexturesRun {
 }
 
 fn int32 channel(uint32 c, uint32 shift) { return cast<int32>((c >> shift) & 0xff); }
+
+// The occlusion `occluded` and `occludedFlat` draw: their aoMap's red, 64, less 1, times their aoMapIntensity, 0.75,
+// plus 1, as three.js r187's MaterialNode makes it, about 0.44.
+fn float32 occlusionDrawn() {
+    float32 red = 64.0;
+    return (red / 255.0 - 1.0) * 0.75 + 1.0;
+}

@@ -19,7 +19,7 @@ import {
     graphics::MagnificationTextureFilter, graphics::MinificationTextureFilter,
     graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFLoader, graphics::loaders::GLTFSeverity,
     graphics::loaders::GLTFMaterial,
-    Verdicts, Bin, parsedFile, quad,
+    Verdicts, Bin, parsedFile, refusedAt, quad,
 };
 export { gltfTextureCases, fourPng, gltfUvs, upQuad, fourFlipped };
 
@@ -138,6 +138,14 @@ unsafe fn Optional<Shared<Texture>> glowMap(const ref GLTF g, isize m) {
     return match (g.materials()[m]) { case Standard(material: s): s.emissiveMap(); case Basic(material: _): Optional::None; };
 }
 
+// Material `m`'s occlusion map, `aoMap()`, which a standard and an unlit material both have, and its aoMapIntensity.
+unsafe fn Optional<Shared<Texture>> occlusionMap(const ref GLTF g, isize m) {
+    return match (g.materials()[m]) { case Standard(material: s): s.aoMap(); case Basic(material: b): b.aoMap(); };
+}
+unsafe fn float32 occlusionStrength(const ref GLTF g, isize m) {
+    return match (g.materials()[m]) { case Standard(material: s): s.aoMapIntensity(); case Basic(material: b): b.aoMapIntensity(); };
+}
+
 // Material `m`'s map, its settings in words: its name, colour space, flipY, filters, wraps, mip levels and size; "none"
 // where it has none.
 unsafe fn string mapOf(const ref GLTF g, isize m) {
@@ -158,6 +166,12 @@ unsafe fn string dataMapsOf(const ref GLTF g, isize m) {
     };
     if (one) { return "both " + described(map: rough); }
     return "roughness " + described(map: rough) + ", metalness " + described(map: metal);
+}
+// Material `m`'s occlusion map, its settings as `described` gives them; "none" where it has none.
+unsafe fn string aoOf(const ref GLTF g, isize m) {
+    if (m >= g.materials().length()) { return "no material ${m}"; }
+    Optional<Shared<Texture>> map = occlusionMap(g: g, m: m);
+    return described(map: map);
 }
 // Material `m`'s emissive map, its settings as `described` gives them; "none" where it has none.
 unsafe fn string glowOf(const ref GLTF g, isize m) {
@@ -270,13 +284,14 @@ fn string eachTextureMaterial(isize n) {
 // An unlit material's textures (kyoten's rendering.md § Decided, 2026-12-24, the owner's entry on unlit): its base
 // color texture of a PNG is its map, in sRGB, as r187 gives a MeshBasicMaterial its map (GLTFLoader.js:827-855); its
 // metallic-roughness, normal, occlusion and emissive textures, which the unlit model ignores, are neither made nor
-// decoded, r187 assigning none of them to it (:3772-3809), nor listed as undrawn.
+// decoded, r187 assigning none of them to it (:3772-3809), nor listed as undrawn, its occlusion's strength none of its
+// aoMapIntensity, which r187 sets only beside the aoMap it assigns (:3788-3796).
 unsafe fn void unlitTextureCases(ref Verdicts found) {
     Bin bin = Bin.make();
     isize four = bin.rawView(data: fourPng(), members: "");
     string broken = "data:image/png;base64," + brokenPngText();
     string rest = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}, \"metallicRoughnessTexture\": {\"index\": 1}}, "
-        + "\"normalTexture\": {\"index\": 1}, \"occlusionTexture\": {\"index\": 1}, \"emissiveTexture\": {\"index\": 1}, "
+        + "\"normalTexture\": {\"index\": 1}, \"occlusionTexture\": {\"index\": 1, \"strength\": 0.5}, \"emissiveTexture\": {\"index\": 1}, "
         + "\"extensions\": {\"KHR_materials_unlit\": {}}}], "
         + "\"textures\": [{\"source\": 0, \"sampler\": 0}, {\"source\": 1}], \"samplers\": [{\"magFilter\": 9728, \"minFilter\": 9728}], "
         + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}, {\"uri\": \"" + broken + "\"}]";
@@ -286,12 +301,15 @@ unsafe fn void unlitTextureCases(ref Verdicts found) {
         case Ok(value: g): {
             bool unlit = match (g.materials()[0]) { case Basic(material: _): true; case Standard(material: _): false; };
             if (!unlit) { why = "its material is not unlit; "; }
+            float32 strength = occlusionStrength(g: g, m: 0);
+            if (strength != 1.0) { why = why + "its aoMapIntensity is ${strength}, where r187 gives an unlit material none of its strength; "; }
             why = why + expect(got: mapOf(g: g, m: 0), want: "'' srgb upright nearest nearest repeat repeat no-mips 2x2")
+                + expect(got: aoOf(g: g, m: 0), want: "none")
                 + expect(got: issuesNamed(g: g, code: "IMAGE_DATA_INVALID"), want: "")
                 + expect(got: pointersOf(g: g), want: "");
         }
     };
-    found.add(name: "glTF textures: an unlit material's base color texture of a PNG is its map, in sRGB, and its metallic-roughness, normal, occlusion and emissive textures, which the unlit model ignores, are neither decoded nor listed as undrawn",
+    found.add(name: "glTF textures: an unlit material's base color texture of a PNG is its map, in sRGB, and its metallic-roughness, normal, occlusion and emissive textures, which the unlit model ignores, are neither decoded nor listed as undrawn, and its occlusion's strength is no aoMapIntensity, as r187 assigns an unlit material no aoMap",
               why: give why);
 }
 
@@ -381,7 +399,11 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
         + "{\"emissiveTexture\": {\"index\": 1}}, {\"emissiveTexture\": {\"index\": 0, \"texCoord\": 1}}, "
         + "{\"emissiveTexture\": {\"index\": 0, \"extensions\": {\"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}, "
         + "{\"emissiveTexture\": {\"index\": 2}}, "
-        + "{\"emissiveTexture\": {\"index\": 0, \"extensions\": {\"EXT_first\": {}, \"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}], "
+        + "{\"emissiveTexture\": {\"index\": 0, \"extensions\": {\"EXT_first\": {}, \"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}, "
+        + "{\"occlusionTexture\": {\"index\": 1}}, {\"occlusionTexture\": {\"index\": 0, \"texCoord\": 1}}, "
+        + "{\"occlusionTexture\": {\"index\": 0, \"extensions\": {\"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}, "
+        + "{\"occlusionTexture\": {\"index\": 2}}, "
+        + "{\"occlusionTexture\": {\"index\": 0, \"extensions\": {\"EXT_first\": {}, \"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}], "
         + "\"textures\": [{\"source\": 0}, {\"source\": 1}, {\"source\": 2}], "
         + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}, {\"uri\": \"" + jpeg + "\"}, {\"uri\": \"" + broken + "\"}], "
         + "\"extensionsUsed\": [\"KHR_texture_transform\", \"EXT_first\"]";
@@ -394,28 +416,34 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
                           want: "/materials/0/pbrMetallicRoughness/baseColorTexture | /materials/1/pbrMetallicRoughness/baseColorTexture | "
                               + "/materials/2/pbrMetallicRoughness/baseColorTexture | /materials/3/pbrMetallicRoughness/baseColorTexture | "
                               + "/materials/4/pbrMetallicRoughness/metallicRoughnessTexture | /materials/4/normalTexture | "
-                              + "/materials/4/occlusionTexture | "
                               + "/materials/6/pbrMetallicRoughness/metallicRoughnessTexture | /materials/7/pbrMetallicRoughness/metallicRoughnessTexture | "
                               + "/materials/8/pbrMetallicRoughness/metallicRoughnessTexture | /materials/9/pbrMetallicRoughness/metallicRoughnessTexture | "
                               + "/materials/10/emissiveTexture | /materials/11/emissiveTexture | /materials/12/emissiveTexture | "
-                              + "/materials/13/emissiveTexture | /materials/14/emissiveTexture");
+                              + "/materials/13/emissiveTexture | /materials/14/emissiveTexture | /materials/15/occlusionTexture | "
+                              + "/materials/16/occlusionTexture | /materials/17/occlusionTexture | /materials/18/occlusionTexture | "
+                              + "/materials/19/occlusionTexture");
             string maps = "";
             string data = "";
             string glows = "";
-            for (isize m = 0; m < 15; m = m + 1) {
+            string shades = "";
+            for (isize m = 0; m < 20; m = m + 1) {
                 string one = mapOf(g: g, m: m) == "none" ? "none" : "map";
                 maps = maps + (m == 0 ? "" : " ") + one;
                 string two = dataMapsOf(g: g, m: m) == "none" ? "none" : "maps";
                 data = data + (m == 0 ? "" : " ") + two;
                 string three = glowOf(g: g, m: m) == "none" ? "none" : "glow";
                 glows = glows + (m == 0 ? "" : " ") + three;
+                string occludes = aoOf(g: g, m: m) == "none" ? "none" : "ao";
+                shades = shades + (m == 0 ? "" : " ") + occludes;
             }
-            left = left + expect(got: maps, want: "none none none none none map none none none none none none none none none")
-                 + expect(got: data, want: "none none none none none none none none none none none none none none none")
-                 + expect(got: glows, want: "none none none none glow none none none none none none none none none none");
+            string fifteen = "none none none none none none none none none none none none none none none";
+            left = left + expect(got: maps, want: "none none none none none map none none none none none none none none none none none none none none")
+                 + expect(got: data, want: fifteen + " none none none none none")
+                 + expect(got: glows, want: "none none none none glow none none none none none none none none none none none none none none none")
+                 + expect(got: shades, want: "none none none none ao " + "none none none none none none none none none none none none none none none");
         }
     };
-    found.add(name: "glTF textures: a map not drawn yet stays listed and is no map: a JPEG's, a TEXCOORD_1's, one under KHR_texture_transform, first among its extensions or not, one whose PNG does not decode, base color, metallic-roughness and emissive alike, and each of the others",
+    found.add(name: "glTF textures: a map not drawn yet stays listed and is no map: a JPEG's, a TEXCOORD_1's, one under KHR_texture_transform, first among its extensions or not, one whose PNG does not decode, base color, metallic-roughness, emissive and occlusion alike, and each of the others",
               why: give left);
 
     // a PNG a map names that does not decode is IMAGE_DATA_INVALID at its image, once, and the load goes on (the owner,
@@ -631,6 +659,112 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
     };
     found.add(name: "glTF textures: a PNG only an emissive map names that does not decode is IMAGE_DATA_INVALID at its image too, its map none and still listed, and the load goes on",
               why: give undecodedGlow);
+
+    // an occlusion texture of a PNG is its material's aoMap, in no colour space, as r187's loadMaterial assigns it
+    // (GLTFLoader.js:3788-3796; kyoten's rendering.md § Decided, 2026-12-25, the owner's entry on aoMap), its strength
+    // the aoMapIntensity, 1 where it gives none, and one outside 0 to 1 an issue and read as it is written, as glTF's
+    // factors are
+    string occluding = "\"materials\": [{\"occlusionTexture\": {\"index\": 0, \"strength\": 0.5}}, {\"occlusionTexture\": {\"index\": 0}}, "
+        + "{\"occlusionTexture\": {\"index\": 0, \"strength\": 1.5}}, {}], "
+        + "\"textures\": [{\"source\": 0, \"sampler\": 0}], \"samplers\": [{\"magFilter\": 9728, \"minFilter\": 9728}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}]";
+    string aoHeld = "";
+    match (parsedFile(file: bin.file(rest: occluding))) {
+        case Err(error: e): { aoHeld = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            aoHeld = expect(got: aoOf(g: g, m: 0), want: "'' none upright nearest nearest repeat repeat no-mips 2x2")
+                   + expect(got: mapOf(g: g, m: 0) + " | " + dataMapsOf(g: g, m: 0) + " | " + glowOf(g: g, m: 0), want: "none | none | none")
+                   + expect(got: aoOf(g: g, m: 3), want: "none")
+                   + expect(got: pointersOf(g: g), want: "")
+                   + expect(got: issuesNamed(g: g, code: "VALUE_NOT_IN_RANGE"),
+                            want: "/materials/2/occlusionTexture/strength Error it is 1.5, outside 0 to 1");
+            float32 a = occlusionStrength(g: g, m: 0);
+            float32 b = occlusionStrength(g: g, m: 1);
+            float32 c = occlusionStrength(g: g, m: 2);
+            float32 d = occlusionStrength(g: g, m: 3);
+            if (a != 0.5 || b != 1.0 || c != 1.5 || d != 1.0) {
+                aoHeld = aoHeld + "their aoMapIntensity are ${a}, ${b}, ${c} and ${d}, where 0.5, 1, 1.5 and 1; ";
+            }
+            Optional<Shared<Texture>> first = occlusionMap(g: g, m: 0);
+            Optional<Shared<Texture>> second = occlusionMap(g: g, m: 1);
+            match (first) {
+                case Some(value: t): {
+                    Shared<TextureSource> src = t.source();
+                    aoHeld = aoHeld + expect(got: texelOf(held: src.image(), x: 1, y: 0), want: "0 255 0 255");
+                    bool one = match (second) { case Some(value: x): sameObject(a: copy t, b: copy x); case None: false; };
+                    if (!one) { aoHeld = aoHeld + "the occlusion maps of one image and sampler are not one Texture; "; }
+                }
+                case None: { }
+            };
+        }
+    };
+    found.add(name: "glTF textures: an occlusion texture of a PNG is its material's aoMap, as r187's loadMaterial assigns it: in no colour space, its rows not flipped, sampled as its sampler says, not listed as undrawn, and its strength the aoMapIntensity, 1 where it gives none, one outside 0 to 1 an issue and read as written",
+              why: give aoHeld);
+
+    // the packed occlusion-roughness-metallic image: one image and sampler as an occlusion map and as a metallic-
+    // roughness map is one Texture, both in no colour space, as r187's getDependency('texture', i) gives one; as an
+    // occlusion map and a base color map, a Texture for each colour space, of one source, as fc8f303 settled
+    string packed = "\"materials\": [{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 0}}, \"occlusionTexture\": {\"index\": 0}}, "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}, \"occlusionTexture\": {\"index\": 0}}], "
+        + "\"textures\": [{\"source\": 0}], \"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}]";
+    string orm = "";
+    match (parsedFile(file: bin.file(rest: packed))) {
+        case Err(error: e): { orm = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            orm = expect(got: aoOf(g: g, m: 0), want: "'' none upright linear linear-mipmap-linear repeat repeat mips 2x2")
+                + expect(got: aoOf(g: g, m: 1), want: "'' none upright linear linear-mipmap-linear repeat repeat mips 2x2")
+                + expect(got: pointersOf(g: g), want: "");
+            Optional<Shared<Texture>> ao0 = occlusionMap(g: g, m: 0);
+            Optional<Shared<Texture>> rough0 = roughMap(g: g, m: 0);
+            Optional<Shared<Texture>> ao1 = occlusionMap(g: g, m: 1);
+            Optional<Shared<Texture>> colour1 = colourMap(g: g, m: 1);
+            match (ao0) {
+                case Some(value: a): {
+                    bool one = match (rough0) { case Some(value: rm): sameObject(a: copy a, b: copy rm); case None: false; };
+                    if (!one) { orm = orm + "the occlusion map and the metallic-roughness map of one image and sampler are not one Texture; "; }
+                    bool again = match (ao1) { case Some(value: x): sameObject(a: copy a, b: copy x); case None: false; };
+                    if (!again) { orm = orm + "the occlusion maps of one image and sampler are not one Texture; "; }
+                    match (colour1) {
+                        case Some(value: c): {
+                            if (sameObject(a: copy c, b: copy a)) { orm = orm + "the base color map and the occlusion map are one Texture; "; }
+                            if (!sameObject(a: c.source(), b: a.source())) { orm = orm + "they do not share the image's source; "; }
+                        }
+                        case None: { orm = orm + "material 1 has no map; "; }
+                    };
+                }
+                case None: { orm = orm + "material 0 has no occlusion map; "; }
+            };
+        }
+    };
+    found.add(name: "glTF textures: one image and sampler as an occlusion map and as a metallic-roughness map, the packed ORM, is one Texture in no colour space, as r187's texture cache gives it, and as an occlusion map and a base color map a Texture for each colour space, of one source",
+              why: give orm);
+
+    // a PNG that does not decode, named only by an occlusion map, is IMAGE_DATA_INVALID at it too, its strength read
+    string brokenShade = "\"materials\": [{\"occlusionTexture\": {\"index\": 0, \"strength\": 0.25}}], "
+        + "\"textures\": [{\"source\": 0}], \"images\": [{\"uri\": \"" + broken + "\"}]";
+    string undecodedShade = "";
+    match (parsedFile(file: bin.file(rest: brokenShade))) {
+        case Err(error: e): { undecodedShade = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            string got = issuesNamed(g: g, code: "IMAGE_DATA_INVALID");
+            if (!got.startsWith(prefix: "/images/0 Error its PNG does not decode: ") || got.contains(substring: " | ")) {
+                undecodedShade = "its IMAGE_DATA_INVALID issues are '" + got + "', where one at /images/0, an Error; ";
+            }
+            float32 strength = occlusionStrength(g: g, m: 0);
+            if (strength != 0.25) { undecodedShade = undecodedShade + "its aoMapIntensity is ${strength}, where 0.25, as r187 sets it beside a map that fails; "; }
+            undecodedShade = undecodedShade + expect(got: aoOf(g: g, m: 0), want: "none")
+                           + expect(got: pointersOf(g: g), want: "/materials/0/occlusionTexture");
+        }
+    };
+    found.add(name: "glTF textures: a PNG only an occlusion map names that does not decode is IMAGE_DATA_INVALID at its image too, its map none and still listed, its strength still the aoMapIntensity, and the load goes on",
+              why: give undecodedShade);
+
+    // an occlusion texture's strength past float32's range is refused at it, as a factor is
+    string farShade = "\"materials\": [{\"occlusionTexture\": {\"index\": 0, \"strength\": 1e39}}], "
+        + "\"textures\": [{\"source\": 0}], \"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}]";
+    found.add(name: "glTF textures: an occlusion texture's strength past float32's range is refused at it, as a material's factor is",
+              why: refusedAt(r: parsedFile(file: bin.file(rest: farShade)), pointer: "/materials/0/occlusionTexture/strength",
+                             word: "its occlusionTexture's strength is "));
 
     // r187 reads KHR_texture_transform only where extensionsUsed lists it, and draws the map without it otherwise
     string unlisted = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, "

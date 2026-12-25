@@ -34,7 +34,7 @@ import {
     graphics::NodeBuilder, graphics::MaterialSettings, graphics::ShaderFunction, graphics::Expr, graphics::ExprKind,
     graphics::FloatNode, graphics::Vec3Node, graphics::Vec4Node, graphics::param, graphics::called, graphics::constant,
     graphics::vec3, graphics::vec4, graphics::dot, graphics::max, graphics::varying, graphics::normalWorld,
-    graphics::normalLocal, graphics::modelNormalMatrix, graphics::ReflectedLight, graphics::LightingModel, graphics::lit,
+    graphics::normalLocal, graphics::modelNormalMatrix, graphics::ReflectedLight, graphics::LightingModel, graphics::lit, graphics::IndirectInputs,
     graphics::PixelRead, graphics::PixelStatus,
     gpuResolved, Verdicts, Counting, encoded,
 };
@@ -101,7 +101,7 @@ type resource Toon implements LightingModel {
         Vec3Node received = lightColor * facing;
         return ReflectedLight.of(diffuse: received, specular: received * 0.25);
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+    public fn ReflectedLight indirect(IndirectInputs inputs) { return ReflectedLight.of(diffuse: inputs.irradiance(), specular: black()); }
 }
 
 // A model lit in the vertex stage that reads the vertex stage's own values inside its loop: the vertex's normal and the
@@ -113,7 +113,7 @@ type resource VertexReads implements LightingModel {
         Vec3Node lambert = lightColor * dot(a: normalLocal(), b: lightDirection);
         return ReflectedLight.of(diffuse: modelNormalMatrix() * lambert, specular: black());
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+    public fn ReflectedLight indirect(IndirectInputs inputs) { return ReflectedLight.of(diffuse: inputs.irradiance(), specular: black()); }
 }
 
 // A program's own typed function with a let in its body: (x / 2 + 1/2)², a wrapped light's falloff.
@@ -132,7 +132,7 @@ type resource Wrapped implements LightingModel {
         FloatNode falloff = wrapped(x: dot(a: normalWorld(), b: lightDirection));
         return ReflectedLight.of(diffuse: lightColor * falloff, specular: black());
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+    public fn ReflectedLight indirect(IndirectInputs inputs) { return ReflectedLight.of(diffuse: inputs.irradiance(), specular: black()); }
 }
 
 // The same function read twice inside the loop, so the loop writes a let of its own after writing the function.
@@ -143,7 +143,7 @@ type resource WrappedTwice implements LightingModel {
         FloatNode falloff = wrapped(x: dot(a: normalWorld(), b: lightDirection));
         return ReflectedLight.of(diffuse: lightColor * falloff, specular: lightColor * (falloff * 0.25));
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+    public fn ReflectedLight indirect(IndirectInputs inputs) { return ReflectedLight.of(diffuse: inputs.irradiance(), specular: black()); }
 }
 
 // A model whose direct() scales each light's colour by `k`, and gives nothing from the ambient light: two of them sum
@@ -154,7 +154,7 @@ type resource Scaled implements LightingModel {
     public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
         return ReflectedLight.of(diffuse: lightColor * constant(value: this.k), specular: black());
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: black(), specular: black()); }
+    public fn ReflectedLight indirect(IndirectInputs inputs) { return ReflectedLight.of(diffuse: black(), specular: black()); }
 }
 
 // A model whose direct() reads what an earlier lit() summed.
@@ -165,7 +165,7 @@ type resource Reader implements LightingModel {
         Vec3Node earlier = match (this.prior) { case Some(value: p): copy p; case None: black(); };
         return ReflectedLight.of(diffuse: lightColor * earlier, specular: black());
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+    public fn ReflectedLight indirect(IndirectInputs inputs) { return ReflectedLight.of(diffuse: inputs.irradiance(), specular: black()); }
 }
 
 // The same, lit in the vertex stage, by the normal the vertex stage has.
@@ -177,7 +177,7 @@ type resource VertexToon implements LightingModel {
         FloatNode facing = max(a: dot(a: turned, b: lightDirection), b: constant(value: 0.0));
         return ReflectedLight.of(diffuse: lightColor * facing, specular: black());
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+    public fn ReflectedLight indirect(IndirectInputs inputs) { return ReflectedLight.of(diffuse: inputs.irradiance(), specular: black()); }
 }
 
 // A model that keeps the light's colour from `direct` and hands it back from `indirect`, outside the loop.
@@ -188,7 +188,7 @@ type resource Keeper implements LightingModel {
         this.kept = Optional::Some(value: copy lightColor);
         return ReflectedLight.of(diffuse: lightColor, specular: black());
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) {
+    public fn ReflectedLight indirect(IndirectInputs inputs) {
         Vec3Node held = match (this.kept) { case Some(value: k): copy k; case None: black(); };
         return ReflectedLight.of(diffuse: held, specular: black());
     }
@@ -200,10 +200,10 @@ type resource Nested implements LightingModel {
     public ctor make() { }
     public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
         Toon inner = Toon.make();
-        Vec3Node again = lit(model: ref inner);
+        Vec3Node again = lit(model: ref inner, inputs: IndirectInputs.make());
         return ReflectedLight.of(diffuse: again, specular: black());
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+    public fn ReflectedLight indirect(IndirectInputs inputs) { return ReflectedLight.of(diffuse: inputs.irradiance(), specular: black()); }
 }
 
 // A model whose terms read no light, and one whose direct() sums it: the sum inside the loop reads no light of its own.
@@ -214,17 +214,17 @@ type resource Unlit implements LightingModel {
         return ReflectedLight.of(diffuse: vec3(x: constant(value: 0.5), y: constant(value: 0.5), z: constant(value: 0.5)),
                                  specular: black());
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+    public fn ReflectedLight indirect(IndirectInputs inputs) { return ReflectedLight.of(diffuse: inputs.irradiance(), specular: black()); }
 }
 type resource NestedUnlit implements LightingModel {
     int32 made = 0;
     public ctor make() { }
     public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) {
         Unlit inner = Unlit.make();
-        Vec3Node again = lit(model: ref inner);
+        Vec3Node again = lit(model: ref inner, inputs: IndirectInputs.make());
         return ReflectedLight.of(diffuse: again, specular: black());
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
+    public fn ReflectedLight indirect(IndirectInputs inputs) { return ReflectedLight.of(diffuse: inputs.irradiance(), specular: black()); }
 }
 
 // What a program's material shows of the lights: 0 their colours summed through the diffuse halves, with the ambient
@@ -241,10 +241,10 @@ type resource Shown implements LightingModel {
         if (this.mode == 2) { return ReflectedLight.of(diffuse: black(), specular: lightColor); }
         return ReflectedLight.of(diffuse: lightColor, specular: black());
     }
-    public fn ReflectedLight indirect(Vec3Node irradiance) {
+    public fn ReflectedLight indirect(IndirectInputs inputs) {
         if (this.mode == 1) { return ReflectedLight.of(diffuse: black(), specular: black()); }
-        if (this.mode == 2) { return ReflectedLight.of(diffuse: irradiance, specular: black()); }
-        return ReflectedLight.of(diffuse: black(), specular: irradiance);
+        if (this.mode == 2) { return ReflectedLight.of(diffuse: inputs.irradiance(), specular: black()); }
+        return ReflectedLight.of(diffuse: black(), specular: inputs.irradiance());
     }
 }
 
@@ -265,9 +265,20 @@ type resource ShowLights implements Material {
     public fn void settings(ref MaterialSettings into) { }
     public fn void shade(ref NodeBuilder builder) {
         Shown model = Shown.make(mode: this.mode);
-        Vec3Node light = lit(model: ref model);
+        Vec3Node light = lit(model: ref model, inputs: IndirectInputs.make());
         if (this.perVertex) { light = varying(value: light); }
         builder.fragmentColor(node: vec4(xyz: light, w: constant(value: 1.0)));
+    }
+}
+
+// A model whose indirect diffuse is the ambient irradiance times the occlusion it is handed, its direct and specular
+// parts black (kyoten's rendering.md § Decided, 2026-12-25: a model's `indirect` takes one typed input).
+type resource Occluding implements LightingModel {
+    int32 made = 0;
+    public ctor make() { }
+    public fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor) { return ReflectedLight.of(diffuse: black(), specular: black()); }
+    public fn ReflectedLight indirect(IndirectInputs inputs) {
+        return ReflectedLight.of(diffuse: inputs.irradiance() * inputs.occlusion(), specular: black());
     }
 }
 
@@ -287,6 +298,27 @@ fn string theLights() {
 }
 
 unsafe fn void lightCases(ref Verdicts found) {
+    {
+        // a model's indirect is handed the scene's ambient irradiance and an occlusion of 1 unless its material gives one
+        NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
+        Occluding plain = Occluding.make();
+        b.fragmentColor(node: vec4(xyz: lit(model: ref plain, inputs: IndirectInputs.make()), w: constant(value: 1.0)));
+        string all = b.wgsl();
+        DynamicArray<string> problems = b.problems();
+        found.add(name: "lit(): a model's indirect() is handed the scene's ambient irradiance and an occlusion of 1 where its material gives none, as three.js r187's lighting context holds ambientOcclusion: float( 1 )",
+                  why: problems.length() > 0 ? "refused: " + problems[0]
+                       : all.contains(substring: "(frame.ambient * 1.0)") ? "" : "its WGSL is " + all);
+        NodeBuilder c = NodeBuilder.make(settings: MaterialSettings.make());
+        Occluding shaded = Occluding.make();
+        IndirectInputs given = IndirectInputs.make();
+        given.occlusionMut() = constant(value: 0.25);
+        c.fragmentColor(node: vec4(xyz: lit(model: ref shaded, inputs: give given), w: constant(value: 1.0)));
+        string set = c.wgsl();
+        DynamicArray<string> refused = c.problems();
+        found.add(name: "lit(): ...and the occlusion its material sets, which its own model reads from what indirect() is handed",
+                  why: refused.length() > 0 ? "refused: " + refused[0]
+                       : set.contains(substring: "(frame.ambient * 0.25)") && !set.contains(substring: "* 1.0)") ? "" : "its WGSL is " + set);
+    }
     {
         DirectionalLight sun = DirectionalLight.make();
         uint32 colour = sun.color().hex();
@@ -336,7 +368,7 @@ unsafe fn void lightCases(ref Verdicts found) {
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         Toon toon = Toon.make();
-        b.fragmentColor(node: vec4(xyz: lit(model: ref toon), w: constant(value: 1.0)));
+        b.fragmentColor(node: vec4(xyz: lit(model: ref toon, inputs: IndirectInputs.make()), w: constant(value: 1.0)));
         string all = b.wgsl();
         string want = groupZero() + theLights()
             + "struct Varyings {\n  @builtin(position) @invariant clip: vec4f,\n  @location(0) v0: vec3f,\n};\n"
@@ -366,7 +398,7 @@ unsafe fn void lightCases(ref Verdicts found) {
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         VertexToon toon = VertexToon.make();
-        Vec3Node light = varying(value: lit(model: ref toon));
+        Vec3Node light = varying(value: lit(model: ref toon, inputs: IndirectInputs.make()));
         b.fragmentColor(node: vec4(xyz: light, w: constant(value: 1.0)));
         string all = b.wgsl();
         string want = groupZero() + theLights()
@@ -396,8 +428,8 @@ unsafe fn void lightCases(ref Verdicts found) {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         Scaled whole = Scaled.make(k: 1.0);
         Scaled half = Scaled.make(k: 0.5);
-        Vec3Node first = varying(value: lit(model: ref whole));
-        Vec3Node second = varying(value: lit(model: ref half));
+        Vec3Node first = varying(value: lit(model: ref whole, inputs: IndirectInputs.make()));
+        Vec3Node second = varying(value: lit(model: ref half, inputs: IndirectInputs.make()));
         b.fragmentColor(node: vec4(xyz: first + second, w: constant(value: 1.0)));
         string all = b.wgsl();
         Optional<isize> twoAt = all.find(substring: "@location(1) v1: vec3f");
@@ -410,7 +442,7 @@ unsafe fn void lightCases(ref Verdicts found) {
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         VertexReads reads = VertexReads.make();
-        Vec3Node light = varying(value: lit(model: ref reads));
+        Vec3Node light = varying(value: lit(model: ref reads, inputs: IndirectInputs.make()));
         b.fragmentColor(node: vec4(xyz: light, w: constant(value: 1.0)));
         string all = b.wgsl();
         DynamicArray<string> problems = b.problems();
@@ -422,7 +454,7 @@ unsafe fn void lightCases(ref Verdicts found) {
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         Wrapped wrap = Wrapped.make();
-        b.fragmentColor(node: vec4(xyz: lit(model: ref wrap), w: constant(value: 1.0)));
+        b.fragmentColor(node: vec4(xyz: lit(model: ref wrap, inputs: IndirectInputs.make()), w: constant(value: 1.0)));
         string all = b.wgsl();
         DynamicArray<string> problems = b.problems();
         isize np = problems.length();
@@ -438,7 +470,7 @@ unsafe fn void lightCases(ref Verdicts found) {
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         WrappedTwice wrap = WrappedTwice.make();
-        b.fragmentColor(node: vec4(xyz: lit(model: ref wrap), w: constant(value: 1.0)));
+        b.fragmentColor(node: vec4(xyz: lit(model: ref wrap, inputs: IndirectInputs.make()), w: constant(value: 1.0)));
         string all = b.wgsl();
         DynamicArray<string> problems = b.problems();
         string text = "fn wrap(a: f32) -> f32 {\n  let n0 = ((a * 0.5) + 0.5);\n  return (n0 * n0);\n}\n";
@@ -455,9 +487,9 @@ unsafe fn void lightCases(ref Verdicts found) {
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         Toon first = Toon.make();
-        Vec3Node before = lit(model: ref first);
+        Vec3Node before = lit(model: ref first, inputs: IndirectInputs.make());
         Reader reader = Reader.make(prior: before);
-        b.fragmentColor(node: vec4(xyz: lit(model: ref reader), w: constant(value: 1.0)));
+        b.fragmentColor(node: vec4(xyz: lit(model: ref reader, inputs: IndirectInputs.make()), w: constant(value: 1.0)));
         string all = b.wgsl();
         found.add(name: "lit(): a model whose direct() reads an earlier lit()'s result is refused, never written before that sum is",
                   why: holds(problems: b.problems(), want: "the scene's lights are summed inside a lighting model's direct(), by lit() called there or its result read there, and direct() is itself written inside the loop over the lights"));
@@ -472,7 +504,7 @@ unsafe fn void lightCases(ref Verdicts found) {
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         Keeper keeper = Keeper.make();
-        b.fragmentColor(node: vec4(xyz: lit(model: ref keeper), w: constant(value: 1.0)));
+        b.fragmentColor(node: vec4(xyz: lit(model: ref keeper, inputs: IndirectInputs.make()), w: constant(value: 1.0)));
         string all = b.wgsl();
         found.add(name: "lit(): a model that keeps a light's colour and reads it outside direct() is refused",
                   why: holds(problems: b.problems(), want: "a light's `color` is read outside the loop over the scene's lights: a lighting model reads lightDirection and lightColor in direct() alone"));
@@ -480,7 +512,7 @@ unsafe fn void lightCases(ref Verdicts found) {
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         Nested nested = Nested.make();
-        b.fragmentColor(node: vec4(xyz: lit(model: ref nested), w: constant(value: 1.0)));
+        b.fragmentColor(node: vec4(xyz: lit(model: ref nested, inputs: IndirectInputs.make()), w: constant(value: 1.0)));
         string all = b.wgsl();
         found.add(name: "lit(): a model whose direct() calls lit() again is refused",
                   why: holds(problems: b.problems(), want: "the scene's lights are summed inside a lighting model's direct(), by lit() called there or its result read there, and direct() is itself written inside the loop over the lights"));
@@ -488,7 +520,7 @@ unsafe fn void lightCases(ref Verdicts found) {
     {
         NodeBuilder b = NodeBuilder.make(settings: MaterialSettings.make());
         NestedUnlit nested = NestedUnlit.make();
-        b.fragmentColor(node: vec4(xyz: lit(model: ref nested), w: constant(value: 1.0)));
+        b.fragmentColor(node: vec4(xyz: lit(model: ref nested, inputs: IndirectInputs.make()), w: constant(value: 1.0)));
         string all = b.wgsl();
         found.add(name: "lit(): ...and so is one whose direct() sums a model whose terms read no light",
                   why: holds(problems: b.problems(), want: "the scene's lights are summed inside a lighting model's direct(), by lit() called there or its result read there, and direct() is itself written inside the loop over the lights"));
@@ -498,7 +530,7 @@ unsafe fn void lightCases(ref Verdicts found) {
         Toon toon = Toon.make();
         Shared<ShaderFunction> f = new ShaderFunction.make(name: "shaded");
         FloatNode a = param(function: f, name: "a", value: constant(value: 1.0));
-        Vec3Node body = lit(model: ref toon) * a;
+        Vec3Node body = lit(model: ref toon, inputs: IndirectInputs.make()) * a;
         Vec3Node c = called(function: f, body: body);
         b.fragmentColor(node: vec4(xyz: c, w: constant(value: 1.0)));
         string all = b.wgsl();

@@ -10,7 +10,7 @@ import {
     std::collections::DynamicArray,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::BufferBinding,
     gpu::BindGroup, gpu::BindGroupDescriptor, gpu::BindGroupLayout, gpu::BindingResource, gpu::TextureView, gpu::Sampler,
-    Color, Renderer, MaterialSettings, NodeBuilder, Vec3Node, Vec4Node, FloatNode, vec4, constant, normalWorld, lit,
+    Color, Renderer, MaterialSettings, NodeBuilder, Vec3Node, Vec4Node, FloatNode, vec4, constant, normalWorld, lit, IndirectInputs,
     vertexColor, VertexLayout, PhysicalLightingModel, Texture, texture, uv,
 };
 export { Material, MaterialGpu, MaterialState, MeshBasicMaterial, MeshStandardMaterial, Side };
@@ -221,10 +221,14 @@ unsafe fn BindGroup bound(ref Device device, const ref BindGroupLayout layout, c
     return device.createBindGroup(descriptor: give described);
 }
 
-// Unlit: every fragment its colour, as three.js's `MeshBasicMaterial`, white by default.
+// Unlit: every fragment its colour, as three.js's `MeshBasicMaterial`, white by default, times its occlusion where it
+// has an `aoMap` or an `aoNode`, as r187's `BasicLightingModel.indirect` multiplies it.
 type resource MeshBasicMaterial implements Material {
     Color tint = Color.fromHex(hex: 0xffffff);
     Optional<Shared<Texture>> colorMap = Optional::None;
+    Optional<Shared<Texture>> occlusionMap = Optional::None;
+    float32 occlusionIntensity = 1.0;
+    Optional<FloatNode> occlusionNode = Optional::None;
     MaterialState drawn = MaterialState.defaults();
     uint32 changes = 0;
     uint32 graphs = 0;
@@ -246,6 +250,19 @@ type resource MeshBasicMaterial implements Material {
         this.graphs = this.graphs + 1;
         return this.colorMap;
     }
+    // Its ambient occlusion map, its `aoMapIntensity` and its `aoNode`, as a `MeshStandardMaterial`'s: its colour is
+    // multiplied by the occlusion, as three.js r187's `BasicLightingModel.indirect` multiplies it (kyoten's
+    // rendering.md § Decided, 2026-12-25).
+    public const fn Optional<Shared<Texture>> aoMap() { return copy this.occlusionMap; }
+    public fn ref Optional<Shared<Texture>> aoMapMut() {
+        this.changes = this.changes + 1;
+        this.graphs = this.graphs + 1;
+        return this.occlusionMap;
+    }
+    public const fn float32 aoMapIntensity() { return this.occlusionIntensity; }
+    public fn ref float32 aoMapIntensityMut() { this.changes = this.changes + 1; return this.occlusionIntensity; }
+    public const fn Optional<FloatNode> aoNode() { return copy this.occlusionNode; }
+    public fn ref Optional<FloatNode> aoNodeMut() { this.graphs = this.graphs + 1; return this.occlusionNode; }
 
     // Which faces it draws, `Side::Front` by default; a change compiles it again.
     public const fn Side side() { return this.drawn.side; }
@@ -258,18 +275,26 @@ type resource MeshBasicMaterial implements Material {
     public const fn MaterialState state() { return this.drawn; }
 
     public const fn uint32 version() { return this.changes; }
-    // Its nodes change with its state alone.
+    // Its nodes change with its state, its maps and its `aoNode`.
     public const fn uint32 graphVersion() { return this.graphs; }
-    // Its one setting, its colour, linear, and its map where it has one.
+    // Its colour, linear, and its `aoMapIntensity` where its `aoMap` is drawn; then its maps where it has them, `map`
+    // and `aoMap`, in the order three.js r187's `NodeMaterial` builds them, the `aoMap` where no `aoNode` takes its
+    // place.
     public fn void settings(ref MaterialSettings into) {
         into.addColor(name: "color", value: this.tint);
+        if (this.occlusionNode.isNone() && this.occlusionMap.isSome()) {
+            into.addFloat(name: "aoMapIntensity", value: this.occlusionIntensity);
+        }
         declareMap(into: ref into, map: ref this.colorMap);
+        if (this.occlusionNode.isNone()) { declared(into: ref into, name: "aoMap", map: ref this.occlusionMap); }
     }
-    // As three.js's: the colour times its map's, times the vertex's where it takes vertex colours, opaque, on every
-    // mesh's vertex stage.
+    // As three.js's: the colour times its map's, times the vertex's where it takes vertex colours, times its occlusion
+    // where it has one, opaque, on every mesh's vertex stage.
     public fn void shade(ref NodeBuilder builder) {
         Vec3Node own = mapped(colour: builder.uniformVec3(name: "color"), map: this.colorMap);
         Vec3Node colour = tinted(builder: ref builder, colour: own, state: this.drawn);
+        Optional<FloatNode> ao = occluded(builder: ref builder, own: copy this.occlusionNode, map: this.occlusionMap);
+        match (give ao) { case Some(value: o): { colour = colour * o; } case None: { } };
         builder.fragmentColor(node: vec4(xyz: colour, w: constant(value: 1.0)));
     }
 }
@@ -310,6 +335,20 @@ fn Vec3Node tinted(ref NodeBuilder builder, Vec3Node colour, MaterialState state
     return colour * painted.xyz();
 }
 
+// A material's occlusion, how much of the indirect light reaches the surface: the program's `own` node when it set one,
+// else its occlusion map's red less 1, times `aoMapIntensity` read from its settings, plus 1, at the geometry's `uv`,
+// as three.js r187's `materialAO` (`MaterialNode.js:420-424`) and `NodeMaterial.setupAmbientOcclusion` (:1056-1078);
+// None where it has neither, which leaves it at 1.
+fn Optional<FloatNode> occluded(ref NodeBuilder builder, Optional<FloatNode> own,
+                               const ref Optional<Shared<Texture>> map) {
+    match (own) { case Some(value: node): { return Optional::Some(value: copy node); } case None: { } };
+    if (map.isNone()) { return Optional::None; }
+    Vec4Node texel = texture(name: "aoMap", at: uv());
+    Vec3Node rgb = texel.xyz();
+    FloatNode intensity = builder.uniformFloat(name: "aoMapIntensity");
+    return Optional::Some(value: (rgb.x() - 1.0) * intensity + 1.0);
+}
+
 // The light a standard material gives off: the program's `own` node when it set one, else emissive × emissiveIntensity
 // read from its settings, times its emissive map's colour at the geometry's `uv` where it has one, as three.js r187's
 // `materialEmissive` (`MaterialNode.js`: `emissiveNode.mul( this.getTexture( scope ) )`) and `NodeMaterial.setupLighting`.
@@ -339,6 +378,9 @@ type resource MeshStandardMaterial implements Material {
     Color glow = Color.fromHex(hex: 0x000000);
     float32 glowIntensity = 1.0;
     Optional<Shared<Texture>> glowMap = Optional::None;
+    Optional<Shared<Texture>> occlusionMap = Optional::None;
+    float32 occlusionIntensity = 1.0;
+    Optional<FloatNode> occlusionNode = Optional::None;
     Optional<Vec3Node> glowNode = Optional::None;
     Optional<Vec3Node> tintNode = Optional::None;
     Optional<FloatNode> roughNode = Optional::None;
@@ -403,6 +445,24 @@ type resource MeshStandardMaterial implements Material {
         this.graphs = this.graphs + 1;
         return this.glowMap;
     }
+    // Its ambient occlusion map, as three.js's `aoMap`: sampled at the geometry's `uv`, its red how much of the
+    // indirect light reaches the surface, so it darkens the ambient light and never a directional light's, None by
+    // default; an `aoNode` takes the place of it and its `aoMapIntensity`. An occlusion map's `colorSpace` is
+    // `ColorSpace::None`, as three.js's loaders set it. A change compiles it again, as `map`'s does.
+    public const fn Optional<Shared<Texture>> aoMap() { return copy this.occlusionMap; }
+    public fn ref Optional<Shared<Texture>> aoMapMut() {
+        this.changes = this.changes + 1;
+        this.graphs = this.graphs + 1;
+        return this.occlusionMap;
+    }
+    // How strongly its `aoMap` occludes, as three.js's `aoMapIntensity`: 1 by default, 0 none, a factor on the map's
+    // red less 1.
+    public const fn float32 aoMapIntensity() { return this.occlusionIntensity; }
+    public fn ref float32 aoMapIntensityMut() { this.changes = this.changes + 1; return this.occlusionIntensity; }
+    // A node of the program's giving its occlusion, in place of its `aoMap` and `aoMapIntensity`, as three.js's
+    // `aoNode`.
+    public const fn Optional<FloatNode> aoNode() { return copy this.occlusionNode; }
+    public fn ref Optional<FloatNode> aoNodeMut() { this.graphs = this.graphs + 1; return this.occlusionNode; }
     // A node of the program's giving the light it gives off, in place of emissive × emissiveIntensity, as three.js's
     // `emissiveNode`; `None` gives the values back.
     public const fn Optional<Vec3Node> emissiveNode() { return copy this.glowNode; }
@@ -434,16 +494,21 @@ type resource MeshStandardMaterial implements Material {
 
     public const fn uint32 version() { return this.changes; }
     public const fn uint32 graphVersion() { return this.graphs; }
-    // Its five values, linear, in three.js's order: 48 bytes by WGSL's uniform rules; then its maps where it has them
-    // and no slot's node takes their place, in the order three.js r187's `MeshStandardNodeMaterial` builds them, `map`,
-    // `roughnessMap`, `metalnessMap` and `emissiveMap`.
+    // Its five values, linear, in three.js's order: 48 bytes by WGSL's uniform rules, and its `aoMapIntensity` after
+    // them where its `aoMap` is drawn; then its maps where it has them and no slot's node takes their place, in the
+    // order three.js r187's `MeshStandardNodeMaterial` builds them, `map`, `aoMap` (`NodeMaterial.js:527-529`: the
+    // diffuse colour, then the occlusion, then the variants), `roughnessMap`, `metalnessMap` and `emissiveMap`.
     public fn void settings(ref MaterialSettings into) {
         into.addColor(name: "color", value: this.tint);
         into.addFloat(name: "roughness", value: this.rough);
         into.addFloat(name: "metalness", value: this.metal);
         into.addColor(name: "emissive", value: this.glow);
         into.addFloat(name: "emissiveIntensity", value: this.glowIntensity);
+        if (this.occlusionNode.isNone() && this.occlusionMap.isSome()) {
+            into.addFloat(name: "aoMapIntensity", value: this.occlusionIntensity);
+        }
         if (this.tintNode.isNone()) { declareMap(into: ref into, map: ref this.colorMap); }
+        if (this.occlusionNode.isNone()) { declared(into: ref into, name: "aoMap", map: ref this.occlusionMap); }
         if (this.roughNode.isNone()) { declared(into: ref into, name: "roughnessMap", map: ref this.roughMap); }
         if (this.metalNode.isNone()) { declared(into: ref into, name: "metalnessMap", map: ref this.metalMap); }
         if (this.glowNode.isNone()) { declared(into: ref into, name: "emissiveMap", map: ref this.glowMap); }
@@ -452,8 +517,8 @@ type resource MeshStandardMaterial implements Material {
     // setting, the colour times its map's, the two of them a `colorNode`'s place, times the vertex's where it takes
     // vertex colours; the roughness times its map's green and the metalness times its map's blue, as r187's
     // `MaterialNode`, each slot's node in the place of its value and its map; lit by the physical model at the
-    // surface's normal in world space, plus its emissive times its emissive map's colour, an `emissiveNode` in the place
-    // of the three, opaque.
+    // surface's normal in world space, its indirect light occluded by its `aoMap` or `aoNode`, plus its emissive times
+    // its emissive map's colour, an `emissiveNode` in the place of the three, opaque.
     public fn void shade(ref NodeBuilder builder) {
         Vec3Node own = match (this.tintNode) {
             case Some(value: n): copy n;
@@ -470,7 +535,11 @@ type resource MeshStandardMaterial implements Material {
         };
         PhysicalLightingModel model = PhysicalLightingModel.make(diffuseColor: colour, roughness: roughness, metalness: metalness,
                                                                  normal: normalWorld());
-        Vec3Node light = lit(model: ref model) + emitted(builder: ref builder, own: copy this.glowNode, map: this.glowMap);
+        IndirectInputs inputs = IndirectInputs.make();
+        Optional<FloatNode> ao = occluded(builder: ref builder, own: copy this.occlusionNode, map: this.occlusionMap);
+        match (give ao) { case Some(value: o): { inputs.occlusionMut() = give o; } case None: { } };
+        Vec3Node light = lit(model: ref model, inputs: give inputs)
+                       + emitted(builder: ref builder, own: copy this.glowNode, map: this.glowMap);
         builder.fragmentColor(node: vec4(xyz: light, w: constant(value: 1.0)));
     }
 }

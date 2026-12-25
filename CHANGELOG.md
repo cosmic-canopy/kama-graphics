@@ -5,6 +5,26 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Changed: `LightingModel.indirect` takes one typed input, `IndirectInputs`, and `lit` takes it too** (the owner,
+  kyoten's rendering.md § Decided, 2026-12-25, "One typed input"): `indirect(inputs: IndirectInputs)` where it took
+  `indirect(irradiance: Vec3Node)`, and `lit(model:, inputs:)` where it took `lit(model:)`. `IndirectInputs.make()`
+  holds `irradiance()`, the scene's ambient lights' sum, and `occlusion()`, 1 unless its material sets
+  `occlusionMut()`, as three.js r187's lighting context hands each model `ambientOcclusion`. A program's own model
+  reads `inputs.irradiance()` where it read `irradiance`, and its material calls `lit(model:, inputs:
+  IndirectInputs.make())`. Each later indirect input joins the type, so a model breaks once. `PhysicalLightingModel`
+  multiplies its ambient diffuse by the occlusion; its specular occlusion comes with environment maps.
+- **Added: `aoMap()`/`aoMapMut()`, `aoMapIntensity()`/`aoMapIntensityMut()` and `aoNode()`/`aoNodeMut()` on
+  `MeshStandardMaterial` and `MeshBasicMaterial`,** three.js r187's: the occlusion is the map's red less 1, times
+  `aoMapIntensity`, plus 1, sampled at the geometry's `uv`, an `aoNode` taking the place of both. A standard material's
+  occlusion darkens its ambient light alone, never a directional light's, and a basic material's colour is multiplied by
+  it, as r187's `BasicLightingModel` multiplies it. The map is declared after the colour map, as r187's `NodeMaterial`
+  builds them, so a standard material's `roughnessMap`, `metalnessMap` and `emissiveMap` move two bindings on where it
+  has one, and `aoMapIntensity` is a setting where the map is drawn. **glTF's occlusion textures of PNG are drawn,**
+  each a lit material's `aoMap` in no colour space, as r187's `assignTexture` makes it, so a packed
+  occlusion-roughness-metallic image is one `Texture` for the three maps; an unlit material is given none, as r187
+  gives a `MeshBasicMaterial` none. Its `strength` is the `aoMapIntensity`, 1 where it gives none, one outside 0 to 1
+  `VALUE_NOT_IN_RANGE` and drawn as written, one past float32's range refusing the file at it. One not drawn yet is
+  listed in `notDrawn()`, and a PNG only it names that does not decode is `IMAGE_DATA_INVALID` at its image.
 - **Changed: the glTF loader's materials are a `GLTFMaterial`, and glTF's `KHR_materials_unlit` is drawn** (the owner,
   kyoten's rendering.md § Decided, 2026-12-24, "Type in library, flag in kyoten"). `GLTF.materials()`,
   `defaultMaterial()` and `GLTFPrimitive.material()` give a `GLTFMaterial`, typed, `Standard(material:)` a

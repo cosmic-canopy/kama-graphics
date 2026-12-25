@@ -13,7 +13,7 @@ export {
     constant, vec2, vec3, vec4, dfg, dot, normalize, max, min, mix, saturate, sqrt, exp2, pow, varying,
     positionLocal, normalLocal, vertexColor, uv, texture, modelWorldMatrix, modelPreviousWorldMatrix, modelNormalMatrix, cameraViewProjectionMatrix, cameraPosition, normalWorld,
     positionWorld, faceDirection, cross, dFdx, dFdy, normalFlat,
-    ReflectedLight, LightingModel, lit,
+    ReflectedLight, IndirectInputs, LightingModel, lit,
 };
 
 // What a node computes:
@@ -516,15 +516,36 @@ type resource ReflectedLight {
     public fn Vec3Node specular() { return copy this.specularPart; }
 }
 
+// What the indirect light gives a model to light a surface by, as three.js r187's lighting context holds it for each
+// model's `indirect` (`LightingContextNode.getContext`), and Bevy's `PbrInput` and Filament's `MaterialInputs` hold
+// theirs (kyoten's rendering.md § Decided, 2026-12-25, the owner's "One typed input"): one record, so each later input
+// joins it as a member and a program's own model reads it or not, its `indirect` unchanged.
+// - `irradiance()`: the scene's ambient lights' sum, linear;
+// - `occlusion()`: how much of the indirect light reaches the surface, 1 where the material gives none, as r187's
+//   context holds `ambientOcclusion: float( 1 )`, and a material's occlusion map or node where it has one. It is the
+//   material's, set by `occlusionMut()`; a model applies it as it knows how.
+type resource IndirectInputs {
+    Vec3Node ambientSum;
+    FloatNode visibility;
+    public ctor make() {
+        this.ambientSum = Vec3Node.of(e: exprOf(kind: ExprKind::Name, text: "frame.ambient", wgslType: "vec3f"));
+        this.visibility = constant(value: 1.0);
+    }
+    public fn Vec3Node irradiance() { return copy this.ambientSum; }
+    public fn FloatNode occlusion() { return copy this.visibility; }
+    public fn ref FloatNode occlusionMut() { return this.visibility; }
+}
+
 // How light reaches a surface, as three.js r187's `LightingModel`.
 // - `direct`: what ONE directional light gives, from `lightDirection`, towards the light and of length 1 in world space,
 //   and `lightColor`, its linear colour × intensity. It is written once, inside the loop over the scene's directional
 //   lights, and its parts are summed over them. The two nodes are read only there: a model that keeps them for later is
 //   refused.
-// - `indirect`: what the ambient light gives, from `irradiance`, the scene's ambient lights' sum, linear.
+// - `indirect`: what the indirect light gives, from `inputs`: the scene's ambient lights' sum and the material's
+//   occlusion, as `IndirectInputs` holds them.
 type contract LightingModel for resource {
     fn ReflectedLight direct(Vec3Node lightDirection, Vec3Node lightColor);
-    fn ReflectedLight indirect(Vec3Node irradiance);
+    fn ReflectedLight indirect(IndirectInputs inputs);
 }
 
 // One directional light's `field` inside the loop over them.
@@ -538,11 +559,11 @@ fn Vec3Node summedOverLights(Vec3Node term) {
 
 // The light leaving the surface under the scene's lights, as `model` says each reaches it, linear: as three.js r187's
 // `LightsNode`, the direct and indirect diffuse parts plus the direct and indirect specular parts, the direct ones summed
-// over the scene's directional lights and the indirect ones from its ambient lights' sum.
-fn Vec3Node lit<M: LightingModel>(ref M model) {
+// over the scene's directional lights and the indirect ones from `inputs`, `IndirectInputs.make()`'s ambient lights'
+// sum and the occlusion its material sets.
+fn Vec3Node lit<M: LightingModel>(ref M model, IndirectInputs inputs) {
     ReflectedLight fromLights = model.direct(lightDirection: lightValue(field: "direction"), lightColor: lightValue(field: "color"));
-    Vec3Node ambient = Vec3Node.of(e: exprOf(kind: ExprKind::Name, text: "frame.ambient", wgslType: "vec3f"));
-    ReflectedLight fromAmbient = model.indirect(irradiance: ambient);
+    ReflectedLight fromAmbient = model.indirect(inputs: give inputs);
     Vec3Node totalDiffuse = summedOverLights(term: fromLights.diffuse()) + fromAmbient.diffuse();
     Vec3Node totalSpecular = summedOverLights(term: fromLights.specular()) + fromAmbient.specular();
     return totalDiffuse + totalSpecular;

@@ -789,8 +789,10 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     `emissive` black and `emissiveIntensity` 1.
   - Its settings are those five, in that order, in 48 bytes: `color` at 0, `roughness` at 12, `metalness` at 16,
     `emissive` at 32 and `emissiveIntensity` at 44, and `aoMapIntensity` after them where its `aoMap` is drawn; then its
-    maps, in three.js' order, each where it has one and no slot's node takes its place, in the order three.js r187's
-    `MeshStandardNodeMaterial` builds them: `map`, `aoMap`, `roughnessMap`, `metalnessMap` and `emissiveMap`.
+    maps, each where it has one and no slot's node takes its place, in the order three.js r187 builds them, its
+    `NodeMaterial.setup` the colour and then the occlusion, then `MeshStandardNodeMaterial.setupVariants` the metalness
+    before the roughness (`MeshStandardNodeMaterial.js:149-162`): `map`, `aoMap`, `metalnessMap`, `roughnessMap` and
+    `emissiveMap`.
   - **Its roughness and metalness maps are `roughnessMap()`/`roughnessMapMut()` and
     `metalnessMap()`/`metalnessMapMut()`, three.js's, each an `Optional<Shared<Texture>>`, `None` by default** (kyoten's
     rendering.md § Decided, 2026-12-22, "the other maps following one at a time under three.js' names"). Each is sampled
@@ -2580,7 +2582,7 @@ Firefox's WebGPU does.
   and its version, two textures of one source, a map's default and its two numbers, a `MeshStandardMaterial`'s
   roughness and metalness maps, their defaults, each set alone, their numbers, their bindings after `map` and alone, the
   channel each reads and a slot's node in each one's place, its emissive map, its default, set alone, its numbers, its
-  binding after the metalness map and alone, the emissive times its intensity times the map, and an `emissiveNode` in
+  binding after the roughness map and alone, the emissive times its intensity times the map, and an `emissiveNode` in
   its place, a geometry's `uv` in its layout, and what a builder writes
   for a texture and refuses, with no GPU; then a quad with uvs drawn and read back on each leg: a
   2 x 2 image of four colours sampled nearest, its rows flipped and not, magnified linearly, repeated, clamped and

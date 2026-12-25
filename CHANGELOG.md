@@ -18,7 +18,7 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `aoMapIntensity`, plus 1, sampled at the geometry's `uv`, an `aoNode` taking the place of both. A standard material's
   occlusion darkens its ambient light alone, never a directional light's, and a basic material's colour is multiplied by
   it, as r187's `BasicLightingModel` multiplies it. The map is declared after the colour map, as r187's `NodeMaterial`
-  builds them, so a standard material's `roughnessMap`, `metalnessMap` and `emissiveMap` move two bindings on where it
+  builds them, so a standard material's `metalnessMap`, `roughnessMap` and `emissiveMap` move two bindings on where it
   has one, and `aoMapIntensity` is a setting where the map is drawn. **glTF's occlusion textures of PNG are drawn,**
   each a lit material's `aoMap` in no colour space, as r187's `assignTexture` makes it, so a packed
   occlusion-roughness-metallic image is one `Texture` for the three maps; an unlit material is given none, as r187
@@ -70,15 +70,16 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   **Changed:** a texture's or an image's `name` that is not a string refuses the file at it, as a node's does.
 - **Added: `MeshStandardMaterial`'s `roughnessMap()`/`roughnessMapMut()` and `metalnessMap()`/`metalnessMapMut()`,**
   three.js r187's (kyoten's rendering.md § Decided, 2026-12-22): each sampled at the geometry's `uv`, its `roughness`
-  times the roughness map's green and its `metalness` times the metalness map's blue, declared after `map`, a slot's node
-  taking the place of its value and its map. **glTF's metallic-roughness textures of PNG are drawn,** each both maps,
-  one `Texture` in no colour space, as r187's `assignTexture` makes them; an image and sampler named as a base color map
-  and as a metallic-roughness map is a `Texture` for each colour space, sharing its source, where r187 shares one in sRGB
-  (the owner, 2026-12-23). A metallic-roughness map not drawn yet is listed in `notDrawn()` as a base color map is, and
-  a PNG only it names that does not decode is `IMAGE_DATA_INVALID` at its image.
+  times the roughness map's green and its `metalness` times the metalness map's blue, declared after `map`, the
+  metalness map first, as r187's `MeshStandardNodeMaterial.setupVariants` builds them, a slot's node taking the place of
+  its value and its map. **glTF's metallic-roughness textures of PNG are drawn,** each both maps, one `Texture` in no
+  colour space, as r187's `assignTexture` makes them; an image and sampler named as a base color map and as a
+  metallic-roughness map is a `Texture` for each colour space, sharing its source, where r187 shares one in sRGB (the
+  owner, 2026-12-23). A metallic-roughness map not drawn yet is listed in `notDrawn()` as a base color map is, and a PNG
+  only it names that does not decode is `IMAGE_DATA_INVALID` at its image.
 - **Added: `MeshStandardMaterial`'s `emissiveMap()`/`emissiveMapMut()`,** three.js r187's (kyoten's rendering.md §
   Decided, 2026-12-22): sampled at the geometry's `uv`, its colour times `emissive` and `emissiveIntensity`, declared
-  after the metalness map, an `emissiveNode` taking the place of the three. **glTF's emissive textures of PNG are
+  after the roughness map, an `emissiveNode` taking the place of the three. **glTF's emissive textures of PNG are
   drawn,** each its material's `emissiveMap` in sRGB, as r187's `assignTexture` makes it, one `Texture` with a base
   color map of the same image and sampler; one not drawn yet is listed in `notDrawn()`, and a PNG only it names that
   does not decode is `IMAGE_DATA_INVALID` at its image. **glTF's `KHR_materials_emissive_strength` is read,** its

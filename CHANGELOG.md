@@ -5,6 +5,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Fixed: a material whose settings grow after a render draws them at the next:** its settings' buffer was made at
+  their first size and written again in place, so a `MeshStandardMaterial` drawn with no `aoMap` and given one after,
+  its `aoMapIntensity` taking its settings from 48 bytes to 64, drew unoccluded. A buffer of their size is made in its
+  place where they grew or shrank, and its group with it.
 - **Changed: it needs kama 0.9.1232 and `@kama/gpu` 0.1.1** (the owner, kyoten's rendering.md § Decided, 2026-12-25,
   "0.9.1232, first"), kyoten's compiler, on which `@kama/gpu` 0.1.0 does not build.
 - **Changed: `GLTF.scenes()` and `materials()` give their lists by value,** each handle the file's own, writable on a

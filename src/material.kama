@@ -205,30 +205,34 @@ type resource MaterialGpu {
     }
 
     // The bind group of `settings` and of its textures, each `views`' with `samplers`' at the same place, on `device`,
-    // made with `layout` the first time; its buffer written whenever `version` is not the one last written, and the
-    // group made again where it binds textures, or bound some before. `stamps` are its textures as they are now.
+    // made with `layout` the first time; its buffer written whenever `version` is not the one last written, a buffer of
+    // their size made in its place where they grew or shrank, as a map added after a render adds its settings, and the
+    // group made again where it binds textures, bound some before, or its buffer was made again. `stamps` are its
+    // textures as they are now.
     unsafe fn BindGroup groupOn(ref Device device, ref Queue queue, const ref BindGroupLayout layout,
                                 const ref DynamicArray<uint8> settings, uint32 version, const ref DynamicArray<TextureView> views,
                                 const ref DynamicArray<Sampler> samplers, DynamicArray<uint64> stamps) {
         UnsafePtr at = device.raw();
         for (isize i = 0; i < this.devices.length(); i = i + 1) {
             if (this.devices[i] == at) {
+                bool remade = false;
                 if (this.versions[i] != version) {
-                    queue.writeBuffer(buffer: this.uniforms[i], offset: 0, data: settings.view());
+                    if (this.uniforms[i].size() != cast<uint64>(settings.length())) {
+                        this.uniforms[i] = settingsBuffer(device: ref device, queue: ref queue, settings: settings);
+                        remade = true;
+                    } else {
+                        queue.writeBuffer(buffer: this.uniforms[i], offset: 0, data: settings.view());
+                    }
                     this.versions[i] = version;
                 }
-                if (views.length() > 0 || this.stamps[i].length() > 0) {
+                if (remade || views.length() > 0 || this.stamps[i].length() > 0) {
                     this.groups[i] = bound(device: ref device, layout: layout, uniform: this.uniforms[i], views: views, samplers: samplers);
                 }
                 this.stamps[i] = give stamps;
                 return copy this.groups[i];
             }
         }
-        BufferDescriptor described = BufferDescriptor.make(size: cast<uint64>(settings.length()),
-                                                           usage: BufferUsage::Uniform | BufferUsage::CopyDst);
-        described.label(text: "a material's settings");
-        Buffer uniform = device.createBuffer(descriptor: give described);
-        queue.writeBuffer(buffer: uniform, offset: 0, data: settings.view());
+        Buffer uniform = settingsBuffer(device: ref device, queue: ref queue, settings: settings);
         BindGroup group = bound(device: ref device, layout: layout, uniform: uniform, views: views, samplers: samplers);
         this.devices.add(item: at);
         this.uniforms.add(item: give uniform);
@@ -237,6 +241,16 @@ type resource MaterialGpu {
         this.stamps.add(item: give stamps);
         return group;
     }
+}
+
+// A buffer of `settings`' size on `device`, written with them.
+unsafe fn Buffer settingsBuffer(ref Device device, ref Queue queue, const ref DynamicArray<uint8> settings) {
+    BufferDescriptor described = BufferDescriptor.make(size: cast<uint64>(settings.length()),
+                                                       usage: BufferUsage::Uniform | BufferUsage::CopyDst);
+    described.label(text: "a material's settings");
+    Buffer uniform = device.createBuffer(descriptor: give described);
+    queue.writeBuffer(buffer: uniform, offset: 0, data: settings.view());
+    return uniform;
 }
 
 // A material's group: its settings' buffer at binding 0, then each of its textures at 1 + 2i and its sampler at 2 + 2i,

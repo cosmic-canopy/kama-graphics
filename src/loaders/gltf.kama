@@ -74,6 +74,10 @@ import {
     graphics::loaders::gltf::Run, graphics::loaders::gltf::Placed, graphics::loaders::gltf::SparseRuns,
     graphics::loaders::gltf::Reason, graphics::loaders::gltf::dataOf, graphics::loaders::gltf::iriDecode,
     graphics::loaders::gltf::isDataUri, graphics::loaders::gltf::pathOf,
+    graphics::loaders::gltf::UriKind, graphics::loaders::gltf::uriKindOf, graphics::loaders::gltf::schemeColon,
+    graphics::loaders::gltf::dataUriFault, graphics::loaders::gltf::fileUriOf,
+    graphics::loaders::gltf::ExtensionPlace, graphics::loaders::gltf::describedAt, graphics::loaders::gltf::validatorReads,
+    graphics::loaders::gltf::validatorLoads, graphics::loaders::gltf::keepsExtension, graphics::loaders::gltf::usedListed,
     GLTFError, GLTFErrorKind, GLTFAsset,
     Resolver, AssetFiles, std::asset::read as readAsset,
 };
@@ -1187,19 +1191,6 @@ fn bool extensionRead(const ref string name) {
         || name == "KHR_texture_basisu" || name == "KHR_xmp_json_ld";
 }
 
-// Whether glTF-Validator reads extension `name`, one of its 22 (40a561d, `lib/src/ext/extensions.dart`'s
-// `kDefaultExtensions`).
-fn bool validatorReads(const ref string name) {
-    return name == "EXT_texture_webp" || name == "KHR_animation_pointer" || name == "KHR_lights_punctual"
-        || name == "KHR_materials_anisotropy" || name == "KHR_materials_clearcoat" || name == "KHR_materials_dispersion"
-        || name == "KHR_materials_emissive_strength" || name == "KHR_materials_ior" || name == "KHR_materials_iridescence"
-        || name == "KHR_materials_pbrSpecularGlossiness" || name == "KHR_materials_retroreflection"
-        || name == "KHR_materials_sheen" || name == "KHR_materials_specular" || name == "KHR_materials_transmission"
-        || name == "KHR_materials_unlit" || name == "KHR_materials_variants" || name == "KHR_materials_volume"
-        || name == "KHR_mesh_quantization" || name == "KHR_node_hoverability" || name == "KHR_node_selectability"
-        || name == "KHR_node_visibility" || name == "KHR_texture_transform";
-}
-
 // A list of extensions, `list`, at `at`, as glTF-Validator's `getStringList` holds it: empty, named at the list, else
 // each name the list gave before, named where it comes again. Its names, each as often as the list gives it, for the
 // checks after, none where it is empty or not given.
@@ -1236,35 +1227,6 @@ fn void extensionIssues(const ref GltfJson json, const ref DynamicArray<GltfExte
     }
 }
 
-// The kinds of object glTF-Validator has a reader of some extension on (40a561d, the `ExtensionDescriptor`s of each
-// extension under `lib/src/ext/`), its `TextureInfo`, `NormalTextureInfo` and `OcclusionTextureInfo` one, and every
-// other kind, an extension's own `extensions` among them, `Other`.
-type enum ExtensionPlace { Root, Node, Material, Primitive, Texture, TextureInfo, ChannelTarget, Other }
-
-// Whether glTF-Validator has a reader of extension `name` on an object at `place`, as each extension's descriptors
-// give them (40a561d, `lib/src/ext/`): the file's KHR_lights_punctual and KHR_materials_variants, a node's
-// KHR_lights_punctual and the three KHR_node_*, a material's 13 material extensions, a primitive's
-// KHR_materials_variants, a texture's EXT_texture_webp, a texture map's KHR_texture_transform and a channel target's
-// KHR_animation_pointer. KHR_mesh_quantization has none anywhere.
-fn bool describedAt(ExtensionPlace place, const ref string name) {
-    return match (place) {
-        case Root: name == "KHR_lights_punctual" || name == "KHR_materials_variants";
-        case Node: name == "KHR_lights_punctual" || name == "KHR_node_hoverability" || name == "KHR_node_selectability"
-            || name == "KHR_node_visibility";
-        case Material: name == "KHR_materials_anisotropy" || name == "KHR_materials_clearcoat"
-            || name == "KHR_materials_dispersion" || name == "KHR_materials_emissive_strength"
-            || name == "KHR_materials_ior" || name == "KHR_materials_iridescence"
-            || name == "KHR_materials_pbrSpecularGlossiness" || name == "KHR_materials_retroreflection"
-            || name == "KHR_materials_sheen" || name == "KHR_materials_specular" || name == "KHR_materials_transmission"
-            || name == "KHR_materials_unlit" || name == "KHR_materials_volume";
-        case Primitive: name == "KHR_materials_variants";
-        case Texture: name == "EXT_texture_webp";
-        case TextureInfo: name == "KHR_texture_transform";
-        case ChannelTarget: name == "KHR_animation_pointer";
-        case Other: false;
-    };
-}
-
 // An object's extension `ext`, under `at`, the pointer of the object, of the kind `place` says, its name escaped, as
 // glTF-Validator reads it from the object's `extensions` (40a561d, `lib/src/utils.dart:528-590`, its `getExtensions`),
 // each added to `out`: a value that is not an object, TYPE_MISMATCH (kyoten's rendering.md § Decided, 2026-12-19, the
@@ -1293,19 +1255,6 @@ fn void extensionIssue(const ref GltfJson json, const ref GltfExtensionName ext,
     }
 }
 
-// Whether glTF-Validator keeps any of the extensions `names` of an object at `place` once it has read them, as its
-// `getExtensions` keeps them (40a561d, `lib/src/utils.dart:528-590`): each it does not load, of any value, and each it
-// loads and has a reader of there, the loader refusing one of those whose value is not an object; none it names
-// UNEXPECTED_EXTENSION_OBJECT.
-fn bool keepsExtension(const ref GltfJson json, const ref DynamicArray<GltfExtensionName> names, ExtensionPlace place) {
-    for (isize k = 0; k < names.length(); k = k + 1) {
-        if (!validatorLoads(json: json, name: names[k].name()) || describedAt(place: place, name: names[k].name())) {
-            return true;
-        }
-    }
-    return false;
-}
-
 // Whether glTF-Validator's descriptor of extension `name` at `place` is `standalone`, an extension it warns of beside
 // any other (40a561d, `lib/src/ext/extensions.dart:83`): a material's KHR_materials_unlit and
 // KHR_materials_pbrSpecularGlossiness alone.
@@ -1324,18 +1273,6 @@ fn string valueKindWords(ValueKind kind) {
         case Array: "an array";
         case Object: "an object";
     };
-}
-
-// Whether the file's extensionsUsed lists extension `name`.
-fn bool usedListed(const ref GltfJson json, const ref string name) {
-    return match (json.usedList()) { case Some(value: l): l.contains(item: name); case None: false; };
-}
-
-// Whether glTF-Validator loads extension `name` for the file, so reads the `extensions` within it: one of its 22 that
-// the file's extensionsUsed lists (40a561d, `lib/src/context.dart:206`, and `lib/src/utils.dart:545-575`, its
-// `getExtensions`, which reads nothing inside one it has not loaded and has each one it loads read its own).
-fn bool validatorLoads(const ref GltfJson json, const ref string name) {
-    return usedListed(json: json, name: name) && validatorReads(name: name);
 }
 
 // What the file's own members break, each added to `out` as glTF-Validator finds it (40a561d,
@@ -1429,62 +1366,6 @@ fn void framingIssues(const ref DynamicArray<GlbBreach> found, bool notes, ref D
     }
 }
 
-// Whether the `end` bytes of `uri` before its `:` are a scheme as Dart's `Uri.parse` holds one: a letter, then letters,
-// digits, `+`, `-` and `.`.
-fn bool schemeNamed(const ref string uri, isize end) {
-    for (isize i = 0; i < end; i = i + 1) {
-        uint8 c = uri[i];
-        bool letter = (c >= 0x41 && c <= 0x5A) || (c >= 0x61 && c <= 0x7A);
-        if (i == 0 && !letter) { return false; }
-        if (!letter && !(c >= 0x30 && c <= 0x39) && c != 0x2B && c != 0x2D && c != 0x2E) { return false; }
-    }
-    return true;
-}
-
-// Why the data uri `uri` does not parse as Dart's `UriData._parse` parses one (sdk f7c4c6d7fa, `sdk/lib/core/uri.dart`),
-// which glTF-Validator's `Buffer.fromMap` and `getUri` read it with (40a561d, `lib/src/base/buffer.dart`; its
-// INVALID_URI on an empty parameter, test `buffer/invalid_uri_data.gltf`), "" where it does: its media type, before the
-// first `;` or `,`, empty or with exactly one `/`, then each parameter, up to the `,`, with an `=`, but a last `base64`.
-// The uri has a `,`, since the loader refuses a data uri without one first.
-fn string dataUriFault(const ref string uri) {
-    isize n = uri.length();
-    isize i = 5;
-    isize slash = -1;
-    uint8 c = 0;
-    while (i < n) {
-        c = uri[i];
-        if (c == 0x2C || c == 0x3B) { break; }
-        if (c == 0x2F && slash >= 0) {
-            while (i < n && uri[i] != 0x2C && uri[i] != 0x3B) { i = i + 1; }
-            string media = uri.substring(start: 5, end: i);
-            return "its media type, ${media}, has more than one '/', where a media type is a type and a subtype";
-        }
-        if (c == 0x2F) { slash = i; }
-        i = i + 1;
-    }
-    if (slash < 0 && i > 5) {
-        string media = uri.substring(start: 5, end: i);
-        return "its media type, ${media}, has no '/', where a media type is a type and a subtype";
-    }
-    while (c != 0x2C) {
-        isize last = i;
-        i = i + 1;
-        isize equals = -1;
-        while (i < n) {
-            c = uri[i];
-            if (c == 0x3B || c == 0x2C) { break; }
-            if (c == 0x3D && equals < 0) { equals = i; }
-            i = i + 1;
-        }
-        if (equals < 0) {
-            string parameter = uri.substring(start: last + 1, end: i);
-            if (c == 0x2C && parameter == "base64") { return ""; }
-            return "its parameter '${parameter}' has no '=', where each is a name and a value but a last base64";
-        }
-    }
-    return "";
-}
-
 // The media type of the data uri `uri`, as Dart's `UriData.mimeType` gives it: the text before its first `;` or `,`,
 // percent-decoded, and `text/plain` where it gives none.
 fn string mediaTypeOf(const ref string uri) {
@@ -1504,11 +1385,6 @@ fn string mediaTypeOf(const ref string uri) {
     };
 }
 
-// What a buffer's or an image's uri names, as `uriIssues` reads it, glTF-Validator's `UriData.parse` and `getUri` (40a561d,
-// `lib/src/base/image.dart:69-74`): its own data, a data uri that parses; a file, any other uri that parses, with a
-// scheme or not; or nothing, a uri that does not parse.
-type enum UriKind { Data, File, Unparsed }
-
 // What a uri, `uri` at `at`, of a buffer or an image, `holder` naming which, breaks, added to `out` as glTF-Validator
 // finds it (40a561d, `lib/src/base/buffer.dart:48-80` and `lib/src/base/image.dart:63-80`, with `getUri` in
 // `lib/src/utils.dart:171-183`), in its order: in a .glb (`glb`), a uri at all, URI_GLB, a note, only where `notes`
@@ -1516,49 +1392,40 @@ type enum UriKind { Data, File, Unparsed }
 // INVALID_URI, else in a .glb DATA_URI_GLB; and any other uri whose scheme is not one, INVALID_URI, or that is not a
 // relative reference, NON_RELATIVE_URI, named for the first it has of a scheme, an authority, an absolute path, a query
 // and a fragment, as Dart's `Uri.parse` reads it. Dart's other refusals of a uri, an authority's port or IP literal,
-// are not checked here, nor a data uri's own data. What it names, as `UriKind` says.
+// are not checked here, nor a data uri's own data. What it names, as `uriKindOf` says.
 fn UriKind uriIssues(const ref string uri, const ref string at, const ref string holder, bool glb, bool notes,
                      ref DynamicArray<GLTFIssue> out) {
     if (glb && notes) {
         out.add(item: GLTFIssue.holding(rule: GLTFRule::UriGlb, pointer: copy at,
             what: "a .glb's ${holder} names its data by a uri, where a .glb usually holds it in its BIN chunk"));
     }
+    UriKind kind = uriKindOf(uri: uri);
     if (isDataUri(uri: uri)) {
-        // as Dart's `UriData._parse`, which looks for the `,` that ends its media type and parameters
-        string fault = uri.contains(substring: ",") ? dataUriFault(uri: uri)
-                                                     : "it has no ',', where a data uri's media type and its parameters end at one";
-        if (!fault.isEmpty()) {
+        if (kind == UriKind::Unparsed) {
+            // as Dart's `UriData._parse`, which looks for the `,` that ends its media type and parameters
+            string fault = uri.contains(substring: ",") ? dataUriFault(uri: uri)
+                                                         : "it has no ',', where a data uri's media type and its parameters end at one";
             out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidUri, pointer: copy at, what: copy fault));
-            return UriKind::Unparsed;
-        }
-        if (glb) {
+        } else if (glb) {
             out.add(item: GLTFIssue.holding(rule: GLTFRule::DataUriGlb, pointer: copy at,
                 what: "a .glb's ${holder} holds its data in a data uri, as text, where its BIN chunk would hold it as bytes"));
         }
-        return UriKind::Data;
+        return kind;
     }
     isize n = uri.length();
-    isize colon = -1;
+    isize colon = schemeColon(uri: uri);
     isize mark = -1;
-    for (isize i = 0; i < n && colon < 0; i = i + 1) {
-        uint8 c = uri[i];
-        if (c == 0x2F || c == 0x3F || c == 0x23) { break; }
-        if (c == 0x3A) { colon = i; }
-    }
     for (isize i = 0; i < n && mark < 0; i = i + 1) {
         if (uri[i] == 0x3F || uri[i] == 0x23) { mark = i; }
     }
     string scheme = colon > 0 ? uri.substring(start: 0, end: colon) : "";
     string why = "";
-    UriKind kind = UriKind::File;
     if (colon == 0) {
         out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidUri, pointer: copy at,
             what: "it is ${uri}, whose scheme is empty, where a scheme is a letter, then letters, digits, '+', '-' or '.'"));
-        kind = UriKind::Unparsed;
-    } else if (colon > 0 && !schemeNamed(uri: uri, end: colon)) {
+    } else if (kind == UriKind::Unparsed) {
         out.add(item: GLTFIssue.holding(rule: GLTFRule::InvalidUri, pointer: copy at,
             what: "it is ${uri}, whose scheme, ${scheme}, is not one, where a scheme is a letter, then letters, digits, '+', '-' or '.'"));
-        kind = UriKind::Unparsed;
     } else {
         if (colon > 0) { why = "has a scheme"; }
         else if (uri.startsWith(prefix: "//")) { why = "has an authority"; }
@@ -4360,27 +4227,29 @@ fn Wrapping wrapOf(Optional<int64> code) {
 
 // Each image's bytes as glTF-Validator holds them before its resources loader reads them, in the file's order: a data
 // uri that parses, its data decoded, as its `Image.fromMap` decodes it whatever extensions the image keeps (40a561d,
-// `lib/src/base/image.dart:69-93`); and where the image keeps none, as `keepsExtension` says, the file any other uri
-// that parses names, read through `resolver` as `fileBytesOf` reads it (`lib/src/data_access/resources_loader.dart:
-// 174-201`); none for an image with neither, its view's bytes read in its image phase.
+// `lib/src/base/image.dart:69-93`); and the file `fileUriOf` names, of an image that keeps none of its extensions, read
+// through `resolver` as `fileBytesOf` reads it (`lib/src/data_access/resources_loader.dart:174-201`), which is what a
+// document lists as its files; none for an image with neither, its view's bytes read in its image phase.
 fn DynamicArray<ImageBytes> imageBytesOf(const ref GltfJson json, Resolver resolver) {
     DynamicArray<ImageBytes> out = DynamicArray.empty();
     for (isize i = 0; i < json.imageCount(); i = i + 1) {
         Optional<string> given = json.imageAt(at: i).uriText();   // bound first: kama's KY-89
+        Optional<string> fromFile = fileUriOf(json: json, at: i);
         ImageBytes got = ImageBytes.nothing();
         match (given) {
             case Some(value: uri): {
-                DynamicArray<GLTFIssue> unheard = DynamicArray.empty();
-                UriKind kind = uriIssues(uri: uri, at: "", holder: "image", glb: false, notes: false, out: ref unheard);
-                bool kept = keepsExtension(json: json, names: json.imageAt(at: i).extensionNameList(), place: ExtensionPlace::Other);
+                UriKind kind = uriKindOf(uri: uri);
                 if (kind == UriKind::Data) {
                     Result<DynamicArray<uint8>, Reason> decoded = dataOf(uri: uri);
                     got = match (give decoded) {
                         case Ok(value: d): ImageBytes.of(from: ImageOrigin::Data, bytes: give d);
                         case Err(error: why): ImageBytes.failed(from: ImageOrigin::BadData, why: why.message());
                     };
-                } else if (kind == UriKind::File && !kept) {
-                    got = fileBytesOf(uri: uri, resolver: resolver);
+                } else {
+                    match (fromFile) {
+                        case Some(value: named): { got = fileBytesOf(uri: named, resolver: resolver); }
+                        case None: { }
+                    };
                 }
             }
             case None: { }

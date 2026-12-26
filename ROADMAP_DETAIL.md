@@ -98,24 +98,6 @@ model is held twice on the CPU and once on the GPU. A geometry keeps its arrays 
   first, and one drawn again on a second device draws nothing and says so once; kyoten's platform turns it off for a
   model's meshes.
 
-<a id="document-files"></a>
-## GFX-24: the files a glTF document names
-
-**What drives it:** kyoten's KYR-10 part 2's c5, a `.gltf`'s other files (its content-delivery-tool.md § Decided,
-2026-12-22, question 37, and 2026-12-25, question 49, the owner: "take your recs on 47, 48 and c5"). Its build lists
-each file a model names in the model's manifest entry, each hashed, and hands them to its reader. `GLTFDocument.read`
-(`f2fb5b7`) asks its resolver for buffers alone and reads no image, and its API is `asset()` and `meshNames()`, so a
-build has no list of a model's files.
-
-- **What it builds:** `GLTFDocument.files()`, each file the document names, once, in the order it first names it: each
-  buffer's and each image's path as `readFile` asks the resolver for it, percent-decoded, for the caller to resolve
-  beside the model as `resolveBeside` does. A data URI, an image held in a buffer view and a GLB's own binary chunk
-  name no file. It lives in `src/loaders/gltf_document.kama` and `src/loaders/gltf/file.kama`, the read with no GPU,
-  so a build reading it still links no GPU code.
-- **Done:** a `.gltf` naming external buffers and images lists each once, in order, a percent-encoded uri decoded; a
-  GLB, a data URI and an image in a buffer view list none; a path two of them name is listed once; and
-  `examples/inspect` still builds natively with no webgpu, debug and release.
-
 <a id="viewer"></a>
 ## GFX-3: a product viewer
 

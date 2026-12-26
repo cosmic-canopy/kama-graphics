@@ -1325,7 +1325,13 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   `parse` is this read, then its images' files, then the build. It reads none of the file's images, prints nothing and
   lists no issue. A `GLTFDocument` gives `asset()`, as `GLTF.asset()` gives it, and `meshNames()`, each mesh's name in
   the file's order, "" where it gives none, mesh i's at i as `GLTF.meshes()[i].name()` gives the mesh `parse` builds from
-  it, a name two meshes give at each. A program that reads documents alone builds with no `webgpu`: the read and every
+  it, a name two meshes give at each. **`files()` lists each file the document names** (GFX-24; kyoten's
+  content-delivery-tool.md § Decided, 2026-12-25, question 49): each buffer's and each image's path as `parse` asks its
+  resolver for it, its uri percent-decoded, its buffers' first, each path once, where it is first named, for a program
+  to resolve beside the model as `resolveBeside` does, such as a build that lists and hashes a model's files with no
+  GPU. A data URI, an image held in a buffer view and a `.glb`'s BIN chunk name none, nor an image `parse` never reads
+  from a file: one whose uri does not parse or decode, or that keeps an extension glTF-Validator keeps; an image the
+  resolver cannot give is listed, since `parse` asks for it. A program that reads documents alone builds with no `webgpu`: the read and every
   file it imports name no GPU type, since kama reaches a package's files by what each imports (`examples/inspect`).
 - **`GLTF` is what `parse` gives:** `asset()`, the asset's `version()`, `generator()`, `copyright()` and `minVersion()`
   as three.js's `gltf.asset`, "" where the file gives none; and `parser()`, the `GLTFParser` that read it.

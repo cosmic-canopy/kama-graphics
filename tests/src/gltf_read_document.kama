@@ -1,6 +1,6 @@
 // The glTF document read alone, with no GPU (kyoten's content-delivery-tool.md § Decided, 2026-12-23, question 43):
 // `GLTFDocument.read(bytes:, resolver:)` reads a file as `parse` reads it up to building anything, its images aside, and
-// gives each mesh's name, so a program that only needs to know what a model holds, such as a build tool checking the mesh a record
+// gives each mesh's name and the files it names (GFX-24), so a program that only needs to know what a model holds, such as a build tool checking the mesh a record
 // names, reads it with no GPU, as gltf-rs's `Gltf::from_slice`, glTF-Transform's `NodeIO.read` and three.js's
 // `GLTFParser` before its `parse()` read a document with no renderer. `parse` is the read and then the build, so the two
 // refuse a file in the same words. examples/inspect holds the read to linking no GPU, built with no `"webgpu"`.
@@ -106,8 +106,113 @@ fn DynamicArray<uint8> triangleFile(const ref string meshes) {
 
 unsafe fn void gltfReadDocumentCases(ref Verdicts found) {
     gltfDocumentNamesCases(found: ref found);
+    gltfDocumentFilesCases(found: ref found);
     gltfDocumentRefusalCases(found: ref found);
     gltfDocumentBuildCases(found: ref found);
+}
+
+// Four bytes, a buffer's whole file in the cases below.
+fn DynamicArray<uint8> fourBytes() {
+    DynamicArray<uint8> four = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) { four.add(item: cast<uint8>(i)); }
+    return four;
+}
+
+// "" when the document `d` was read and lists `want` as the files it names, and those are what the parse of the same
+// file asked its resolver for, each once, `asked`; else how they differ.
+fn string filesAre(const ref Result<GLTFDocument, GLTFError> d, const ref string want, const ref string asked) {
+    match (d) {
+        case Ok(value: doc): {
+            string got = barred(names: doc.files());
+            string why = "";
+            if (got != want) { why = "the document lists '${got}', where '${want}'; "; }
+            if (got != asked) { why = why + "the document lists '${got}', where parse asked for '${asked}'; "; }
+            return why;
+        }
+        case Err(error: e): {
+            string said = e.message();
+            return "the document was refused: ${said}; ";
+        }
+    };
+}
+
+// The files a document names (GFX-24; kyoten's content-delivery-tool.md § Decided, 2026-12-25, question 49): each
+// buffer's and each image's path, as parse asks its resolver for it, percent-decoded, each once, in the order it is
+// first named, for a build to list and hash a model's files with no GPU; none for what the file holds itself.
+unsafe fn void gltfDocumentFilesCases(ref Verdicts found) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    {
+        FakeFiles read = FakeFiles.make();
+        FakeFiles parsed = FakeFiles.make();
+        read.hold(name: "a.bin", bytes: fourBytes());
+        parsed.hold(name: "a.bin", bytes: fourBytes());
+        read.hold(name: "sub/b-c.bin", bytes: fourBytes());
+        parsed.hold(name: "sub/b-c.bin", bytes: fourBytes());
+        parsed.hold(name: "i.png", bytes: fourBytes());
+        string json = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 4, \"uri\": \"a.bin\"},"
+            + " {\"byteLength\": 4, \"uri\": \"sub/b%2Dc.bin\"}], \"images\": [{\"uri\": \"i.png\"}, {\"uri\": \"my%20tex.png\"}]}";
+        DynamicArray<uint8> bytes = textBytes(s: json);
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: bytes.view(), resolver: read);
+        Result<GLTF, GLTFError> p = loader.parse(bytes: bytes.view(), resolver: parsed);
+        string asked = parsed.askedOnce();
+        string why = filesAre(d: d, want: "a.bin|sub/b-c.bin|i.png|my tex.png", asked: asked) + documentAlike(d: d, p: p);
+        found.add(name: "glTF document read: a document lists the files it names, its buffers' and then its images', percent-decoded, as parse asks for them, an image the resolver cannot give among them",
+                  why: give why);
+    }
+    {
+        FakeFiles read = FakeFiles.make();
+        FakeFiles parsed = FakeFiles.make();
+        read.hold(name: "a.bin", bytes: fourBytes());
+        parsed.hold(name: "a.bin", bytes: fourBytes());
+        string json = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 4, \"uri\": \"a.bin\"},"
+            + " {\"byteLength\": 4, \"uri\": \"a.bin\"}], \"images\": [{\"uri\": \"i.png\"}, {\"uri\": \"i%2Epng\"}, {\"uri\": \"a.bin\"}]}";
+        DynamicArray<uint8> bytes = textBytes(s: json);
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: bytes.view(), resolver: read);
+        Result<GLTF, GLTFError> p = loader.parse(bytes: bytes.view(), resolver: parsed);
+        string asked = parsed.askedOnce();
+        string why = filesAre(d: d, want: "a.bin|i.png", asked: asked) + documentAlike(d: d, p: p);
+        string all = parsed.askedFor();
+        if (all != "a.bin|a.bin|i.png|i.png|a.bin") { why = why + "parse asked for '${all}', where each of the five; "; }
+        found.add(name: "glTF document read: a path two buffers, two images or a buffer and an image name is listed once, where it is first named",
+                  why: give why);
+    }
+    {
+        FakeFiles read = FakeFiles.make();
+        FakeFiles parsed = FakeFiles.make();
+        string inside = "\"bufferViews\": [{\"buffer\": 0, \"byteLength\": 4}], \"images\": [{\"bufferView\": 0, \"mimeType\": \"image/png\"},"
+            + " {\"uri\": \"data:image/png;base64,iVBORw0KGgo=\"}]";
+        DynamicArray<uint8> held = glb(json: "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 4}], " + inside + "}",
+                                       bin: fourBytes());
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: held.view(), resolver: read);
+        Result<GLTF, GLTFError> p = loader.parse(bytes: held.view(), resolver: parsed);
+        string asked = parsed.askedOnce();
+        string why = filesAre(d: d, want: "", asked: asked) + documentAlike(d: d, p: p);
+        string json = "{\"asset\": {\"version\": \"2.0\"}, \"buffers\": [{\"byteLength\": 4,"
+            + " \"uri\": \"data:application/octet-stream;base64,AQIDBA==\"}], " + inside + "}";
+        DynamicArray<uint8> bytes = textBytes(s: json);
+        Result<GLTFDocument, GLTFError> e = GLTFDocument.read(bytes: bytes.view(), resolver: read);
+        Result<GLTF, GLTFError> q = loader.parse(bytes: bytes.view(), resolver: parsed);
+        string again = parsed.askedOnce();
+        why = why + filesAre(d: e, want: "", asked: again) + documentAlike(d: e, p: q);
+        found.add(name: "glTF document read: a .glb's BIN chunk, a data URI and an image in a buffer view name no file, in a .glb and a .gltf",
+                  why: give why);
+    }
+    {
+        FakeFiles read = FakeFiles.make();
+        FakeFiles parsed = FakeFiles.make();
+        string json = "{\"asset\": {\"version\": \"2.0\"}, \"images\": [{\"uri\": \":a.png\"}, {\"uri\": \"1x:b.png\"},"
+            + " {\"uri\": \"data:image/png;foo,AAAA\"}, {\"uri\": \"data:image/png;base64AAAA\"}, {\"uri\": \"c%zz.png\"},"
+            + " {\"uri\": \"c%FF.png\"}, {\"uri\": \"d.png\", \"extensions\": {\"EXT_unknown\": {}}},"
+            + " {\"uri\": \"https://example.com/e.png\"}]}";
+        DynamicArray<uint8> bytes = textBytes(s: json);
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: bytes.view(), resolver: read);
+        Result<GLTF, GLTFError> p = loader.parse(bytes: bytes.view(), resolver: parsed);
+        string asked = parsed.askedOnce();
+        string why = filesAre(d: d, want: "https://example.com/e.png", asked: asked) + documentAlike(d: d, p: p);
+        found.add(name: "glTF document read: an image parse never reads from a file names none: an empty or a broken scheme, a data URI that does not parse, a uri that does not decode, an image keeping an extension; one with a scheme is named",
+                  why: give why);
+    }
 }
 
 // What a document gives: its asset, and each mesh's name in the file's order, "" where the file gives none.

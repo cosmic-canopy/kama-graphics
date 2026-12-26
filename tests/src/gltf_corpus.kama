@@ -16,8 +16,8 @@ import {
     graphics::BufferGeometry,
     graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFMode,
     graphics::loaders::GLTFSeverity, graphics::loaders::NoFiles, graphics::loaders::GLTFDocument,
-    graphics::loaders::AssetFiles, std::asset::read as readAsset,
-    Verdicts, glb, documentAlike,
+    graphics::loaders::AssetFiles, graphics::loaders::Resolver, std::asset::read as readAsset,
+    Verdicts, glb, documentAlike, onceEach,
 };
 export { gltfCorpusCases };
 
@@ -276,13 +276,32 @@ unsafe fn void gltfCorpusCases(ref Verdicts found) {
     corpusDocumentCases(loader: ref loader, found: ref found);
 }
 
+// The files a model names read beside it as `AssetFiles` reads them, each name it is asked for kept.
+type resource AskedFiles implements Resolver {
+    AssetFiles files;
+    DynamicArray<string> asked;
+
+    public ctor beside(const ref string model) {
+        this.files = AssetFiles.beside(model: model);
+        this.asked = DynamicArray.empty();
+    }
+    public fn Result<DynamicArray<uint8>, IoError> read(const ref string uri) {
+        this.asked.add(item: copy uri);
+        return this.files.read(uri: uri);
+    }
+    // Each name asked for once, in the order it was first asked for, `|` between two.
+    public const fn string askedOnce() { return onceEach(names: this.asked); }
+}
+
 // Each model file read as a document alone, with no GPU (kyoten's content-delivery-tool.md § Decided, 2026-12-23,
 // question 43), held to `load`'s reading of it: each file it reads names its meshes as `load` names the meshes it builds,
-// and each it refuses, one that requires an extension the loader does not read, is refused in `load`'s words.
+// and the files `parse` asks its resolver for, each once, as `files()` (GFX-24); and each it refuses, one that requires
+// an extension the loader does not read, is refused in `load`'s words.
 unsafe fn void corpusDocumentCases(ref GLTFLoader loader, ref Verdicts found) {
     DynamicArray<string> files = corpusFiles();
     string why = "";
     isize named = 0;
+    isize listed = 0;
     isize refused = 0;
     foreach (string file in files) {
         Result<DynamicArray<uint8>, IoError> bytes = readAsset(name: file);
@@ -293,8 +312,19 @@ unsafe fn void corpusDocumentCases(ref GLTFLoader loader, ref Verdicts found) {
                 Result<GLTF, GLTFError> p = loader.load(path: file);
                 string differs = documentAlike(d: d, p: p);
                 if (!differs.isEmpty()) { why = why + file + ": " + differs; }
+                AskedFiles asking = AskedFiles.beside(model: file);
+                _ = loader.parse(bytes: b.view(), resolver: asking);
+                string asked = asking.askedOnce();
                 match (d) {
-                    case Ok(value: doc): { named = named + doc.meshNames().length(); }
+                    case Ok(value: doc): {
+                        named = named + doc.meshNames().length();
+                        listed = listed + doc.files().length();
+                        string lists = "";
+                        for (isize i = 0; i < doc.files().length(); i = i + 1) {
+                            lists = i == 0 ? copy doc.files()[i] : lists + "|" + doc.files()[i];
+                        }
+                        if (lists != asked) { why = why + file + ": the document lists '${lists}', where parse asked for '${asked}'; "; }
+                    }
                     case Err(error: _): { refused = refused + 1; }
                 };
             }
@@ -302,7 +332,7 @@ unsafe fn void corpusDocumentCases(ref GLTFLoader loader, ref Verdicts found) {
         };
     }
     isize n = files.length();
-    found.add(name: "glTF corpus: each of its ${n} files read as a document names its meshes as load builds them, ${named} in all, and the ${refused} load refuses are refused in its words",
+    found.add(name: "glTF corpus: each of its ${n} files read as a document names its meshes as load builds them, ${named} in all, and the ${listed} files they name as parse asks for them, and the ${refused} load refuses are refused in its words",
               why: give why);
 }
 

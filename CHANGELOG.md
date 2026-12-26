@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `GLTFDocument.files()`, the files a glTF document names** (GFX-24; kyoten's content-delivery-tool.md
+  § Decided, 2026-12-25, question 49): each buffer's and each image's path as `parse` asks its resolver for it,
+  percent-decoded, its buffers' first, each once, where it is first named, so a build lists and hashes a `.gltf`'s files
+  with no GPU. A data URI, an image in a buffer view and a `.glb`'s BIN chunk name none, nor an image `parse` never reads
+  from a file. What a uri names and which extensions glTF-Validator keeps are read in the document's GPU-free files
+  now, and `parse` reads an image's file by the same test, so the list is what it asks for.
 - **Added: a texture's transform, as three.js r187's, and every library map drawn through it** (the owner, kyoten's
   rendering.md § Decided, 2026-12-25, "Always, as three.js"): `offset()`, `repeat()`, `center()` and `rotation()`,
   `matrixAutoUpdate()` and `matrix()`, each with its `…Mut()`, and `updateMatrix()`, r187's `Matrix3.setUvTransform`.

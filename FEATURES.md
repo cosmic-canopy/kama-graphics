@@ -323,7 +323,7 @@ library.
 
 | Feature | Known as | Methods, best first (needs) | Status | Example | Test | Budget |
 |---|---|---|---|---|---|---|
-| glTF 2.0 | `GLTFLoader`, `GLTFDocument` | the document, `.gltf` and `.glb`, and its buffers ✓ · the document read alone, with no GPU ✓ · its accessors, strided and sparse, each in its own type ✓ · meshes, nodes, scenes, materials, cameras and punctual lights · skins and clips | partial | level | gltf | with level |
+| glTF 2.0 | `GLTFLoader`, `GLTFDocument` | the document, `.gltf` and `.glb`, and its buffers ✓ · the document read alone, with no GPU, and the files it names ✓ · its accessors, strided and sparse, each in its own type ✓ · meshes, nodes, scenes, materials, cameras and punctual lights · skins and clips | partial | level | gltf | with level |
 | glTF's geometry extensions | `KHR_mesh_quantization`, `EXT_meshopt_compression`, `EXT_mesh_gpu_instancing`, `KHR_texture_basisu` | — | planned | level | gltf-geometry | — |
 | glTF's material extensions | `KHR_materials_*`, `KHR_texture_transform`, `KHR_materials_variants` | `KHR_texture_transform` on each map the loader draws, as three.js r187's `extendTexture` sets it, and a file requiring it read ✓ · the other material extensions and `KHR_materials_variants`, `KHR_materials_unlit` and `KHR_materials_emissive_strength` built under their own rows | partial | viewer | gltf-materials | with viewer |
 | HDR and EXR images | three.js's Radiance HDR loader, `EXRLoader` | — | planned | viewer | hdr-images | — |

@@ -268,6 +268,29 @@ type resource Recounted implements Material {
     public fn void shade(ref NodeBuilder builder) { builder.fragmentColor(node: texture(name: "map", at: uv(index: 0))); }
 }
 
+// A program's own material of no texture whose settings grow after a render: its colour `first`, and once `widen()` is
+// called `second` added to it, its version and its graph moving and its settings growing from 16 bytes to 32.
+type resource Widened implements Material {
+    bool wide = false;
+    uint32 changes = 0;
+    MaterialGpu cache;
+    public ctor make() { this.cache = MaterialGpu.make(); }
+    public fn void widen() { this.wide = true; this.changes = this.changes + 1; }
+    public const fn MaterialState state() { return MaterialState.defaults(); }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return this.changes; }
+    public const fn uint32 graphVersion() { return this.changes; }
+    public fn void settings(ref MaterialSettings into) {
+        into.addVec3(name: "first", x: 0.2, y: 0.0, z: 0.0);
+        if (this.wide) { into.addVec3(name: "second", x: 0.0, y: 0.8, z: 0.0); }
+    }
+    public fn void shade(ref NodeBuilder builder) {
+        Vec3Node colour = builder.uniformVec3(name: "first");
+        if (this.wide) { colour = colour + builder.uniformVec3(name: "second"); }
+        builder.fragmentColor(node: vec4(xyz: colour, w: constant(value: 1.0)));
+    }
+}
+
 // A program's own material that draws its map's alpha as a grey.
 type resource AlphaOf implements Material {
     Shared<Texture> held;
@@ -806,6 +829,17 @@ unsafe fn void textureCases(ref Verdicts found) {
     moved.matrixMut() = own;
     found.add(name: "texture: matrixMut writes its matrix, read back, and moves its version",
               why: sameMat3(a: moved.matrix(), b: own, within: 0.0) && moved.version() == ownAt + 1 ? "" : "it reads " + mat3Words(m: moved.matrix()));
+    // ...and about a center whose x and y differ, so no term of r187's setUvTransform stands in for another
+    Shared<Texture> askew = new Texture.make(image: fourColours());
+    askew.offsetMut() = F32Vec2.of(x: 0.5, y: 0.25);
+    askew.repeatMut() = F32Vec2.of(x: 2.0, y: 3.0);
+    askew.centerMut() = F32Vec2.of(x: 0.25, y: 0.75);
+    askew.rotationMut() = radians(deg: 30.0);
+    askew.updateMatrix();
+    F32Mat3 askewR187 = F32Mat3.fromCols(c0: F32Vec3.of(x: 1.73205081, y: -1.5, z: 0.0), c1: F32Vec3.of(x: 1.0, y: 2.59807621, z: 0.0),
+                                         c2: F32Vec3.of(x: -0.433012702, y: -0.573557159, z: 1.0));
+    found.add(name: "texture: ...and about a center of (0.25, 0.75), its x and y apart, updateMatrix makes it r187's setUvTransform, its numbers as r187 computes them",
+              why: sameMat3(a: askew.matrix(), b: askewR187, within: 0.000001) ? "" : "its matrix is " + mat3Words(m: askew.matrix()));
     Shared<MeshBasicMaterial> second = new MeshBasicMaterial.make();
     second.mapMut() = Optional::Some(value: onSet(set: 1));
     string atOne = wgslOver::<MeshBasicMaterial>(material: ref second.derefMut(), sets: setRange(from: 0, to: 1), problems: ref problems,
@@ -902,6 +936,7 @@ type resource TexturesRun {
     Optional<Shared<Texture>> channelled = Optional::None;       // the map whose channel moves between two renders
     Optional<Shared<MeshBasicMaterial>> remapped = Optional::None; // the material whose map is replaced between two
     Optional<Shared<MeshStandardMaterial>> grown = Optional::None;  // the material whose settings grow after a render
+    Optional<Shared<Widened>> widened = Optional::None;            // ...and the program's own, of no texture
     Optional<Shared<Texture>> movedMap = Optional::None;  // the map whose transform moves after a render
     DynamicArray<uint8> referenceFrame;                   // a frame a transform's draw is held to, byte for byte
     DynamicArray<uint8> litBytes;     // the centre texel of the lit quad whose colour is the map's
@@ -1992,12 +2027,47 @@ type resource TexturesRun {
             this.found.add(name: "texture-transform: the four colours, their texture's transform the identity, are drawn as they are", why: give why);
             match (this.movedMap) { case Some(value: t): { t.offsetMut() = F32Vec2.of(x: 0.5, y: 0.0); } case None: { } };
             this.again();
-        } else {
+        } else if (this.stage == 89) {
             if (why.isEmpty()) { why = this.quarters(frame: frame, tl: 0x00ff00, tr: 0xff0000, bl: 0xffffff, br: 0x0000ff); }
             isize count = 0;
             string first = this.reported(count: ref count);
             if (why.isEmpty() && count != 0) { why = "it reported ${count}, the first: " + first; }
             this.found.add(name: "texture-transform: ...and their texture's offset moved to (0.5, 0) after the render draws them moved at the next, its material's settings written again for its texture's change alone, and the renderer reports nothing",
+                           why: give why);
+            // a program's own material of no texture whose settings grow after a render: its two colours first, the
+            // reference
+            Shared<Widened> both = new Widened.make();
+            both.widen();
+            this.draw(geometry: mapped(scale: 1.0), look: give both, lit: false);
+        } else if (this.stage == 90) {
+            this.litBytes = DynamicArray.empty();
+            isize at = (16 * 32 + 16) * 4;
+            if (why.isEmpty() && frame.length() > at + 2) {
+                this.litBytes.add(item: frame[at]); this.litBytes.add(item: frame[at + 1]); this.litBytes.add(item: frame[at + 2]);
+                if (frame[at + 1] < 100) { why = "the quad is not green"; }
+            }
+            this.found.add(name: "texture-maps: a program's own material of no texture, its two colours added, is drawn", why: give why);
+            Shared<Widened> m = new Widened.make();
+            this.widened = Optional::Some(value: copy m);
+            this.draw(geometry: mapped(scale: 1.0), look: give m, lit: false);
+        } else if (this.stage == 91) {
+            isize at = (16 * 32 + 16) * 4;
+            if (why.isEmpty() && frame.length() > at + 2) {
+                uint8 green = frame[at + 1];
+                if (green != 0) { why = "its green is ${green}, not 0"; }
+            }
+            this.found.add(name: "texture-maps: ...and the same material with its first colour alone is drawn without the second", why: give why);
+            // its second colour added after the render: its settings grow from 16 bytes to 32, with no texture to bind
+            match (this.widened) { case Some(value: m): { m.widen(); } case None: { } };
+            this.again();
+        } else {
+            if (why.isEmpty() && this.litBytes.length() == 3) {
+                why = this.centreIs(frame: frame, r: cast<int32>(this.litBytes[0]), g: cast<int32>(this.litBytes[1]), b: cast<int32>(this.litBytes[2]), slack: 0);
+            }
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            if (why.isEmpty() && count != 0) { why = "it reported ${count}, the first: " + first; }
+            this.found.add(name: "texture-maps: ...its second colour added after the render, its settings grown from 16 bytes to 32 with no texture, it draws both at the next, its group made again with its buffer, and the renderer reports nothing",
                            why: give why);
             return true;
         }

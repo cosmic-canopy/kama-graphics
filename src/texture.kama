@@ -6,7 +6,7 @@
 // them.
 
 import {
-    std::collections::DynamicArray,
+    std::collections::DynamicArray, std::math::F32Vec2, std::math::F32Vec3, std::math::F32Mat3, std::math::cos, std::math::sin,
     gpu::Device, gpu::Queue, gpu::Texture as GpuTexture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureDescriptor,
     gpu::TextureFormat, gpu::TextureUsage, gpu::TexelCopyTextureInfo, gpu::TexelCopyBufferLayout, gpu::Extent3D,
     image::Image, image::PixelFormat,
@@ -311,6 +311,19 @@ fn uint16 through(const ref DynamicArray<uint16> table, uint16 sample) {
     return table.length() == 0 ? sample : table[cast<isize>(sample)];
 }
 
+// The matrix a texture's `offset`, `repeat`, `rotation` and `center` make, as three.js r187's `Matrix3.setUvTransform`
+// (`src/math/Matrix3.js:394-407`), each number as r187 computes it, its signed zeros among them: turned about the
+// center, scaled, then moved, column-major as WGSL reads it.
+fn F32Mat3 uvTransform(F32Vec2 offset, F32Vec2 repeat, float32 rotation, F32Vec2 center) {
+    float32 c = cos(x: rotation);
+    float32 s = sin(x: rotation);
+    float32 tx = -repeat.x * (c * center.x + s * center.y) + center.x + offset.x;
+    float32 ty = -repeat.y * (-s * center.x + c * center.y) + center.y + offset.y;
+    return F32Mat3.fromCols(c0: F32Vec3.of(x: repeat.x * c, y: -repeat.y * s, z: 0.0),
+                            c1: F32Vec3.of(x: repeat.x * s, y: repeat.y * c, z: 0.0),
+                            c2: F32Vec3.of(x: tx, y: ty, z: 1.0));
+}
+
 // An image and how a material samples it, as three.js r187's `Texture`, with its defaults (`Texture.js:48`): clamped
 // to its edges, blended linearly within and between mip levels, an anisotropy of 1, no colour space, its rows flipped
 // and its mip levels made. A texture is an asset, shared: a program makes it with `new`, every material holding its
@@ -326,11 +339,18 @@ type resource Texture {
     bool flip = true;
     bool mips = true;
     uint32 set = 0;
+    F32Vec2 shift = F32Vec2.zero();
+    F32Vec2 repeats = F32Vec2.one();
+    F32Vec2 pivot = F32Vec2.zero();
+    float32 turn = 0.0;
+    bool autoMatrix = true;
+    F32Mat3 uvMatrix = F32Mat3.identity();
     string called = "";
     uint32 changes = 0;
 
     friend Renderer::materialGroup[viewOn, letGoDrawn, stamp];
     friend MaterialGpu::currentOn[stamp];
+    friend declared[drawnMatrix];
 
     // A texture of its own source holding `image`, as three.js's `new Texture( image )`.
     public ctor make(Image image) {
@@ -377,6 +397,39 @@ type resource Texture {
     // compiles each material sampling it again before its next draw, as r187 keys a material's program on it.
     public const fn uint32 channel() { return this.set; }
     public fn ref uint32 channelMut() { this.changes = this.changes + 1; return this.set; }
+    // Its transform, as three.js r187's (`Texture.js:193-240`; the owner, kyoten's rendering.md § Decided, 2026-12-25):
+    // a library material's map is sampled at its channel's coordinates times its matrix, always, the identity by
+    // default. How far a repetition of it is moved from the coordinates' origin, (0, 0) by default...
+    public const fn F32Vec2 offset() { return this.shift; }
+    public fn ref F32Vec2 offsetMut() { this.changes = this.changes + 1; return this.shift; }
+    // ...how many times it repeats across them in each direction, (1, 1) by default...
+    public const fn F32Vec2 repeat() { return this.repeats; }
+    public fn ref F32Vec2 repeatMut() { this.changes = this.changes + 1; return this.repeats; }
+    // ...the point it turns about, (0, 0) by default, its lower left, (0.5, 0.5) its middle...
+    public const fn F32Vec2 center() { return this.pivot; }
+    public fn ref F32Vec2 centerMut() { this.changes = this.changes + 1; return this.pivot; }
+    // ...and how far it turns about it, in radians, 0 by default.
+    public const fn float32 rotation() { return this.turn; }
+    public fn ref float32 rotationMut() { this.changes = this.changes + 1; return this.turn; }
+    // Whether it is drawn at the matrix its offset, repeat, center and rotation make, true by default, as r187's; with
+    // it off, at `matrix()` as written.
+    public const fn bool matrixAutoUpdate() { return this.autoMatrix; }
+    public fn ref bool matrixAutoUpdateMut() { this.changes = this.changes + 1; return this.autoMatrix; }
+    // The matrix its coordinates are multiplied by, as last written or made by `updateMatrix`, the identity by default.
+    // With `matrixAutoUpdate` on, a renderer draws the matrix the four make, where r187's writes it here as each object
+    // is drawn; a renderer here writes no texture's settings, so this one moves only when a program moves it.
+    public const fn F32Mat3 matrix() { return this.uvMatrix; }
+    public fn ref F32Mat3 matrixMut() { this.changes = this.changes + 1; return this.uvMatrix; }
+    // Its matrix made from its offset, repeat, rotation and center, as r187's `updateMatrix`.
+    public fn void updateMatrix() {
+        this.changes = this.changes + 1;
+        this.uvMatrix = uvTransform(offset: this.shift, repeat: this.repeats, rotation: this.turn, center: this.pivot);
+    }
+    // The matrix a renderer draws it at: the one its four make with `matrixAutoUpdate` on, else `matrix()`.
+    const fn F32Mat3 drawnMatrix() {
+        if (!this.autoMatrix) { return this.uvMatrix; }
+        return uvTransform(offset: this.shift, repeat: this.repeats, rotation: this.turn, center: this.pivot);
+    }
     // How many times a setting changed, so a renderer binds it again only then.
     public const fn uint32 version() { return this.changes; }
 

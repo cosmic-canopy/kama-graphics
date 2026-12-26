@@ -56,13 +56,13 @@ import {
     graphics::loaders::gltf::GltfLightJson, graphics::loaders::gltf::camerasRefusal, graphics::loaders::gltf::lightsRefusal,
     graphics::loaders::gltf::SPOT_OUTER, graphics::loaders::gltf::PI, graphics::report::printLine,
     graphics::PerspectiveCamera, graphics::DirectionalLight, graphics::LightAim, graphics::Color,
-    std::math::F32Vec3, std::math::sqrt, std::math::abs,
+    std::math::F32Vec3, std::math::sqrt, std::math::abs, std::math::F32Vec2, std::math::F32Mat3, std::math::cos, std::math::sin,
     graphics::loaders::gltf::validAttributeName, graphics::loaders::gltf::formatFamily, graphics::loaders::gltf::hasFormats,
     graphics::loaders::gltf::formatAllowed, graphics::loaders::gltf::formatWords, graphics::loaders::gltf::allowedWords,
     graphics::loaders::gltf::semanticIndex, graphics::loaders::gltf::componentName, std::math::floor,
     graphics::loaders::gltf::validMorphName, graphics::loaders::gltf::hasMorphFormats, graphics::loaders::gltf::morphFormatAllowed,
     graphics::loaders::gltf::morphAllowedWords, graphics::loaders::gltf::targetsLinked, graphics::loaders::gltf::targetsRead,
-    graphics::loaders::gltf::emptyTargetHeld,
+    graphics::loaders::gltf::emptyTargetHeld, graphics::loaders::gltf::fitsFloat32,
     image::header::readHeader as readImageHeader, image::header::formatOf, image::ImageInfo, image::ImageError,
     image::ImageErrorKind, image::ImageFormat, image::DecodeOptions, image::ColorSpace, image::Primaries, image::Transfer,
     image::Image, image::png::decode as pngDecode,
@@ -2935,9 +2935,10 @@ type resource GLTFParser {
     // and a data map a Texture for each (the owner, kyoten's rendering.md § Decided, 2026-12-23). A texture's image is
     // its `source`, the one glTF gives a client that reads none of its extensions; `types` is each image's type as
     // `imageIssues` read it, and an image of another type, or a PNG that does not decode, makes no map. Nor does a map
-    // under a KHR_texture_transform where the file lists it in extensionsUsed, as r187 reads one, which the renderer
-    // does not draw yet, or one whose texCoord no texture's channel holds. A map's texCoord is its texture's channel,
-    // any set (kyoten's rendering.md § Decided, 2026-12-25). A PNG that does not decode is IMAGE_DATA_INVALID at its
+    // whose texCoord no texture's channel holds. A map's texCoord is its texture's channel, any set (kyoten's
+    // rendering.md § Decided, 2026-12-25), and a map under a KHR_texture_transform where the file lists it in
+    // extensionsUsed, as r187 reads one, is drawn through it (`MapTransform`), its texCoord the channel in place of
+    // the map's. A PNG that does not decode is IMAGE_DATA_INVALID at its
     // image, once, added to `out`, and the load goes on, as r187's and Godot's do (the owner, kyoten's rendering.md §
     // Decided, 2026-12-22). It writes the materials, so it takes the meshes by `ref` and is no `const fn`: since kama
     // 0.9.1156 (KR-531) a handle copied out of a `const` place is read-only, and a map set through one is refused.
@@ -2950,7 +2951,7 @@ type resource GLTFParser {
             sources.add(item: Optional::None);
             tried.add(item: false);
         }
-        DynamicArray<int64> keys = DynamicArray.empty();
+        DynamicArray<TextureKey> keys = DynamicArray.empty();
         DynamicArray<Shared<Texture>> made = DynamicArray.empty();
         bool transforms = usedListed(json: this.f.document(), name: "KHR_texture_transform");
         for (isize m = 0; m < this.f.document().materialCount(); m = m + 1) {
@@ -2965,7 +2966,8 @@ type resource GLTFParser {
             Optional<Shared<Texture>> map = Optional::None;
             if (drawable(info: colour, transforms: transforms)) {
                 isize t = match (colour) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
-                map = this.textureFor(texture: t, space: TextureColorSpace::SRGB, set: setOf(info: colour), types: types,
+                map = this.textureFor(texture: t, space: TextureColorSpace::SRGB, set: setOf(info: colour, transforms: transforms),
+                                      transform: mapTransformOf(info: colour, transforms: transforms), types: types,
                                       sources: ref sources, tried: ref tried, keys: ref keys, made: ref made, out: ref out);
             }
             bool madeColour = map.isSome();
@@ -2974,21 +2976,24 @@ type resource GLTFParser {
                     Optional<Shared<Texture>> both = Optional::None;
                     if (drawable(info: data, transforms: transforms)) {
                         isize t = match (data) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
-                        both = this.textureFor(texture: t, space: TextureColorSpace::None, set: setOf(info: data), types: types,
+                        both = this.textureFor(texture: t, space: TextureColorSpace::None, set: setOf(info: data, transforms: transforms),
+                                      transform: mapTransformOf(info: data, transforms: transforms), types: types,
                                                sources: ref sources,
                                                tried: ref tried, keys: ref keys, made: ref made, out: ref out);
                     }
                     Optional<Shared<Texture>> shade = Optional::None;
                     if (drawable(info: occlusion, transforms: transforms)) {
                         isize t = match (occlusion) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
-                        shade = this.textureFor(texture: t, space: TextureColorSpace::None, set: setOf(info: occlusion), types: types,
+                        shade = this.textureFor(texture: t, space: TextureColorSpace::None, set: setOf(info: occlusion, transforms: transforms),
+                                      transform: mapTransformOf(info: occlusion, transforms: transforms), types: types,
                                                 sources: ref sources,
                                                 tried: ref tried, keys: ref keys, made: ref made, out: ref out);
                     }
                     Optional<Shared<Texture>> glow = Optional::None;
                     if (drawable(info: emission, transforms: transforms)) {
                         isize t = match (emission) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
-                        glow = this.textureFor(texture: t, space: TextureColorSpace::SRGB, set: setOf(info: emission), types: types,
+                        glow = this.textureFor(texture: t, space: TextureColorSpace::SRGB, set: setOf(info: emission, transforms: transforms),
+                                      transform: mapTransformOf(info: emission, transforms: transforms), types: types,
                                                sources: ref sources,
                                                tried: ref tried, keys: ref keys, made: ref made, out: ref out);
                     }
@@ -3026,22 +3031,22 @@ type resource GLTFParser {
         return drawn;
     }
 
-    // Texture `texture`, a map's read in colour space `space` at TEXCOORD set `set`, as r187's `loadTextureImage` makes
-    // it (`GLTFLoader.js:3349-3397`): one `Texture` for each image, sampler, colour space and set, the one in `made`
-    // where its image, sampler, colour space and set, `keys` four by four, are another's, as r187's `textureCache`
-    // gives one for each image and sampler and Filament's caches one for each colour space too (the owner, kyoten's
-    // rendering.md § Decided, 2026-12-23), and `assignTexture` clones one for a set past 0, its channel the set
-    // (`:3529-3532`), and its image's `TextureSource` from `sources` where another texture made it, as r187's
-    // `sourceCache` does (`:3401-3507`), decoded the first time, `tried` saying so. Its rows not flipped, named by its
+    // Texture `texture`, a map's read in colour space `space` at TEXCOORD set `set` through `transform`, as r187's
+    // `loadTextureImage` makes it (`GLTFLoader.js:3349-3397`): one `Texture` for each image, sampler, colour space, set
+    // and transform, the one in `made` where its `keys`' is another's, as r187's `textureCache` gives one for each image
+    // and sampler and Filament's caches one for each colour space too (the owner, kyoten's rendering.md § Decided,
+    // 2026-12-23), and `assignTexture` clones one for a set past 0, its channel the set (`:3529-3532`), and
+    // `extendTexture` one for a transform (`:2091-2150`), and its image's `TextureSource` from `sources` where another
+    // texture made it, as r187's `sourceCache` does (`:3401-3507`), decoded the first time, `tried` saying so. Its rows not flipped, named by its
     // texture, else its image, else its image's uri but a data:image/ one, its sampler's filters and wraps as
     // `magnifyOf`, `minifyOf` and `wrapOf` read them, its mip levels made where its minFilter reads them, and read in
-    // `space` at channel `set`, as `assignTexture` sets a map's. None where its image is not a PNG that decodes, one
+    // `space` at channel `set`, as `assignTexture` sets a map's, and its transform `transform`'s. None where its image is not a PNG that decodes, one
     // that does not IMAGE_DATA_INVALID at it in `out`. No `const fn`, so the texture it gives is writable, as the
     // material it is set on takes it.
-    unsafe fn Optional<Shared<Texture>> textureFor(isize texture, TextureColorSpace space, uint32 set,
+    unsafe fn Optional<Shared<Texture>> textureFor(isize texture, TextureColorSpace space, uint32 set, MapTransform transform,
                                                    const ref DynamicArray<string> types,
                                                    ref DynamicArray<Optional<Shared<TextureSource>>> sources,
-                                                   ref DynamicArray<bool> tried, ref DynamicArray<int64> keys,
+                                                   ref DynamicArray<bool> tried, ref DynamicArray<TextureKey> keys,
                                                    ref DynamicArray<Shared<Texture>> made, ref DynamicArray<GLTFIssue> out) {
         Optional<int64> source = this.f.document().textureAt(at: texture).sourceIndex();
         Optional<int64> sampler = this.f.document().textureAt(at: texture).samplerIndex();
@@ -3050,11 +3055,9 @@ type resource GLTFParser {
         if (types[image] != "image/png") { return Optional::None; }
         int64 k = match (sampler) { case Some(value: x): x; case None: -1; };
         int64 c = match (space) { case None: 0; case SRGB: 1; case LinearSRGB: 2; };
-        int64 n = cast<int64>(set);
+        TextureKey key = TextureKey.of(source: s, sampler: k, space: c, set: set, transform: transform);
         for (isize i = 0; i < made.length(); i = i + 1) {
-            if (keys[4 * i] == s && keys[4 * i + 1] == k && keys[4 * i + 2] == c && keys[4 * i + 3] == n) {
-                return Optional::Some(value: copy made[i]);
-            }
+            if (keys[i].sameAs(other: key)) { return Optional::Some(value: copy made[i]); }
         }
         if (!tried[image]) {
             tried[image] = true;
@@ -3093,10 +3096,17 @@ type resource GLTFParser {
         t.generateMipmapsMut() = t.minFilter().mipmapped();
         t.colorSpaceMut() = space;
         t.channelMut() = set;
-        keys.add(item: s);
-        keys.add(item: k);
-        keys.add(item: c);
-        keys.add(item: n);
+        t.offsetMut() = transform.offset;
+        t.repeatMut() = transform.scale;
+        match (transform.rotation) {
+            case Some(value: r): {
+                t.rotationMut() = r;
+                t.matrixMut() = gltfUvMatrix(transform: transform, rotation: r);
+                t.matrixAutoUpdateMut() = false;
+            }
+            case None: { }
+        };
+        keys.add(item: give key);
         made.add(item: copy t);
         return Optional::Some(value: give t);
     }
@@ -4189,34 +4199,138 @@ type value DrawnMaps {
 }
 
 // Whether texture map `info` is one the renderer draws: one the material has, of a TEXCOORD set a texture's channel
-// holds, any set (kyoten's rendering.md § Decided, 2026-12-25), and under no KHR_texture_transform where the file lists
-// it in extensionsUsed (`transforms`), as r187 reads one.
+// holds, any set (kyoten's rendering.md § Decided, 2026-12-25), its KHR_texture_transform's in place of its own where
+// the file lists it in extensionsUsed (`transforms`), as `drawnSet` reads it, and through a transform it can draw
+// there, as `transformDrawable` holds it.
 fn bool drawable(const ref Optional<GltfTextureInfoJson> info, bool transforms) {
+    if (drawnSet(info: info, transforms: transforms).isNone()) { return false; }
+    return !transforms || transformDrawable(info: info);
+}
+// Whether texture map `info`'s KHR_texture_transform, where it has one, is one the renderer draws: its offset and its
+// scale each 2 numbers where it gives them, the length glTF-Validator holds them to and names at one of another, as
+// the loader names it (`ARRAY_LENGTH_NOT_IN_LIST`, and `EMPTY_ENTITY` at one given empty; kyoten's rendering.md §
+// Decided, 2026-12-22), where three.js r187 reads a one-number offset's `y` as undefined; and each of its numbers, its
+// rotation among them, within float32's range, in which it is drawn. A map through one it does not draw is no map,
+// listed in `notDrawn()`.
+fn bool transformDrawable(const ref Optional<GltfTextureInfoJson> info) {
     match (info) {
         case Some(value: t): {
-            Optional<uint32> set = try cast<uint32>(t.coord());
-            if (set.isNone()) { return false; }
-            DynamicArray<GltfExtensionName> names = t.extensionNameList();
-            for (isize n = 0; n < names.length(); n = n + 1) {
-                if (transforms && names[n].name() == "KHR_texture_transform") { return false; }
-            }
+            match (t.transformOffset()) { case Some(value: o): { if (!pairFits(values: o)) { return false; } } case None: { } };
+            match (t.transformRotation()) { case Some(value: r): { if (!fitsFloat32(v: r)) { return false; } } case None: { } };
+            match (t.transformScale()) { case Some(value: l): { if (!pairFits(values: l)) { return false; } } case None: { } };
             return true;
         }
         case None: { return false; }
     };
 }
+// Whether `values` are 2 numbers, each within float32's range.
+fn bool pairFits(const ref DynamicArray<float64> values) {
+    return values.length() == 2 && fitsFloat32(v: values[0]) && fitsFloat32(v: values[1]);
+}
 
-// Texture map `info`'s TEXCOORD set, its texture's channel, as r187's `assignTexture` sets `texture.channel =
-// mapDef.texCoord` (`GLTFLoader.js:3529-3532`); 0 where it has none or a channel holds none, which `drawable` draws
-// none of.
-fn uint32 setOf(const ref Optional<GltfTextureInfoJson> info) {
+// The TEXCOORD set texture map `info` is drawn at, its texture's channel, as r187's `assignTexture` sets `texture.channel
+// = mapDef.texCoord` (`GLTFLoader.js:3529-3532`), and its KHR_texture_transform's `texCoord` in its place, where it
+// gives one and the file lists it in extensionsUsed (`transforms`), as r187's `extendTexture` sets `texture.channel =
+// transform.texCoord` (`:2105-2109`); None where it has none or a channel holds none.
+fn Optional<uint32> drawnSet(const ref Optional<GltfTextureInfoJson> info, bool transforms) {
     match (info) {
         case Some(value: t): {
-            Optional<uint32> set = try cast<uint32>(t.coord());
-            return match (set) { case Some(value: n): n; case None: 0; };
+            int64 given = t.coord();
+            if (transforms) { match (t.transformCoord()) { case Some(value: c): { given = c; } case None: { } }; }
+            Optional<uint32> set = try cast<uint32>(given);
+            return set;
         }
-        case None: { return 0; }
+        case None: { return Optional::None; }
     };
+}
+// `drawnSet`, 0 where it is None, which `drawable` draws none of.
+fn uint32 setOf(const ref Optional<GltfTextureInfoJson> info, bool transforms) {
+    Optional<uint32> set = drawnSet(info: info, transforms: transforms);
+    return match (set) { case Some(value: n): n; case None: 0; };
+}
+
+// A texture map's KHR_texture_transform, as r187's `extendTexture` sets it on the map's texture (`GLTFLoader.js:2091-
+// 2150`): its `offset`, (0, 0) where it gives none, its `scale`, the texture's `repeat`, (1, 1) where it gives none, and
+// its `rotation`, where it gives one, which sets glTF's T * R * S as the texture's matrix, its `matrixAutoUpdate` off
+// (`gltfUvMatrix`). The identity where the map has none or the file does not list it, so a transform that changes
+// nothing makes the texture one with none makes, as r187's return for one keeps the texture (issue #21819). Read only for
+// a map `transformDrawable` draws.
+type value MapTransform {
+    public F32Vec2 offset = F32Vec2.zero();
+    public F32Vec2 scale = F32Vec2.one();
+    public Optional<float32> rotation = Optional::None;
+
+    public ctor identity() { }
+
+    // Whether `other` sets the texture as this does, each number bit for bit.
+    public const fn bool sameAs(const ref MapTransform other) {
+        bool turned = match (this.rotation) {
+            case Some(value: r): match (other.rotation) { case Some(value: o): bitcast<uint32>(r) == bitcast<uint32>(o); case None: false; };
+            case None: other.rotation.isNone();
+        };
+        return turned && sameBits(a: this.offset, b: other.offset) && sameBits(a: this.scale, b: other.scale);
+    }
+}
+// Whether `a` and `b` are the same, bit for bit.
+fn bool sameBits(F32Vec2 a, F32Vec2 b) {
+    return bitcast<uint32>(a.x) == bitcast<uint32>(b.x) && bitcast<uint32>(a.y) == bitcast<uint32>(b.y);
+}
+// Texture map `info`'s transform, where it has a KHR_texture_transform and the file lists it (`transforms`); else the
+// identity.
+fn MapTransform mapTransformOf(const ref Optional<GltfTextureInfoJson> info, bool transforms) {
+    MapTransform out = MapTransform.identity();
+    if (!transforms) { return out; }
+    match (info) {
+        case Some(value: t): {
+            match (t.transformOffset()) {
+                case Some(value: o): { if (o.length() == 2) { out.offset = F32Vec2.of(x: cast<float32>(o[0]), y: cast<float32>(o[1])); } }
+                case None: { }
+            };
+            match (t.transformRotation()) {
+                case Some(value: r): { out.rotation = Optional::Some(value: cast<float32>(r)); }
+                case None: { }
+            };
+            match (t.transformScale()) {
+                case Some(value: l): { if (l.length() == 2) { out.scale = F32Vec2.of(x: cast<float32>(l[0]), y: cast<float32>(l[1])); } }
+                case None: { }
+            };
+        }
+        case None: { }
+    };
+    return out;
+}
+// glTF's T * R * S of `transform`, turned by `rotation`, as r187's `extendTexture` sets it in place of the matrix three.js
+// makes, T * S * R (`GLTFLoader.js:2131-2146`): row-major `repeat.x * c, repeat.y * s, offset.x, - repeat.x * s,
+// repeat.y * c, offset.y`, each number as r187 computes it, column-major here.
+fn F32Mat3 gltfUvMatrix(const ref MapTransform transform, float32 rotation) {
+    float32 c = cos(x: rotation);
+    float32 s = sin(x: rotation);
+    return F32Mat3.fromCols(c0: F32Vec3.of(x: transform.scale.x * c, y: -transform.scale.x * s, z: 0.0),
+                            c1: F32Vec3.of(x: transform.scale.y * s, y: transform.scale.y * c, z: 0.0),
+                            c2: F32Vec3.of(x: transform.offset.x, y: transform.offset.y, z: 1.0));
+}
+
+// What one `Texture` the loader makes is made for, as `textureFor` keys it: its image's index, its sampler's, -1 for
+// none, its colour space, 0 for none, 1 for sRGB and 2 for linear sRGB, its set and its transform.
+type value TextureKey {
+    public int64 source = 0;
+    public int64 sampler = -1;
+    public int64 space = 0;
+    public uint32 set = 0;
+    public MapTransform transform = MapTransform.identity();
+
+    public ctor of(int64 source, int64 sampler, int64 space, uint32 set, MapTransform transform) {
+        this.source = source;
+        this.sampler = sampler;
+        this.space = space;
+        this.set = set;
+        this.transform = transform;
+    }
+
+    public const fn bool sameAs(const ref TextureKey other) {
+        return this.source == other.source && this.sampler == other.sampler && this.space == other.space
+            && this.set == other.set && this.transform.sameAs(other: other.transform);
+    }
 }
 
 // A sampler's magFilter as three.js r187 reads it: WEBGL_FILTERS' filter of its GL code, else LinearFilter

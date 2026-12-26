@@ -5,12 +5,15 @@
 // and its emissive map its `emissiveMap`, in sRGB. A texture of one image, one sampler and one colour space is one
 // `Texture`, so a base color map and an emissive map of one image and sampler share it; of one image and two samplers,
 // or of one image as a colour map and a metallic-roughness map (the owner, 2026-12-23), two sharing the image's source.
-// A map that is not drawn yet stays listed in `notDrawn()`: a JPEG's, a TEXCOORD_1's, one under KHR_texture_transform,
-// one whose PNG does not decode, and every map but those three. The drawn quad is held to the same quad built by hand
-// in `GltfDrawRun`.
+// A map on any TEXCOORD set is drawn at it, and one under a KHR_texture_transform the file lists through it, as r187's
+// `extendTexture` sets it (kyoten's rendering.md § Decided, 2026-12-25). A map that is not drawn yet stays listed in
+// `notDrawn()`: a JPEG's, one whose PNG does not decode, one whose texCoord no channel holds, one through a transform the
+// renderer cannot draw, and every map but those four. The drawn quad is held to the same quad built by hand in
+// `GltfDrawRun`.
 
 import {
     std::collections::DynamicArray, std::collections::ConstView,
+    std::math::F32Vec2, std::math::F32Vec3, std::math::F32Mat3, std::math::cos, std::math::sin,
     std::memory::sameObject,
     std::encoding::base64::decode as base64Decode, std::encoding::base64::DecodeError as Base64Error,
     image::Image, image::ImageError, image::DecodeOptions, image::png::decode as pngDecode,
@@ -21,7 +24,7 @@ import {
     graphics::loaders::GLTFMaterial,
     Verdicts, Bin, parsedFile, refusedAt, quad,
 };
-export { gltfTextureCases, fourPng, gltfUvs, upQuad, fourFlipped };
+export { gltfTextureCases, gltfTransformCases, fourPng, gltfUvs, upQuad, fourFlipped };
 
 // A 2 x 2 RGBA PNG, its top row red and green and its bottom row blue and white, 75 bytes.
 fn string fourPngText() {
@@ -202,6 +205,37 @@ unsafe fn string twoOverOne(const ref Optional<Shared<Texture>> a, const ref Opt
         case None: { return "none"; }
     };
 }
+// A texture's transform in words: its offset, repeat, rotation and center, then "auto" where its matrix is made from
+// them, else "matrix" and its columns; "none" for none.
+unsafe fn string transformOf(const ref Optional<Shared<Texture>> map) {
+    match (map) {
+        case Some(value: t): {
+            F32Vec2 o = t.offset();
+            F32Vec2 r = t.repeat();
+            F32Vec2 c = t.center();
+            float32 turn = t.rotation();
+            string words = "offset ${o.x} ${o.y} repeat ${r.x} ${r.y} rotation ${turn} center ${c.x} ${c.y}";
+            if (t.matrixAutoUpdate()) { return words + " auto"; }
+            return words + " matrix " + columnsOf(m: t.matrix());
+        }
+        case None: { return "none"; }
+    };
+}
+// glTF's T * R * S, column-major: moved by (`ox`, `oy`), turned by `rotation` and scaled by (`sx`, `sy`), as
+// KHR_texture_transform's README and r187's `extendTexture` make it.
+fn F32Mat3 trs(float32 ox, float32 oy, float32 rotation, float32 sx, float32 sy) {
+    float32 c = cos(x: rotation);
+    float32 s = sin(x: rotation);
+    return F32Mat3.fromCols(c0: F32Vec3.of(x: sx * c, y: -sx * s, z: 0.0), c1: F32Vec3.of(x: sy * s, y: sy * c, z: 0.0),
+                            c2: F32Vec3.of(x: ox, y: oy, z: 1.0));
+}
+// A matrix's columns in words, " | " between.
+fn string columnsOf(F32Mat3 m) {
+    F32Vec3 a = m.cols[0];
+    F32Vec3 b = m.cols[1];
+    F32Vec3 c = m.cols[2];
+    return "${a.x} ${a.y} ${a.z} | ${b.x} ${b.y} ${b.z} | ${c.x} ${c.y} ${c.z}";
+}
 // A texture's settings in words: its name, colour space, flipY, filters, wraps, mip levels and size; "none" for none.
 unsafe fn string described(const ref Optional<Shared<Texture>> map) {
     match (map) {
@@ -336,6 +370,156 @@ unsafe fn void unlitTextureCases(ref Verdicts found) {
               why: give why);
 }
 
+// KHR_texture_transform's cases on files of their own, in a function of its own, so its frame and
+// gltfTextureCases' are never on the web's 256 KiB stack together (kyoten's KY-22).
+unsafe fn void gltfTransformCases(ref Verdicts found) {
+    Bin bin = Bin.make();
+    isize four = bin.rawView(data: fourPng(), members: "");
+
+    // r187 reads KHR_texture_transform only where extensionsUsed lists it, and draws the map without it otherwise
+    string unlisted = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, "
+        + "\"extensions\": {\"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}}], \"textures\": [{\"source\": 0}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}]";
+    string unlistedWhy = expect(got: mapsOf(bin: ref bin, rest: unlisted, n: 1),
+                                want: "'' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2");
+    Result<GLTF, GLTFError> plain = parsedFile(file: bin.file(rest: unlisted));
+    match (plain) {
+        case Ok(value: g): {
+            unlistedWhy = unlistedWhy + expect(got: transformOf(map: colourMap(g: ref g, m: 0)),
+                                               want: "offset 0 0 repeat 1 1 rotation 0 center 0 0 auto");
+        }
+        case Err(error: e): { unlistedWhy = unlistedWhy + "it was refused: " + e.message(); }
+    };
+    // ...and its numbers are not held to the transform's rules, which it is not read for
+    string unlistedBad = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, "
+        + "\"extensions\": {\"KHR_texture_transform\": {\"offset\": [0.5], \"rotation\": 1e39}}}}}], \"textures\": [{\"source\": 0}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}]";
+    unlistedWhy = unlistedWhy + expect(got: mapsOf(bin: ref bin, rest: unlistedBad, n: 1),
+                                       want: "'' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2");
+    found.add(name: "gltf-materials: a map under a KHR_texture_transform the file does not list in extensionsUsed is drawn without it, its texture's transform the identity, its numbers read for nothing, as r187 reads none",
+              why: give unlistedWhy);
+
+    // KHR_texture_transform where extensionsUsed lists it, read where the file requires it, as r187's extendTexture
+    // sets it on the map's texture (`GLTFLoader.js:2091-2150`)
+    string mapAt = "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0";
+    string withTransform = ", \"extensions\": {\"KHR_texture_transform\": ";
+    string transformed = "\"materials\": ["
+        + mapAt + withTransform + "{\"offset\": [0.25, 0.5], \"scale\": [2, 3]}}}}}, "
+        + mapAt + withTransform + "{\"offset\": [0.25, 0.5], \"scale\": [2, 3], \"rotation\": 0.5}}}}}, "
+        + mapAt + withTransform + "{\"texCoord\": 1}}}}}, "
+        + mapAt + withTransform + "{}}}}}, "
+        + mapAt + "}}}, "
+        + mapAt + withTransform + "{\"scale\": [2, 3], \"offset\": [0.25, 0.5]}}}}}, "
+        + mapAt + withTransform + "{\"offset\": [0.25, 0.5], \"scale\": [2, 3], \"rotation\": 0}}}}}, "
+        + mapAt + ", \"texCoord\": 1}}}, "
+        + mapAt + ", \"texCoord\": 1" + withTransform + "{\"texCoord\": 1}}}}}, "
+        + mapAt + ", \"texCoord\": 1" + withTransform + "{\"texCoord\": 0}}}}}], "
+        + "\"textures\": [{\"source\": 0}], \"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}], "
+        + "\"extensionsUsed\": [\"KHR_texture_transform\"], \"extensionsRequired\": [\"KHR_texture_transform\"]";
+    Result<GLTF, GLTFError> t = parsedFile(file: bin.file(rest: transformed));
+    string numbers = "";
+    string textureShares = "";
+    match (t) {
+        case Err(error: e): { numbers = "it was refused: " + e.message(); textureShares = "it was refused"; }
+        case Ok(value: g): {
+            float32 turn = 0.5;
+            float32 c = cos(x: turn);
+            float32 s = sin(x: turn);
+            float32 rx = 2.0;
+            float32 ry = 3.0;
+            F32Mat3 gltf = F32Mat3.fromCols(c0: F32Vec3.of(x: rx * c, y: -rx * s, z: 0.0), c1: F32Vec3.of(x: ry * s, y: ry * c, z: 0.0),
+                                            c2: F32Vec3.of(x: 0.25, y: 0.5, z: 1.0));
+            numbers = expect(got: pointersOf(g: g), want: "")
+                + expect(got: transformOf(map: colourMap(g: ref g, m: 0)), want: "offset 0.25 0.5 repeat 2 3 rotation 0 center 0 0 auto")
+                + expect(got: transformOf(map: colourMap(g: ref g, m: 1)),
+                         want: "offset 0.25 0.5 repeat 2 3 rotation 0.5 center 0 0 matrix " + columnsOf(m: gltf))
+                + expect(got: transformOf(map: colourMap(g: ref g, m: 6)),
+                         want: "offset 0.25 0.5 repeat 2 3 rotation 0 center 0 0 matrix 2 -0 0 | 0 3 0 | 0.25 0.5 1")
+                + expect(got: channelOf(map: colourMap(g: ref g, m: 2)) + " " + transformOf(map: colourMap(g: ref g, m: 2)),
+                         want: "1 offset 0 0 repeat 1 1 rotation 0 center 0 0 auto")
+                + expect(got: channelOf(map: colourMap(g: ref g, m: 9)), want: "0");
+            textureShares = expect(got: twoOverOne(a: colourMap(g: ref g, m: 3), b: colourMap(g: ref g, m: 4)), want: "one")
+                + expect(got: twoOverOne(a: colourMap(g: ref g, m: 0), b: colourMap(g: ref g, m: 5)), want: "one")
+                + expect(got: twoOverOne(a: colourMap(g: ref g, m: 2), b: colourMap(g: ref g, m: 7)), want: "one")
+                + expect(got: twoOverOne(a: colourMap(g: ref g, m: 7), b: colourMap(g: ref g, m: 8)), want: "one")
+                + expect(got: twoOverOne(a: colourMap(g: ref g, m: 4), b: colourMap(g: ref g, m: 9)), want: "one")
+                + expect(got: twoOverOne(a: colourMap(g: ref g, m: 0), b: colourMap(g: ref g, m: 6)), want: "two over one source")
+                + expect(got: twoOverOne(a: colourMap(g: ref g, m: 0), b: colourMap(g: ref g, m: 1)), want: "two over one source")
+                + expect(got: twoOverOne(a: colourMap(g: ref g, m: 0), b: colourMap(g: ref g, m: 4)), want: "two over one source");
+        }
+    };
+    found.add(name: "gltf-materials: a KHR_texture_transform's offset, scale and rotation are its map's texture's offset, repeat and rotation, its matrix made from them where it gives no rotation, and glTF's T * R * S set as r187's extendTexture sets it, matrixAutoUpdate off, where it gives one, even 0; its texCoord the texture's channel in place of the map's; the file requiring it read",
+              why: give numbers);
+    found.add(name: "gltf-materials: maps of one image and sampler are one Texture where their transforms and sets are the same, an empty transform and one naming the map's own set the same as none, as r187's #21819 keeps the texture, and of another transform, or a rotation of 0 given, a Texture of its own over the image's source",
+              why: give textureShares);
+
+    // Khronos' TextureTransformTest (tests/assets/gltf/), each of its maps drawn through the file's transform
+    GLTFLoader modelLoader = GLTFLoader.make();
+    modelLoader.printNoticesMut() = false;
+    Result<GLTF, GLTFError> model = modelLoader.load(path: "gltf/TextureTransformTest/glTF/TextureTransformTest.gltf");
+    string modelWhy = "";
+    match (model) {
+        case Err(error: e): { modelWhy = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            float64 quarterTurn = 0.39269908169872414;
+            float32 turned = cast<float32>(quarterTurn);
+            float64 allTurn = 0.3;
+            float32 all = cast<float32>(allTurn);
+            float64 allX = -0.2;
+            float64 allY = -0.1;
+            float32 ox = cast<float32>(allX);
+            float32 oy = cast<float32>(allY);
+            string still = "offset 0 0 repeat 1 1 rotation 0 center 0 0 auto";
+            string got = "";
+            for (isize m = 0; m < 9; m = m + 1) { got = got + (m == 0 ? "" : "; ") + transformOf(map: colourMap(g: ref g, m: m)); }
+            string want = "offset 0.5 0 repeat 1 1 rotation 0 center 0 0 auto; offset 0 0.5 repeat 1 1 rotation 0 center 0 0 auto; "
+                + "offset 0.5 0.5 repeat 1 1 rotation 0 center 0 0 auto; "
+                + "offset 0 0 repeat 1 1 rotation ${turned} center 0 0 matrix " + columnsOf(m: trs(ox: 0.0, oy: 0.0, rotation: turned, sx: 1.0, sy: 1.0)) + "; "
+                + "offset 0 0 repeat 1.5 1.5 rotation 0 center 0 0 auto; "
+                + "offset ${ox} ${oy} repeat 1.5 1.5 rotation ${all} center 0 0 matrix " + columnsOf(m: trs(ox: ox, oy: oy, rotation: all, sx: 1.5, sy: 1.5)) + "; "
+                + still + "; " + still + "; " + still;
+            modelWhy = expect(got: pointersOf(g: g), want: "") + expect(got: got, want: want)
+                + expect(got: twoOverOne(a: colourMap(g: ref g, m: 0), b: colourMap(g: ref g, m: 2)), want: "two over one source")
+                + expect(got: twoOverOne(a: colourMap(g: ref g, m: 3), b: colourMap(g: ref g, m: 5)), want: "two over one source");
+        }
+    };
+    found.add(name: "gltf-materials: Khronos' TextureTransformTest draws each of its maps, none listed: its offsets, its scale and its rotations as the file gives them, each rotated one at glTF's T * R * S, its three plain maps the identity, each transform of one image a Texture over the image's source",
+              why: give modelWhy);
+
+    // a listed KHR_texture_transform the renderer cannot draw: an offset or a scale not of 2 numbers, which the loader
+    // names as glTF-Validator does, or a number past float32's range
+    string bc = "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0" + withTransform;
+    string badTransforms = "\"materials\": ["
+        + bc + "{\"offset\": [0.5]}}}}}, "
+        + bc + "{\"scale\": [1, 2, 3]}}}}}, "
+        + bc + "{\"scale\": []}}}}}, "
+        + bc + "{\"scale\": [1, 1e39]}}}}}, "
+        + bc + "{\"rotation\": -1e39}}}}}, "
+        + "{\"pbrMetallicRoughness\": {\"metallicRoughnessTexture\": {\"index\": 0" + withTransform + "{\"offset\": [0, 1e39]}}}}}, "
+        + "{\"emissiveTexture\": {\"index\": 0" + withTransform + "{\"offset\": [1, 2, 3]}}}}, "
+        + "{\"occlusionTexture\": {\"index\": 0" + withTransform + "{\"scale\": [2]}}}}], "
+        + "\"textures\": [{\"source\": 0}], \"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}], "
+        + "\"extensionsUsed\": [\"KHR_texture_transform\"]";
+    Result<GLTF, GLTFError> undrawable = parsedFile(file: bin.file(rest: badTransforms));
+    string transformHeld = "";
+    match (undrawable) {
+        case Err(error: e): { transformHeld = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            string none = "";
+            for (isize m = 0; m < 5; m = m + 1) { none = none + mapOf(g: ref g, m: m) + " "; }
+            none = none + dataMapsOf(g: ref g, m: 5) + " " + glowOf(g: ref g, m: 6) + " " + aoOf(g: ref g, m: 7);
+            transformHeld = expect(got: pointersOf(g: g),
+                                   want: "/materials/0/pbrMetallicRoughness/baseColorTexture | /materials/1/pbrMetallicRoughness/baseColorTexture | "
+                                       + "/materials/2/pbrMetallicRoughness/baseColorTexture | /materials/3/pbrMetallicRoughness/baseColorTexture | "
+                                       + "/materials/4/pbrMetallicRoughness/baseColorTexture | /materials/5/pbrMetallicRoughness/metallicRoughnessTexture | "
+                                       + "/materials/6/emissiveTexture | /materials/7/occlusionTexture")
+                + expect(got: none, want: "none none none none none none none none");
+        }
+    };
+    found.add(name: "gltf-materials: a map under a listed KHR_texture_transform whose offset or scale is not 2 numbers, or whose number is past float32's range, stays listed and is no map, base color, metallic-roughness, emissive and occlusion alike",
+              why: give transformHeld);
+}
+
 unsafe fn void gltfTextureCases(ref Verdicts found) {
     unlitTextureCases(found: ref found);
     found.add(name: "glTF textures: a base color texture of a PNG is its material's map, as r187's loadTexture makes it: in sRGB, its rows not flipped, sampled as its sampler says, named by its file, and not listed as undrawn",
@@ -433,19 +617,16 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
     Result<GLTF, GLTFError> u = parsedFile(file: bin.file(rest: undrawn));
     string left = "";
     string onSets = "";
+    string moved = "";
     match (u) {
         case Err(error: e): { left = "it was refused: " + e.message(); }
         case Ok(value: g): {
             left = expect(got: pointersOf(g: g),
-                          want: "/materials/0/pbrMetallicRoughness/baseColorTexture | "
-                              + "/materials/2/pbrMetallicRoughness/baseColorTexture | /materials/3/pbrMetallicRoughness/baseColorTexture | "
+                          want: "/materials/0/pbrMetallicRoughness/baseColorTexture | /materials/3/pbrMetallicRoughness/baseColorTexture | "
                               + "/materials/4/normalTexture | "
-                              + "/materials/6/pbrMetallicRoughness/metallicRoughnessTexture | /materials/7/pbrMetallicRoughness/metallicRoughnessTexture | "
-                              + "/materials/8/pbrMetallicRoughness/metallicRoughnessTexture | /materials/9/pbrMetallicRoughness/metallicRoughnessTexture | "
-                              + "/materials/10/emissiveTexture | /materials/12/emissiveTexture | "
-                              + "/materials/13/emissiveTexture | /materials/14/emissiveTexture | /materials/15/occlusionTexture | "
-                              + "/materials/17/occlusionTexture | /materials/18/occlusionTexture | "
-                              + "/materials/19/occlusionTexture");
+                              + "/materials/6/pbrMetallicRoughness/metallicRoughnessTexture | /materials/8/pbrMetallicRoughness/metallicRoughnessTexture | "
+                              + "/materials/10/emissiveTexture | /materials/13/emissiveTexture | /materials/15/occlusionTexture | "
+                              + "/materials/18/occlusionTexture");
             string maps = "";
             string data = "";
             string glows = "";
@@ -461,10 +642,19 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
                 shades = shades + (m == 0 ? "" : " ") + occludes;
             }
             string fifteen = "none none none none none none none none none none none none none none none";
-            left = left + expect(got: maps, want: "none map none none none map none none none none none none none none none none none none none none")
-                 + expect(got: data, want: "none none none none maps " + fifteen)
-                 + expect(got: glows, want: "none none none none glow none none none none none none glow none none none none none none none none")
-                 + expect(got: shades, want: "none none none none ao " + "none none none none none none none none none none none ao none none none");
+            left = left + expect(got: maps, want: "none map map none none map none none none none none none none none none none none none none none")
+                 + expect(got: data, want: "none none none none maps none none maps none maps none none none none none none none none none none")
+                 + expect(got: glows, want: "none none none none glow none none none none none none glow glow none glow none none none none none")
+                 + expect(got: shades, want: "none none none none ao none none none none none none none none none none none ao ao none ao");
+            string half = "offset 0.5 0 repeat 1 1 rotation 0 center 0 0 auto";
+            string each = transformOf(map: colourMap(g: ref g, m: 2)) + "; " + transformOf(map: roughMap(g: ref g, m: 7)) + "; "
+                + transformOf(map: roughMap(g: ref g, m: 9)) + "; " + transformOf(map: glowMap(g: ref g, m: 12)) + "; "
+                + transformOf(map: glowMap(g: ref g, m: 14)) + "; " + transformOf(map: occlusionMap(g: ref g, m: 17)) + "; "
+                + transformOf(map: occlusionMap(g: ref g, m: 19));
+            moved = expect(got: each, want: half + "; " + half + "; " + half + "; " + half + "; " + half + "; " + half + "; " + half)
+                + expect(got: twoOverOne(a: colourMap(g: ref g, m: 2), b: glowMap(g: ref g, m: 12)), want: "one")
+                + expect(got: twoOverOne(a: roughMap(g: ref g, m: 7), b: occlusionMap(g: ref g, m: 17)), want: "one")
+                + expect(got: twoOverOne(a: colourMap(g: ref g, m: 2), b: colourMap(g: ref g, m: 5)), want: "two over one source");
             string channels = channelOf(map: colourMap(g: ref g, m: 1)) + " " + channelOf(map: colourMap(g: ref g, m: 5)) + " "
                 + channelOf(map: roughMap(g: ref g, m: 4)) + " " + channelOf(map: metalMap(g: ref g, m: 4)) + " "
                 + channelOf(map: occlusionMap(g: ref g, m: 4)) + " " + channelOf(map: glowMap(g: ref g, m: 4)) + " "
@@ -475,8 +665,10 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
                 + expect(got: twoOverOne(a: roughMap(g: ref g, m: 4), b: metalMap(g: ref g, m: 4)), want: "one");
         }
     };
-    found.add(name: "glTF textures: a map not drawn yet stays listed and is no map: a JPEG's, one under KHR_texture_transform, first among its extensions or not, one whose PNG does not decode, base color, metallic-roughness, emissive and occlusion alike, and each of the others",
+    found.add(name: "glTF textures: a map not drawn yet stays listed and is no map: a JPEG's, one whose PNG does not decode, base color, metallic-roughness, emissive and occlusion alike, and each of the others",
               why: give left);
+    found.add(name: "gltf-materials: a map under a KHR_texture_transform extensionsUsed lists is drawn, first among its extensions or not, base color, metallic-roughness, emissive and occlusion alike, its texture's offset the transform's, one Texture for one image, sampler, colour space and transform, and one over the image's source for another transform",
+              why: give moved);
     found.add(name: "glTF textures: a map on TEXCOORD_1 is drawn, its texture's channel 1, as r187's assignTexture sets texCoord as the channel, base color, metallic-roughness, emissive and occlusion alike, and one image and sampler on two sets is two Textures over one source, uploaded once",
               why: give onSets);
     string far = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, \"texCoord\": -1}}}, "
@@ -817,14 +1009,6 @@ unsafe fn void gltfTextureCases(ref Verdicts found) {
     found.add(name: "glTF textures: an occlusion texture's strength past float32's range is refused at it, as a material's factor is",
               why: refusedAt(r: parsedFile(file: bin.file(rest: farShade)), pointer: "/materials/0/occlusionTexture/strength",
                              word: "its occlusionTexture's strength is "));
-
-    // r187 reads KHR_texture_transform only where extensionsUsed lists it, and draws the map without it otherwise
-    string unlisted = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0, "
-        + "\"extensions\": {\"KHR_texture_transform\": {\"offset\": [0.5, 0]}}}}}], \"textures\": [{\"source\": 0}], "
-        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/png\"}]";
-    found.add(name: "glTF textures: a map under a KHR_texture_transform the file does not list in extensionsUsed is drawn without it, as r187 reads none",
-              why: expect(got: mapsOf(bin: ref bin, rest: unlisted, n: 1),
-                           want: "'' srgb upright linear linear-mipmap-linear repeat repeat mips 2x2"));
 
     // a texture's and an image's name are strings, as a node's is
     Result<GLTF, GLTFError> named = parsedFile(file: bin.file(rest: "\"textures\": [{\"name\": 5}]"));

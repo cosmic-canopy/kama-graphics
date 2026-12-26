@@ -10,8 +10,8 @@ import {
     std::collections::DynamicArray,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::BufferBinding,
     gpu::BindGroup, gpu::BindGroupDescriptor, gpu::BindGroupLayout, gpu::BindingResource, gpu::TextureView, gpu::Sampler,
-    Color, Renderer, MaterialSettings, NodeBuilder, Vec3Node, Vec4Node, FloatNode, vec4, constant, normalWorld, lit, IndirectInputs,
-    vertexColor, VertexLayout, PhysicalLightingModel, Texture, texture, uv,
+    Color, Renderer, MaterialSettings, NodeBuilder, Vec2Node, Vec3Node, Vec4Node, Mat3Node, FloatNode, vec3, vec4, constant, normalWorld,
+    lit, IndirectInputs, vertexColor, VertexLayout, PhysicalLightingModel, Texture, texture, uv,
 };
 export { Material, MaterialGpu, MaterialState, MeshBasicMaterial, MeshStandardMaterial, Side };
 
@@ -106,7 +106,7 @@ type resource MaterialGpu {
     bool told = false;          // that its settings and its WGSL bind other numbers of textures, said at...
     uint32 toldAt = 0;          // ...its version then
 
-    friend Renderer::materialGroup[currentOn, groupAt, staleOn, hold, heldCount, heldAt, tellOnce, groupOn];
+    friend Renderer::materialGroup[currentOn, groupAt, hold, heldCount, heldAt, tellOnce, groupOn];
     friend Renderer::compileNodes[store];
     friend Renderer::drawEntry[formAt, source, generalSource, reads, textures, refused];
     friend Renderer::standInEntry[formAt, generalSource, reads, textures, refused];
@@ -195,18 +195,10 @@ type resource MaterialGpu {
     }
     const fn BindGroup groupAt(isize i) { return copy this.groups[i]; }
 
-    // Whether `device` has no settings of this material's `version` yet, so they are to be written.
-    unsafe const fn bool staleOn(const ref Device device, uint32 version) {
-        UnsafePtr at = device.raw();
-        for (isize i = 0; i < this.devices.length(); i = i + 1) {
-            if (this.devices[i] == at) { return this.versions[i] != version; }
-        }
-        return true;
-    }
-
     // The bind group of `settings` and of its textures, each `views`' with `samplers`' at the same place, on `device`,
-    // made with `layout` the first time; its buffer written whenever `version` is not the one last written, a buffer of
-    // their size made in its place where they grew or shrank, as a map added after a render adds its settings, and the
+    // made with `layout` the first time; its buffer written each time, since the renderer asks for the group only once
+    // it is not current, at another `version` or with a texture changed, whose matrix the settings hold, a buffer of
+    // their size made in its place where they grew or shrank, as a map added after a render adds its settings; and the
     // group made again where it binds textures, bound some before, or its buffer was made again. `stamps` are its
     // textures as they are now.
     unsafe fn BindGroup groupOn(ref Device device, ref Queue queue, const ref BindGroupLayout layout,
@@ -216,15 +208,13 @@ type resource MaterialGpu {
         for (isize i = 0; i < this.devices.length(); i = i + 1) {
             if (this.devices[i] == at) {
                 bool remade = false;
-                if (this.versions[i] != version) {
-                    if (this.uniforms[i].size() != cast<uint64>(settings.length())) {
-                        this.uniforms[i] = settingsBuffer(device: ref device, queue: ref queue, settings: settings);
-                        remade = true;
-                    } else {
-                        queue.writeBuffer(buffer: this.uniforms[i], offset: 0, data: settings.view());
-                    }
-                    this.versions[i] = version;
+                if (this.uniforms[i].size() != cast<uint64>(settings.length())) {
+                    this.uniforms[i] = settingsBuffer(device: ref device, queue: ref queue, settings: settings);
+                    remade = true;
+                } else {
+                    queue.writeBuffer(buffer: this.uniforms[i], offset: 0, data: settings.view());
                 }
+                this.versions[i] = version;
                 if (remade || views.length() > 0 || this.stamps[i].length() > 0) {
                     this.groups[i] = bound(device: ref device, layout: layout, uniform: this.uniforms[i], views: views, samplers: samplers);
                 }
@@ -337,7 +327,7 @@ type resource MeshBasicMaterial implements Material {
     // As three.js's: the colour times its map's, times the vertex's where it takes vertex colours, times its occlusion
     // where it has one, opaque, on every mesh's vertex stage.
     public fn void shade(ref NodeBuilder builder) {
-        Vec3Node own = mapped(colour: builder.uniformVec3(name: "color"), map: this.colorMap);
+        Vec3Node own = mapped(builder: ref builder, colour: builder.uniformVec3(name: "color"), map: this.colorMap);
         Vec3Node colour = tinted(builder: ref builder, colour: own, state: this.drawn);
         Optional<FloatNode> ao = occluded(builder: ref builder, own: copy this.occlusionNode, map: this.occlusionMap);
         match (give ao) { case Some(value: o): { colour = colour * o; } case None: { } };
@@ -349,9 +339,18 @@ type resource MeshBasicMaterial implements Material {
 fn void declareMap(ref MaterialSettings into, ref Optional<Shared<Texture>> map) {
     declared(into: ref into, name: "map", map: ref map);
 }
-// A material's map declared in `into` as `name`, where it has one, by `ref`, since `into` keeps a writable handle to it.
+// A material's map declared in `into` as `name`, where it has one, by `ref`, since `into` keeps a writable handle to it,
+// and its texture's matrix as the setting `<name>Transform`, the name three.js r187's `WebGLRenderer` gives it
+// (`mapTransform`, `aoMapTransform`): the matrix its offset, repeat, center and rotation make where its
+// `matrixAutoUpdate` is on, else its `matrix()` as written.
 fn void declared(ref MaterialSettings into, string name, ref Optional<Shared<Texture>> map) {
-    match (map) { case Some(value: t): { into.addTexture(name: copy name, texture: copy t); } case None: { } };
+    match (map) {
+        case Some(value: t): {
+            into.addMat3(name: name + "Transform", value: t.drawnMatrix());
+            into.addTexture(name: copy name, texture: copy t);
+        }
+        case None: { }
+    };
 }
 // The texture coordinate set `map` is sampled at: its texture's channel, as three.js r187's
 // `TextureNode.getDefaultUV()` (`return uv( this.value.channel );`), any set (kyoten's rendering.md § Decided,
@@ -359,21 +358,32 @@ fn void declared(ref MaterialSettings into, string name, ref Optional<Shared<Tex
 fn uint32 channelOf(const ref Optional<Shared<Texture>> map) {
     return match (map) { case Some(value: t): t.channel(); case None: 0; };
 }
-// `value` times one component of the map it declares as `name`, at its channel's coordinates, where it has one: its
-// green at `component` 1 and its blue at 2, as three.js r187's `MaterialNode` reads `roughnessMap`'s `.g` and
-// `metalnessMap`'s `.b`; else `value` as it is.
-fn FloatNode scaled(FloatNode value, string name, const ref Optional<Shared<Texture>> map, int32 component) {
+// Where the map a material declares as `name` is sampled: its channel's coordinates times its texture's matrix, read from
+// its settings, as three.js r187's `TextureNode.getTransformedUV` (`this._getMatrixUniform().mul( vec3( uvNode, 1 ) ).xy`),
+// which every map of r187's library materials goes through, since none is given its coordinates
+// (`this.setUpdateMatrix( uvNode === null )`, `TextureNode.js:190`; kyoten's rendering.md § Decided, 2026-12-25).
+fn Vec2Node mapUv(ref NodeBuilder builder, string name, const ref Optional<Shared<Texture>> map) {
+    Vec2Node at = uv(index: channelOf(map: map));
+    Mat3Node matrix = builder.uniformMat3(name: name + "Transform");
+    Vec3Node moved = matrix * vec3(x: at.x(), y: at.y(), z: constant(value: 1.0));
+    return moved.xy();
+}
+// `value` times one component of the map it declares as `name`, at `mapUv`, where it has one: its green at `component`
+// 1 and its blue at 2, as three.js r187's `MaterialNode` reads `roughnessMap`'s `.g` and `metalnessMap`'s `.b`; else
+// `value` as it is.
+fn FloatNode scaled(ref NodeBuilder builder, FloatNode value, string name, const ref Optional<Shared<Texture>> map, int32 component) {
     if (map.isNone()) { return value; }
-    Vec4Node texel = texture(name: give name, at: uv(index: channelOf(map: map)));
+    Vec2Node at = mapUv(builder: ref builder, name: copy name, map: map);
+    Vec4Node texel = texture(name: give name, at: give at);
     Vec3Node rgb = texel.xyz();
     if (component == 1) { return value * rgb.y(); }
     return value * rgb.z();
 }
-// `colour` times its colour map's at its channel's coordinates, where it has one, as three.js r187's `MaterialNode`
-// (`COLOR`: `colorNode.mul( this.getTexture( 'map' ) )`); else `colour` as it is.
-fn Vec3Node mapped(Vec3Node colour, const ref Optional<Shared<Texture>> map) {
+// `colour` times its colour map's at `mapUv`, where it has one, as three.js r187's `MaterialNode` (`COLOR`:
+// `colorNode.mul( this.getTexture( 'map' ) )`); else `colour` as it is.
+fn Vec3Node mapped(ref NodeBuilder builder, Vec3Node colour, const ref Optional<Shared<Texture>> map) {
     if (map.isNone()) { return colour; }
-    Vec4Node texel = texture(name: "map", at: uv(index: channelOf(map: map)));
+    Vec4Node texel = texture(name: "map", at: mapUv(builder: ref builder, name: "map", map: map));
     return colour * texel.xyz();
 }
 
@@ -388,21 +398,20 @@ fn Vec3Node tinted(ref NodeBuilder builder, Vec3Node colour, MaterialState state
 }
 
 // A material's occlusion, how much of the indirect light reaches the surface: the program's `own` node when it set one,
-// else its occlusion map's red less 1, times `aoMapIntensity` read from its settings, plus 1, at its channel's
-// coordinates, as three.js r187's `materialAO` (`MaterialNode.js:420-424`) and `NodeMaterial.setupAmbientOcclusion`
+// else its occlusion map's red less 1, times `aoMapIntensity` read from its settings, plus 1, at `mapUv`, as three.js r187's `materialAO` (`MaterialNode.js:420-424`) and `NodeMaterial.setupAmbientOcclusion`
 // (:1056-1078); None where it has neither, which leaves it at 1.
 fn Optional<FloatNode> occluded(ref NodeBuilder builder, Optional<FloatNode> own,
                                const ref Optional<Shared<Texture>> map) {
     match (own) { case Some(value: node): { return Optional::Some(value: copy node); } case None: { } };
     if (map.isNone()) { return Optional::None; }
-    Vec4Node texel = texture(name: "aoMap", at: uv(index: channelOf(map: map)));
+    Vec4Node texel = texture(name: "aoMap", at: mapUv(builder: ref builder, name: "aoMap", map: map));
     Vec3Node rgb = texel.xyz();
     FloatNode intensity = builder.uniformFloat(name: "aoMapIntensity");
     return Optional::Some(value: (rgb.x() - 1.0) * intensity + 1.0);
 }
 
 // The light a standard material gives off: the program's `own` node when it set one, else emissive × emissiveIntensity
-// read from its settings, times its emissive map's colour at its channel's coordinates where it has one, as three.js
+// read from its settings, times its emissive map's colour at `mapUv` where it has one, as three.js
 // r187's `materialEmissive` (`MaterialNode.js`: `emissiveNode.mul( this.getTexture( scope ) )`) and
 // `NodeMaterial.setupLighting`.
 fn Vec3Node emitted(ref NodeBuilder builder, Optional<Vec3Node> own, const ref Optional<Shared<Texture>> map) {
@@ -411,7 +420,7 @@ fn Vec3Node emitted(ref NodeBuilder builder, Optional<Vec3Node> own, const ref O
     FloatNode intensity = builder.uniformFloat(name: "emissiveIntensity");
     Vec3Node glow = colour * intensity;
     if (map.isNone()) { return glow; }
-    Vec4Node texel = texture(name: "emissiveMap", at: uv(index: channelOf(map: map)));
+    Vec4Node texel = texture(name: "emissiveMap", at: mapUv(builder: ref builder, name: "emissiveMap", map: map));
     return glow * texel.xyz();
 }
 
@@ -575,16 +584,18 @@ type resource MeshStandardMaterial implements Material {
     public fn void shade(ref NodeBuilder builder) {
         Vec3Node own = match (this.tintNode) {
             case Some(value: n): copy n;
-            case None: mapped(colour: builder.uniformVec3(name: "color"), map: this.colorMap);
+            case None: mapped(builder: ref builder, colour: builder.uniformVec3(name: "color"), map: this.colorMap);
         };
         Vec3Node colour = tinted(builder: ref builder, colour: own, state: this.drawn);
         FloatNode roughness = match (this.roughNode) {
             case Some(value: n): copy n;
-            case None: scaled(value: builder.uniformFloat(name: "roughness"), name: "roughnessMap", map: this.roughMap, component: 1);
+            case None: scaled(builder: ref builder, value: builder.uniformFloat(name: "roughness"), name: "roughnessMap", map: this.roughMap,
+                              component: 1);
         };
         FloatNode metalness = match (this.metalNode) {
             case Some(value: n): copy n;
-            case None: scaled(value: builder.uniformFloat(name: "metalness"), name: "metalnessMap", map: this.metalMap, component: 2);
+            case None: scaled(builder: ref builder, value: builder.uniformFloat(name: "metalness"), name: "metalnessMap", map: this.metalMap,
+                              component: 2);
         };
         PhysicalLightingModel model = PhysicalLightingModel.make(diffuseColor: colour, roughness: roughness, metalness: metalness,
                                                                  normal: normalWorld());

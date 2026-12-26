@@ -40,7 +40,7 @@
 
 import {
     std::collections::DynamicArray, std::collections::FixedArray,
-    std::math::F32Vec3, std::math::radians,
+    std::math::F32Vec2, std::math::F32Vec3, std::math::F32Mat3, std::math::radians,
     std::time::Instant, std::time::monotonicNow,
     gpu::Device, gpu::Queue,
     image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace as ImageColorSpace, image::Transfer,
@@ -53,7 +53,7 @@ import {
     graphics::Texture, graphics::TextureSource, graphics::ColorSpace, graphics::Wrapping, graphics::MagnificationTextureFilter,
     graphics::MinificationTextureFilter, graphics::texture, graphics::uv, graphics::RendererErrors, graphics::TargetFormat,
     graphics::Euler, graphics::EulerOrder,
-    gpuResolved, Verdicts, quad, GpuOpen,
+    gpuResolved, Verdicts, quad, GpuOpen, sameFrame,
 };
 export { textureCases, TexturesRun };
 
@@ -206,6 +206,15 @@ unsafe fn Shared<Texture> textureOf(Image image, MagnificationTextureFilter mag)
     t.magFilterMut() = mag;
     return t;
 }
+// The four colours, upright, sampled nearest and wrapped by `wrap` both ways, as `TexturesRun.four` draws them: a texture
+// whose transform a case moves before its draw.
+unsafe fn Shared<Texture> fourOf(Wrapping wrap) {
+    Shared<Texture> t = textureOf(image: fourColours(), mag: MagnificationTextureFilter::Nearest);
+    t.flipYMut() = true;
+    t.wrapSMut() = wrap;
+    t.wrapTMut() = wrap;
+    return t;
+}
 
 // A program's own material that declares the textures `declares` and samples `samples` at the geometry's uv; with
 // `function`, a shader function of that name beside it.
@@ -326,16 +335,27 @@ fn string wgslOver<M: Material>(ref M material, DynamicArray<uint32> sets, ref D
     warnings = b.warnings();
     return all;
 }
-// What `wgsl` samples the texture `named` at: the attribute its varying carries, `uv` or `uv<n>`, else the
-// coordinate as written; "" where it samples it nowhere.
+// How a library material's WGSL samples the map `named` at `at`: at `at` times its texture's matrix, read from its
+// settings, as three.js r187's `TextureNode.getTransformedUV` makes it.
+fn string throughMatrix(string named, string at) {
+    return "textureSample(" + named + ", " + named + "_sampler, (material." + named + "Transform * vec3f(" + at + ".x, " + at + ".y, 1.0)).xy)";
+}
+// What `wgsl` samples the library map `named` at, through its texture's matrix as `throughMatrix` writes it: the
+// attribute its varying carries, `uv` or `uv<n>`, else the coordinate as written; "" where it samples it nowhere, and
+// says so where it samples it through no matrix.
 fn string sampledAt(const ref string wgsl, const ref string named) {
     string opener = "textureSample(" + named + ", " + named + "_sampler, ";
     isize at = firstAfter(hay: wgsl, needle: opener, from: 0);
     if (at < 0) { return ""; }
-    isize from = at + opener.length();
-    isize end = firstAfter(hay: wgsl, needle: ")", from: from);
+    string through = opener + "(material." + named + "Transform * vec3f(";
+    if (firstAfter(hay: wgsl, needle: through, from: at) != at) { return "through no matrix"; }
+    isize from = at + through.length();
+    isize end = firstAfter(hay: wgsl, needle: ".x, ", from: from);
     if (end < 0) { return ""; }
     string coordinate = wgsl.substring(start: from, end: end);
+    if (firstAfter(hay: wgsl, needle: throughMatrix(named: copy named, at: copy coordinate), from: at) != at) {
+        return "not through its matrix as r187 makes it";
+    }
     if (!coordinate.startsWith(prefix: "v.v")) { return coordinate; }
     string written = "  " + coordinate + " = ";
     isize set = firstAfter(hay: wgsl, needle: written, from: 0);
@@ -363,6 +383,27 @@ unsafe fn void withZeros(Shared<BufferGeometry> into, string name, isize size) {
 }
 fn string firstOf(const ref DynamicArray<string> words) { return words.length() > 0 ? copy words[0] : ""; }
 // How many `words` are, and the first.
+// Whether `a` and `b` are within `within` of each other in each of their nine numbers.
+fn bool sameMat3(F32Mat3 a, F32Mat3 b, float32 within) {
+    for (int32 c = 0; c < 3; c = c + 1) {
+        for (int32 r = 0; r < 3; r = r + 1) {
+            float32 d = a.get(c: c, r: r) - b.get(c: c, r: r);
+            if (d > within || 0.0 - d > within) { return false; }
+        }
+    }
+    return true;
+}
+// `m`'s columns in words.
+fn string mat3Words(F32Mat3 m) {
+    string out = "";
+    for (int32 c = 0; c < 3; c = c + 1) {
+        float32 x = m.get(c: c, r: 0);
+        float32 y = m.get(c: c, r: 1);
+        float32 z = m.get(c: c, r: 2);
+        out = out + (c > 0 ? " | " : "") + "${x} ${y} ${z}";
+    }
+    return out;
+}
 fn string told(const ref DynamicArray<string> words) {
     isize n = words.length();
     return "they are ${n}, the first: " + firstOf(words: words);
@@ -463,15 +504,15 @@ unsafe fn void textureCases(ref Verdicts found) {
     found.add(name: "NodeBuilder: a material's map is group 1's binding 1, its sampler binding 2, after its settings",
               why: withMap.contains(substring: "@group(1) @binding(0) var<uniform> material: Material;\n@group(1) @binding(1) var map: texture_2d<f32>;\n@group(1) @binding(2) var map_sampler: sampler;\n")
                    && problems.length() == 0 ? "" : "its WGSL is " + withMap);
-    found.add(name: "NodeBuilder: a map is sampled in the fragment stage at the uv, through a varying, times the material's colour",
-              why: withMap.contains(substring: "textureSample(map, map_sampler, v.v0)") && withMap.contains(substring: "v.v0 = uv;")
+    found.add(name: "NodeBuilder: a map is sampled in the fragment stage at the uv, through a varying, times its texture's matrix, mapTransform, as three.js r187's getTransformedUV, times the material's colour",
+              why: withMap.contains(substring: throughMatrix(named: "map", at: "v.v0")) && withMap.contains(substring: "v.v0 = uv;")
                    && withMap.contains(substring: "material.color * ") ? "" : "its WGSL is " + withMap);
     found.add(name: "NodeBuilder: the vertex stage takes the uv at location 3",
               why: withMap.contains(substring: "@location(0) position: vec3f, @location(3) uv: vec2f) -> Varyings") ? "" : "its WGSL is " + withMap);
     string noUv = wgslOf::<MeshBasicMaterial>(material: ref basic.derefMut(), uvs: false, problems: ref problems, warnings: ref warnings);
     string warned = firstOf(words: warnings);
-    found.add(name: "NodeBuilder: a map over a geometry with no uv samples at zeros, and warns once, as three.js r187's AttributeNode",
-              why: noUv.contains(substring: "textureSample(map, map_sampler, vec2f())") && warnings.length() == 1
+    found.add(name: "NodeBuilder: a map over a geometry with no uv samples at zeros times its texture's matrix, and warns once, as three.js r187's AttributeNode",
+              why: noUv.contains(substring: throughMatrix(named: "map", at: "vec2f()")) && warnings.length() == 1
                    && warned == "a material reads the vertex attribute `uv`, which a geometry it draws does not have: it reads zeros in its place"
                    && !noUv.contains(substring: "@location(3)") ? "" : told(words: warnings));
     Shared<MeshStandardMaterial> replaced = new MeshStandardMaterial.make();
@@ -505,9 +546,9 @@ unsafe fn void textureCases(ref Verdicts found) {
                                                  + "@group(1) @binding(3) var metalnessMap: texture_2d<f32>;\n@group(1) @binding(4) var metalnessMap_sampler: sampler;\n"
                                                  + "@group(1) @binding(5) var roughnessMap: texture_2d<f32>;\n@group(1) @binding(6) var roughnessMap_sampler: sampler;\n")
                    && problems.length() == 0 ? "" : "its WGSL is " + threeMaps);
-    found.add(name: "NodeBuilder: its roughness is the setting times the roughnessMap's green and its metalness the setting times the metalnessMap's blue, each sampled at the uv, as three.js r187's MaterialNode",
-              why: threeMaps.contains(substring: "(material.roughness * textureSample(roughnessMap, roughnessMap_sampler, v.v1).xyz.y)")
-                   && threeMaps.contains(substring: "(material.metalness * textureSample(metalnessMap, metalnessMap_sampler, v.v1).xyz.z)")
+    found.add(name: "NodeBuilder: its roughness is the setting times the roughnessMap's green and its metalness the setting times the metalnessMap's blue, each sampled at the uv times its texture's matrix, as three.js r187's MaterialNode",
+              why: threeMaps.contains(substring: "(material.roughness * " + throughMatrix(named: "roughnessMap", at: "v.v1") + ".xyz.y)")
+                   && threeMaps.contains(substring: "(material.metalness * " + throughMatrix(named: "metalnessMap", at: "v.v1") + ".xyz.z)")
                    ? "" : "its WGSL is " + threeMaps);
     Shared<MeshStandardMaterial> roughSlot = new MeshStandardMaterial.make();
     roughSlot.roughnessMapMut() = Optional::Some(value: copy t);
@@ -561,8 +602,8 @@ unsafe fn void textureCases(ref Verdicts found) {
               why: glowOnly.contains(substring: "@group(1) @binding(1) var emissiveMap: texture_2d<f32>;\n@group(1) @binding(2) var emissiveMap_sampler: sampler;\n")
                    && !glowOnly.contains(substring: "var map") && !glowOnly.contains(substring: "roughnessMap")
                    && !glowOnly.contains(substring: "metalnessMap") && problems.length() == 0 ? "" : "its WGSL is " + glowOnly);
-    found.add(name: "NodeBuilder: its emissive is the emissive times emissiveIntensity times the emissiveMap's colour, sampled at the uv, as three.js r187's MaterialNode",
-              why: glowOnly.contains(substring: "((material.emissive * material.emissiveIntensity) * textureSample(emissiveMap, emissiveMap_sampler, v.v2).xyz)")
+    found.add(name: "NodeBuilder: its emissive is the emissive times emissiveIntensity times the emissiveMap's colour, sampled at the uv times its texture's matrix, as three.js r187's MaterialNode",
+              why: glowOnly.contains(substring: "((material.emissive * material.emissiveIntensity) * " + throughMatrix(named: "emissiveMap", at: "v.v2") + ".xyz)")
                    ? "" : "its WGSL is " + glowOnly);
     rough.emissiveMapMut() = Optional::Some(value: copy t);
     string fourMaps = wgslOf::<MeshStandardMaterial>(material: ref rough.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
@@ -613,8 +654,8 @@ unsafe fn void textureCases(ref Verdicts found) {
                    && shadeOnly.contains(substring: "aoMapIntensity: f32")
                    && !shadeOnly.contains(substring: "var map") && !shadeOnly.contains(substring: "roughnessMap")
                    && !shadeOnly.contains(substring: "emissiveMap") && problems.length() == 0 ? "" : "its WGSL is " + shadeOnly);
-    found.add(name: "NodeBuilder: its occlusion is the aoMap's red less 1, times aoMapIntensity, plus 1, sampled at the uv, as three.js r187's MaterialNode",
-              why: shadeOnly.contains(substring: "(((textureSample(aoMap, aoMap_sampler, v.v2).xyz.x - 1.0) * material.aoMapIntensity) + 1.0)")
+    found.add(name: "NodeBuilder: its occlusion is the aoMap's red less 1, times aoMapIntensity, plus 1, sampled at the uv times its texture's matrix, as three.js r187's MaterialNode",
+              why: shadeOnly.contains(substring: "(((" + throughMatrix(named: "aoMap", at: "v.v2") + ".xyz.x - 1.0) * material.aoMapIntensity) + 1.0)")
                    ? "" : "its WGSL is " + shadeOnly);
     rough.aoMapMut() = Optional::Some(value: copy t);
     string fiveMaps = wgslOf::<MeshStandardMaterial>(material: ref rough.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
@@ -653,7 +694,7 @@ unsafe fn void textureCases(ref Verdicts found) {
     found.add(name: "NodeBuilder: a MeshBasicMaterial's map and aoMap are bindings 1 and 3, and its colour times its map's is times the occlusion, the aoMap's red less 1, times aoMapIntensity, plus 1",
               why: flatOnly.contains(substring: "@group(1) @binding(1) var map: texture_2d<f32>;\n@group(1) @binding(2) var map_sampler: sampler;\n"
                                                 + "@group(1) @binding(3) var aoMap: texture_2d<f32>;\n@group(1) @binding(4) var aoMap_sampler: sampler;\n")
-                   && flatOnly.contains(substring: "((material.color * textureSample(map, map_sampler, v.v0).xyz) * (((textureSample(aoMap, aoMap_sampler, v.v0).xyz.x - 1.0) * material.aoMapIntensity) + 1.0))")
+                   && flatOnly.contains(substring: "((material.color * " + throughMatrix(named: "map", at: "v.v0") + ".xyz) * (((" + throughMatrix(named: "aoMap", at: "v.v0") + ".xyz.x - 1.0) * material.aoMapIntensity) + 1.0))")
                    && problems.length() == 0 ? "" : "its WGSL is " + flatOnly);
     uint32 flatV = flatShade.version();
     uint32 flatG = flatShade.graphVersion();
@@ -667,7 +708,7 @@ unsafe fn void textureCases(ref Verdicts found) {
     string flatNode = wgslOf::<MeshBasicMaterial>(material: ref flatShade.derefMut(), uvs: true, problems: ref problems, warnings: ref warnings);
     found.add(name: "NodeBuilder: setting a MeshBasicMaterial's aoNode moves graphVersion(), and it takes the place of its aoMap and aoMapIntensity, which are then neither bound nor declared",
               why: flatNodeMoved && !flatNode.contains(substring: "aoMap")
-                   && flatNode.contains(substring: "((material.color * textureSample(map, map_sampler, v.v0).xyz) * 0.375)")
+                   && flatNode.contains(substring: "((material.color * " + throughMatrix(named: "map", at: "v.v0") + ".xyz) * 0.375)")
                    && problems.length() == 0 ? "" : "its WGSL is " + flatNode);
     Sampling pair = Sampling.make(declares: names2(a: "base", b: "detail"), samples: "detail", function: "", held: copy t);
     string both = wgslOf::<Sampling>(material: ref pair, uvs: true, problems: ref problems, warnings: ref warnings);
@@ -732,6 +773,39 @@ unsafe fn void textureCases(ref Verdicts found) {
     chosen.channelMut() = 3;
     found.add(name: "texture: a Texture's channel is 0 by default, as three.js's, and channelMut writes it and moves its version",
               why: zero && chosen.channel() == 3 && chosen.version() != unchanged ? "" : "it reads otherwise");
+    // a texture's transform, three.js r187's (the owner, kyoten's rendering.md § Decided, 2026-12-25): its offset,
+    // repeat, center and rotation, and the matrix they make, r187's Matrix3.setUvTransform
+    Shared<Texture> moved = new Texture.make(image: fourColours());
+    bool placedDefaults = moved.offset().x == 0.0 && moved.offset().y == 0.0 && moved.repeat().x == 1.0 && moved.repeat().y == 1.0
+        && moved.center().x == 0.0 && moved.center().y == 0.0 && moved.rotation() == 0.0 && moved.matrixAutoUpdate()
+        && sameMat3(a: moved.matrix(), b: F32Mat3.identity(), within: 0.0);
+    found.add(name: "texture: a Texture's offset is 0, its repeat 1, its center 0, its rotation 0, matrixAutoUpdate on and its matrix the identity, three.js r187's defaults",
+              why: placedDefaults ? "" : "one is not");
+    uint32 unmoved = moved.version();
+    moved.offsetMut() = F32Vec2.of(x: 0.5, y: 0.25);
+    moved.repeatMut() = F32Vec2.of(x: 2.0, y: 3.0);
+    moved.centerMut() = F32Vec2.of(x: 0.5, y: 0.5);
+    moved.rotationMut() = radians(deg: 30.0);
+    moved.matrixAutoUpdateMut() = false;
+    bool placed = moved.offset().x == 0.5 && moved.offset().y == 0.25 && moved.repeat().x == 2.0 && moved.repeat().y == 3.0
+        && moved.center().x == 0.5 && moved.center().y == 0.5 && moved.rotation() == radians(deg: 30.0) && !moved.matrixAutoUpdate();
+    uint32 placedAt = moved.version();
+    found.add(name: "texture: its offset, repeat, center, rotation and matrixAutoUpdate are each written by its Mut, read back, and move its version",
+              why: placed && placedAt == unmoved + 5 ? "" : "they read otherwise, or its version went ${unmoved} to ${placedAt}, not by 5");
+    found.add(name: "texture: ...and its matrix stays as it was until updateMatrix, as three.js r187's",
+              why: sameMat3(a: moved.matrix(), b: F32Mat3.identity(), within: 0.0) ? "" : "it moved");
+    moved.updateMatrix();
+    uint32 updatedAt = moved.version();
+    F32Mat3 r187 = F32Mat3.fromCols(c0: F32Vec3.of(x: 1.73205081, y: -1.5, z: 0.0), c1: F32Vec3.of(x: 1.0, y: 2.59807621, z: 0.0),
+                                    c2: F32Vec3.of(x: -0.366025404, y: 0.200961894, z: 1.0));
+    found.add(name: "texture: updateMatrix makes it r187's Matrix3.setUvTransform( offset, repeat, rotation, center ), its numbers as r187 computes them, and moves its version",
+              why: sameMat3(a: moved.matrix(), b: r187, within: 0.000001) && updatedAt == placedAt + 1
+                   ? "" : "its matrix is " + mat3Words(m: moved.matrix()) + ", its version ${updatedAt}");
+    F32Mat3 own = F32Mat3.fromCols(c0: F32Vec3.of(x: 1.0, y: 2.0, z: 0.0), c1: F32Vec3.of(x: 3.0, y: 4.0, z: 0.0), c2: F32Vec3.of(x: 5.0, y: 6.0, z: 1.0));
+    uint32 ownAt = moved.version();
+    moved.matrixMut() = own;
+    found.add(name: "texture: matrixMut writes its matrix, read back, and moves its version",
+              why: sameMat3(a: moved.matrix(), b: own, within: 0.0) && moved.version() == ownAt + 1 ? "" : "it reads " + mat3Words(m: moved.matrix()));
     Shared<MeshBasicMaterial> second = new MeshBasicMaterial.make();
     second.mapMut() = Optional::Some(value: onSet(set: 1));
     string atOne = wgslOver::<MeshBasicMaterial>(material: ref second.derefMut(), sets: setRange(from: 0, to: 1), problems: ref problems,
@@ -759,8 +833,8 @@ unsafe fn void textureCases(ref Verdicts found) {
                    && problems.length() == 0 && warnings.length() == 0 ? "" : "its WGSL is " + atFive);
     string lacking = wgslOver::<MeshBasicMaterial>(material: ref second.derefMut(), sets: setRange(from: 0, to: 0), problems: ref problems,
                                                    warnings: ref warnings);
-    found.add(name: "NodeBuilder: a map of channel 1 over a geometry with no uv1 samples at zeros, and warns once, naming uv1, as three.js r187's AttributeNode",
-              why: lacking.contains(substring: "textureSample(map, map_sampler, vec2f())") && warnings.length() == 1
+    found.add(name: "NodeBuilder: a map of channel 1 over a geometry with no uv1 samples at zeros times its texture's matrix, and warns once, naming uv1, as three.js r187's AttributeNode",
+              why: lacking.contains(substring: throughMatrix(named: "map", at: "vec2f()")) && warnings.length() == 1
                    && firstOf(words: warnings) == "a material reads the vertex attribute `uv1`, which a geometry it draws does not have: it reads zeros in its place"
                    && !lacking.contains(substring: "@location(3)") ? "" : told(words: warnings));
     Shared<MeshStandardMaterial> every = new MeshStandardMaterial.make();
@@ -828,6 +902,8 @@ type resource TexturesRun {
     Optional<Shared<Texture>> channelled = Optional::None;       // the map whose channel moves between two renders
     Optional<Shared<MeshBasicMaterial>> remapped = Optional::None; // the material whose map is replaced between two
     Optional<Shared<MeshStandardMaterial>> grown = Optional::None;  // the material whose settings grow after a render
+    Optional<Shared<Texture>> movedMap = Optional::None;  // the map whose transform moves after a render
+    DynamicArray<uint8> referenceFrame;                   // a frame a transform's draw is held to, byte for byte
     DynamicArray<uint8> litBytes;     // the centre texel of the lit quad whose colour is the map's
     bool floatTarget = false;         // whether the next draw is into a 16-bit float target
     DynamicArray<float32> floatsRead; // ...and what its read gave, its samples as floats
@@ -842,6 +918,7 @@ type resource TexturesRun {
         this.queue = give queue;
         this.litBytes = DynamicArray.empty();
         this.floatsRead = DynamicArray.empty();
+        this.referenceFrame = DynamicArray.empty();
         this.gpu = give gpu;
     }
 
@@ -997,6 +1074,10 @@ type resource TexturesRun {
         t.wrapSMut() = wrap;
         t.wrapTMut() = wrap;
         this.draw(geometry: mapped(scale: scale), look: this.showing(map: t, colour: 0xffffff), lit: false);
+    }
+    // `map` on a white MeshBasicMaterial over the quad whose uvs run from 0 to 1, unlit.
+    unsafe fn void drawMap(Shared<Texture> map) {
+        this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: give map, colour: 0xffffff), lit: false);
     }
     // A floor 10 wide and 20 long, from z = -0.5 to -20.5, seen by the floor's camera at a grazing angle: stripes 4 texels
     // wide, about a texel a pixel across at z = 5 and five times as dense along it, repeated both ways, its filters
@@ -1857,7 +1938,7 @@ type resource TexturesRun {
             string first = this.reported(count: ref count);
             this.found.add(name: "texture-maps: ...and the same material drawn under an ambient light of 2 alone is drawn", why: give why);
             this.again();
-        } else {
+        } else if (this.stage == 82) {
             if (why.isEmpty() && this.litBytes.length() == 3) {
                 why = this.centreIs(frame: frame, r: cast<int32>(this.litBytes[0]), g: cast<int32>(this.litBytes[1]), b: cast<int32>(this.litBytes[2]), slack: 1);
             }
@@ -1865,6 +1946,58 @@ type resource TexturesRun {
             string first = this.reported(count: ref count);
             if (why.isEmpty() && count != 0) { why = "it reported ${count}, the first: " + first; }
             this.found.add(name: "texture-maps: a MeshStandardMaterial drawn with no map, its aoMap set after the render, draws its occlusion at the next, its settings grown past the buffer they were first written to, and the renderer reports nothing",
+                           why: give why);
+            // a map's transform, as three.js r187's: its offset first, half its width, repeated
+            Shared<Texture> t = fourOf(wrap: Wrapping::Repeat);
+            t.offsetMut() = F32Vec2.of(x: 0.5, y: 0.0);
+            this.drawMap(map: t);
+        } else if (this.stage == 83) {
+            if (why.isEmpty()) { why = this.quarters(frame: frame, tl: 0x00ff00, tr: 0xff0000, bl: 0xffffff, br: 0x0000ff); }
+            this.found.add(name: "texture-transform: the four colours, repeated, their texture's offset (0.5, 0), are drawn moved half their width, green and red on top and white and blue below: at the matrix its offset makes, matrixAutoUpdate on and no updateMatrix called, as three.js r187's",
+                           why: give why);
+            this.four(flip: true, wrap: Wrapping::Repeat, scale: 2.0);
+        } else if (this.stage == 84) {
+            this.referenceFrame = copy frame;
+            this.found.add(name: "texture-transform: the four colours repeated on a quad whose uvs run from 0 to 2 are drawn", why: give why);
+            Shared<Texture> t = fourOf(wrap: Wrapping::Repeat);
+            t.repeatMut() = F32Vec2.of(x: 2.0, y: 2.0);
+            this.drawMap(map: t);
+        } else if (this.stage == 85) {
+            if (why.isEmpty()) { why = sameFrame(a: frame, b: this.referenceFrame); }
+            this.found.add(name: "texture-transform: ...and on a quad whose uvs run from 0 to 1, their texture's repeat (2, 2), they are drawn the same, byte for byte",
+                           why: give why);
+            Shared<Texture> t = fourOf(wrap: Wrapping::ClampToEdge);
+            t.centerMut() = F32Vec2.of(x: 0.5, y: 0.5);
+            t.rotationMut() = radians(deg: 90.0);
+            this.drawMap(map: t);
+        } else if (this.stage == 86) {
+            if (why.isEmpty()) { why = this.quarters(frame: frame, tl: 0x00ff00, tr: 0xffffff, bl: 0xff0000, br: 0x0000ff); }
+            this.found.add(name: "texture-transform: the four colours, their texture turned a quarter about its middle, are drawn turned counter-clockwise, as r187 says a positive rotation turns it: green and white on top, red and blue below",
+                           why: give why);
+            Shared<Texture> t = fourOf(wrap: Wrapping::Repeat);
+            t.rotationMut() = radians(deg: 90.0);
+            t.matrixAutoUpdateMut() = false;
+            t.matrixMut() = F32Mat3.fromCols(c0: F32Vec3.of(x: 1.0, y: 0.0, z: 0.0), c1: F32Vec3.of(x: 0.0, y: 1.0, z: 0.0),
+                                             c2: F32Vec3.of(x: 0.5, y: 0.0, z: 1.0));
+            this.drawMap(map: t);
+        } else if (this.stage == 87) {
+            if (why.isEmpty()) { why = this.quarters(frame: frame, tl: 0x00ff00, tr: 0xff0000, bl: 0xffffff, br: 0x0000ff); }
+            this.found.add(name: "texture-transform: with matrixAutoUpdate off, the four colours are drawn at their texture's matrix as written, a move of half their width, the quarter turn it was given unused",
+                           why: give why);
+            Shared<Texture> t = fourOf(wrap: Wrapping::Repeat);
+            this.movedMap = Optional::Some(value: copy t);
+            this.drawMap(map: t);
+        } else if (this.stage == 88) {
+            if (why.isEmpty()) { why = this.quarters(frame: frame, tl: 0xff0000, tr: 0x00ff00, bl: 0x0000ff, br: 0xffffff); }
+            this.found.add(name: "texture-transform: the four colours, their texture's transform the identity, are drawn as they are", why: give why);
+            match (this.movedMap) { case Some(value: t): { t.offsetMut() = F32Vec2.of(x: 0.5, y: 0.0); } case None: { } };
+            this.again();
+        } else {
+            if (why.isEmpty()) { why = this.quarters(frame: frame, tl: 0x00ff00, tr: 0xff0000, bl: 0xffffff, br: 0x0000ff); }
+            isize count = 0;
+            string first = this.reported(count: ref count);
+            if (why.isEmpty() && count != 0) { why = "it reported ${count}, the first: " + first; }
+            this.found.add(name: "texture-transform: ...and their texture's offset moved to (0.5, 0) after the render draws them moved at the next, its material's settings written again for its texture's change alone, and the renderer reports nothing",
                            why: give why);
             return true;
         }

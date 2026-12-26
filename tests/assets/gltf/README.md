@@ -1,7 +1,8 @@
 # Khronos' sample models, vendored for the tests
 
-25 of Khronos' glTF sample models, each one feature the loader reads, held by `tests/src/gltf_corpus.kama` (kyoten's
-rendering.md § Decided, 2026-12-21, the owner's "25 in the suite"). Each is from
+26 of Khronos' glTF sample models, each one feature the loader reads, held by `tests/src/gltf_corpus.kama` (kyoten's
+rendering.md § Decided, 2026-12-21, the owner's "25 in the suite", and TextureTransformTest with the texture transform
+on 2026-12-25). Each is from
 [KhronosGroup/glTF-Sample-Assets](https://github.com/KhronosGroup/glTF-Sample-Assets) at commit
 `6927e3f720516e33929f0361d564a2c075f4b3d2`, every form the model comes in, each file its git blob there and unchanged.
 Each folder keeps Khronos' own `LICENSE.md` and `metadata.json`. Every model is under CC0-1.0 or CC-BY-4.0 alone, and
@@ -38,6 +39,7 @@ SimpleSparseAccessor by Marco Hutter, 2017. Each is licensed under
 | SimpleSkin | CC0-1.0 | by Marco Hutter, 2017 | `glTF`, `glTF-Embedded` |
 | SimpleSparseAccessor | CC-BY-4.0 | by Marco Hutter, 2017 | `glTF`, `glTF-Embedded` |
 | SimpleTexture | CC0-1.0 | by Marco Hutter, 2017 | `glTF`, `glTF-Embedded` |
+| TextureTransformTest | CC0-1.0 | by Microsoft, 2018 | `glTF` |
 | Triangle | CC0-1.0 | by Marco Hutter, 2017 | `glTF`, `glTF-Embedded` |
 | TriangleWithoutIndices | CC0-1.0 | by Marco Hutter, 2017 | `glTF`, `glTF-Embedded` |
 | TwoSidedPlane | CC0-1.0 | by Norbert Nopper, 2017 | `glTF` |

@@ -770,10 +770,11 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   where it has one, times its occlusion where it has an `aoMap` or an `aoNode` (below), as three.js r187's
   `BasicLightingModel.indirect` multiplies it. Its nodes are three.js's: the colour setting as the fragment's colour, on
   every mesh's vertex stage. Part 2's golden holds them to the bytes its hand-written WGSL drew. Its settings are its
-  colour, then its `aoMapIntensity` where its `aoMap` is drawn; its maps `map`, then `aoMap`.
+  colour, then its `aoMapIntensity` where its `aoMap` is drawn, then each map's matrix just before the map, `map`, then
+  `aoMap`.
 - **A library material's colour map is `map()`/`mapMut()`, three.js's `map`, an `Optional<Shared<Texture>>`, `None` by
-  default** (§ Textures; kyoten's rendering.md § Decided, 2026-12-22). It is sampled at its texture's channel (§
-  Textures) by its texture's own sampler, and its colour multiplies the material's `color`, as three.js r187's
+  default** (§ Textures; kyoten's rendering.md § Decided, 2026-12-22). It is sampled at its texture's channel, through
+  its texture's transform (§ Textures), by its texture's own sampler, and its colour multiplies the material's `color`, as three.js r187's
   `MaterialNode` (`colorNode.mul( this.getTexture( 'map' ) )`); a `colorNode` takes the place of both, as r187's
   `NodeMaterial`, and the map is then not bound; the vertex colours multiply what that gives. A colour map's
   `colorSpace` is `ColorSpace::SRGB`, as three.js's loaders set one. A change moves `version()` and `graphVersion()`,
@@ -798,7 +799,7 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     maps, each where it has one and no slot's node takes its place, in the order three.js r187 builds them, its
     `NodeMaterial.setup` the colour and then the occlusion, then `MeshStandardNodeMaterial.setupVariants` the metalness
     before the roughness (`MeshStandardNodeMaterial.js:149-162`): `map`, `aoMap`, `metalnessMap`, `roughnessMap` and
-    `emissiveMap`.
+    `emissiveMap`, each map's matrix, `<map>Transform`, just before it.
   - **Its roughness and metalness maps are `roughnessMap()`/`roughnessMapMut()` and
     `metalnessMap()`/`metalnessMapMut()`, three.js's, each an `Optional<Shared<Texture>>`, `None` by default** (kyoten's
     rendering.md § Decided, 2026-12-22, "the other maps following one at a time under three.js' names"). Each is sampled
@@ -855,6 +856,17 @@ kyoten's rendering.md § Decided, 2026-12-22, the texture path's first four ques
     channels moved, as r187's `RenderObject.getMaterialCacheKey` holds each texture's `channel`; r187 reads that key
     only once the material's version moved (`RenderObjects.js:156-158`), where here the channel moving is enough, as a
     texture's other settings are for its group. A program's own `texture(name:, at:)` samples where `at` says;
+  - **its transform, as r187's** (`Texture.js:193-240`; kyoten's rendering.md § Decided, 2026-12-25):
+    `offset()`/`offsetMut()`, (0, 0) by default, `repeat()`/`repeatMut()`, (1, 1), `center()`/`centerMut()`, (0, 0),
+    the point it turns about, and `rotation()`/`rotationMut()`, 0, in radians, counter-clockwise, each an `F32Vec2` but
+    the rotation; `matrixAutoUpdate()`/`matrixAutoUpdateMut()`, true; and `matrix()`/`matrixMut()`, an `F32Mat3`, the
+    identity, which `updateMatrix()` makes from the four as r187's `Matrix3.setUvTransform` makes it, each number as
+    r187 computes it. A library material samples each of its maps at its channel's coordinates times that matrix, as
+    r187's `TextureNode.getTransformedUV` (`this._getMatrixUniform().mul( vec3( uvNode, 1 ) ).xy`), always, as every
+    map of r187's library materials goes through it: the matrix the four make where `matrixAutoUpdate` is on, else
+    `matrix()` as written. Where r187's renderer writes the matrix it makes into `matrix` as each object is drawn, a
+    renderer here writes no texture's settings, so `matrix()` moves only when a program moves it. A program's own
+    `texture(name:, at:)` samples at `at` alone, as r187's texture node given its coordinates does;
   - `generateMipmaps()`/`generateMipmapsMut()`, true by default: its mip levels made where its `minFilter` reads them
     (below); `name()`/`nameMut()`, "" by default, which moves nothing.
 - **Its image is its `TextureSource`, three.js's `Source`:** `source()`; `image()`, an `Optional<Image>`, and
@@ -892,7 +904,8 @@ kyoten's rendering.md § Decided, 2026-12-22, the texture path's first four ques
 - **A material's group binds its textures as its WGSL declares them** (§ The compiler), its `i`th at 1 + 2i and its
   sampler at 2 + 2i. A renderer makes group 1's layout and the pipeline layout over it once for each number of textures
   a material binds, and makes a material's group again on its device when its version moved, when one of its textures'
-  settings or images changed, or when the number it binds did.
+  settings or images changed, or when the number it binds did. Its settings are then read and written again too, since
+  they hold each texture's matrix, so a texture's transform moved after a draw draws at the next.
 
 ## Typed nodes
 
@@ -917,7 +930,7 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
   - a number on either side (`0.5 * x`, `x + 1.0`).
 
   A float in a colour's place, or a vec4 used as a vec3, does not compile.
-- **Parts:** a vector's `x()`, `y()` and `z()`, and a vec4's `xy()`, `xyz()` and `w()`.
+- **Parts:** a vector's `x()`, `y()` and `z()`, a vec3's `xy()`, and a vec4's `xy()`, `xyz()` and `w()`.
 - **Made from numbers and parts:** `constant(value:)`, `vec2(x:, y:)`, `vec3(x:, y:, z:)` and `vec4(xyz:, w:)`.
 - **WGSL's built-ins, typed:**
   - `dot(a:, b:)`, `cross(a:, b:)` and `normalize(v:)` on vectors;
@@ -1057,10 +1070,12 @@ the material's nodes: `vertexPosition(node:)` and `fragmentColor(node:)`, as TSL
   once, where r187 warns, and the WGSL is still the material's;
 - **group 1, the material's settings and its textures:** one uniform block, `material`, which both stages may read, and
   each texture with its sampler, which a fragment stage samples.
-  - `MaterialSettings` declares each setting with its value: `addFloat`, `addVec3` and `addColor` (linear).
-  - It lays the block out by WGSL's rules for the uniform address space: an f32 on 4 bytes, a vec3f on 16, the block a
-    multiple of 16 and never empty.
-  - A material's nodes read a setting with `uniformFloat(name:)` and `uniformVec3(name:)`.
+  - `MaterialSettings` declares each setting with its value: `addFloat`, `addVec3`, `addColor` (linear) and `addMat3`.
+  - It lays the block out by WGSL's rules for the uniform address space: an f32 on 4 bytes, a vec3f on 16, a mat3x3f on
+    16 and 48 long, each column a vec3f and 4 bytes of padding, the block a multiple of 16 and never empty.
+  - A material's nodes read a setting with `uniformFloat(name:)`, `uniformVec3(name:)` and `uniformMat3(name:)`.
+  - A library material declares each map's texture's matrix (§ Textures) as `<map>Transform`, a mat3x3f, the name
+    r187's `WebGLRenderer` gives it (`mapTransform`, `aoMapTransform`), just before the map itself.
   - `addTexture(name:, texture:)` declares a texture, a `Shared<Texture>` (§ Textures), and `textureCount()`,
     `textureNameAt(i:)` and `textureAt(i:)` read them back. The `i`th declared is written after the block,
     `@group(1) @binding(1 + 2i) var <name>: texture_2d<f32>;`, and its sampler, `<name>_sampler`, at `2 + 2i`, every one
@@ -1448,9 +1463,18 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     each map reads its bytes as glTF means them (the owner, kyoten's rendering.md § Decided, 2026-12-23), where r187
     shares one `Texture` in sRGB; and one image and sampler on two sets is two `Texture`s sharing its source, as r187
     clones one for a set past 0. The image is the texture's `source`, the one glTF gives a client that reads none of its
-    extensions. A map of another image, of a PNG that does not decode, of a `texCoord` no `uint32` holds, or under a
-    `KHR_texture_transform` the file lists in `extensionsUsed`, where r187 reads one, is no map, and `notDrawn()` lists
-    it, as it lists every other map, a PNG that does not decode `IMAGE_DATA_INVALID` at the image in `issues()`;
+    extensions. **A map under a `KHR_texture_transform` the file lists in `extensionsUsed`** is drawn through it, as
+    r187's `extendTexture` sets it on the map's texture (`GLTFLoader.js:2091-2150`; kyoten's rendering.md § Decided,
+    2026-12-25): its `offset` the texture's `offset`, its `scale` its `repeat`, its `rotation` its `rotation`, and, where
+    it gives a rotation, glTF's T * R * S its `matrix`, `matrixAutoUpdate` off, where three.js makes T * S * R; its
+    `texCoord` the texture's channel in place of the map's. One image, sampler, colour space, set and transform is one
+    `Texture`, so a transform that changes nothing keeps the map's texture, as r187's return for one does (issue
+    #21819), and two transforms of one image two `Texture`s sharing its source, where r187 clones one for each map. A
+    file that requires it is read. One it does not list is not read, as r187 reads none. A map of another image, of a
+    PNG that does not decode, of a `texCoord` no `uint32` holds, or through a listed transform whose `offset` or
+    `scale` is not 2 numbers, which `issues()` names as glTF-Validator does, or whose number is past float32's range,
+    is no map, and `notDrawn()` lists it, as it lists every other map, a PNG that does not decode
+    `IMAGE_DATA_INVALID` at the image in `issues()`;
   - **`defaultMaterial()`:** glTF's default material, `Standard`, as three.js's `createDefaultMaterial` makes it (white,
     metalness 1, roughness 1, no emission, front faces), one for the file, which every primitive naming no material
     draws. `None` when every primitive names one;
@@ -2206,7 +2230,7 @@ Firefox's WebGPU does.
   - `wgslNumber`: the shortest digits; 1,043,716 float32s, every 4,099th of each sign, reading back as themselves directly
     and through a float64; `7.038531e-26` written with its float64 digits; an infinity and a NaN refused;
   - `MaterialSettings`: the uniform layout, each value's bits at its offset, an empty block's 16 bytes, two floats side by
-    side;
+    side, and a mat3's columns each on 16 bytes;
   - every node an operator, a built-in or a typed function makes carrying its node type's WGSL type, and the node types
     WGSL's own;
   - `MeshBasicMaterial`'s module through the `Material` contract, and its settings the linear colour;
@@ -2563,9 +2587,11 @@ Firefox's WebGPU does.
   map both the roughness and the metalness map, one `Texture` in no colour space, and TwoSidedPlane's; one image and
   sampler as both kinds of map a `Texture` for each colour space, of one source; an emissive map its `emissiveMap` in
   sRGB, one `Texture` with a base color map of its image and sampler and a `Texture` of its own beside a
-  metallic-roughness map's; a JPEG's map, a TEXCOORD_1's, one under a listed `KHR_texture_transform`, first among its
-  extensions or not, one of a PNG that does not decode, of each kind, and each other map still listed, and one under an
-  unlisted transform drawn; a PNG that does not decode `IMAGE_DATA_INVALID` at its image, once, named by a base color,
+  metallic-roughness map's; a JPEG's map, one of a PNG that does not decode, of each kind, and each other map still
+  listed; a map under a listed `KHR_texture_transform` drawn through it, of each kind, first among its extensions or
+  not, its numbers, its rotation's matrix, its `texCoord`, the textures it shares and keeps apart, TextureTransformTest's
+  nine maps, and one through a transform the renderer cannot draw still listed; one under an unlisted transform drawn
+  without it; a PNG that does not decode `IMAGE_DATA_INVALID` at its image, once, named by a base color,
   a metallic-roughness or an emissive map; and a texture's and an
   image's name read as strings); `glTF cameras:`, `glTF lights:` and `glTF view:` (a
   node's camera and light, `tests/src/gltf_cameras_lights.kama`: a node that is its camera or its light, a `Group` of a
@@ -2603,7 +2629,8 @@ Firefox's WebGPU does.
   aside, lit by the sky alone, and one with no normals, lit by the sun too, each by the stand-in of its own layout).
 - **A texture and a material's map, `texture:`, `texture-maps:`, `color-space:` and `mipmaps:`**
   (`tests/src/textures.kama`; kyoten's rendering.md § Decided, 2026-12-22): a `Texture`'s defaults, each setting's pair
-  and its version, two textures of one source, a map's default and its two numbers, a `MeshStandardMaterial`'s
+  and its version, its transform's defaults, pairs and version, `updateMatrix` held to r187's numbers, two textures of
+  one source, each library map sampled through its texture's matrix, a map's default and its two numbers, a `MeshStandardMaterial`'s
   roughness and metalness maps, their defaults, each set alone, their numbers, their bindings after `map` and alone, the
   channel each reads and a slot's node in each one's place, its emissive map, its default, set alone, its numbers, its
   binding after the roughness map and alone, the emissive times its intensity times the map, and an `emissiveNode` in
@@ -2623,10 +2650,14 @@ Firefox's WebGPU does.
   drawing nothing laid out another way and reported once, and uploaded and let go again once given a new image; and a
   lit orange `MeshStandardMaterial` whose roughness and metalness maps are one texel of three unlike channels, within a
   step of the same material with no maps and the values they make of its settings; and an unlit black one whose
-  emissive map is a texel in sRGB, within a step of the same with no map and the product as its emissive.
+  emissive map is a texel in sRGB, within a step of the same with no map and the product as its emissive; and a
+  material's settings grown after a render drawn at the next; and the four colours through a texture's transform: its
+  offset moving them half their width, a repeat of (2, 2) drawn byte for byte as uvs from 0 to 2, a quarter turn about
+  the middle drawn counter-clockwise, a matrix written with `matrixAutoUpdate` off drawn as written, and an offset
+  moved after a render drawn at the next.
 - **Khronos' sample models, `glTF corpus:`** (`tests/src/gltf_corpus.kama`; kyoten's rendering.md § Decided,
-  2026-12-21). Twenty-five models of glTF-Sample-Assets, one for each feature the loader reads, are kept in every form
-  Khronos gives, 57 files in `tests/assets/gltf/<model>/<form>/`, with each model's licence and its credits in that
+  2026-12-21). Twenty-six models of glTF-Sample-Assets, one for each feature the loader reads, TextureTransformTest
+  since 2026-12-25, are kept in every form Khronos gives, 58 files in `tests/assets/gltf/<model>/<form>/`, with each model's licence and its credits in that
   folder's `README.md`. Each file is read through `load(path:)` with its notes checked and is held to its record,
   `<model>/<form>.txt`:
   - its issues, each a line `issue <pointer> <code> <severity>` (`byte <offset>` for a .glb's framing), or its
@@ -2646,7 +2677,7 @@ Firefox's WebGPU does.
     - the `UNUSED_OBJECT` the npm build names at the accessors of `EXT_mesh_gpu_instancing`, which its source at
       40a561d reads.
   - The gate holds every model file there to being a passing case of each leg, and every record to a form's folder.
-  - The other 92 models of glTF-Sample-Assets are run by hand at a readying, as the mutations are.
+  - The other 91 models of glTF-Sample-Assets are run by hand at a readying, as the mutations are.
 - **GFX-21's first part, an engine's instances in a flat scene, on each leg's GPU** (`tests/src/flat.kama`), in a
   scene's own flat scene beside its tree, a unit box seen from 4 away at 50 degrees across 64 x 48. A program's own
   material shows how far its object moved since the previous frame, the world matrix's origin less

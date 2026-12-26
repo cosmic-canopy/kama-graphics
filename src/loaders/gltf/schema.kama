@@ -719,13 +719,13 @@ type value GltfTextureTransformJson {
     public ctor make() { }
 }
 
-// A texture map's `KHR_texture_transform`, as its map's extensions read it: its set, where it gives one, its offset and
-// scale, read for how many numbers the file gives each alone until texture maps are drawn transformed (kyoten's
-// rendering.md § Decided, 2026-12-22, the owner's "Name it now"), and its own extensions' names, as glTF-Validator
-// reads `extensions` within each extension it loads.
+// A texture map's `KHR_texture_transform`, as its map's extensions read it: its set, its offset, its rotation and its
+// scale, each where it gives it, the numbers the map is drawn at (kyoten's rendering.md § Decided, 2026-12-25), and
+// its own extensions' names, as glTF-Validator reads `extensions` within each extension it loads.
 @generate(Deserializable)
 type resource GltfMapTransformJson {
     @field Optional<DynamicArray<float64>> offset = Optional::None;
+    @field Optional<float64> rotation = Optional::None;
     @field Optional<DynamicArray<float64>> scale = Optional::None;
     @field Optional<int64> texCoord = Optional::None;
     @field(name: "extensions") Optional<GltfExtensionNamesJson> extensionNames = Optional::None;
@@ -733,9 +733,10 @@ type resource GltfMapTransformJson {
     public ctor make() { }
 
     public const fn Optional<int64> coordOf() { return this.texCoord; }
-    // How many numbers it gives its `offset`, and its `scale`, where it gives it.
-    public const fn Optional<isize> offsetCount() { return match (this.offset) { case Some(value: l): Optional::Some(value: l.length()); case None: Optional::None; }; }
-    public const fn Optional<isize> scaleCount() { return match (this.scale) { case Some(value: l): Optional::Some(value: l.length()); case None: Optional::None; }; }
+    // Its `offset`, `rotation` and `scale` as the file gives them, None where it gives none.
+    public const fn Optional<DynamicArray<float64>> offsetGiven() { return copy this.offset; }
+    public const fn Optional<float64> rotationGiven() { return this.rotation; }
+    public const fn Optional<DynamicArray<float64>> scaleGiven() { return copy this.scale; }
     // Its extensions' names, each once in the order the file first gives it, none where it has none.
     public const fn DynamicArray<GltfExtensionName> extensionNameList() {
         return match (this.extensionNames) { case Some(value: e): e.nameList(); case None: DynamicArray.empty(); };
@@ -751,22 +752,52 @@ type value GltfDataTextureExtensionsJson {
     public ctor make() { }
 }
 
-// A texture map's `extensions`: its `KHR_texture_transform`'s set and its own extensions' names, and its members'
-// names, each once in the order the file first gives it. Read by hand for its names, as the derived reader reads it: an
-// error in an extension given with its name, and each other member skipped, a skip that fails ending the read.
+// A texture map's `KHR_texture_transform`, as its map keeps it: its set, offset, rotation and scale, each where it
+// gives it, and its own extensions' names. A map holds it behind one pointer, so a material's two dozen maps cost
+// the readers that hold them by value a pointer each, on the web's 256 KiB stack, which nothing bounds (kyoten's
+// KY-22).
+type resource GltfMapTransformGiven {
+    Optional<int64> set = Optional::None;
+    Optional<DynamicArray<float64>> offsetList = Optional::None;
+    Optional<float64> turn = Optional::None;
+    Optional<DynamicArray<float64>> scaleList = Optional::None;
+    DynamicArray<GltfExtensionName> names = DynamicArray.empty();
+
+    public ctor of(Optional<int64> set, Optional<DynamicArray<float64>> offset, Optional<float64> rotation,
+                   Optional<DynamicArray<float64>> scale, DynamicArray<GltfExtensionName> names) {
+        this.set = set;
+        this.offsetList = give offset;
+        this.turn = rotation;
+        this.scaleList = give scale;
+        this.names = give names;
+    }
+
+    public const fn Optional<int64> coord() { return this.set; }
+    public const fn Optional<DynamicArray<float64>> offset() { return copy this.offsetList; }
+    public const fn Optional<float64> rotation() { return this.turn; }
+    public const fn Optional<DynamicArray<float64>> scale() { return copy this.scaleList; }
+    public const fn Optional<isize> offsetCount() { return lengthOf(list: this.offsetList); }
+    public const fn Optional<isize> scaleCount() { return lengthOf(list: this.scaleList); }
+    public const fn DynamicArray<GltfExtensionName> nameList() { return copy this.names; }
+}
+
+// A texture map's `extensions`: its `KHR_texture_transform`, where it gives one, and its members' names, each once in
+// the order the file first gives it. Read by hand for its names, as the derived reader reads it: an error in an
+// extension given with its name, and each other member skipped, a skip that fails ending the read.
 type resource GltfTextureInfoExtensionsJson implements Deserializable<This>, Copyable<This>(bare: copy) {
-    Optional<int64> transformSet = Optional::None;
-    Optional<isize> offsetLength = Optional::None;
-    Optional<isize> scaleLength = Optional::None;
-    DynamicArray<GltfExtensionName> transformNames = DynamicArray.empty();
+    Optional<Owned<GltfMapTransformGiven>> transform = Optional::None;
     DynamicArray<GltfExtensionName> names = DynamicArray.empty();
 
     public ctor make() { }
     public ctor copy(ref This source) {
-        this.transformSet = source.transformSet;
-        this.offsetLength = source.offsetLength;
-        this.scaleLength = source.scaleLength;
-        this.transformNames = copy source.transformNames;
+        match (source.transform) {
+            case Some(value: t): {
+                Owned<GltfMapTransformGiven> box = new GltfMapTransformGiven.of(set: t.coord(), offset: t.offset(),
+                    rotation: t.rotation(), scale: t.scale(), names: t.nameList());
+                this.transform = Optional::Some(value: give box);
+            }
+            case None: { }
+        };
         this.names = copy source.names;
     }
 
@@ -787,10 +818,10 @@ type resource GltfTextureInfoExtensionsJson implements Deserializable<This>, Cop
                 Result<GltfMapTransformJson, Owned<Error>> got = GltfMapTransformJson.deserialize(r: r);
                 match (give got) {
                     case Ok(value: v): {
-                        out.transformSet = v.coordOf();
-                        out.offsetLength = v.offsetCount();
-                        out.scaleLength = v.scaleCount();
-                        out.transformNames = v.extensionNameList();
+                        Owned<GltfMapTransformGiven> box = new GltfMapTransformGiven.of(set: v.coordOf(),
+                            offset: v.offsetGiven(), rotation: v.rotationGiven(), scale: v.scaleGiven(),
+                            names: v.extensionNameList());
+                        out.transform = Optional::Some(value: give box);
                     }
                     case Err(error: e): { failed = Optional::Some(value: give e); }
                 };
@@ -813,17 +844,41 @@ type resource GltfTextureInfoExtensionsJson implements Deserializable<This>, Cop
     public const fn DynamicArray<GltfExtensionName> nameList() { return copy this.names; }
 
     // Its `KHR_texture_transform`'s `texCoord`, None where it has no transform or the transform gives none.
-    public const fn Optional<int64> transformCoord() { return this.transformSet; }
+    public const fn Optional<int64> transformCoord() {
+        return match (this.transform) { case Some(value: t): t.coord(); case None: Optional::None; };
+    }
     // How many numbers its `KHR_texture_transform` gives its `offset`, and its `scale`, where it gives it.
-    public const fn Optional<isize> transformOffsetCount() { return this.offsetLength; }
-    public const fn Optional<isize> transformScaleCount() { return this.scaleLength; }
+    public const fn Optional<isize> transformOffsetCount() {
+        return match (this.transform) { case Some(value: t): t.offsetCount(); case None: Optional::None; };
+    }
+    public const fn Optional<isize> transformScaleCount() {
+        return match (this.transform) { case Some(value: t): t.scaleCount(); case None: Optional::None; };
+    }
+    // Its `KHR_texture_transform`'s `offset`, `rotation` and `scale` as the file gives them, None where it has no
+    // transform or the transform gives none.
+    public const fn Optional<DynamicArray<float64>> transformOffset() {
+        return match (this.transform) { case Some(value: t): t.offset(); case None: Optional::None; };
+    }
+    public const fn Optional<float64> transformRotation() {
+        return match (this.transform) { case Some(value: t): t.rotation(); case None: Optional::None; };
+    }
+    public const fn Optional<DynamicArray<float64>> transformScale() {
+        return match (this.transform) { case Some(value: t): t.scale(); case None: Optional::None; };
+    }
     // Its `KHR_texture_transform`'s own extensions' names, none where it has no transform or the transform gives none.
-    public const fn DynamicArray<GltfExtensionName> transformNameList() { return copy this.transformNames; }
+    public const fn DynamicArray<GltfExtensionName> transformNameList() {
+        return match (this.transform) { case Some(value: t): t.nameList(); case None: DynamicArray.empty(); };
+    }
+}
+
+// How many numbers `list` holds, where it is given.
+fn Optional<isize> lengthOf(const ref Optional<DynamicArray<float64>> list) {
+    return match (list) { case Some(value: l): Optional::Some(value: l.length()); case None: Optional::None; };
 }
 
 // A material's `textureInfo`: the texture it names, which glTF requires, the TEXCOORD set it reads, 0 where it gives
 // none, and its `KHR_texture_transform`'s set (kyoten's rendering.md § Decided, 2026-12-18, the owner's entry on
-// reading texCoord now). A normal map's `scale` is read with the step that draws it (the owner's entry of 2026-12-17
+// reading texCoord now), offset, rotation and scale (2026-12-25). A normal map's `scale` is read with the step that draws it (the owner's entry of 2026-12-17
 // on naming a texture map now), and an occlusion map's `strength` by `GltfOcclusionTextureInfoJson`.
 @generate(Deserializable)
 type resource GltfTextureInfoJson implements Copyable<This>(bare: copy) {
@@ -856,6 +911,17 @@ type resource GltfTextureInfoJson implements Copyable<This>(bare: copy) {
     }
     public const fn Optional<isize> transformScaleCount() {
         return match (this.extensions) { case Some(value: e): e.transformScaleCount(); case None: Optional::None; };
+    }
+    // Its `KHR_texture_transform`'s `offset`, `rotation` and `scale` as the file gives them, None where it has no
+    // transform or the transform gives none.
+    public const fn Optional<DynamicArray<float64>> transformOffset() {
+        return match (this.extensions) { case Some(value: e): e.transformOffset(); case None: Optional::None; };
+    }
+    public const fn Optional<float64> transformRotation() {
+        return match (this.extensions) { case Some(value: e): e.transformRotation(); case None: Optional::None; };
+    }
+    public const fn Optional<DynamicArray<float64>> transformScale() {
+        return match (this.extensions) { case Some(value: e): e.transformScale(); case None: Optional::None; };
     }
     // Its extensions' names, each once in the order the file first gives it, none where it has none.
     public const fn DynamicArray<GltfExtensionName> extensionNameList() {

@@ -5,6 +5,26 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a texture's transform, as three.js r187's, and every library map drawn through it** (the owner, kyoten's
+  rendering.md § Decided, 2026-12-25, "Always, as three.js"): `offset()`, `repeat()`, `center()` and `rotation()`,
+  `matrixAutoUpdate()` and `matrix()`, each with its `…Mut()`, and `updateMatrix()`, r187's `Matrix3.setUvTransform`.
+  Each library map is sampled at its channel's coordinates times its texture's matrix, declared in the material's
+  settings as `<map>Transform`, a mat3x3f just before the map, the identity by default, so a material that moves none
+  draws as before. `MaterialSettings.addMat3`, `NodeBuilder.uniformMat3` and `Vec3Node.xy()` are new. A program's
+  own `texture(name:, at:)` samples at `at` alone.
+- **Changed: a material's settings are read and written again when one of its textures changed,** not only when its
+  version moved, since they hold each texture's matrix: a texture's transform moved after a render draws at the next.
+- **Added: the glTF loader reads `KHR_texture_transform`, and a file that requires it,** as r187's `extendTexture` sets
+  it on the map's texture where the file lists it in `extensionsUsed`: its `offset`, its `scale` as the texture's
+  `repeat`, its `rotation`, and with a rotation glTF's T * R * S as its `matrix`, `matrixAutoUpdate` off; its
+  `texCoord` the texture's channel in place of the map's. Each `Texture` the loader makes is one image, sampler,
+  colour space, set and transform, so a transform that changes nothing keeps the map's, as r187's issue #21819 return
+  keeps it, and another transform of one image is a `Texture` over its source. A map through a listed transform whose
+  `offset` or `scale` is not two numbers, which `issues()` still names, or whose number is past float32's range, is
+  no map and stays listed in `notDrawn()`, where a map under any listed transform was before. Each map holds its
+  transform behind one pointer, so a debug web build's material readers take 17 KB less of its 256 KiB stack than
+  before, where the numbers held in each map took 21 KB more and overflowed it under the tests. Khronos'
+  TextureTransformTest joins the vendored models.
 - **Fixed: a material whose settings grow after a render draws them at the next:** its settings' buffer was made at
   their first size and written again in place, so a `MeshStandardMaterial` drawn with no `aoMap` and given one after,
   its `aoMapIntensity` taking its settings from 48 bytes to 64, drew unoccluded. A buffer of their size is made in its

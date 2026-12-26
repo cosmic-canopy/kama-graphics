@@ -1405,6 +1405,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   § Decided, 2026-12-16). Off, for a model placed in a program's own scene such as a prop, a node is built as if it had
   no camera, or no light: `cameras()` or `directionalLights()` is empty and no camera or light takes a name. The file's
   cameras and lights are checked either way, so a file loads alike with them on or off.
+- **`GLTFLoader.loadTextures()` says whether a file's texture maps are made,** each map's image decoded and set on its
+  material as a `Texture`: true by default, as every peer draws them, and off (`loadTexturesMut() = false`) for a read
+  that draws none, a server's or one for colliders alone (kyoten's rendering.md § Decided, 2026-12-26). Off, no image
+  is decoded and no material holds a map, as Godot's `HANDLE_BINARY_IMAGE_MODE_DISCARD_TEXTURES` leaves a material
+  none, and each map the library would have drawn is in `notDrawn()` as `NotLoaded`. The file is checked alike, its
+  images' headers read, but a PNG that does not decode is not found, since no decode reads it.
 - **`GLTF.cameras()` and `directionalLights()` list the cameras and the suns the file's scenes hold,** one for each node
   that uses one, a copy included, in each scene that holds the node, in the walk's order, as glTFast's
   `SceneInstance.Cameras` and `Lights` and Filament's `getCameraEntities()` and `getLightEntities()` list them. Each
@@ -1578,7 +1584,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   reads does. **An unlit material names its alpha mode and a base color map not drawn alone:** its other texture maps
   and material extensions, which the unlit model ignores, are drawn as the file means them, r187 drawing none of them
   on a `MeshBasicMaterial` (`GLTFLoader.js:3690-3700`, `:3772-3809`) and Filament none of the extensions' lobes. A
-  camera or light `loadCameras()` or `loadLights()` turned off is not listed. Each item is a `GLTFNotDrawn`:
+  camera or light `loadCameras()` or `loadLights()` turned off is not listed; a texture map `loadTextures()` turned off
+  is, as `NotLoaded`. Each item is a `GLTFNotDrawn`:
   - **`item()`, what it is, typed, a `GLTFUndrawn`,** with the file's index of it: `OrthographicCamera`, its
     `GLTFOrthographic` projection (`xmag`, `ymag`, `znear`, `zfar`); `PointLight` and `SpotLight`, its `GLTFPunctual`
     (`color`, linear, `intensity` and `range`, `None` where it reaches to infinity, white at 1 where the file gives
@@ -1599,7 +1606,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `material-specgloss`, `transmission` (a transmission, a volume or a diffuse transmission), `skinning` or `clips`;
   - **`what()` and `message()`:** "an orthographic camera" or "a material's KHR_materials_clearcoat", and the line the
     loader prints for it,
-    `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`.
+    `glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`, and for a map not loaded
+    `glTF: <pointer>, <what>, is read but not drawn, its image not decoded (GLTFLoader.loadTextures() is off)`;
+  - **`reason()`, why it is not drawn, a `GLTFUndrawnReason`:** `NotYet`, its FEATURES row still to come, or
+    `NotLoaded`, a texture map the library draws whose image `loadTextures()` off left undecoded. A map the library
+    does not draw, a normal map or a JPEG's, is `NotYet` either way.
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
   once, at its JSON pointer, or a .glb's framing at its byte, as glTF-Validator would report it (its `main` at 40a561d;
   kyoten's rendering.md § Decided, 2026-12-16), so an author finds the same issue in the validator's report. So far a

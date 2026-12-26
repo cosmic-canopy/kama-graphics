@@ -5,6 +5,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `GLTFLoader.loadTextures()`, a read that decodes no image** (GFX-2; kyoten's content-delivery-tool.md
+  § Decided, 2026-12-25, question 47, and rendering.md § Decided, 2026-12-26): true by default. Off, for a read that
+  draws none, a server's or one for colliders alone, no image is decoded and no material holds a map, as Godot's
+  `HANDLE_BINARY_IMAGE_MODE_DISCARD_TEXTURES` leaves a material none, and each map the library would have drawn is in
+  `notDrawn()` at its pointer. `GLTFNotDrawn.reason()`, a `GLTFUndrawnReason`, says why one is not drawn: `NotYet`, or
+  `NotLoaded`, a map `loadTextures()` off left unmade, whose `message()` says its image was not decoded. The file is
+  checked alike, its images' headers read, but a PNG that does not decode is not found, since no decode reads it.
 - **Added: `GLTFDocument.files()`, the files a glTF document names** (GFX-24; kyoten's content-delivery-tool.md
   § Decided, 2026-12-25, question 49): each buffer's and each image's path as `parse` asks its resolver for it,
   percent-decoded, its buffers' first, each once, where it is first named, so a build lists and hashes a `.gltf`'s files

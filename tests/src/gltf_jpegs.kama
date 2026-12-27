@@ -9,6 +9,7 @@
 // - ...and so it is where the program keeps the scene alone, the `GLTF` dropped as soon as it was read and never asked;
 // - on the web alone, where a JPEG can fail after the file is read, one the browser refuses: `imagesPending()` finds it,
 //   IMAGE_DATA_INVALID at its image, once, and prints it as the loader prints the others (tools/test.sh counts the line),
+//   or does not where the loader was told to print nothing,
 //   and its quad is drawn as the same quad with no map, byte for byte, the renderer naming it once too.
 
 import {
@@ -123,7 +124,7 @@ unsafe fn void gltfJpegCases(ref Verdicts found) {
               why: give refused);
 }
 
-// A file's quad under a sun, its base color map the JPEG `fourJpeg`, sampled nearest.
+// A file's quad under a sun, its base color map the JPEG `fourJpeg`, sampled nearest, its image the second of two.
 unsafe fn DynamicArray<uint8> quadFile() {
     Bin bin = Bin.make();
     DynamicArray<float32> corners = DynamicArray.empty();
@@ -139,9 +140,10 @@ unsafe fn DynamicArray<uint8> quadFile() {
     isize uv = bin.floats(values: gltfUvs(), shape: "VEC2", size: 2);
     isize index = bin.u16s(values: order, shape: "SCALAR", size: 1, normalized: false);
     isize four = bin.rawView(data: fourJpeg(), members: "");
+    string uri = "data:image/jpeg;base64," + fourJpegText();
     return bin.file(rest: "\"materials\": [{\"pbrMetallicRoughness\": {\"metallicFactor\": 0.0, \"roughnessFactor\": 0.5, \"baseColorTexture\": {\"index\": 0}}}], "
-        + "\"textures\": [{\"source\": 0, \"sampler\": 0}], \"samplers\": [{\"magFilter\": 9728, \"minFilter\": 9728}], "
-        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/jpeg\"}], "
+        + "\"textures\": [{\"source\": 1, \"sampler\": 0}], \"samplers\": [{\"magFilter\": 9728, \"minFilter\": 9728}], "
+        + "\"images\": [{\"uri\": \"" + uri + "\"}, {\"bufferView\": ${four}, \"mimeType\": \"image/jpeg\"}], "
         + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${pos}, \"NORMAL\": ${nrm}, \"TEXCOORD_0\": ${uv}}, \"indices\": ${index}, \"material\": 0}]}], "
         + "\"nodes\": [{\"mesh\": 0}], \"scenes\": [{\"nodes\": [0]}]");
 }
@@ -179,6 +181,7 @@ type resource GltfJpegRun {
     Device device;
     Queue queue;
     Optional<GLTF> file = Optional::None;
+    Optional<GLTF> quiet = Optional::None;  // another read of it, told to print nothing
     Optional<Renderer> renderer = Optional::None;
     Optional<Shared<Scene>> scene = Optional::None;
     Optional<Shared<PerspectiveCamera>> camera = Optional::None;
@@ -219,17 +222,21 @@ type resource GltfJpegRun {
         this.scene = Optional::Some(value: give s);
         this.began = monotonicNow();
     }
-    // The scene of `file`'s own quad, its GLTF kept or dropped here.
-    unsafe fn void showFile(bool keep, bool printing) {
+    // `quadFile()` read, its notices printed or not.
+    unsafe fn Optional<GLTF> readFile(bool printing) {
         GLTFLoader loader = GLTFLoader.make();
         loader.printNoticesMut() = printing;
         NoFiles none = NoFiles.make();
         DynamicArray<uint8> bytes = quadFile();
         Result<GLTF, GLTFError> r = loader.parse(bytes: bytes.view(), resolver: none);
-        Optional<GLTF> model = match (give r) {
+        return match (give r) {
             case Ok(value: g): Optional::Some(value: give g);
             case Err(error: e): { this.note(more: "it was refused: " + e.message() + "; "); := Optional::None; }
         };
+    }
+    // The scene of its quad, its GLTF kept or dropped here.
+    unsafe fn void showFile(bool keep, bool printing) {
+        Optional<GLTF> model = this.readFile(printing: printing);
         Shared<Scene> s = new Scene.make();
         match (model) {
             case Some(value: g): {
@@ -341,7 +348,11 @@ type resource GltfJpegRun {
             return false;
         }
         if (this.stage == 3 || this.stage == 5 || this.stage == 7 || this.stage == 9) {
-            if (this.stage == 7) { this.pendingNow(listed: ref listed, issues: ref issues); }
+            if (this.stage == 7) {
+                this.pendingNow(listed: ref listed, issues: ref issues);
+                isize left = match (this.quiet) { case Some(value: g): g.imagesPending(); case None: 0; };
+                if (left > 0 && this.patient()) { return false; }
+            }
             if (this.drawn()) { this.stage = this.stage + 1; }
             return false;
         }
@@ -360,6 +371,7 @@ type resource GltfJpegRun {
             if (!browserDecodes()) { return true; }
             refuseImages(on: true);
             this.showFile(keep: true, printing: true);
+            this.quiet = this.readFile(printing: false);
             isize n = this.pendingNow(listed: ref listed, issues: ref issues);
             this.note(more: (n == 1 ? "" : "${n} are on their way as it is read; ") + expect(got: issues, want: ""));
             this.stage = 7;
@@ -369,9 +381,14 @@ type resource GltfJpegRun {
             refuseImages(on: false);
             isize n = this.pendingNow(listed: ref listed, issues: ref issues);
             n = this.pendingNow(listed: ref listed, issues: ref issues);
+            // the quiet one's, found and not printed
+            string named = "";
+            match (this.quiet) { case Some(value: g): { named = issuesNamed(g: g, code: "IMAGE_DATA_INVALID"); } case None: { } };
+            this.quiet = Optional::None;
+            this.note(more: expect(got: named, want: issues));
             string first = "";
             isize told = this.reported(first: ref first);
-            this.note(more: (n == 0 ? "" : "${n} are still on their way; ") + expect(got: issues, want: "/images/0 Error its JPEG does not decode: image data")
+            this.note(more: (n == 0 ? "" : "${n} are still on their way; ") + expect(got: issues, want: "/images/1 Error its JPEG does not decode: image data")
                           + (told == 1 ? "" : "the renderer reported ${told}; ")
                           + expect(got: first, want: "a texture's image did not decode, so it is drawn as one white texel: image data"));
             this.kept = give frame;

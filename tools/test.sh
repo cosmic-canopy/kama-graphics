@@ -221,7 +221,7 @@ refusalsPrinted() {
         -e '@kama/graphics: glTF: /extensions/KHR_lights_punctual/lights/0, a point light, is read but not drawn yet (FEATURES: light-point)' \
         -e '@kama/graphics: glTF: /meshes/0/primitives/0/attributes/POSITION, its accessor has no min and max, which glTF requires of a POSITION (glTF-Validator: MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS, Error)' \
         "$log" || true)"
-    came="$(grep -cxF '@kama/graphics: glTF: /images/0, its JPEG does not decode: image data (glTF-Validator: IMAGE_DATA_INVALID, Error)' "$log" || true)"
+    came="$(grep -cxF '@kama/graphics: glTF: /images/1, its JPEG does not decode: image data (glTF-Validator: IMAGE_DATA_INVALID, Error)' "$log" || true)"
     if [ "$renders" = 1 ] && [ "$adds" = 5 ] && [ "$materials" = 1 ] && [ "$lights" = 1 ] && [ "$scaled" = 1 ] && [ "$placed" = 2 ] && [ "$pipelines" = 1 ] \
             && [ "$notices" = $((5 + late)) ] && [ "$lines" = 5 ] && [ "$came" = "$late" ]; then
         echo "ok   each refused misuse was printed once, and none by the renderer told not to print, and the glTF loader's four notices and one issue once each, and none by a loader told not to ($leg)"

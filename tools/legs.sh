@@ -141,15 +141,25 @@ buildNative() {
 
 # The web build, debug unless the first argument says release: a wasm release runs Closure over the page's JS since kama
 # 0.9.966 (KR-289), and the gate runs both (kyoten's rendering.md § Decided, 2026-11-17).
+#
+# It keeps the seconds it took, webSeconds_<mode>, for runKama: `kama run` builds the page again before it opens the
+# browser, and kama hands emcc a debug build's every file at once and keeps none (kyoten's KY-102), 197 of them one after
+# another, 250 s on the Linux box and near all of a run's 300.
+webSeconds_debug=0
+webSeconds_release=0
 buildWeb() {
-    local mode="${1:-debug}" flag=""
+    local mode="${1:-debug}" flag="" began
     [ "$mode" = release ] && flag="--release"
+    began="$(date +%s)"
     if ! "$KAMA" build tests/kama.json $flag --target WASM -o "tests/out/web-$mode/graphicstests.html" \
             > "tests/out/build-web-$mode.log" 2>&1; then
         tail -20 "tests/out/build-web-$mode.log"
         return 1
     fi
+    if [ "$mode" = release ]; then webSeconds_release=$(( $(date +%s) - began )); else webSeconds_debug=$(( $(date +%s) - began )); fi
 }
+# How long a run of the tests program's web build may take: 300 s for the browser, and what the same build took above.
+runBound() { if [ "${1:-debug}" = release ]; then echo $((300 + webSeconds_release)); else echo $((300 + webSeconds_debug)); fi; }
 
 # Each run prints the program's output and keeps it in a log; its status is the program's.
 runNative() {
@@ -163,7 +173,7 @@ runKama() {
     while IFS= read -r f; do [ -n "$f" ] && flags+=("$f"); done < <(browserFlags "$browser")
     [ -n "$gpu" ] && args=(-- --golden "$gpu")
     [ "$mode" = release ] && build="--release"
-    KAMA_BROWSER="$browser" bounded "$KAMA" run tests/kama.json $build --target WASM --headless ${flags[@]+"${flags[@]}"} \
+    KAMA_BROWSER="$browser" boundedFor "$(runBound "$mode")" "$KAMA" run tests/kama.json $build --target WASM --headless ${flags[@]+"${flags[@]}"} \
         ${args[@]+"${args[@]}"} < /dev/null 2>&1 | tr -d '\r' | tee "$log"
 }
 

@@ -332,6 +332,8 @@ gateCase "a line holding the one wanted and more is not it" \
 gateCase "a line the log does not hold is not found" \
     "FAIL crafted: its program never said \"build: debug\", so the leg ran another build"$'\n'"failed=1" \
     "$(failed=0; builtAs tests/out/crafted-cr.log debug crafted; echo "failed=$failed")"
+gateCase "a browser run is given the time its own build just took beside its 300 s" "debug 551, release 300" \
+    "$(webSeconds_debug=251; webSeconds_release=0; echo "debug $(runBound debug), release $(runBound release)")"
 # The golden each browser's leg names, and the one a leg on its own GPU is held to by FLIP (tools/legs.sh), on each
 # system: `uname` is a crafted function here, which runGolden and runFlip call in its place.
 if command -v node >/dev/null 2>&1; then

@@ -309,6 +309,10 @@ on every run, and compared byte for byte.
   and release. **Mutations: 4 of 4 caught** (kyoten's `.scratch/s32/graphics-mutations/`): the release page built in
   debug, `kama run`'s release runs in debug, Closure turned off in the tests' manifest, and the program saying `debug`
   in a release build.
+- **A browser run may take 300 s beside what its build just took** (`tools/legs.sh`' `runBound`): `kama run` builds the
+  page again before it opens the browser, and kama compiles a debug web build's 197 files one after another and keeps
+  none (kyoten's KY-102), 250 s on the Linux box once `@kama/image` brought Basis Universal's transcoder, near all of the
+  300 s that both had. The browser's own 300 s is unchanged, and what the build takes is measured, not guessed.
 - **A golden is `tests/assets/goldens/<test>/<gpu>.png`,** read through std::asset, preloaded beside the page on the
   web, and left out of the published package.
 - **`examples/cube`'s golden is one per architecture** (decided by kyoten's owner on 2026-12-08, its sixty-seventh

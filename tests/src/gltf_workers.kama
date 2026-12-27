@@ -1,0 +1,132 @@
+// A glTF's images decoded on workers handed to the loader (kyoten's frame-phases.md § Decided, 2026-12-27, question 11).
+// The loader's cases hand it `Held`, workers that keep each job until a case runs it or drops it, so what is on its way,
+// and when, is the case's to say; on the web the loader hands none over, whatever it was given, since the browser decodes
+// a JPEG and a PNG is decoded as the file is read. The drawn case is gltf_jpegs.kama's, and the ready-made set's cases,
+// `WorkerThreads`, are worker_threads.kama's.
+
+import {
+    std::collections::DynamicArray, std::encoding::base64::decode as base64Decode, std::encoding::base64::DecodeError as Base64Error,
+    std::memory::Owned, std::memory::Shared, image::Job, image::Workers,
+    graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFLoader, graphics::loaders::NoFiles,
+    Verdicts, Bin, heldMaps, pointersOf, issuesNamed, fourJpeg, png32,
+};
+export { gltfWorkerCases };
+
+@compileFor(ARCH_WASM32) fn bool onWeb() { return true; }
+@compileFor(!ARCH_WASM32) fn bool onWeb() { return false; }
+
+type resource Held implements Workers {
+    DynamicArray<Owned<Job>> jobs = DynamicArray.empty();
+    bool atOnce = false;   // whether each is run as it is handed over, as by a thread that is free and fast
+    public default ctor make() { }
+    public ctor now() { this.atOnce = true; }
+    public fn void run(Owned<Job> job) { if (this.atOnce) { job.run(); } else { this.jobs.add(item: give job); } }
+    public const fn isize count() { return this.jobs.length(); }
+    public fn void runAll() { foreach (ref Owned<Job> j in this.jobs) { j.run(); } this.jobs.clear(); }
+    public fn void dropAll() { this.jobs.clear(); }
+}
+
+fn string expect(const ref string got, const ref string want) { return got == want ? "" : "it says '" + got + "', not '" + want + "'; "; }
+fn string counts(const ref string what, isize got, isize want) { return got == want ? "" : "${got} ${what}, not ${want}; "; }
+
+unsafe fn Result<GLTF, GLTFError> readOn(const ref DynamicArray<uint8> file, Shared<Held> workers) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    loader.setWorkers(workers: copy workers);
+    NoFiles none = NoFiles.make();
+    return loader.parse(bytes: file.view(), resolver: none);
+}
+// A file of one material whose base color map is `first`, a JPEG, and whose emissive map is `second`, a PNG.
+unsafe fn DynamicArray<uint8> twoImages(const ref DynamicArray<uint8> first, const ref DynamicArray<uint8> second) {
+    Bin bin = Bin.make();
+    isize a = bin.rawView(data: first, members: "");
+    isize b = bin.rawView(data: second, members: "");
+    return bin.file(rest: "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}, \"emissiveTexture\": {\"index\": 1}}, "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}}], \"textures\": [{\"source\": 0}, {\"source\": 1}], "
+        + "\"images\": [{\"bufferView\": ${a}, \"mimeType\": \"image/jpeg\"}, {\"bufferView\": ${b}, \"mimeType\": \"image/png\"}]");
+}
+// How many of the file's issues are of another code.
+fn isize issuesOther(const ref GLTF g) {
+    isize n = 0;
+    for (isize i = 0; i < g.issues().length(); i = i + 1) { string c = g.issues()[i].code(); if (c != "IMAGE_DATA_INVALID") { n = n + 1; } }
+    return n;
+}
+fn DynamicArray<uint8> pngBytes() {
+    Result<DynamicArray<uint8>, Base64Error> read = base64Decode(text: png32());
+    return match (give read) { case Ok(value: b): give b; case Err(error: _): { panic(msg: "png32() is not base64"); } };
+}
+fn DynamicArray<uint8> shorter(const ref DynamicArray<uint8> whole, isize by) {
+    DynamicArray<uint8> cut = DynamicArray.empty();
+    isize kept = whole.length() - by;
+    for (isize i = 0; i < kept; i = i + 1) { cut.add(item: whole[i]); }
+    return cut;
+}
+
+unsafe fn void gltfWorkerCases(ref Verdicts found) {
+    DynamicArray<uint8> jpeg = fourJpeg();
+    DynamicArray<uint8> png = pngBytes();
+    string why = "";
+    Shared<Held> workers = new Held.make();
+    match (readOn(file: twoImages(first: jpeg, second: png), workers: copy workers)) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            why = counts(what: "jobs handed over", got: workers.count(), want: onWeb() ? 0 : 2)
+                + counts(what: "images on their way", got: g.imagesPending(), want: onWeb() ? 1 : 2)
+                + expect(got: heldMaps(g: ref g, m: 0) + " |" + heldMaps(g: ref g, m: 1), want: " map glow | map")
+                + expect(got: pointersOf(g: g), want: "") + expect(got: issuesNamed(g: g, code: "IMAGE_DATA_INVALID"), want: "");
+            if (!onWeb()) {
+                workers.runAll();
+                why = why + counts(what: "images on their way once they are run", got: g.imagesPending(), want: 0)
+                    + expect(got: issuesNamed(g: g, code: "IMAGE_DATA_INVALID"), want: "");
+            }
+        }
+    };
+    found.add(name: "glTF workers: a loader handed workers hands them a job an image, a JPEG's and a PNG's, once however many maps sample it, and gives the model with both on their way, in once they are run; on the web it hands none",
+              why: copy why);
+
+    isize jpegKept = jpeg.length() - 40;
+    match (readOn(file: twoImages(first: shorter(whole: jpeg, by: 40), second: shorter(whole: png, by: 20)), workers: copy workers)) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            string jpegWords = "/images/0 Error its JPEG does not decode: truncated at byte ${jpegKept}";
+            string words = issuesNamed(g: g, code: "IMAGE_DATA_INVALID");
+            if (onWeb()) { why = words.startsWith(prefix: jpegWords) && words.contains(substring: "/images/1 Error its PNG does not decode: truncated") ? "" : "it says '" + words + "'"; }
+            else {
+                why = expect(got: words, want: "") + expect(got: heldMaps(g: ref g, m: 0), want: " map glow");
+                workers.runAll();
+                isize n = g.imagesPending();
+                n = g.imagesPending();
+                words = issuesNamed(g: g, code: "IMAGE_DATA_INVALID");
+                why = why + counts(what: "images on their way once they are run", got: n, want: 0)
+                    + (words.startsWith(prefix: jpegWords) && words.contains(substring: "/images/1 Error its PNG does not decode: truncated") ? "" : "it says '" + words + "'")
+                    + counts(what: "issues named", got: g.issues().length(), want: issuesOther(g: g) + 2);
+            }
+        }
+    };
+    found.add(name: "glTF workers: a JPEG and a PNG that do not decode are found by imagesPending once their jobs are run, IMAGE_DATA_INVALID each at its image and by its format, once; on the web as the file is read",
+              why: copy why);
+
+    if (!onWeb()) {
+        Shared<Held> fast = new Held.now();
+        match (readOn(file: twoImages(first: shorter(whole: jpeg, by: 40), second: png), workers: copy fast)) {
+            case Err(error: e): { why = "it was refused: " + e.message(); }
+            case Ok(value: g): {
+                why = expect(got: issuesNamed(g: g, code: "IMAGE_DATA_INVALID"), want: "") + expect(got: heldMaps(g: ref g, m: 0), want: " map glow")
+                    + counts(what: "images on their way", got: g.imagesPending(), want: 0)
+                    + expect(got: issuesNamed(g: g, code: "IMAGE_DATA_INVALID"), want: "/images/0 Error its JPEG does not decode: truncated at byte ${jpegKept}");
+            }
+        };
+        found.add(name: "glTF workers: an image a thread has decoded before the file is read is on its way all the same, and one that does not decode is found by imagesPending, so nothing hangs on a thread's speed",
+                  why: copy why);
+        match (readOn(file: twoImages(first: jpeg, second: png), workers: copy workers)) {
+            case Err(error: e): { why = "it was refused: " + e.message(); }
+            case Ok(value: g): {
+                workers.dropAll();
+                why = counts(what: "images on their way once dropped", got: g.imagesPending(), want: 0)
+                    + expect(got: issuesNamed(g: g, code: "IMAGE_DATA_INVALID"),
+                             want: "/images/0 Error its JPEG does not decode: not run | /images/1 Error its PNG does not decode: not run");
+            }
+        };
+        found.add(name: "glTF workers: images whose jobs are dropped unrun are named, and nothing waits for them", why: copy why);
+    }
+}

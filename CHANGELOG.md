@@ -5,10 +5,16 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a glTF's images decoded on threads the program hands in** (GFX-2; kyoten's frame-phases.md § Decided,
+  2026-12-27, question 11): `GLTFLoader.setWorkers(workers:)` takes anything that implements `@kama/image`'s `Workers`,
+  and `WorkerThreads` is a set ready made, `make()` a quarter of the cores and `of(threads:)` as many as it is told.
+  Natively `load` and `parse` then return with the images on their way, PNGs too, as a JPEG always is on the web. Opt-in:
+  a loader handed none decodes each image before it returns, as before, and this package starts no thread of its own. On
+  the web they are not used, and no thread is started.
 - **Added: the glTF loader draws JPEG maps** (GFX-2; kyoten's rendering.md § Decided, 2026-12-26), each map it draws of a
   PNG, decoded by `@kama/image` natively and by the browser on the web, where each was in `notDrawn()` before. `load` and
   `parse` still give the model in one call. `GLTF.imagesPending()` says how many images are still on their way, 0
-  natively, and on the web 0 a frame or more later, for a program that waits for the whole; one that does not needs
+  natively unless the loader was handed workers, and on the web 0 a frame or more later, for a program that waits for the whole; one that does not needs
   nothing, since each mesh appears once its maps are in. A JPEG that does not decode is `IMAGE_DATA_INVALID` at its image,
   as a PNG's is: as the file is read, or, where the browser refuses it after, once `imagesPending()` finds it.
 - **Added: a texture whose image is still on its way** (GFX-2; kyoten's rendering.md § Decided, 2026-12-26):
@@ -17,8 +23,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   renderer asks for it once a render as it draws, and a mesh that samples it draws nothing until it is in, a skip and a
   miss in `info()`, its pipelines asked for meanwhile, where three.js r187 draws an empty texel. `isPending()`, `poll()`
   and `failure()` are the source's. One that fails draws as no map does and is reported once, as `Material`.
-- **Changed: `@kama/image` `^0.1.2`,** whose `image::jpeg::request` decodes a JPEG on every leg (its IMG-4), for the glTF
-  loader's JPEG maps.
+- **Changed: `@kama/image` `^0.1.3`,** whose `image::jpeg::request` decodes a JPEG on every leg (its IMG-4), for the glTF
+  loader's JPEG maps, and whose `requestOn` does so on a program's threads (its IMG-16), for the loader's workers.
 - **Added: `GLTFLoader.loadTextures()`, a read that decodes no image** (GFX-2; kyoten's content-delivery-tool.md
   § Decided, 2026-12-25, question 47, and rendering.md § Decided, 2026-12-26): true by default. Off, for a read that
   draws none, a server's or one for colliders alone, no image is decoded and no material holds a map, as Godot's

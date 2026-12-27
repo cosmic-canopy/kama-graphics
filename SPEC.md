@@ -1433,11 +1433,28 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **`GLTF.imagesPending()` says how many of the file's images are still on their way,** each asked for as it is called: 0
   once every one a map samples is in (kyoten's rendering.md § Decided, 2026-12-26). `load` and `parse` give the model at
   once, as Filament's `asyncBeginLoad` does, where three.js r187, Babylon.js and PlayCanvas give it once every texture is
-  in. A PNG is decoded inside them on every leg, and a JPEG natively, so natively it is always 0; on the web the browser
-  decodes a JPEG a frame or more later. A renderer asks for each as it draws (§ Textures), a mesh appearing once its
+  in. A PNG is decoded inside them on every leg, and a JPEG natively, so natively it is 0 unless the loader was handed
+  workers; on the web the browser decodes a JPEG a frame or more later. A renderer asks for each as it draws (§ Textures), a mesh appearing once its
   maps are in, so a program that keeps the scene and drops the `GLTF` still gets them, and only one that waits for the
-  whole, a loading screen or one that adds the model to its scene at 0, calls this. An image the browser refuses is found
-  here: `IMAGE_DATA_INVALID` at it joins `issues()`, printed as the loader prints the others, and it draws as no map.
+  whole, a loading screen or one that adds the model to its scene at 0, calls this. An image the browser refuses, or a
+  worker finds does not decode, is found here: `IMAGE_DATA_INVALID` at it joins `issues()`, printed as the loader prints
+  the others, and it draws as no map.
+- **`GLTFLoader.setWorkers(workers:)` hands the loader threads to decode a file's images on,** natively (kyoten's
+  frame-phases.md § Decided, 2026-12-27, question 11). It is opt-in: this package starts no thread by itself, and a loader
+  handed none decodes each image before `load` and `parse` return, so a program that loads a model and draws one frame has
+  its maps in that frame. Handed some, each image a map samples, a JPEG or a PNG, is a job of its own, and the model is
+  given with all of them on their way, whatever a thread has already done, so what `issues()` says as the file is read
+  hangs on no thread's speed. `imagesPending()` counts them, and one that does not decode is found there. The loader and
+  the program may let go of the workers at once: each image holds them until it is in. On the web they are not used, since
+  the browser decodes a JPEG off the page's thread, and a PNG is decoded as the file is read.
+  - The workers are any type that implements `@kama/image`'s `Workers`, so a program with threads of its own, as kyoten
+    has, hands those over, one set for every package.
+  - **`WorkerThreads` is a set ready made** for a program with none, `Shared<WorkerThreads> w = new WorkerThreads.make();`:
+    a quarter of the cores and at least one, as Bevy's pool for work that spans frames, or `of(threads:)`, at least one.
+    Its threads start at its first job. `run(job:)` never waits, however many jobs are queued, and each is run once, in the
+    order they came. Dropping the set drops the jobs no thread has begun, whose images then fail as "not run", and waits
+    for those that are running. `threads()` says how many it has and `started()` how many have started, both 0 on the web,
+    where `run` runs the job at once. They are not kama's job pool, whose threads a frame's own parallel work waits for.
 - **`GLTF.cameras()` and `directionalLights()` list the cameras and the suns the file's scenes hold,** one for each node
   that uses one, a copy included, in each scene that holds the node, in the walk's order, as glTFast's
   `SceneInstance.Cameras` and `Lights` and Filament's `getCameraEntities()` and `getLightEntities()` list them. Each
@@ -1483,7 +1500,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     one material serves both. **Its base color texture is its `map`** where the texture's image is a PNG or a JPEG,
     as its bytes say, as three.js r187's `loadTexture` and `assignTexture` make it (kyoten's rendering.md § Decided,
     2026-12-22): the image decoded by @kama/image at its default limits from the bytes its issues are read from, its
-    file's, its data URI's or its view's, a JPEG on the web still on its way (`imagesPending()`);
+    file's, its data URI's or its view's, a JPEG on the web, and any on a loader's workers, still on its way (`imagesPending()`);
     its rows not flipped (`flipY` off), as glTF's images are; in sRGB; filtered and wrapped as its sampler's
     `magFilter`, `minFilter`, `wrapS` and `wrapT` say, read as r187's `WEBGL_FILTERS` and `WEBGL_WRAPPINGS` read their
     GL codes, a member left out or outside them `Linear`, `LinearMipmapLinear` and `Repeat`, and a magFilter of a mipmap
@@ -2039,7 +2056,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     at the image, once however many maps name it, with @kama/image's words, the load going on and the map
     listed in `notDrawn()`, as three.js r187 and Godot go on and say so (the owner, kyoten's rendering.md § Decided,
     2026-12-22, "An issue at the image"). The validator decodes no image's data, so it names none of these. A JPEG the
-    browser refuses after the file is read is added by `imagesPending()`, its map kept and drawn as none.
+    browser refuses after the file is read, and an image a loader's workers find does not decode, are added by
+    `imagesPending()`, the map kept and drawn as none.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the
@@ -2641,8 +2659,13 @@ Firefox's WebGPU does.
   image's name read as strings); `glTF JPEGs:` (`tests/src/gltf_jpegs.kama`: a JPEG in a view and one in a data URI under
   every map the library draws, a source an image, `imagesPending()` 0 natively and on the web the images the browser
   decodes; one cut short refused as the file is read, on every leg; none asked for with `loadTextures()` off; a loaded
-  quad drawn once its JPEG is in, byte for byte as the same quad built by hand, its `GLTF` kept or dropped; and on the
-  web one the browser refuses, named by `imagesPending()` and by the renderer, once each, and drawn as with no map); `glTF cameras:`, `glTF lights:` and `glTF view:` (a
+  quad drawn once its JPEG is in, byte for byte as the same quad built by hand, its `GLTF` kept or dropped, and so on two
+  threads the loader was handed; and on the web one the browser refuses, named by `imagesPending()` and by the renderer,
+  once each, and drawn as with no map); `glTF workers:` (`tests/src/gltf_workers.kama`, on workers that keep each job
+  until the case runs or drops it: a job an image, a JPEG's and a PNG's, once however many maps sample it, both on their
+  way until run; one of each that does not decode named late, once, by its format, and as late when a thread was done
+  before the file was read; and those dropped unrun named; on the web no job handed over); `worker threads:` (`tests/src/worker_threads.kama`: how many a set has, three jobs at once and
+  no more with 5,000 handed over meanwhile, each run once, and a set dropped giving up those not begun); `glTF cameras:`, `glTF lights:` and `glTF view:` (a
   node's camera and light, `tests/src/gltf_cameras_lights.kama`: a node that is its camera or its light, a `Group` of a
   mesh, a camera and a light in three.js's order, each named as three.js names it, `_instance_` copies counted on at
   each use, an unplaced camera's name, glTF's numbers and defaults, the stand-ins, each switch off, `cameras()`,

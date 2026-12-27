@@ -1,0 +1,137 @@
+// `WorkerThreads`, the ready-made set of threads a program hands a loader (kyoten's frame-phases.md § Decided,
+// 2026-12-27, question 11): how many it has, each job run once and off the thread that asks, as many at once as it has
+// threads and no more, asking never waiting however many are queued, and a set dropped giving up what no thread has begun.
+// On the web it starts no thread and runs each job as it is handed over.
+
+import {
+    std::collections::DynamicArray, std::memory::Owned, std::memory::Shared, std::concurrent::Locked, std::concurrent::cpuCount,
+    std::time::sleep, std::time::Duration, std::time::Instant, std::time::monotonicNow,
+    image::Job, graphics::WorkerThreads,
+    Verdicts,
+};
+export { workerThreadCases };
+
+@compileFor(ARCH_WASM32) fn bool onWeb() { return true; }
+@compileFor(!ARCH_WASM32) fn bool onWeb() { return false; }
+
+comptime int64 PATIENCE_MS = 10000;
+
+// What the jobs of a case did, which they and the case share.
+type resource Tally implements Sendable {
+    int32 ran = 0;
+    int32 now = 0;       // running
+    int32 most = 0;      // the most that ran at once
+    int32 gone = 0;      // dropped, run or not
+    bool open = false;   // whether a job that waits may end
+    bool closing = false;   // whether the case is dropping its set now
+    public default ctor make() { }
+    public fn void began() { this.ran = this.ran + 1; this.now = this.now + 1; if (this.now > this.most) { this.most = this.now; } }
+    public fn void ended() { this.now = this.now - 1; }
+    public fn void dropped() { this.gone = this.gone + 1; }
+    public fn void openUp() { this.open = true; }
+    public const fn bool isOpen() { return this.open; }
+    public fn void close() { this.closing = true; }
+    public const fn bool isClosing() { return this.closing; }
+    public const fn string told() { int32 r = this.ran; int32 n = this.now; int32 m = this.most; int32 g = this.gone; return "${r} ran, ${n} running, ${m} at most, ${g} gone"; }
+}
+// A job that counts itself, and with `waits` runs until the tally is opened.
+type resource Counted implements Job, Sendable {
+    Locked<Tally> tally;
+    bool waits;
+    public ctor of(Locked<Tally> tally, bool waits) { this.tally = give tally; this.waits = waits; }
+    public fn void run() {
+        borrow this.tally.lock().value() as t { t.began(); }
+        bool open = !this.waits;
+        while (!open) {
+            sleep(d: Duration.fromMillis(ms: 1));
+            borrow this.tally.lock().value() as t { open = t.isOpen(); }
+        }
+        borrow this.tally.lock().value() as t { t.ended(); }
+    }
+    ~Counted() { borrow this.tally.lock().value() as t { t.dropped(); } }
+}
+fn string told(ref Locked<Tally> tally) { string s = ""; borrow tally.lock().value() as t { s = t.told(); } return s; }
+// What the tally says once it says `want`, or at the end of a case's patience.
+fn string becomes(ref Locked<Tally> tally, const ref string want) {
+    Instant began = monotonicNow();
+    string s = told(tally: ref tally);
+    while (s != want && began.elapsed().asMillis() < PATIENCE_MS) { sleep(d: Duration.fromMillis(ms: 1)); s = told(tally: ref tally); }
+    return s == want ? "" : "it says '" + s + "', not '" + want + "'; ";
+}
+fn void hand(ref WorkerThreads to, ref Locked<Tally> tally, int32 n, bool waits) {
+    for (int32 i = 0; i < n; i = i + 1) {
+        Owned<Job> j = new Counted.of(tally: copy tally, waits: waits);
+        to.run(job: give j);
+    }
+}
+fn string has(const ref WorkerThreads set, int32 threads, int32 started) {
+    int32 t = set.threads();
+    int32 s = set.started();
+    return t == threads && s == started ? "" : "it has ${t} threads, ${s} started, not ${threads} and ${started}; ";
+}
+
+fn void workerThreadCases(ref Verdicts found) {
+    int32 quarter = cpuCount() / 4;
+    if (quarter < 1) { quarter = 1; }
+    Shared<WorkerThreads> usual = new WorkerThreads.make();
+    Shared<WorkerThreads> none = new WorkerThreads.of(threads: 0);
+    Shared<WorkerThreads> three = new WorkerThreads.of(threads: 3);
+    string why = has(set: usual, threads: onWeb() ? 0 : quarter, started: 0) + has(set: none, threads: onWeb() ? 0 : 1, started: 0)
+        + has(set: three, threads: onWeb() ? 0 : 3, started: 0);
+    found.add(name: "worker threads: a set has a quarter of the cores, or as many as it is told and at least one, and starts none until its first job; on the web it has none",
+              why: give why);
+
+    Locked<Tally> tally = Locked.make(value: Tally.make());
+    if (onWeb()) {
+        hand(to: ref three, tally: ref tally, n: 200, waits: false);
+        found.add(name: "worker threads: on the web each job is run as it is handed over",
+                  why: becomes(tally: ref tally, want: "200 ran, 0 running, 1 at most, 200 gone"));
+        return;
+    }
+    // three run and wait, so 5,000 more are handed over with no thread free: asking waits for none of them
+    hand(to: ref three, tally: ref tally, n: 3, waits: true);
+    why = becomes(tally: ref tally, want: "3 ran, 3 running, 3 at most, 0 gone") + has(set: three, threads: 3, started: 3);
+    hand(to: ref three, tally: ref tally, n: 5000, waits: false);
+    why = why + becomes(tally: ref tally, want: "3 ran, 3 running, 3 at most, 0 gone");
+    borrow tally.lock().value() as t { t.openUp(); }
+    why = why + becomes(tally: ref tally, want: "5003 ran, 0 running, 3 at most, 5003 gone");
+    // and all three are still there to run three more
+    Locked<Tally> after = Locked.make(value: Tally.make());
+    hand(to: ref three, tally: ref after, n: 3, waits: true);
+    why = why + becomes(tally: ref after, want: "3 ran, 3 running, 3 at most, 0 gone");
+    borrow after.lock().value() as t { t.openUp(); }
+    why = why + becomes(tally: ref after, want: "3 ran, 0 running, 3 at most, 3 gone");
+    found.add(name: "worker threads: three run three jobs at once and no more, and 5,000 handed over meanwhile wait their turn and are each run once, and three more at once after them",
+              why: give why);
+
+    // one runs and waits, ten are queued behind it: dropped, the set gives up the ten and waits for the one
+    Locked<Tally> last = Locked.make(value: Tally.make());
+    hand(to: ref none, tally: ref last, n: 1, waits: true);
+    why = becomes(tally: ref last, want: "1 ran, 1 running, 1 at most, 0 gone");
+    hand(to: ref none, tally: ref last, n: 10, waits: false);
+    Locked<Tally> later = copy last;
+    Shared<WorkerThreads> opener = new WorkerThreads.of(threads: 1);
+    Owned<Job> open = new Opener.of(tally: give later);
+    opener.run(job: give open);
+    borrow last.lock().value() as t { t.close(); }
+    { Shared<WorkerThreads> dropped = give none; }
+    why = why + becomes(tally: ref last, want: "1 ran, 0 running, 1 at most, 11 gone");
+    found.add(name: "worker threads: a set dropped gives up the jobs no thread has begun, and waits for the one that is running", why: give why);
+}
+
+// Opens a tally a tenth of a second after its case says it is dropping the set, from another thread, since the case's own
+// waits in the drop for the job this lets end.
+type resource Opener implements Job, Sendable {
+    Locked<Tally> tally;
+    public ctor of(Locked<Tally> tally) { this.tally = give tally; }
+    public fn void run() {
+        Instant began = monotonicNow();
+        bool closing = false;
+        while (!closing && began.elapsed().asMillis() < PATIENCE_MS) {
+            sleep(d: Duration.fromMillis(ms: 1));
+            borrow this.tally.lock().value() as t { closing = t.isClosing(); }
+        }
+        sleep(d: Duration.fromMillis(ms: 100));
+        borrow this.tally.lock().value() as t { t.openUp(); }
+    }
+}

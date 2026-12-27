@@ -1,0 +1,122 @@
+// Threads a program hands the library to do its long work on: a glTF's images decoded (`GLTFLoader.setWorkers`) while
+// its frames go on (kyoten's frame-phases.md § Decided, 2026-12-27, question 11). The library starts none by itself. A
+// program with threads of its own implements `@kama/image`'s `Workers` over them instead; one that has none makes this
+// set, once, and hands it to all that takes one:
+//
+//   Shared<WorkerThreads> threads = new WorkerThreads.make();      // a quarter of the cores
+//   loader.setWorkers(workers: copy threads);
+//
+// They are not kama's job pool, whose threads a frame's own `parallel_for` waits for: a decode there takes them for tens
+// of milliseconds. On the web, whose browser decodes off the page's thread and whose build starts no thread, a set has
+// none and runs each job as it is handed over.
+
+import {
+    std::collections::DynamicArray, std::memory::Owned,
+    std::concurrent::Isolate, std::concurrent::Channel, std::concurrent::Sender, std::concurrent::Receiver,
+    std::concurrent::SendError, std::concurrent::Locked, std::concurrent::cpuCount,
+    image::Job, image::Workers,
+};
+export { WorkerThreads };
+
+// How many jobs one channel carries before the next takes over.
+@compileFor(!ARCH_WASM32)
+comptime int32 LINK_JOBS = 64;
+
+// What a channel carries: a job, or the channel that follows it.
+@compileFor(!ARCH_WASM32)
+type enum Work implements Sendable { Do(Owned<Job> job), Follow(Receiver<Work> next); }
+
+// One thread: each job in turn, run unless the set is closing, until the last channel closes.
+@compileFor(!ARCH_WASM32)
+fn void runEach(Receiver<Work> from, Locked<bool> closing) {
+    Receiver<Work> work = give from;
+    bool open = true;
+    while (open) {
+        Optional<Work> got = work.recv();
+        match (give got) {
+            case Some(value: w): {
+                match (give w) {
+                    case Do(job: j): {
+                        bool stop = false;
+                        borrow closing.lock().value() as c { stop = c; }
+                        if (!stop) { j.run(); }
+                    }
+                    case Follow(next: n): { work = give n; }
+                };
+            }
+            case None: { open = false; }
+        };
+    }
+}
+
+// The jobs waiting are a chain of channels, not a queue under a lock: a job is a program's own type, whose destructor
+// may take a lock, which none may inside a lock's window. Each channel carries `LINK_JOBS` jobs and then, once for each
+// thread, the channel that follows it, and has room for all of it, so a send never finds it full and never waits.
+@compileFor(!ARCH_WASM32)
+type resource WorkerThreads implements Workers {
+    int32 size;
+    Locked<bool> closing;
+    DynamicArray<Isolate> running = DynamicArray.empty();   // before the sender: fields drop in reverse, so
+    Optional<Sender<Work>> to = Optional::None;             // the channel closes, and then the threads are joined
+    int32 sent = 0;                                         // jobs the channel `to` feeds has been sent
+
+    // A quarter of the cores and at least one, as Bevy's pool for work that spans frames, so a frame keeps the rest.
+    public default ctor make() { this.size = atLeastOne(n: cpuCount() / 4); this.closing = Locked.make(value: false); }
+    // `threads` of them, and at least one.
+    public ctor of(int32 threads) { this.size = atLeastOne(n: threads); this.closing = Locked.make(value: false); }
+
+    // How many threads it has, none on the web, and how many have started: all of them at its first job.
+    public const fn int32 threads() { return this.size; }
+    public const fn int32 started() { return cast<int32>(this.running.length()); }
+
+    // `job` run once by the next thread free, in the order they are handed over; never waits.
+    public fn void run(Owned<Job> job) {
+        if (this.to.isNone()) { this.start(); }
+        if (this.sent == LINK_JOBS) { this.follow(); }
+        this.sent = this.sent + 1;
+        this.send(work: Work::Do(job: give job));
+    }
+
+    fn void send(Work work) {
+        match (this.to) {
+            case Some(value: s): { Result<Unit, SendError<Work>> told = s.trySend(item: give work); }
+            case None: { Work unsent = give work; }
+        };
+    }
+    const fn Channel<Work> link() { return Channel.bounded(capacity: cast<usize>(LINK_JOBS + this.size)); }
+
+    fn void start() {
+        Channel<Work> first = this.link();
+        for (int32 i = 0; i < this.size; i = i + 1) {
+            Receiver<Work> r = first.receiver();
+            Isolate h = spawn runEach(from: give r, closing: copy this.closing);
+            this.running.add(item: give h);
+        }
+        this.to = Optional::Some(value: first.sender());
+    }
+
+    // The next channel, told to each thread through the last.
+    fn void follow() {
+        Channel<Work> next = this.link();
+        for (int32 i = 0; i < this.size; i = i + 1) {
+            Receiver<Work> r = next.receiver();
+            this.send(work: Work::Follow(next: give r));
+        }
+        this.to = Optional::Some(value: next.sender());
+        this.sent = 0;
+    }
+
+    // Its jobs no thread has begun are dropped, and the threads joined, each once the job it is running ends.
+    ~WorkerThreads() { borrow this.closing.lock().value() as c { c = true; } }
+}
+
+@compileFor(ARCH_WASM32)
+type resource WorkerThreads implements Workers {
+    public default ctor make() { }
+    public ctor of(int32 threads) { }
+    public const fn int32 threads() { return 0; }
+    public const fn int32 started() { return 0; }
+    public fn void run(Owned<Job> job) { job.run(); }
+}
+
+fn int32 atLeastOne(int32 n) { return n < 1 ? 1 : n; }

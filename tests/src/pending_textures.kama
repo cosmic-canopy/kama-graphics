@@ -8,10 +8,12 @@
 //   it, and asks no more; a source told to keep no image lets it go then;
 // - a mesh waiting for its map has its own pipelines asked for and, by the default way, its general form's: a material
 //   whose general form the device refuses is reported so while its map is still on its way, and one whose own pipelines it
-//   refuses too, and is then no miss, since no image would have it drawn;
+//   refuses too, and is then no miss, since no image would have it drawn; no general form is asked for under `Skip`, nor
+//   once its own pipelines are ready;
 // - two materials whose textures share a source ask it once a render, and are drawn at the same one;
 // - a material waiting for two maps asks for both in the same render;
-// - an image that fails draws as no map does, byte for byte, and is reported once, as `Material`, in its error's words;
+// - an image that fails draws as no map does, byte for byte, and is reported once however many materials sample it, as
+//   `Material`, in its error's words;
 // - ...given another image after, it is drawn, with nothing reported;
 // - an image given while another is on its way is drawn at once, and the request is dropped, unasked.
 
@@ -27,7 +29,7 @@ import {
     graphics::MaterialState, graphics::MaterialGpu, graphics::MaterialSettings, graphics::NodeBuilder, graphics::FloatNode,
     graphics::Vec4Node, graphics::vec3, graphics::vec4, graphics::constant, graphics::varying, graphics::uv, graphics::texture,
     graphics::Texture, graphics::TextureSource, graphics::ImageRequest, graphics::ColorSpace, graphics::MagnificationTextureFilter,
-    graphics::WhileCompiling, graphics::GraphicsErrorKind, graphics::RendererErrors,
+    graphics::WhileCompiling, graphics::CompileRequest, graphics::CompileStatus, graphics::GraphicsErrorKind, graphics::RendererErrors,
     gpuResolved, Verdicts, quad, fourJpeg,
 };
 export { pendingTextureCases, PendingTexturesRun };
@@ -207,6 +209,7 @@ type resource PendingTexturesRun {
     Optional<Shared<PerspectiveCamera>> camera = Optional::None;
     Optional<Shared<RenderTarget>> target = Optional::None;
     Optional<PixelRead> reading = Optional::None;
+    Optional<CompileRequest> compiling = Optional::None;
     Optional<Shared<TextureSource>> source = Optional::None;   // the one the case holds
     Shared<Asked> asked;
     string why = "";                    // what the case has found so far
@@ -258,6 +261,17 @@ type resource PendingTexturesRun {
             case Some(value: r): { r.render(scene: copy s, camera: copy c); := r.info(); }
             case None: { panic(msg: "staged first"); }
         };
+    }
+    // The scene's own pipelines asked for, and whether each has answered.
+    unsafe fn void startCompile() {
+        Shared<Scene> s = match (this.scene) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        Shared<PerspectiveCamera> c = match (this.camera) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        match (this.renderer) { case Some(value: r): { this.compiling = Optional::Some(value: r.compile(scene: copy s, camera: copy c)); } case None: { } };
+        this.began = monotonicNow();
+    }
+    unsafe fn bool compiled() {
+        CompileStatus s = match (this.compiling) { case Some(value: r): r.poll(); case None: CompileStatus::Pending; };
+        return match (s) { case Ready: true; case _: false; };
     }
     unsafe fn void startRead() {
         Shared<RenderTarget> t = match (this.target) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
@@ -390,11 +404,14 @@ type resource PendingTexturesRun {
                 int32 skipped = got.skipped;
                 if (skipped != 1) { this.note(more: "${skipped} were skipped; "); }
                 this.settle(name: "a map on its way: its material's general form is asked for meanwhile, so one the device refuses is reported while it is");
-                this.fresh(way: WhileCompiling::General);
-                Shared<TextureSource> s = later(after: 1000000, image: Optional::None, asked: copy this.asked);
-                Shared<Passing> look = new Passing.make(held: nearest(source: give s), passed: 40);
-                this.add(look: look, x: 0.0);
-                this.stage = 4;
+                // the same under Skip, compiled first
+                this.fresh(way: WhileCompiling::Skip);
+                Shared<TextureSource> waiting = later(after: 1000000, image: Optional::None, asked: copy this.asked);
+                Shared<Passing> skipping = new Passing.make(held: nearest(source: give waiting), passed: 14);
+                this.add(look: skipping, x: 0.0);
+                this.renderNow();
+                this.startCompile();
+                this.stage = 11;
                 return false;
             }
             bool own = first.startsWith(prefix: "a material's pipeline was refused by the device")
@@ -457,8 +474,13 @@ type resource PendingTexturesRun {
             }
             this.renderNow();
             this.nothingReported();
+            // ...nor by another material over the same source
+            Shared<TextureSource> again = match (this.source) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+            this.add(look: showing(source: give again, colour: 0xffffff), x: 0.0);
+            this.renderNow();
+            this.nothingReported();
             this.askedIs(want: 2);
-            this.settle(name: "a map that fails: its mesh is drawn from the render that finds it, and it is reported once, as Material, in its error's words");
+            this.settle(name: "a map that fails: its mesh is drawn from the render that finds it, and it is reported once, whatever is drawn with it, as Material, in its error's words");
             // the same quad of the same colour with no map
             Optional<Shared<TextureSource>> failed = copy this.source;
             this.fresh(way: WhileCompiling::Wait);
@@ -522,6 +544,27 @@ type resource PendingTexturesRun {
             if (calls != 2) { this.note(more: "it made ${calls} calls; "); }
             this.startRead();
             this.stage = 10;
+            return false;
+        }
+        if (this.stage == 11) {
+            this.renderNow();
+            if (!this.compiled() && this.patient()) { return false; }
+            // its own pipelines ready, General asks for no general form
+            match (this.renderer) { case Some(value: r): { r.whileCompilingMut() = WhileCompiling::General; } case None: { } };
+            this.began = monotonicNow();
+            this.stage = 12;
+            return false;
+        }
+        if (this.stage == 12) {
+            this.renderNow();
+            if (this.began.elapsed().asMillis() < 300) { return false; }
+            this.nothingReported();
+            this.settle(name: "a map on its way: ...and not under Skip, nor under General once its own pipelines are ready, so nothing is reported");
+            this.fresh(way: WhileCompiling::General);
+            Shared<TextureSource> s = later(after: 1000000, image: Optional::None, asked: copy this.asked);
+            Shared<Passing> look = new Passing.make(held: nearest(source: give s), passed: 40);
+            this.add(look: look, x: 0.0);
+            this.stage = 4;
             return false;
         }
         DynamicArray<uint8> frame = DynamicArray.empty();

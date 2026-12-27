@@ -10,4 +10,7 @@
 // -2 when `capacity` is too small, and -3 when the browser encodes no PNG of it.
 int32_t graphicstests_canvas_read(const char *sel, uint8_t *dst, int32_t capacity, int32_t *width, int32_t *height);
 
+// The browser made to refuse every picture it is asked for, `on`, or as it was.
+void graphicstests_refuse_images(int32_t on);
+
 #endif

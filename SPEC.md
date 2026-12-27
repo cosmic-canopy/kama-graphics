@@ -1429,7 +1429,15 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   that draws none, a server's or one for colliders alone (kyoten's rendering.md § Decided, 2026-12-26). Off, no image
   is decoded and no material holds a map, as Godot's `HANDLE_BINARY_IMAGE_MODE_DISCARD_TEXTURES` leaves a material
   none, and each map the library would have drawn is in `notDrawn()` as `NotLoaded`. The file is checked alike, its
-  images' headers read, but a PNG that does not decode is not found, since no decode reads it.
+  images' headers read, but an image that does not decode is not found, since no decode reads it.
+- **`GLTF.imagesPending()` says how many of the file's images are still on their way,** each asked for as it is called: 0
+  once every one a map samples is in (kyoten's rendering.md § Decided, 2026-12-26). `load` and `parse` give the model at
+  once, as Filament's `asyncBeginLoad` does, where three.js r187, Babylon.js and PlayCanvas give it once every texture is
+  in. A PNG is decoded inside them on every leg, and a JPEG natively, so natively it is always 0; on the web the browser
+  decodes a JPEG a frame or more later. A renderer asks for each as it draws (§ Textures), a mesh appearing once its
+  maps are in, so a program that keeps the scene and drops the `GLTF` still gets them, and only one that waits for the
+  whole, a loading screen or one that adds the model to its scene at 0, calls this. An image the browser refuses is found
+  here: `IMAGE_DATA_INVALID` at it joins `issues()`, printed as the loader prints the others, and it draws as no map.
 - **`GLTF.cameras()` and `directionalLights()` list the cameras and the suns the file's scenes hold,** one for each node
   that uses one, a copy included, in each scene that holds the node, in the walk's order, as glTFast's
   `SceneInstance.Cameras` and `Lights` and Filament's `getCameraEntities()` and `getLightEntities()` list them. Each
@@ -1472,9 +1480,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `alphaMode` and `alphaCutoff` are read and not yet drawn: every material draws opaque until the renderer draws
     transparency. **`vertexColors` is on** for a material a primitive with `COLOR_0` draws, where three.js draws a copy
     of it made for that primitive's flags (`assignFinalMaterial`). A geometry with no `color` draws as with it off, so
-    one material serves both. **Its base color texture is its `map`** where the texture's image is a PNG, as three.js
-    r187's `loadTexture` and `assignTexture` make it (kyoten's rendering.md § Decided, 2026-12-22): the image decoded by
-    @kama/image at its default limits from the bytes its issues are read from, its file's, its data URI's or its view's;
+    one material serves both. **Its base color texture is its `map`** where the texture's image is a PNG or a JPEG,
+    as its bytes say, as three.js r187's `loadTexture` and `assignTexture` make it (kyoten's rendering.md § Decided,
+    2026-12-22): the image decoded by @kama/image at its default limits from the bytes its issues are read from, its
+    file's, its data URI's or its view's, a JPEG on the web still on its way (`imagesPending()`);
     its rows not flipped (`flipY` off), as glTF's images are; in sRGB; filtered and wrapped as its sampler's
     `magFilter`, `minFilter`, `wrapS` and `wrapT` say, read as r187's `WEBGL_FILTERS` and `WEBGL_WRAPPINGS` read their
     GL codes, a member left out or outside them `Linear`, `LinearMipmapLinear` and `Repeat`, and a magFilter of a mipmap
@@ -1502,10 +1511,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `Texture`, so a transform that changes nothing keeps the map's texture, as r187's return for one does (issue
     #21819), and two transforms of one image two `Texture`s sharing its source, where r187 clones one for each map. A
     file that requires it is read. One it does not list is not read, as r187 reads none. A map of another image, of a
-    PNG that does not decode, of a `texCoord` no `uint32` holds, or through a listed transform whose `offset` or
+    PNG or a JPEG that does not decode as the file is read, of a `texCoord` no `uint32` holds, or through a listed transform whose `offset` or
     `scale` is not 2 numbers, which `issues()` names as glTF-Validator does, or whose number is past float32's range,
-    is no map, and `notDrawn()` lists it, as it lists every other map, a PNG that does not decode
-    `IMAGE_DATA_INVALID` at the image in `issues()`;
+    is no map, and `notDrawn()` lists it, as it lists every other map, an image that does not decode
+    `IMAGE_DATA_INVALID` at it in `issues()`;
   - **`defaultMaterial()`:** glTF's default material, `Standard`, as three.js's `createDefaultMaterial` makes it (white,
     metalness 1, roughness 1, no emission, front faces), one for the file, which every primitive naming no material
     draws. `None` when every primitive names one;
@@ -1629,7 +1638,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `glTF: <pointer>, <what>, is read but not drawn, its image not decoded (GLTFLoader.loadTextures() is off)`;
   - **`reason()`, why it is not drawn, a `GLTFUndrawnReason`:** `NotYet`, its FEATURES row still to come, or
     `NotLoaded`, a texture map the library draws whose image `loadTextures()` off left undecoded. A map the library
-    does not draw, a normal map or a JPEG's, is `NotYet` either way.
+    does not draw, a normal map or a WebP's, is `NotYet` either way.
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
   once, at its JSON pointer, or a .glb's framing at its byte, as glTF-Validator would report it (its `main` at 40a561d;
   kyoten's rendering.md § Decided, 2026-12-16), so an author finds the same issue in the validator's report. So far a
@@ -2026,11 +2035,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     2026-12-20, the owner's entry on the image rules). An `EXT_texture_avif`'s source is not held, as the validator
     loads none. The type held is the one the image declares, as the validator holds it first, else the one its bytes
     give where they were read; an image whose type neither gives is not held;
-  - **and last each PNG a base color, metallic-roughness or emissive map `materials()` draws whose data does not decode,**
-    `IMAGE_DATA_INVALID`, an
-    Error, at the image, once however many maps name it, with @kama/image's words, the load going on and the map
+  - **and last each PNG or JPEG a map `materials()` draws whose data does not decode,** `IMAGE_DATA_INVALID`, an Error,
+    at the image, once however many maps name it, with @kama/image's words, the load going on and the map
     listed in `notDrawn()`, as three.js r187 and Godot go on and say so (the owner, kyoten's rendering.md § Decided,
-    2026-12-22, "An issue at the image"). The validator decodes no image's data, so it names none of these.
+    2026-12-22, "An issue at the image"). The validator decodes no image's data, so it names none of these. A JPEG the
+    browser refuses after the file is read is added by `imagesPending()`, its map kept and drawn as none.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the
@@ -2623,13 +2632,17 @@ Firefox's WebGPU does.
   map both the roughness and the metalness map, one `Texture` in no colour space, and TwoSidedPlane's; one image and
   sampler as both kinds of map a `Texture` for each colour space, of one source; an emissive map its `emissiveMap` in
   sRGB, one `Texture` with a base color map of its image and sampler and a `Texture` of its own beside a
-  metallic-roughness map's; a JPEG's map, one of a PNG that does not decode, of each kind, and each other map still
+  metallic-roughness map's; a WebP's map, one of a PNG that does not decode, of each kind, and each other map still
   listed; a map under a listed `KHR_texture_transform` drawn through it, of each kind, first among its extensions or
   not, its numbers, its rotation's matrix, its `texCoord`, the textures it shares and keeps apart, TextureTransformTest's
   nine maps, and one through a transform the renderer cannot draw still listed; one under an unlisted transform drawn
   without it; a PNG that does not decode `IMAGE_DATA_INVALID` at its image, once, named by a base color,
   a metallic-roughness or an emissive map; and a texture's and an
-  image's name read as strings); `glTF cameras:`, `glTF lights:` and `glTF view:` (a
+  image's name read as strings); `glTF JPEGs:` (`tests/src/gltf_jpegs.kama`: a JPEG in a view and one in a data URI under
+  every map the library draws, a source an image, `imagesPending()` 0 natively and on the web the images the browser
+  decodes; one cut short refused as the file is read, on every leg; none asked for with `loadTextures()` off; a loaded
+  quad drawn once its JPEG is in, byte for byte as the same quad built by hand, its `GLTF` kept or dropped; and on the
+  web one the browser refuses, named by `imagesPending()` and by the renderer, once each, and drawn as with no map); `glTF cameras:`, `glTF lights:` and `glTF view:` (a
   node's camera and light, `tests/src/gltf_cameras_lights.kama`: a node that is its camera or its light, a `Group` of a
   mesh, a camera and a light in three.js's order, each named as three.js names it, `_instance_` copies counted on at
   each use, an unplaced camera's name, glTF's numbers and defaults, the stand-ins, each switch off, `cameras()`,

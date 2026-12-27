@@ -22,4 +22,13 @@ mergeInto(LibraryManager.library, {
     for (var i = 0; i < png.length; i++) HEAPU8[dst + i] = png.charCodeAt(i);
     return png.length;
   },
+
+  // createImageBitmap refusing every picture from here on, as a browser refuses a file it cannot decode, or as the
+  // browser has it again: @kama/image asks it for a JPEG, a glTF's among them (tests/src/gltf_jpegs.kama).
+  $graphicstests_images: { asked: null },
+  graphicstests_refuse_images__deps: ['$graphicstests_images'],
+  graphicstests_refuse_images: function (on) {
+    if (!graphicstests_images.asked) graphicstests_images.asked = globalThis['createImageBitmap'];
+    globalThis['createImageBitmap'] = on ? async function () { throw new Error('refused'); } : graphicstests_images.asked;
+  },
 });

@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: the glTF loader draws JPEG maps** (GFX-2; kyoten's rendering.md § Decided, 2026-12-26), each map it draws of a
+  PNG, decoded by `@kama/image` natively and by the browser on the web, where each was in `notDrawn()` before. `load` and
+  `parse` still give the model in one call. `GLTF.imagesPending()` says how many images are still on their way, 0
+  natively, and on the web 0 a frame or more later, for a program that waits for the whole; one that does not needs
+  nothing, since each mesh appears once its maps are in. A JPEG that does not decode is `IMAGE_DATA_INVALID` at its image,
+  as a PNG's is: as the file is read, or, where the browser refuses it after, once `imagesPending()` finds it.
 - **Added: a texture whose image is still on its way** (GFX-2; kyoten's rendering.md § Decided, 2026-12-26):
   `TextureSource.decoding(request:)` takes `@kama/image`'s `DecodeRequest`, a JPEG's, which on the web the browser answers
   a frame or more later, and `TextureSource.awaiting(request:)` an `ImageRequest`, a new contract, for a program's own. A

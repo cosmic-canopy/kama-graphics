@@ -1,0 +1,386 @@
+// glTF's JPEG maps drawn, GFX-2 (kyoten's rendering.md § Decided, 2026-12-26: the model at once, its JPEGs following, and
+// a mesh drawn once its maps are in). A JPEG is decoded inside `parse` natively, and by the browser on the web, a frame
+// or more after it, so each case says what it wants of both. With no GPU: a file of two JPEGs under every map the library
+// draws, one image a source, each asked for once however many maps sample it, and one no map samples never; how many
+// `GLTF.imagesPending()` says are on their way; a JPEG cut short refused as the file is read, on every leg, as a PNG that
+// does not decode is; and `loadTextures()` off asking for none. Then on the device the check opened, a step a tick:
+// - a quad under a JPEG is drawn upright, once its image is in, as the same quad built by hand is, byte for byte, with
+//   nothing left on its way, nothing listed as not drawn and no issue;
+// - ...and so it is where the program keeps the scene alone, the `GLTF` dropped as soon as it was read and never asked;
+// - on the web alone, where a JPEG can fail after the file is read, one the browser refuses: `imagesPending()` finds it,
+//   IMAGE_DATA_INVALID at its image, once, and prints it as the loader prints the others (tools/test.sh counts the line),
+//   and its quad is drawn as the same quad with no map, byte for byte, the renderer naming it once too.
+
+import {
+    std::collections::DynamicArray, std::memory::sameObject, std::memory::replace,
+    std::math::F32Vec3, std::math::radians, std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue, image::DecodeOptions, image::jpeg::request as jpegRequest,
+    graphics::Scene, graphics::Group, graphics::Mesh, graphics::Color, graphics::Renderer, graphics::RendererErrors, graphics::RenderTarget,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::DirectionalLight, graphics::PixelRead, graphics::PixelStatus,
+    graphics::MeshStandardMaterial, graphics::Texture, graphics::TextureSource, graphics::ColorSpace, graphics::Wrapping,
+    graphics::MagnificationTextureFilter, graphics::MinificationTextureFilter,
+    graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFLoader, graphics::loaders::NoFiles,
+    Verdicts, Bin, gpuResolved, gltfUvs, upQuad, heldMaps, colourMap, roughMap, occlusionMap, glowMap, pointersOf, issuesNamed,
+    readTextures, fourJpeg, fourJpegText,
+};
+export { gltfJpegCases, GltfJpegRun };
+
+comptime int64 PATIENCE_MS = 10000;
+comptime uint32 EDGE = 32;
+
+// Whether the browser decodes a JPEG, a frame or more after it is asked.
+@compileFor(ARCH_WASM32)
+fn bool browserDecodes() { return true; }
+@compileFor(!ARCH_WASM32)
+fn bool browserDecodes() { return false; }
+
+// The browser made to refuse every picture it is asked for from here on, or as it was (tests/js/graphicstests.js).
+@compileFor(ARCH_WASM32)
+extern "graphicstests.h";
+@compileFor(ARCH_WASM32)
+extern fn void graphicstests_refuse_images(int32 on);
+@compileFor(ARCH_WASM32)
+unsafe fn void refuseImages(bool on) { graphicstests_refuse_images(on: on ? 1 : 0); }
+@compileFor(!ARCH_WASM32)
+unsafe fn void refuseImages(bool on) { }
+
+fn string expect(const ref string got, const ref string want) { return got == want ? "" : "it says '" + got + "', not '" + want + "'; "; }
+
+// `n` images on their way as the file is read, on the web, and none natively, held to what `g` says; "" when it does.
+unsafe fn string pendingIs(ref GLTF g, isize n) {
+    isize want = browserDecodes() ? n : 0;
+    isize got = g.imagesPending();
+    return got == want ? "" : "it says ${got} images are on their way, not ${want}; ";
+}
+unsafe fn string sameSource(const ref Optional<Shared<Texture>> a, const ref Optional<Shared<Texture>> b) {
+    match (a) {
+        case Some(value: x): {
+            match (b) { case Some(value: y): { return sameObject(a: x.source(), b: y.source()) ? "one" : "two"; } case None: { return "none"; } };
+        }
+        case None: { return "none"; }
+    };
+}
+
+unsafe fn void gltfJpegCases(ref Verdicts found) {
+    Bin bin = Bin.make();
+    isize four = bin.rawView(data: fourJpeg(), members: "");
+    string uri = "data:image/jpeg;base64," + fourJpegText();
+    string rest = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}, \"metallicRoughnessTexture\": {\"index\": 1}}, "
+        + "\"occlusionTexture\": {\"index\": 1}, \"emissiveTexture\": {\"index\": 0}}, "
+        + "{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 1}}, \"extensions\": {\"KHR_materials_unlit\": {}}}], "
+        + "\"textures\": [{\"source\": 0}, {\"source\": 1}, {\"source\": 2}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/jpeg\"}, {\"uri\": \"" + uri + "\"}, {\"uri\": \"" + uri + "\"}], "
+        + "\"extensionsUsed\": [\"KHR_materials_unlit\"]";
+    DynamicArray<uint8> file = bin.file(rest: rest);
+    string maps = "";
+    string asked = "";
+    match (readTextures(file: file, textures: true)) {
+        case Err(error: e): { maps = "it was refused: " + e.message(); asked = copy maps; }
+        case Ok(value: g): {
+            maps = expect(got: heldMaps(g: ref g, m: 0) + " |" + heldMaps(g: ref g, m: 1), want: " map rough metal ao glow | map")
+                + expect(got: pointersOf(g: g), want: "") + expect(got: issuesNamed(g: g, code: "IMAGE_DATA_INVALID"), want: "")
+                + expect(got: sameSource(a: colourMap(g: ref g, m: 0), b: glowMap(g: ref g, m: 0)), want: "one")
+                + expect(got: sameSource(a: roughMap(g: ref g, m: 0), b: occlusionMap(g: ref g, m: 0)), want: "one")
+                + expect(got: sameSource(a: roughMap(g: ref g, m: 0), b: colourMap(g: ref g, m: 1)), want: "one")
+                + expect(got: sameSource(a: colourMap(g: ref g, m: 0), b: colourMap(g: ref g, m: 1)), want: "two");
+            asked = pendingIs(g: ref g, n: 2) + pendingIs(g: ref g, n: 2);
+        }
+    };
+    found.add(name: "glTF JPEGs: a JPEG in a buffer view and one in a data URI are maps of every kind the library draws, a source an image, with nothing listed as not drawn",
+              why: give maps);
+    found.add(name: "glTF JPEGs: imagesPending says how many images are on their way, none natively, and on the web the two the browser decodes, each once however many maps sample it, and not one no map samples",
+              why: give asked);
+    match (readTextures(file: file, textures: false)) {
+        case Err(error: e): { asked = "it was refused: " + e.message(); }
+        case Ok(value: g): { isize n = g.imagesPending(); asked = n == 0 ? "" : "${n} are on their way"; }
+    };
+    found.add(name: "glTF JPEGs: with loadTextures off none is asked for", why: copy asked);
+
+    // cut 40 bytes before its end: kama's own check refuses it on the web as its decoder does natively, as it is read
+    DynamicArray<uint8> whole = fourJpeg();
+    DynamicArray<uint8> cut = DynamicArray.empty();
+    isize kept = whole.length() - 40;
+    for (isize i = 0; i < kept; i = i + 1) { cut.add(item: whole[i]); }
+    Bin other = Bin.make();
+    isize shortened = other.rawView(data: cut, members: "");
+    string damaged = "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}, \"metallicRoughnessTexture\": {\"index\": 0}}, "
+        + "\"occlusionTexture\": {\"index\": 0}, \"emissiveTexture\": {\"index\": 0}}], \"textures\": [{\"source\": 0}], "
+        + "\"images\": [{\"bufferView\": ${shortened}, \"mimeType\": \"image/jpeg\"}]";
+    string refused = "";
+    match (readTextures(file: other.file(rest: damaged), textures: true)) {
+        case Err(error: e): { refused = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            isize n = g.imagesPending();
+            refused = expect(got: issuesNamed(g: g, code: "IMAGE_DATA_INVALID"), want: "/images/0 Error its JPEG does not decode: truncated at byte ${kept}")
+                + expect(got: heldMaps(g: ref g, m: 0), want: "none")
+                + expect(got: pointersOf(g: g), want: "/materials/0/pbrMetallicRoughness/baseColorTexture | "
+                                                    + "/materials/0/pbrMetallicRoughness/metallicRoughnessTexture | "
+                                                    + "/materials/0/occlusionTexture | /materials/0/emissiveTexture")
+                + (n == 0 ? "" : "${n} are on their way");
+        }
+    };
+    found.add(name: "glTF JPEGs: one cut short is IMAGE_DATA_INVALID at its image as the file is read, once, in the decoder's words, on every leg, its maps none and listed, and nothing on its way",
+              why: give refused);
+}
+
+// A file's quad under a sun, its base color map the JPEG `fourJpeg`, sampled nearest.
+unsafe fn DynamicArray<uint8> quadFile() {
+    Bin bin = Bin.make();
+    DynamicArray<float32> corners = DynamicArray.empty();
+    InlineArray<float32>#(12) at = [-0.5, -0.5, 0.0, 0.5, -0.5, 0.0, 0.5, 0.5, 0.0, -0.5, 0.5, 0.0];
+    for (isize i = 0; i < 12; i = i + 1) { corners.add(item: at[i]); }
+    DynamicArray<float32> up = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) { up.add(item: 0.0); up.add(item: 0.0); up.add(item: 1.0); }
+    InlineArray<uint16>#(6) facing = [0, 1, 2, 0, 2, 3];
+    DynamicArray<uint16> order = DynamicArray.empty();
+    for (isize i = 0; i < 6; i = i + 1) { order.add(item: facing[i]); }
+    isize pos = bin.floatsBounded(values: corners, shape: "VEC3", size: 3);
+    isize nrm = bin.floats(values: up, shape: "VEC3", size: 3);
+    isize uv = bin.floats(values: gltfUvs(), shape: "VEC2", size: 2);
+    isize index = bin.u16s(values: order, shape: "SCALAR", size: 1, normalized: false);
+    isize four = bin.rawView(data: fourJpeg(), members: "");
+    return bin.file(rest: "\"materials\": [{\"pbrMetallicRoughness\": {\"metallicFactor\": 0.0, \"roughnessFactor\": 0.5, \"baseColorTexture\": {\"index\": 0}}}], "
+        + "\"textures\": [{\"source\": 0, \"sampler\": 0}], \"samplers\": [{\"magFilter\": 9728, \"minFilter\": 9728}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/jpeg\"}], "
+        + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${pos}, \"NORMAL\": ${nrm}, \"TEXCOORD_0\": ${uv}}, \"indices\": ${index}, \"material\": 0}]}], "
+        + "\"nodes\": [{\"mesh\": 0}], \"scenes\": [{\"nodes\": [0]}]");
+}
+// The same quad built by hand, three.js's uvs and its rows flipped, under the JPEG asked of @kama/image itself, or with
+// no map.
+unsafe fn Shared<Scene> twin(bool mapped) {
+    Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
+    m.colorMut() = Color.fromLinear(r: 1.0, g: 1.0, b: 1.0);
+    m.metalnessMut() = 0.0;
+    m.roughnessMut() = 0.5;
+    m.emissiveMut() = Color.fromLinear(r: 0.0, g: 0.0, b: 0.0);
+    if (mapped) {
+        DynamicArray<uint8> file = fourJpeg();
+        Shared<TextureSource> source = new TextureSource.decoding(request: jpegRequest(bytes: file.view(), options: DecodeOptions.defaults()));
+        Shared<Texture> t = new Texture.sharing(source: give source);
+        t.colorSpaceMut() = ColorSpace::SRGB;
+        t.magFilterMut() = MagnificationTextureFilter::Nearest;
+        t.minFilterMut() = MinificationTextureFilter::Nearest;
+        t.wrapSMut() = Wrapping::Repeat;
+        t.wrapTMut() = Wrapping::Repeat;
+        t.generateMipmapsMut() = false;
+        m.mapMut() = Optional::Some(value: give t);
+    }
+    Shared<Mesh> made = new Mesh.make(geometry: upQuad(), material: m);
+    Shared<Scene> s = new Scene.make();
+    s.add(object: made);
+    return s;
+}
+
+type resource GltfJpegRun {
+    int32 stage = 0;
+    int32 reading = 0;                  // the stage a read answers to
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<GLTF> file = Optional::None;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Shared<Scene>> scene = Optional::None;
+    Optional<Shared<PerspectiveCamera>> camera = Optional::None;
+    Optional<PixelRead> read = Optional::None;
+    string why = "";
+    DynamicArray<uint8> kept;           // the file's quad's frame, to hold the others to
+
+    public unsafe ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        this.kept = DynamicArray.empty();
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    fn void note(string more) { this.why = this.why + more; }
+    fn void settle(string name) { this.found.add(name: give name, why: copy this.why); this.why = ""; }
+    const fn bool patient() { return this.began.elapsed().asMillis() < PATIENCE_MS; }
+
+    // `s` staged under a sun, over black from z = 2, on a renderer of its own that waits for its pipelines and prints
+    // nothing.
+    unsafe fn void show(Shared<Scene> s) {
+        Shared<DirectionalLight> sun = new DirectionalLight.make();
+        sun.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 5.0);
+        sun.intensityMut() = 2.0;
+        s.add(object: sun);
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.clearColorMut() = Color.fromHex(hex: 0x000000);
+        r.printErrorsMut() = false;
+        Shared<RenderTarget> t = new RenderTarget.make(width: EDGE, height: EDGE);
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 2.0);
+        cam.targetMut() = Optional::Some(value: give t);
+        this.renderer = Optional::Some(value: give r);
+        this.camera = Optional::Some(value: give cam);
+        this.scene = Optional::Some(value: give s);
+        this.began = monotonicNow();
+    }
+    // The scene of `file`'s own quad, its GLTF kept or dropped here.
+    unsafe fn void showFile(bool keep, bool printing) {
+        GLTFLoader loader = GLTFLoader.make();
+        loader.printNoticesMut() = printing;
+        NoFiles none = NoFiles.make();
+        DynamicArray<uint8> bytes = quadFile();
+        Result<GLTF, GLTFError> r = loader.parse(bytes: bytes.view(), resolver: none);
+        Optional<GLTF> model = match (give r) {
+            case Ok(value: g): Optional::Some(value: give g);
+            case Err(error: e): { this.note(more: "it was refused: " + e.message() + "; "); := Optional::None; }
+        };
+        Shared<Scene> s = new Scene.make();
+        match (model) {
+            case Some(value: g): {
+                Optional<Shared<Group>> root = g.scene();
+                match (give root) { case Some(value: x): { s.add(object: give x); } case None: { this.note(more: "it has no scene; "); } };
+            }
+            case None: { }
+        };
+        this.show(s: give s);
+        // kept, else dropped as this returns
+        this.file = Optional::None;
+        if (keep) { this.file = replace(place: ref model, with: Optional::None); }
+    }
+    // The scene rendered, and read back once nothing in it was skipped: true then.
+    unsafe fn bool drawn() {
+        Shared<Scene> s = match (this.scene) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        Shared<PerspectiveCamera> c = match (this.camera) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        int32 skipped = 0;
+        match (this.renderer) { case Some(value: r): { r.render(scene: copy s, camera: copy c); skipped = r.info().skipped; } case None: { } };
+        if (skipped > 0 && this.patient()) { return false; }
+        if (skipped > 0) { this.note(more: "its mesh was still skipped after ${PATIENCE_MS} ms; "); }
+        Optional<Shared<RenderTarget>> t = c.target();
+        Shared<RenderTarget> into = match (give t) { case Some(value: x): give x; case None: { panic(msg: "staged first"); } };
+        match (this.renderer) { case Some(value: r): { this.read = Optional::Some(value: r.readRenderTargetPixels(target: copy into)); } case None: { } };
+        this.began = monotonicNow();
+        return true;
+    }
+    unsafe fn bool polled(ref DynamicArray<uint8> frame) {
+        PixelStatus s = match (this.read) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
+        bool pending = match (s) { case Pending: true; case _: false; };
+        if (pending && this.patient()) { return false; }
+        this.read = Optional::None;
+        match (give s) {
+            case Ready(image: img): { borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { frame.add(item: px[i]); } } }
+            case Failed(error: e): { this.note(more: "the read failed: " + e.message() + "; "); }
+            case Pending: { this.note(more: "the read never answered; "); }
+        };
+        return true;
+    }
+    // What the renderer reported: how many, and the first.
+    unsafe fn isize reported(ref string first) {
+        isize n = 0;
+        match (this.renderer) {
+            case Some(value: r): {
+                RendererErrors errs = r.takeErrors();
+                n = errs.reports().length();
+                if (n > 0) { first = errs.reports()[0].message(); }
+            }
+            case None: { }
+        };
+        return n;
+    }
+    // What is wrong with the texel at (`x`, `y`), which is to be mostly `which`, red, green or blue, or white, noted.
+    fn void dominant(const ref DynamicArray<uint8> frame, isize x, isize y, int32 which) {
+        isize at = (y * cast<isize>(EDGE) + x) * 4;
+        if (frame.length() < at + 3) { this.note(more: "too few bytes read; "); return; }
+        int32 r = cast<int32>(frame[at]);
+        int32 g = cast<int32>(frame[at + 1]);
+        int32 b = cast<int32>(frame[at + 2]);
+        bool fits = which == 0 ? r > 40 && r > 2 * g && r > 2 * b
+                  : which == 1 ? g > 40 && g > 2 * r && g > 2 * b
+                  : which == 2 ? b > 40 && b > 2 * r && b > 2 * g
+                  : r > 40 && g > 40 && b > 40;
+        if (!fits) { this.note(more: "the texel at (${x}, ${y}) is ${r} ${g} ${b}, not colour ${which}; "); }
+    }
+    fn void sameAsKept(const ref DynamicArray<uint8> frame) {
+        isize differ = 0;
+        for (isize i = 0; i < frame.length() && i < this.kept.length(); i = i + 1) { if (frame[i] != this.kept[i]) { differ = differ + 1; } }
+        if (differ > 0 || frame.length() != this.kept.length()) { this.note(more: "${differ} bytes differ; "); }
+    }
+    // The images of the kept file still on their way, and what it lists and names.
+    unsafe fn isize pendingNow(ref string listed, ref string issues) {
+        isize n = 0;
+        match (this.file) {
+            case Some(value: g): { n = g.imagesPending(); listed = pointersOf(g: g); issues = issuesNamed(g: g, code: "IMAGE_DATA_INVALID"); }
+            case None: { }
+        };
+        return n;
+    }
+
+    public unsafe fn bool step() {
+        string listed = "";
+        string issues = "";
+        if (this.stage == 0) {
+            this.showFile(keep: true, printing: false);
+            this.stage = 1;
+            return false;
+        }
+        if (this.stage == 1) {
+            // a program that waits for the whole, then draws it
+            isize n = this.pendingNow(listed: ref listed, issues: ref issues);
+            if (n > 0 && this.patient()) { return false; }
+            this.note(more: (n == 0 ? "" : "${n} images never came; ") + expect(got: listed, want: "") + expect(got: issues, want: ""));
+            if (!this.drawn()) { this.note(more: "its image in, its mesh was skipped; "); }
+            this.stage = 2;
+            return false;
+        }
+        if (this.stage == 2) {
+            DynamicArray<uint8> frame = DynamicArray.empty();
+            if (!this.polled(frame: ref frame)) { return false; }
+            this.dominant(frame: frame, x: 11, y: 11, which: 0);
+            this.dominant(frame: frame, x: 20, y: 11, which: 1);
+            this.dominant(frame: frame, x: 11, y: 20, which: 2);
+            this.dominant(frame: frame, x: 20, y: 20, which: 3);
+            this.kept = give frame;
+            this.file = Optional::None;
+            this.show(s: twin(mapped: true));
+            this.stage = 3;
+            return false;
+        }
+        if (this.stage == 3 || this.stage == 5 || this.stage == 7 || this.stage == 9) {
+            if (this.stage == 7) { this.pendingNow(listed: ref listed, issues: ref issues); }
+            if (this.drawn()) { this.stage = this.stage + 1; }
+            return false;
+        }
+        DynamicArray<uint8> frame = DynamicArray.empty();
+        if (!this.polled(frame: ref frame)) { return false; }
+        if (this.stage == 4) {
+            this.sameAsKept(frame: frame);
+            this.settle(name: "glTF JPEGs: a base color texture of a JPEG is drawn upright once imagesPending says 0, as the same quad built by hand, byte for byte, with nothing not drawn and no issue");
+            this.showFile(keep: false, printing: false);
+            this.stage = 5;
+            return false;
+        }
+        if (this.stage == 6) {
+            this.sameAsKept(frame: frame);
+            this.settle(name: "glTF JPEGs: ...and so where the program keeps the scene alone, its GLTF dropped unasked");
+            if (!browserDecodes()) { return true; }
+            refuseImages(on: true);
+            this.showFile(keep: true, printing: true);
+            isize n = this.pendingNow(listed: ref listed, issues: ref issues);
+            this.note(more: (n == 1 ? "" : "${n} are on their way as it is read; ") + expect(got: issues, want: ""));
+            this.stage = 7;
+            return false;
+        }
+        if (this.stage == 8) {
+            refuseImages(on: false);
+            isize n = this.pendingNow(listed: ref listed, issues: ref issues);
+            n = this.pendingNow(listed: ref listed, issues: ref issues);
+            string first = "";
+            isize told = this.reported(first: ref first);
+            this.note(more: (n == 0 ? "" : "${n} are still on their way; ") + expect(got: issues, want: "/images/0 Error its JPEG does not decode: image data")
+                          + (told == 1 ? "" : "the renderer reported ${told}; ")
+                          + expect(got: first, want: "a texture's image did not decode, so it is drawn as one white texel: image data"));
+            this.kept = give frame;
+            this.show(s: twin(mapped: false));
+            this.stage = 9;
+            return false;
+        }
+        this.sameAsKept(frame: frame);
+        this.settle(name: "glTF JPEGs: one the browser refuses, after the file is read, is found by imagesPending, IMAGE_DATA_INVALID at its image, once, and by the renderer once, and its quad drawn as with no map, byte for byte");
+        return true;
+    }
+}

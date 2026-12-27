@@ -5,6 +5,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Changed: `@kama/image` `^0.1.2`,** whose `image::jpeg::request` decodes a JPEG on every leg (its IMG-4), for the glTF
+  loader's JPEG maps.
 - **Added: `GLTFLoader.loadTextures()`, a read that decodes no image** (GFX-2; kyoten's content-delivery-tool.md
   § Decided, 2026-12-25, question 47, and rendering.md § Decided, 2026-12-26): true by default. Off, for a read that
   draws none, a server's or one for colliders alone, no image is decoded and no material holds a map, as Godot's

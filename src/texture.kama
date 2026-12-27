@@ -1,22 +1,25 @@
-// A texture: an image a material samples, and how it is sampled, as three.js r187's `Texture` (kyoten's rendering.md
-// § Decided, 2026-12-22, the texture path's first four questions). Its settings are on it, under three.js's names and with
-// its defaults; its image is its `TextureSource`, which textures may share, so one image sampled two ways is one GPU
-// texture and two samplers. A renderer uploads a source the first time it draws with it, on its own device, as it makes
-// a target's textures, and again once its image changed, and makes its mip levels on the GPU where its texture reads
-// them. An image may still be on its way as its source is made, a JPEG the browser is decoding, and nothing is drawn with
-// it until it is in (kyoten's rendering.md § Decided, 2026-12-26).
+// A texture: an image a material samples, and how it is sampled, as three.js r187's `Texture` (kyoten's rendering.md §
+// Decided, 2026-12-22, the texture path's first four questions). Its settings are on it, under three.js's names and
+// with its defaults; its image is its `TextureSource`, which textures may share, so one image sampled two ways is one
+// GPU texture and two samplers. A renderer uploads a source the first time it draws with it, on its own device, as it
+// makes a target's textures, and again once its image changed, and makes its mip levels on the GPU where its texture
+// reads them. An image may still be on its way as its source is made, a JPEG the browser is decoding, and nothing is
+// drawn with it until it is in (kyoten's rendering.md § Decided, 2026-12-26). A source may hold a texture as a GPU
+// takes it instead, `@kama/image`'s `TextureData`, a KTX2's blocks with the mip levels its file has, uploaded as they
+// are (the same, 2026-12-27).
 
 import {
     std::collections::DynamicArray, std::collections::FixedArray, std::memory::Owned, std::math::F32Vec2, std::math::F32Vec3, std::math::F32Mat3, std::math::cos, std::math::sin,
-    gpu::Device, gpu::Queue, gpu::Texture as GpuTexture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureDescriptor,
+    gpu::Device, gpu::Feature, gpu::FeatureSet, gpu::Queue, gpu::Texture as GpuTexture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureDescriptor,
     gpu::TextureFormat, gpu::TextureUsage, gpu::TexelCopyTextureInfo, gpu::TexelCopyBufferLayout, gpu::Extent3D,
     image::Image, image::PixelFormat, image::AlphaMode, image::ColorSpace as ImageColorSpace, image::ImageError, image::DecodeRequest,
-    image::DecodeStatus,
+    image::DecodeStatus, image::TextureData, image::TextureFormat as DataFormat, image::TextureOptions, image::TextureRequest, image::TextureStatus,
+    image::Workers, image::ktx2::request as ktx2Request, image::ktx2::requestOn as ktx2RequestOn,
     graphics::mipmaps::MipMaker, graphics::mipmaps::mipLevels,
     graphics::encoding::srgbToLinear, graphics::encoding::halfOf, graphics::encoding::valueOfHalf,
     Renderer, MaterialGpu,
 };
-export { Texture, TextureSource, ImageRequest, ColorSpace, Wrapping, MagnificationTextureFilter, MinificationTextureFilter };
+export { Texture, TextureSource, ImageRequest, TextureDataRequest, compressionOf, compressedIn, ColorSpace, Wrapping, MagnificationTextureFilter, MinificationTextureFilter };
 
 // How a texture's values are read, as three.js's colour spaces: `None`, as they are, three.js's `NoColorSpace` and a
 // texture's default; `SRGB`, encoded by sRGB's curve and read back linear, `SRGBColorSpace`, a colour map's; and
@@ -88,6 +91,66 @@ type resource Decode implements ImageRequest {
     public fn DecodeStatus poll() { return this.request.poll(); }
 }
 
+// A texture as a GPU takes it, on its way to a `TextureSource`: `@kama/image`'s request is one, through
+// `TextureSource.transcoding`; a KTX2's file another, `TextureSource.ktx2`, which waits to be told what the device
+// takes; and a program's own a third, a file fetched and then transcoded (kyoten's rendering.md § Decided, 2026-12-27).
+type contract TextureDataRequest for resource {
+    // Whether it waits for `ask`, having asked for nothing yet.
+    const fn bool isUnasked();
+    // What the device of the renderer drawing it takes, told before each poll of a renderer's: one that waits for it
+    // asks now, for a texture of a format among them, and any other ignores it.
+    fn void ask(const ref TextureOptions options);
+    // `Pending` until the texture is in, and while it is unasked; then `Ready` with it, or `Failed` with why there is
+    // none, and it is asked no more.
+    fn TextureStatus poll();
+}
+
+// `@kama/image`'s texture request as one: it knew what the device takes as it was made.
+type resource Transcode implements TextureDataRequest {
+    TextureRequest request;
+    public ctor of(TextureRequest request) { this.request = give request; }
+    public const fn bool isUnasked() { return false; }
+    public fn void ask(const ref TextureOptions options) { }
+    public fn TextureStatus poll() { return this.request.poll(); }
+}
+
+// A KTX2's file, kept until a renderer tells what its device takes, then its transcode, on `workers` where it has some.
+type resource Ktx2File implements TextureDataRequest {
+    DynamicArray<uint8> file;
+    Optional<Shared<Workers>> workers;
+    Optional<TextureRequest> request = Optional::None;
+    public ctor of(DynamicArray<uint8> file, Optional<Shared<Workers>> workers) { this.file = give file; this.workers = give workers; }
+    public const fn bool isUnasked() { return this.request.isNone(); }
+    public fn void ask(const ref TextureOptions options) {
+        if (this.request.isSome()) { return; }
+        TextureRequest asked = match (this.workers) {
+            case Some(value: w): ktx2RequestOn(bytes: this.file.view(), options: options, workers: copy w);
+            case None: ktx2Request(bytes: this.file.view(), options: options);
+        };
+        this.request = Optional::Some(value: give asked);
+        this.file = DynamicArray.empty();
+    }
+    public fn TextureStatus poll() { return match (this.request) { case Some(value: r): r.poll(); case None: TextureStatus::Pending; }; }
+}
+
+// Which compressed formats a device given `features` takes, for a KTX2's request.
+fn TextureOptions compressionOf(FeatureSet features) {
+    TextureOptions o = TextureOptions.defaults();
+    o.bc = features.has(feature: Feature::TextureCompressionBC);
+    o.etc2 = features.has(feature: Feature::TextureCompressionETC2);
+    o.astc = features.has(feature: Feature::TextureCompressionASTC);
+    return o;
+}
+// `wanted` with each of those three an adapter offers, so a renderer's own device takes what its GPU does, as three.js
+// r187's WebGPU backend asks for every feature its adapter has.
+fn FeatureSet compressedIn(FeatureSet offered, FeatureSet wanted) {
+    FeatureSet all = wanted;
+    if (offered.has(feature: Feature::TextureCompressionBC)) { all = all.with(feature: Feature::TextureCompressionBC); }
+    if (offered.has(feature: Feature::TextureCompressionETC2)) { all = all.with(feature: Feature::TextureCompressionETC2); }
+    if (offered.has(feature: Feature::TextureCompressionASTC)) { all = all.with(feature: Feature::TextureCompressionASTC); }
+    return all;
+}
+
 // One white texel, what a source whose image failed holds: a map times white is no map.
 fn Optional<Image> whiteTexel() {
     FixedArray<uint8> samples = FixedArray.make(size: 4);
@@ -105,8 +168,15 @@ fn Optional<Image> whiteTexel() {
 // Made by `awaiting` or `decoding`, its image is still on its way: a renderer asks for it once a render, as it reaches the
 // first draw that samples it, and draws nothing with it until it is in, and a program that draws none asks with `poll()`.
 // One that fails leaves a white texel, so what it is a map of draws as with no map, and `failure()` says why.
+//
+// It may hold a texture as a GPU takes it in place of an image, a `TextureData`: made by `holding`, or on its way by
+// `transcoding`, `ktx2` or `awaitingData`. Its blocks and its mip levels are uploaded as they are: none is made, and
+// its rows are not flipped, which a texture asking for it is told.
 type resource TextureSource {
     Optional<Image> pixels;
+    Optional<TextureData> data = Optional::None;            // what it holds in place of an image...
+    Optional<Owned<TextureDataRequest>> dataComing = Optional::None;   // ...or its request, until it answers
+    bool ofData = false;                                    // whether it holds one, or one is on its way or was let go
     bool keep = true;
     isize goneWidth = 0;    // its image's size, once let go
     isize goneHeight = 0;
@@ -137,11 +207,48 @@ type resource TextureSource {
         this.gpu = TextureSourceGpu.make();
     }
 
-    // Whether its image is still on its way, as it was last asked.
-    public const fn bool isPending() { return this.coming.isSome(); }
+    // A source holding `data`, a texture as a GPU takes it.
+    public ctor holding(TextureData data) {
+        this.pixels = Optional::None;
+        this.data = Optional::Some(value: give data);
+        this.ofData = true;
+        this.gpu = TextureSourceGpu.make();
+    }
+    // ...one on its way, `request`'s answer.
+    public ctor awaitingData(Owned<TextureDataRequest> request) {
+        this.pixels = Optional::None;
+        this.dataComing = Optional::Some(value: give request);
+        this.ofData = true;
+        this.gpu = TextureSourceGpu.make();
+    }
+    // ...`@kama/image`'s, asked already: `TextureSource.transcoding(request: image::ktx2::request(…))`, whose options
+    // say what the renderer's device takes, `Renderer.textureOptions()`.
+    public ctor transcoding(TextureRequest request) {
+        Owned<TextureDataRequest> own = new Transcode.of(request: give request);
+        this.pixels = Optional::None;
+        this.dataComing = Optional::Some(value: give own);
+        this.ofData = true;
+        this.gpu = TextureSourceGpu.make();
+    }
+    // ...a KTX2's `file`, transcoded for the first renderer that draws it, to a format its device takes; on `workers`
+    // where there are some, natively.
+    public ctor ktx2(DynamicArray<uint8> file, Optional<Shared<Workers>> workers) {
+        Owned<TextureDataRequest> own = new Ktx2File.of(file: give file, workers: give workers);
+        this.pixels = Optional::None;
+        this.dataComing = Optional::Some(value: give own);
+        this.ofData = true;
+        this.gpu = TextureSourceGpu.make();
+    }
+
+    // Whether its image, or its texture data, is still on its way, as it was last asked.
+    public const fn bool isPending() { return this.coming.isSome() || this.dataComing.isSome(); }
+    // Whether it is on its way and waits for a renderer to draw it, which tells it what its device takes: polled, it
+    // asks for nothing, so a program that waits for what is on its way does not wait for it.
+    public const fn bool isUnasked() { return match (this.dataComing) { case Some(value: r): r.isUnasked(); case None: false; }; }
     // Its image asked for, where it is on its way: true while it still is. A renderer asks as it draws, so only a program
     // that waits before it draws, a loading screen's, needs to.
     public fn bool poll() {
+        if (this.dataComing.isSome()) { return this.pollData(); }
         DecodeStatus answer = match (this.coming) { case Some(value: r): r.poll(); case None: { return false; } };
         match (give answer) {
             case Pending: { return true; }
@@ -152,15 +259,27 @@ type resource TextureSource {
         this.changes = this.changes + 1;
         return false;
     }
+    fn bool pollData() {
+        TextureStatus answer = match (this.dataComing) { case Some(value: r): r.poll(); case None: { return false; } };
+        match (give answer) {
+            case Pending: { return true; }
+            case Ready(texture: t): { this.data = Optional::Some(value: give t); }
+            case Failed(error: e): { this.refusal = Optional::Some(value: e); this.pixels = whiteTexel(); this.ofData = false; }
+        };
+        this.dataComing = Optional::None;
+        this.changes = this.changes + 1;
+        return false;
+    }
     // Why its image never came, one white texel standing for it; None where it came, or may yet.
     public const fn Optional<ImageError> failure() { return copy this.refusal; }
 
     // Whether its image is still on its way at the render numbered `render`, asked once in it, so every mesh drawn with it
-    // agrees.
-    fn bool awaitedAt(uint64 render) {
+    // agrees; and told what the renderer's device `takes`, where it waits for that.
+    fn bool awaitedAt(uint64 render, const ref TextureOptions takes) {
         if (!this.isPending()) { return false; }
         if (this.askedAt == render) { return true; }
         this.askedAt = render;
+        match (this.dataComing) { case Some(value: r): { r.ask(options: takes); } case None: { } };
         return this.poll();
     }
     // Why its image never came, for a renderer to say, the first time; "" after, and where none failed.
@@ -171,19 +290,42 @@ type resource TextureSource {
         return "a texture's image did not decode, so it is drawn as one white texel: " + why;
     }
 
+    // Whether it is of a texture as a GPU takes it, held, on its way or let go, and not of an image.
+    public const fn bool isData() { return this.ofData; }
+    // Its texture data; None where it is of an image, once let go, and while it is on its way.
+    public const fn const ref Optional<TextureData> textureData() { return this.data; }
+    // ...to change, as `imageMut()` its image: it is then of texture data, and the image it had is gone.
+    public fn ref Optional<TextureData> textureDataMut() {
+        this.pixels = Optional::None;
+        this.coming = Optional::None;
+        this.dataComing = Optional::None;
+        this.refusal = Optional::None;
+        this.ofData = true;
+        this.changes = this.changes + 1;
+        return this.data;
+    }
     // Its image, as three.js's `source.data`; None once let go, and while it is on its way.
     public const fn const ref Optional<Image> image() { return this.pixels; }
     // ...to change, in place or by a new one: a renderer uploads it again before its next draw, as three.js's
     // `source.needsUpdate = true`. An image on its way is given up, and one that failed forgotten: the program's stands.
     public fn ref Optional<Image> imageMut() {
+        this.data = Optional::None;
+        this.dataComing = Optional::None;
+        this.ofData = false;
         this.coming = Optional::None;
         this.refusal = Optional::None;
         this.changes = this.changes + 1;
         return this.pixels;
     }
     // Its image's size, kept once it is let go; 0 while it is on its way.
-    public const fn isize width() { return match (this.pixels) { case Some(value: i): i.width(); case None: this.goneWidth; }; }
-    public const fn isize height() { return match (this.pixels) { case Some(value: i): i.height(); case None: this.goneHeight; }; }
+    public const fn isize width() {
+        isize held = match (this.data) { case Some(value: d): d.width(); case None: this.goneWidth; };
+        return match (this.pixels) { case Some(value: i): i.width(); case None: held; };
+    }
+    public const fn isize height() {
+        isize held = match (this.data) { case Some(value: d): d.height(); case None: this.goneHeight; };
+        return match (this.pixels) { case Some(value: i): i.height(); case None: held; };
+    }
     // Whether it keeps its image once a renderer has it uploaded, true by default; false lets it go then, and a renderer
     // that would upload it again after, laid out another way or on another device, draws nothing with it and says so,
     // until it is given a new image.
@@ -200,13 +342,22 @@ type resource TextureSource {
         this.goneWidth = w;
         this.goneHeight = h;
         this.pixels = Optional::None;
+        this.data = Optional::None;
     }
 
     // Its texture on `device` laid out as `key` says (bit 0, its rows flipped; bit 1, read as sRGB; bit 2, with its mip
     // levels, which `mips` makes), made the first time and again once its image changed, and its view; None where its
     // image is in a format this renderer does not upload yet, one of 32-bit floats, or was let go, which `refused` then
-    // says the first time. Its image is let go once it is uploaded, where it keeps none.
+    // says the first time. Its image is let go once it is uploaded, where it keeps none. Texture data is laid out one
+    // way but for bit 1, its levels its own, and refused with bit 0.
     unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, ref MipMaker mips, uint32 key, ref string refused) {
+        if (this.ofData) {
+            if ((key & 1) != 0) {
+                refused = "a texture's rows are to be flipped, which a texture of texture data's cannot be, a KTX2's, so nothing draws with it: turn it off with flipYMut() = false, and its v = 0 is its top row";
+                return Optional::None;
+            }
+            key = key & 2;
+        }
         UnsafePtr at = device.raw();
         isize found = -1;
         for (isize i = 0; i < this.gpu.devices.length(); i = i + 1) {
@@ -222,17 +373,29 @@ type resource TextureSource {
         bool mipmapped = (key & 4) != 0;
         Optional<GpuTexture> made = Optional::None;
         Optional<TextureView> view = Optional::None;
-        match (this.pixels) {
-            case Some(value: img): {
-                Optional<Uploaded> up = uploaded(device: ref device, queue: ref queue, mips: ref mips, from: img, flipped: flipped,
-                                                 srgb: srgb, mipmapped: mipmapped);
-                match (give up) {
-                    case Some(value: u): { made = Optional::Some(value: u.texture()); view = Optional::Some(value: u.view()); }
-                    case None: { refused = "a texture's image is " + formatWords(format: img.format()) + ", which the renderer does not upload yet, so nothing draws with it"; }
-                };
+        match (this.data) {
+            case Some(value: d): {
+                refused = whyNotUploaded(device: device, data: d);
+                if (refused.isEmpty()) {
+                    Uploaded up = uploadedData(device: ref device, queue: ref queue, from: d, srgb: srgb);
+                    made = Optional::Some(value: up.texture());
+                    view = Optional::Some(value: up.view());
+                }
             }
             case None: {
-                refused = "a texture's image was let go once it was uploaded, so it is not uploaded again and nothing draws with it: keep it with keepsImageMut() = true, or give it a new image";
+                match (this.pixels) {
+                    case Some(value: img): {
+                        Optional<Uploaded> up = uploaded(device: ref device, queue: ref queue, mips: ref mips, from: img, flipped: flipped,
+                                                         srgb: srgb, mipmapped: mipmapped);
+                        match (give up) {
+                            case Some(value: u): { made = Optional::Some(value: u.texture()); view = Optional::Some(value: u.view()); }
+                            case None: { refused = "a texture's image is " + formatWords(format: img.format()) + ", which the renderer does not upload yet, so nothing draws with it"; }
+                        };
+                    }
+                    case None: {
+                        refused = "a texture's image was let go once it was uploaded, so it is not uploaded again and nothing draws with it: keep it with keepsImageMut() = true, or give it a new image";
+                    }
+                };
             }
         };
         bool uploadedNow = match (view) { case Some(value: _): true; case None: false; };
@@ -263,6 +426,7 @@ type resource Uploaded {
     TextureView seen;
 
     friend uploaded[of];
+    friend uploadedData[of];
     friend TextureSource::viewOn[texture, view];
 
     ctor of(GpuTexture texture, TextureView view) {
@@ -271,6 +435,66 @@ type resource Uploaded {
     }
     fn GpuTexture texture() { return copy this.made; }
     fn TextureView view() { return copy this.seen; }
+}
+
+// Texture data's format as WebGPU has it, read as sRGB with `srgb`.
+fn TextureFormat gpuFormatOf(DataFormat format, bool srgb) {
+    return match (format) {
+        case Rgba8Unorm: srgb ? TextureFormat::RGBA8UnormSrgb : TextureFormat::RGBA8Unorm;
+        case Bc7RgbaUnorm: srgb ? TextureFormat::BC7RGBAUnormSrgb : TextureFormat::BC7RGBAUnorm;
+        case Etc2Rgb8Unorm: srgb ? TextureFormat::ETC2RGB8UnormSrgb : TextureFormat::ETC2RGB8Unorm;
+        case Etc2Rgba8Unorm: srgb ? TextureFormat::ETC2RGBA8UnormSrgb : TextureFormat::ETC2RGBA8Unorm;
+        case Astc4x4Unorm: srgb ? TextureFormat::ASTC4x4UnormSrgb : TextureFormat::ASTC4x4Unorm;
+        case _: TextureFormat::RGBA8Unorm;
+    };
+}
+
+// Why texture data is not uploaded on `device`, or "": a cube map, an array or a 3D texture, which no material samples
+// yet; blocks the device was not given the feature of; or blocks of a size WebGPU makes no texture of.
+unsafe fn string whyNotUploaded(const ref Device device, const ref TextureData data) {
+    if (data.depth() != 1 || data.layers() != 1 || data.faces() != 1) {
+        return "a texture's data is a cube map, an array or a 3D texture, which the renderer does not upload yet, so nothing draws with it";
+    }
+    DataFormat f = data.format();
+    if (f.blockWidth() == 1) { return ""; }
+    TextureOptions takes = compressionOf(features: device.features());
+    bool taken = match (f) { case Bc7RgbaUnorm: takes.bc; case Astc4x4Unorm: takes.astc; case _: takes.etc2; };
+    if (!taken) {
+        string named = match (f) { case Bc7RgbaUnorm: "BC7"; case Astc4x4Unorm: "ASTC"; case _: "ETC2"; };
+        return "a texture's data is " + named + ", which this device does not take, so nothing draws with it: Renderer.textureOptions() says what it does, for the request that makes one";
+    }
+    isize w = data.width();
+    isize h = data.height();
+    if (w % f.blockWidth() != 0 || h % f.blockHeight() != 0) {
+        return "a texture's data is blocks of ${w} x ${h} texels, and WebGPU makes a texture of blocks only of whole ones, so nothing draws with it: each side a multiple of 4";
+    }
+    return "";
+}
+
+// `from` made a texture on `device`, read as sRGB with `srgb`: each of its levels as it is, whole blocks, so past a
+// level's last texels where it has fewer than a block's.
+unsafe fn Uploaded uploadedData(ref Device device, ref Queue queue, const ref TextureData from, bool srgb) {
+    TextureFormat format = gpuFormatOf(format: from.format(), srgb: srgb);
+    TextureDescriptor described = TextureDescriptor.make(width: cast<uint32>(from.width()), height: cast<uint32>(from.height()), format: format,
+                                                         usage: TextureUsage::TextureBinding | TextureUsage::CopyDst);
+    described.mipLevelCount(count: cast<uint32>(from.levels()));
+    described.label(text: "a texture's data");
+    GpuTexture made = device.createTexture(descriptor: give described);
+    isize side = from.format().blockWidth();
+    isize block = from.format().blockBytes();
+    borrow from.bytes() as bytes {
+        for (isize i = 0; i < from.levels(); i = i + 1) {
+            isize row = from.rowBytes(level: i);
+            TexelCopyTextureInfo to = TexelCopyTextureInfo.make(texture: copy made);
+            to.mipLevel(level: cast<uint32>(i));
+            TexelCopyBufferLayout rows = TexelCopyBufferLayout.make();
+            rows.bytesPerRow(bytes: cast<uint32>(row));
+            queue.writeTexture(destination: to, data: bytes.slice(from: from.levelStart(level: i), count: from.levelBytes(level: i)), layout: rows,
+                               size: Extent3D.of(width: cast<uint32>(row / block * side), height: cast<uint32>(from.rows(level: i) * side), depthOrArrayLayers: 1));
+        }
+    }
+    TextureView view = made.createView(descriptor: TextureViewDescriptor.make());
+    return Uploaded.of(texture: give made, view: give view);
 }
 
 // `from` made a texture on `device`, its rows flipped with `flipped`, read as sRGB with `srgb`, in one pass over its
@@ -442,8 +666,19 @@ type resource Texture {
         Shared<TextureSource> own = new TextureSource.make(image: give image);
         this.src = give own;
     }
-    // A texture of `source`, which other textures may hold too.
-    public ctor sharing(Shared<TextureSource> source) { this.src = give source; }
+    // A texture of `source`, which other textures may hold too. One of texture data's has `flipY` off, since blocks
+    // cannot be flipped, and `generateMipmaps`, since its levels are its own, as three.js's `CompressedTexture`.
+    public ctor sharing(Shared<TextureSource> source) {
+        if (source.isData()) { this.flip = false; this.mips = false; }
+        this.src = give source;
+    }
+    // A texture of its own source holding `data`, a texture as a GPU takes it, as three.js's `CompressedTexture`.
+    public ctor holding(TextureData data) {
+        Shared<TextureSource> own = new TextureSource.holding(data: give data);
+        this.flip = false;
+        this.mips = false;
+        this.src = give own;
+    }
 
     public const fn Shared<TextureSource> source() { return copy this.src; }
     // Its name, as three.js's `name`, "" by default.
@@ -469,11 +704,12 @@ type resource Texture {
     public const fn ColorSpace colorSpace() { return this.space; }
     public fn ref ColorSpace colorSpaceMut() { this.changes = this.changes + 1; return this.space; }
     // Whether its image's rows are flipped as it is uploaded, so the image's top is at v = 1, as three.js's `flipY`,
-    // true by default; glTF's loader turns it off, since glTF's v = 0 is an image's top.
+    // true by default, but false for texture data, whose blocks cannot be; glTF's loader turns it off, since glTF's v =
+    // 0 is an image's top.
     public const fn bool flipY() { return this.flip; }
     public fn ref bool flipYMut() { this.changes = this.changes + 1; return this.flip; }
     // Whether its mip levels are made where its `minFilter` reads them, as three.js's `generateMipmaps`, true by
-    // default.
+    // default; texture data has the levels it came with, and none is made.
     public const fn bool generateMipmaps() { return this.mips; }
     public fn ref bool generateMipmapsMut() { this.changes = this.changes + 1; return this.mips; }
     // The texture coordinate set a material samples it at, as three.js's `channel`, 0 by default: 0 its geometry's
@@ -540,6 +776,6 @@ type resource Texture {
     // lets it go at the upload.
     fn void letGoDrawn() { this.src.letGo(); }
     // Whether its image is still on its way at a render, and why it never came, said once (`TextureSource`).
-    fn bool awaitedAt(uint64 render) { return this.src.awaitedAt(render: render); }
+    fn bool awaitedAt(uint64 render, const ref TextureOptions takes) { return this.src.awaitedAt(render: render, takes: takes); }
     fn string failureUntold() { return this.src.failureUntold(); }
 }

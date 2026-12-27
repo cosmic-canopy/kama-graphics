@@ -89,6 +89,11 @@ a resource the program owns.
   says it once a render has found its device, and never when the device was refused; one made `withDevice` says its
   device's at once. A program held to a software GPU, as `examples/cube` under `--golden` is, checks it before trusting
   a frame, as Bevy's `RenderAdapterInfo` and Godot's `get_video_adapter_*` let a program.
+- **`textureOptions()` says which compressed textures its GPU takes** (kyoten's rendering.md § Decided, 2026-12-27): an
+  `Optional<TextureOptions>`, `@kama/image`'s, BC, ETC2 and ASTC, as a KTX2's request takes them, `None` until the
+  renderer's GPU has answered. A renderer made with a window asks its device for each of the three its adapter has
+  beside what the program's `DeviceOptions` ask, as WebGPU gives every adapter BC, or both ETC2 and ASTC; one made
+  `withDevice` takes those the program's device was given.
 - **`gpuState()` says where its GPU is** (kyoten's rendering.md § Decided, 2026-12-03, the drawing part): a
   `GpuState`, `Waiting` while a renderer made with a window has asked and nothing has answered, `Ready` once it has a
   device, as one made `withDevice` has at once, and `Refused` once the request failed, which is reported once (§ Misuse)
@@ -308,13 +313,16 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   alone is read as white with no report, as r187's. A material lit by `normalWorld()`, as the library's are, reads no
   normal of a geometry with none, which it shades flat (§ Materials), so it reports nothing.
 - **A material with a texture whose image the renderer does not upload yet draws nothing** (§ Textures), one of 32-bit
-  floats: every mesh using it is skipped, and the renderer records it once, of kind
-  `GraphicsErrorKind::Material` ("a texture's image is of 32-bit floats, which the renderer does not upload yet, so
-  nothing draws with it"), and again only once the image changes. So does one whose image was let go once it was
-  uploaded, which a renderer would upload again ("a texture's image was let go once it was uploaded, so it is not
+  floats: every mesh using it is skipped, and the renderer records it once, of kind `GraphicsErrorKind::Material` ("a
+  texture's image is of 32-bit floats, which the renderer does not upload yet, so nothing draws with it"), and again
+  only once the image changes. So does one whose texture data the renderer cannot upload (§ Textures): a cube map's, an
+  array's or a 3D texture's; blocks its device does not take ("a texture's data is ASTC, which this device does not
+  take, so nothing draws with it: Renderer.textureOptions() says what it does, for the request that makes one"); blocks
+  of a size that is not a multiple of 4; and one whose rows are to be flipped. So does one whose image was let go once
+  it was uploaded, which a renderer would upload again ("a texture's image was let go once it was uploaded, so it is not
   uploaded again and nothing draws with it: keep it with keepsImageMut() = true, or give it a new image"). A program's
-  own material whose settings declare
-  another number of textures than its WGSL, having moved neither number, draws nothing, said once a version.
+  own material whose settings declare another number of textures than its WGSL, having moved neither number, draws
+  nothing, said once a version.
 - **A texture whose image was on its way and failed is drawn as one white texel** (§ Textures), and the renderer records
   it once for each source, of kind `GraphicsErrorKind::Material`, in its error's words ("a texture's image did not
   decode, so it is drawn as one white texel: truncated at byte 7").
@@ -851,8 +859,9 @@ kyoten's rendering.md § Decided, 2026-12-22, the texture path's first four ques
   - `anisotropy()`/`anisotropyMut()`, 1 by default, which a sampler takes only where all three filters are linear, as
     WebGPU requires;
   - `colorSpace()`/`colorSpaceMut()`, a `ColorSpace`, `None` (the default), `SRGB` or `LinearSRGB`;
-  - `flipY()`/`flipYMut()`, true by default: its image's rows flipped as it is uploaded, so the image's top is at
-    v = 1 on three.js's uvs. glTF's loader turns it off, since glTF's v = 0 is an image's top;
+  - `flipY()`/`flipYMut()`, true by default: its image's rows flipped as it is uploaded, so the image's top is at v = 1
+    on three.js's uvs. glTF's loader turns it off, since glTF's v = 0 is an image's top. False on a texture made of
+    texture data, whose blocks cannot be flipped, so its top is at v = 0, as three.js's `CompressedTexture`;
   - `channel()`/`channelMut()`, a `uint32`, 0 by default: the texture coordinate set a library material samples it at,
     the geometry's `uv` at 0 and its `uv<n>` at n, any set, as r187's `Texture.channel` (`Texture.js:114-118`) and
     `TextureNode.getDefaultUV()` (`return uv( this.value.channel );`) (kyoten's rendering.md § Decided, 2026-12-25).
@@ -891,6 +900,27 @@ kyoten's rendering.md § Decided, 2026-12-22, the texture path's first four ques
   - **one that fails** leaves one white texel in its place, so what it is a map of draws as with no map, since every map
     of a library material multiplies. `failure()` says why, and a renderer names it once (§ Misuse);
   - `imageMut()` gives up an image on its way, and forgets a failure: the program's stands.
+- **A source may hold texture data in place of an image:** `@kama/image`'s `TextureData`, what a KTX2 decodes to, in a
+  format a GPU takes as it is, a quarter or an eighth of an image's memory (kyoten's rendering.md § Decided,
+  2026-12-27). It is three.js's `CompressedTexture`, on the one `Texture`:
+  - `TextureSource.holding(data:)`, and `Texture.holding(data:)` over it; `textureData()`, an `Optional<TextureData>`,
+    and `textureDataMut()`, which moves the version as `imageMut()` does, each giving up what the other held;
+    `isData()`. A texture made of it starts with `flipY` and `generateMipmaps` off, as `CompressedTexture`'s;
+  - **its levels are its own,** each uploaded as it is, and none is made: one of a single level is sampled at that level
+    whatever its `minFilter`. In `ColorSpace::SRGB` it is uploaded in its format's sRGB form, so its colour is read
+    linear;
+  - **its formats** are RGBA8, BC7, ETC2's RGB and RGBA, and ASTC 4x4. A cube map, an array or a 3D texture is not
+    uploaded yet, blocks the device does not take are refused, and so is a size that is not a multiple of 4, of which
+    WebGPU makes no compressed texture (§ Misuse). `image::ktx2::request` gives RGBA8 for that size, so a KTX2 never
+    meets the last;
+  - **`TextureSource.transcoding(request:)`** takes `@kama/image`'s `TextureRequest`, on its way as an image's request
+    is;
+  - **`TextureSource.ktx2(file:, workers:)` takes a KTX2's bytes, and waits for its renderer:** the first that draws it
+    has it transcoded for its own device, on the workers where it was handed some, natively, and on the web by a worker
+    of the page's, its mesh appearing once it is in. `isUnasked()` says it waits for one, and `isPending()` is true
+    meanwhile: `poll()` asks for nothing, since only a renderer knows its device. A program with its renderer at hand
+    asks itself, `TextureSource.transcoding(request: image::ktx2::request(bytes:, options:))` with the renderer's
+    `textureOptions()`. The texture is one device's choice: a renderer on another that does not take it refuses it.
 - **A source keeps its image once uploaded by default, and `keepsImageMut() = false` lets it go** (kyoten's rendering.md
   § Decided, 2026-12-22, the texture path's second question), so a program that does not read, change or upload it again
   halves what it costs, as Bevy's image without `RenderAssetUsages::MAIN_WORLD`. The switch is the source's, as Bevy's
@@ -1324,9 +1354,9 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - **the JSON, read into a typed schema.** What the loader does not read (`extras`, an unknown extension or member)
     is skipped;
   - **the asset's version:** glTF 2, of any minor version, with no `minVersion` past 2.0;
-  - **`extensionsRequired`:** each must be one the loader reads: `KHR_lights_punctual`, `KHR_materials_unlit` and
-    `KHR_materials_emissive_strength` so far, as three.js r187 and Godot read a required one (kyoten's rendering.md
-    § Decided, 2026-12-24, the owner's entry on unlit);
+  - **`extensionsRequired`:** each must be one the loader reads: `KHR_lights_punctual`, `KHR_materials_unlit`,
+    `KHR_materials_emissive_strength`, `KHR_texture_transform` and `KHR_texture_basisu` so far, as three.js r187 and
+    Godot read a required one (kyoten's rendering.md § Decided, 2026-12-24, the owner's entry on unlit);
   - **its buffers,** each from the BIN chunk, a data URI (base64, or its text with each `%XX` decoded) or a file
     through the resolver,
     and each at least its `byteLength`;
@@ -1438,7 +1468,16 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   maps are in, so a program that keeps the scene and drops the `GLTF` still gets them, and only one that waits for the
   whole, a loading screen or one that adds the model to its scene at 0, calls this. An image the browser refuses, or a
   worker finds does not decode, is found here: `IMAGE_DATA_INVALID` at it joins `issues()`, printed as the loader prints
-  the others, and it draws as no map.
+  the others, and it draws as no map. A KTX2 that waits for a renderer to draw it (below) is not counted, since nothing
+  has asked for it, so a program that waits for 0 before it adds the model to its scene waits for no such one.
+- **`GLTFLoader.detectSupport(renderer:)` tells the loader which compressed textures the renderer's GPU takes,** as
+  three.js's `KTX2Loader.detectSupport` (kyoten's rendering.md § Decided, 2026-12-27, the owner's "Both: told, else
+  first draw"). Told, each KTX2 a map samples is transcoded from the load on, as any image is decoded: natively before
+  `load` and `parse` return, or on the loader's workers, and on the web by a worker of the page's, `imagesPending()`
+  counting it. False where the renderer's GPU has not answered yet, and then nothing changes. Told nothing, a file loads
+  alike, where three.js throws: each KTX2 waits for the first renderer that draws it (§ Textures, `TextureSource.ktx2`),
+  which has it transcoded for its own device, and one that does not decode is found by `imagesPending()` once it was
+  drawn.
 - **`GLTFLoader.setWorkers(workers:)` hands the loader threads to decode a file's images on,** natively (kyoten's
   frame-phases.md § Decided, 2026-12-27, question 11). It is opt-in: this package starts no thread by itself, and a loader
   handed none decodes each image before `load` and `parse` return, so a program that loads a model and draws one frame has
@@ -1473,13 +1512,13 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **`GLTF` gives the file's meshes and materials, each at the file's index,** as Bevy's `Gltf.meshes` and
   `Gltf.materials`, Godot's `GLTFState.get_meshes()` and `get_materials()`, and glTFast's `GetMeshes()` and
   `GetMaterial(index)` give them:
-  - **`materials()`:** material i at i, by value, each the file's own material, so a program changes it, as
-    `cameras()` gives its cameras; a `GLTFMaterial`, typed, as `AttributeArray` holds a typed array, so a reader
-    takes each case and none draws an unlit file lit (kyoten's rendering.md § Decided, 2026-12-24, the owner's entry on
-    unlit): `Standard(material:)`, a `MeshStandardMaterial`, or `Basic(material:)`, the `MeshBasicMaterial` an unlit
-    material is drawn as. Its `material()` is the `Shared<Material>` it draws with, as a `Mesh` holds it. **A material
-    giving `KHR_materials_unlit`** (`{}` included, whether or not `extensionsUsed` lists it, as its other extensions are
-    read) is `Basic`, as r187's `GLTFMaterialsUnlitExtension` makes it (`GLTFLoader.js:821-855`): its `color` the
+  - **`materials()`:** material i at i, by value, each the file's own material, so a program changes it, as `cameras()`
+    gives its cameras; a `GLTFMaterial`, typed, as `AttributeArray` holds a typed array, so a reader takes each case and
+    none draws an unlit file lit (kyoten's rendering.md § Decided, 2026-12-24, the owner's entry on unlit):
+    `Standard(material:)`, a `MeshStandardMaterial`, or `Basic(material:)`, the `MeshBasicMaterial` an unlit material is
+    drawn as. Its `material()` is the `Shared<Material>` it draws with, as a `Mesh` holds it. **A material giving
+    `KHR_materials_unlit`** (`{}` included, whether or not `extensionsUsed` lists it, as its other extensions are read)
+    is `Basic`, as r187's `GLTFMaterialsUnlitExtension` makes it (`GLTFLoader.js:821-855`): its `color` the
     `baseColorFactor`, linear, its `map` its base color texture as below, its side as `doubleSided` says and its
     `vertexColors` as below; the rest of the material, which the extension's spec makes "only fallbacks", is read for
     its refusals and issues alone, and its metallic-roughness, occlusion and emissive textures are not decoded, nor its
@@ -1497,15 +1536,15 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `alphaMode` and `alphaCutoff` are read and not yet drawn: every material draws opaque until the renderer draws
     transparency. **`vertexColors` is on** for a material a primitive with `COLOR_0` draws, where three.js draws a copy
     of it made for that primitive's flags (`assignFinalMaterial`). A geometry with no `color` draws as with it off, so
-    one material serves both. **Its base color texture is its `map`** where the texture's image is a PNG or a JPEG,
-    as its bytes say, as three.js r187's `loadTexture` and `assignTexture` make it (kyoten's rendering.md § Decided,
-    2026-12-22): the image decoded by @kama/image at its default limits from the bytes its issues are read from, its
-    file's, its data URI's or its view's, a JPEG on the web, and any on a loader's workers, still on its way (`imagesPending()`);
-    its rows not flipped (`flipY` off), as glTF's images are; in sRGB; filtered and wrapped as its sampler's
-    `magFilter`, `minFilter`, `wrapS` and `wrapT` say, read as r187's `WEBGL_FILTERS` and `WEBGL_WRAPPINGS` read their
-    GL codes, a member left out or outside them `Linear`, `LinearMipmapLinear` and `Repeat`, and a magFilter of a mipmap
-    filter's code nearest or linear as r187's WebGPU backend samples it; its mip levels made where its minFilter reads
-    them; and named by its texture, else its image, else its image's uri but a `data:image/` one. **Its
+    one material serves both. **Its base color texture is its `map`** where the texture's image is a PNG, a JPEG or a
+    KTX2 (below), as its bytes say, as three.js r187's `loadTexture` and `assignTexture` make it (kyoten's rendering.md
+    § Decided, 2026-12-22): the image decoded by @kama/image at its default limits from the bytes its issues are read
+    from, its file's, its data URI's or its view's, a JPEG on the web, and any on a loader's workers, still on its way
+    (`imagesPending()`); its rows not flipped (`flipY` off), as glTF's images are; in sRGB; filtered and wrapped as its
+    sampler's `magFilter`, `minFilter`, `wrapS` and `wrapT` say, read as r187's `WEBGL_FILTERS` and `WEBGL_WRAPPINGS`
+    read their GL codes, a member left out or outside them `Linear`, `LinearMipmapLinear` and `Repeat`, and a magFilter
+    of a mipmap filter's code nearest or linear as r187's WebGPU backend samples it; its mip levels made where its
+    minFilter reads them; and named by its texture, else its image, else its image's uri but a `data:image/` one. **Its
     metallic-roughness texture is both its `roughnessMap` and its `metalnessMap`,** one `Texture`, as r187's
     `assignTexture` makes both (`GLTFLoader.js:3724-3727`), made as a base color map is but read in no colour space, as
     r187 sets none for it. **Its occlusion texture is its `aoMap`,** made as a base color map is, in no colour space, as
@@ -1519,19 +1558,22 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     metallic-roughness map is a `Texture` for each colour space, sharing its source, as Filament's caches give them, so
     each map reads its bytes as glTF means them (the owner, kyoten's rendering.md § Decided, 2026-12-23), where r187
     shares one `Texture` in sRGB; and one image and sampler on two sets is two `Texture`s sharing its source, as r187
-    clones one for a set past 0. The image is the texture's `source`, the one glTF gives a client that reads none of its
-    extensions. **A map under a `KHR_texture_transform` the file lists in `extensionsUsed`** is drawn through it, as
-    r187's `extendTexture` sets it on the map's texture (`GLTFLoader.js:2091-2150`; kyoten's rendering.md § Decided,
-    2026-12-25): its `offset` the texture's `offset`, its `scale` its `repeat`, its `rotation` its `rotation`, and, where
-    it gives a rotation, glTF's T * R * S its `matrix`, `matrixAutoUpdate` off, where three.js makes T * S * R; its
-    `texCoord` the texture's channel in place of the map's. One image, sampler, colour space, set and transform is one
-    `Texture`, so a transform that changes nothing keeps the map's texture, as r187's return for one does (issue
-    #21819), and two transforms of one image two `Texture`s sharing its source, where r187 clones one for each map. A
-    file that requires it is read. One it does not list is not read, as r187 reads none. A map of another image, of a
-    PNG or a JPEG that does not decode as the file is read, of a `texCoord` no `uint32` holds, or through a listed transform whose `offset` or
-    `scale` is not 2 numbers, which `issues()` names as glTF-Validator does, or whose number is past float32's range,
-    is no map, and `notDrawn()` lists it, as it lists every other map, an image that does not decode
-    `IMAGE_DATA_INVALID` at it in `issues()`;
+    clones one for a set past 0. **The image is the KTX2 the texture's `KHR_texture_basisu` names** where the file lists
+    the extension, as r187's `GLTFTextureBasisUExtension` reads it first (`GLTFLoader.js:1503-1547`), and else the
+    texture's `source`, the one glTF gives a client that reads none of its extensions; a KTX2 that is a texture's
+    `source` is not drawn. Its texture is made as any other's, with its mip levels the file's own and none made. **A map
+    under a `KHR_texture_transform` the file lists in `extensionsUsed`** is drawn through it, as r187's `extendTexture`
+    sets it on the map's texture (`GLTFLoader.js:2091-2150`; kyoten's rendering.md § Decided, 2026-12-25): its `offset`
+    the texture's `offset`, its `scale` its `repeat`, its `rotation` its `rotation`, and, where it gives a rotation,
+    glTF's T * R * S its `matrix`, `matrixAutoUpdate` off, where three.js makes T * S * R; its `texCoord` the texture's
+    channel in place of the map's. One image, sampler, colour space, set and transform is one `Texture`, so a transform
+    that changes nothing keeps the map's texture, as r187's return for one does (issue #21819), and two transforms of
+    one image two `Texture`s sharing its source, where r187 clones one for each map. A file that requires it is read.
+    One it does not list is not read, as r187 reads none. A map of another image, of a PNG, a JPEG or a KTX2 that does
+    not decode as the file is read, of a `texCoord` no `uint32` holds, or through a listed transform whose `offset` or
+    `scale` is not 2 numbers, which `issues()` names as glTF-Validator does, or whose number is past float32's range, is
+    no map, and `notDrawn()` lists it, as it lists every other map, an image that does not decode `IMAGE_DATA_INVALID`
+    at it in `issues()`;
   - **`defaultMaterial()`:** glTF's default material, `Standard`, as three.js's `createDefaultMaterial` makes it (white,
     metalness 1, roughness 1, no emission, front faces), one for the file, which every primitive naming no material
     draws. `None` when every primitive names one;
@@ -1625,7 +1667,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   it. The material extensions named are glTF-Validator's, but `KHR_materials_emissive_strength`, drawn as the
   material's `emissiveIntensity`, and `KHR_materials_unlit`, drawn as a `MeshBasicMaterial`, and glTF-Transform's
   `KHR_materials_diffuse_transmission`, each whether or not `extensionsUsed` lists it and its own texture maps named
-  with it; one `extensionsRequired` lists refuses the file at it, as every extension required but the three the loader
+  with it; one `extensionsRequired` lists refuses the file at it, as every extension required but those the loader
   reads does. **An unlit material names its alpha mode and a base color map not drawn alone:** its other texture maps
   and material extensions, which the unlit model ignores, are drawn as the file means them, r187 drawing none of them
   on a `MeshBasicMaterial` (`GLTFLoader.js:3690-3700`, `:3772-3809`) and Filament none of the extensions' lobes. A
@@ -2052,12 +2094,12 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     2026-12-20, the owner's entry on the image rules). An `EXT_texture_avif`'s source is not held, as the validator
     loads none. The type held is the one the image declares, as the validator holds it first, else the one its bytes
     give where they were read; an image whose type neither gives is not held;
-  - **and last each PNG or JPEG a map `materials()` draws whose data does not decode,** `IMAGE_DATA_INVALID`, an Error,
-    at the image, once however many maps name it, with @kama/image's words, the load going on and the map
-    listed in `notDrawn()`, as three.js r187 and Godot go on and say so (the owner, kyoten's rendering.md § Decided,
+  - **and last each PNG, JPEG or KTX2 a map `materials()` draws whose data does not decode,** `IMAGE_DATA_INVALID`, an
+    Error, at the image, once however many maps name it, with @kama/image's words, the load going on and the map listed
+    in `notDrawn()`, as three.js r187 and Godot go on and say so (the owner, kyoten's rendering.md § Decided,
     2026-12-22, "An issue at the image"). The validator decodes no image's data, so it names none of these. A JPEG the
-    browser refuses after the file is read, and an image a loader's workers find does not decode, are added by
-    `imagesPending()`, the map kept and drawn as none.
+    browser refuses after the file is read, an image a loader's workers find does not decode, and a KTX2 a renderer had
+    transcoded that does not, are added by `imagesPending()`, the map kept and drawn as none.
 
   A primitive sharing another's accessors has its own. A view's use is its `target`'s, `ARRAY_BUFFER` vertex data and
   `ELEMENT_ARRAY_BUFFER` indices, else its first use's, and an accessor's is its first use's, each use taken in the
@@ -2736,6 +2778,21 @@ Firefox's WebGPU does.
   materials over one source asking once; a material of two asking for both; one that fails drawn byte for byte as with
   no map and reported once; another image given after a failure or in one's place; and a JPEG asked of `@kama/image`,
   which on the web the browser decodes.
+- **Texture data, `ktx2:`** (`tests/src/compressed_textures.kama`; kyoten's rendering.md § Decided, 2026-12-27), a KTX2
+  of each kind made with Khronos' `ktx create` (`tests/src/ktx2s.kama`), 16 x 16, its first level four colours and each
+  of its own levels another: what a renderer's own device is asked for of each format an adapter offers; and what a
+  source says, held, on its way, waiting for a renderer, let go, given an image, and given texture data in place of
+  either. Then on two devices, the check's, given no compressed format, and one given each its adapter has, so
+  SwiftShader draws all five and NVIDIA's draws BC7: each format drawn at each of its five levels, and its values as
+  they are in no colour space, or refused in words; rows to be flipped, a 3D texture's, an array's, a cube map's, and
+  blocks of 8 x 6 and 6 x 8 refused; a file of each kind waiting for its renderer, transcoded to the format
+  `textureOptions()` implies and drawn, on workers where it was handed some; data let go once uploaded; and a file that
+  does not decode drawn as one white texel, reported once. **`gltf-geometry:`** (`tests/src/gltf_ktx2s.kama`): a
+  texture's KTX2 drawn before its own `source` where the file lists the extension, and not where it does not; none
+  listed as not drawn; `imagesPending()` 0 for one no renderer asked for; a loader told of a renderer, each texture in
+  the format its device takes; one that does not decode named at its image, at the load or once drawn; and a quad of a
+  file that requires the extension drawn as the same quad built by hand, byte for byte, transcoded on the loader's
+  workers.
 - **Khronos' sample models, `glTF corpus:`** (`tests/src/gltf_corpus.kama`; kyoten's rendering.md § Decided,
   2026-12-21). Twenty-six models of glTF-Sample-Assets, one for each feature the loader reads, TextureTransformTest
   since 2026-12-25, are kept in every form Khronos gives, 58 files in `tests/assets/gltf/<model>/<form>/`, with each model's licence and its credits in that

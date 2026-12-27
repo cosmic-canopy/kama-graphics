@@ -1,0 +1,554 @@
+// Textures as a GPU takes them, GFX-2 (kyoten's rendering.md § Decided, 2026-12-27, its two entries): a `TextureSource`
+// of `@kama/image`'s `TextureData`, and a KTX2 on its way to one. With no GPU: what a source of texture data says of
+// itself, held, on its way, waiting for a renderer, let go and given an image, and the settings a texture of one starts
+// with. Then, a step a tick, on two devices, the one the check opened, which was asked for no compressed format, and
+// one of its own asked for each its adapter has:
+// - texture data in each of the five formats is drawn where the device takes it, its first level's four quarters and
+//   each of its own mip levels, each a colour no level made from the one above would have, and refused in words where
+//   not;
+// - so is a texture whose rows are to be flipped, a cube map's data, and blocks of a size WebGPU makes no texture of;
+// - a KTX2's file, of both kinds, waits for its renderer, which has it transcoded for its own device and draws it; on
+//   workers where it was handed some; and one that does not decode is reported once and drawn as one white texel;
+// - `Renderer.textureOptions()` is what its device was given.
+
+import {
+    std::collections::DynamicArray, std::collections::FixedArray, std::memory::Owned, std::memory::Shared, std::memory::replace,
+    std::math::F32Vec2, std::math::F32Vec3, std::math::radians, std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue, gpu::Feature, gpu::FeatureSet,
+    image::Image, image::ImageError, image::ImageErrorKind, image::PixelFormat, image::AlphaMode, image::ColorSpace as ImageColorSpace,
+    image::TextureData, image::TextureFormat, image::TextureOptions, image::TextureRequest, image::TextureStatus, image::Job, image::Workers,
+    image::DecodeOptions, image::jpeg::request as jpegRequest, image::ktx2::decode as ktx2Decode, image::ktx2::request as ktx2Request,
+    graphics::Scene, graphics::Mesh, graphics::Color, graphics::Renderer, graphics::RendererErrors, graphics::RenderTarget,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::MeshBasicMaterial, graphics::PixelRead, graphics::PixelStatus,
+    graphics::Texture, graphics::TextureSource, graphics::compressionOf, graphics::compressedIn, graphics::ColorSpace, graphics::Wrapping, graphics::MagnificationTextureFilter,
+    graphics::MinificationTextureFilter, graphics::WhileCompiling,
+    graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError,
+    Verdicts, GpuOpen, Held, gpuResolved, quad, gltfUvs, plain, fourKtx2,
+};
+export { compressedTextureCases, CompressedTexturesRun, optionsFor, dataOf, formatName, isCompressed };
+
+comptime int64 PATIENCE_MS = 10000;
+comptime uint32 EDGE = 32;
+
+fn string expect(const ref string got, const ref string want) { return got == want ? "" : "it says '" + got + "', not '" + want + "'; "; }
+
+fn string formatName(TextureFormat f) {
+    return match (f) {
+        case Rgba8Unorm: "Rgba8Unorm"; case Bc7RgbaUnorm: "Bc7RgbaUnorm"; case Etc2Rgb8Unorm: "Etc2Rgb8Unorm";
+        case Etc2Rgba8Unorm: "Etc2Rgba8Unorm"; case Astc4x4Unorm: "Astc4x4Unorm"; case _: "another";
+    };
+}
+fn bool isCompressed(TextureFormat f) { return f.blockWidth() > 1; }
+
+// Whether a request handed no workers answers at its first poll: natively. On the web a worker of the page's transcodes.
+@compileFor(ARCH_WASM32) fn bool threadsHere() { return false; }
+@compileFor(!ARCH_WASM32) fn bool threadsHere() { return true; }
+
+// A quad whose v = 0 is its top, as glTF's, so an image not flipped is upright on it.
+unsafe fn Shared<BufferGeometry> topDown() {
+    Shared<BufferGeometry> q = quad(normals: true);
+    Result<BufferAttribute, GeometryError> uvs = BufferAttribute.ofFloat32(array: gltfUvs(), itemSize: 2);
+    match (give uvs) { case Ok(value: a): { q.setAttribute(name: "uv", attribute: give a); } case Err(error: _): { panic(msg: "the uvs were refused"); } };
+    return q;
+}
+
+// What asks a transcode for `format`.
+fn TextureOptions optionsFor(TextureFormat format) {
+    TextureOptions o = TextureOptions.defaults();
+    o.bc = format == TextureFormat::Bc7RgbaUnorm;
+    o.etc2 = format == TextureFormat::Etc2Rgb8Unorm || format == TextureFormat::Etc2Rgba8Unorm;
+    o.astc = format == TextureFormat::Astc4x4Unorm;
+    return o;
+}
+fn TextureData texturesOf(Result<TextureData, ImageError> made) {
+    return match (give made) { case Ok(value: t): give t; case Err(error: e): { panic(msg: "a test texture was refused: " + e.message()); } };
+}
+// `fourKtx2`'s texture in `format`. The transcoder gives a texture with no alpha ETC2's opaque format, so the one with alpha
+// is made of it: before each block of colour, one of an alpha of 255 throughout.
+fn TextureData dataOf(TextureFormat format) {
+    bool etc2 = format == TextureFormat::Etc2Rgb8Unorm || format == TextureFormat::Etc2Rgba8Unorm;
+    TextureData plainly = texturesOf(made: ktx2Decode(bytes: fourKtx2(etc1s: etc2).view(), options: optionsFor(format: format)));
+    if (format != TextureFormat::Etc2Rgba8Unorm) { return plainly; }
+    InlineArray<uint8>#(8) opaque = [255, 0x1D, 0x92, 0x49, 0x24, 0x92, 0x49, 0x24];
+    DynamicArray<uint8> bytes = DynamicArray.empty();
+    borrow plainly.bytes() as colour {
+        for (isize i = 0; i < colour.length(); i = i + 1) {
+            if (i % 8 == 0) { for (isize k = 0; k < 8; k = k + 1) { bytes.add(item: opaque[k]); } }
+            bytes.add(item: colour[i]);
+        }
+    }
+    return texturesOf(made: TextureData.fromBytes(format: format, width: 16, height: 16, depth: 1, layers: 1, faces: 1, levels: 5,
+                                                 alpha: AlphaMode::Straight, colorSpace: ImageColorSpace.srgb(), bytes: fixedOf(bytes: bytes)));
+}
+fn FixedArray<uint8> fixedOf(const ref DynamicArray<uint8> bytes) {
+    FixedArray<uint8> out = FixedArray.make(size: bytes.length());
+    for (isize i = 0; i < bytes.length(); i = i + 1) { out[i] = bytes[i]; }
+    return out;
+}
+// Texture data of zeros, of `depth` slices, `layers` layers and `faces` faces.
+fn TextureData zeros(TextureFormat format, isize width, isize height, isize depth, isize layers, isize faces) {
+    isize blocks = ((width + format.blockWidth() - 1) / format.blockWidth()) * ((height + format.blockHeight() - 1) / format.blockHeight());
+    isize n = blocks * format.blockBytes() * depth * layers * faces;
+    DynamicArray<uint8> bytes = DynamicArray.withCapacity(capacity: n);
+    for (isize i = 0; i < n; i = i + 1) { bytes.add(item: 0); }
+    return texturesOf(made: TextureData.fromBytes(format: format, width: width, height: height, depth: depth, layers: layers, faces: faces, levels: 1,
+                                                 alpha: AlphaMode::Opaque, colorSpace: ImageColorSpace.srgb(), bytes: fixedOf(bytes: bytes)));
+}
+// A KTX2 whose first level is not one: its data zeros, so no Zstandard frame.
+fn DynamicArray<uint8> damaged() {
+    DynamicArray<uint8> file = fourKtx2(etc1s: false);
+    isize at = cast<isize>(file[80]) + 256 * cast<isize>(file[81]);
+    for (isize i = 0; i < 4; i = i + 1) { file[at + i] = 0; }
+    return file;
+}
+
+// What `s` says of itself.
+unsafe fn string saysOf(Shared<TextureSource> s) {
+    string pending = s.isPending() ? "pending" : "settled";
+    string unasked = s.isUnasked() ? " and unasked" : "";
+    string of = s.isData() ? "data" : "image";
+    string held = s.image().isSome() ? " an image" : "";
+    string data = match (s.textureData()) { case Some(value: d): formatName(f: d.format()); case None: ""; };
+    string has = data.isEmpty() ? "" : " " + data;
+    Optional<ImageError> failure = s.failure();
+    string why = match (failure) { case Some(value: e): ", " + e.message(); case None: ""; };
+    isize w = s.width();
+    isize h = s.height();
+    return pending + unasked + ", of " + of + ", holds" + held + has + ", ${w} x ${h}" + why;
+}
+unsafe fn string settingsOf(Shared<Texture> t) {
+    string f = t.flipY() ? "flipped" : "not flipped";
+    string m = t.generateMipmaps() ? "levels made" : "none made";
+    return f + ", " + m;
+}
+
+// The features among `of` a renderer's own device is asked for or not, by name, and what a KTX2 is told of them.
+fn string asksFor(FeatureSet of) {
+    string said = "";
+    if (of.has(feature: Feature::TextureCompressionBC)) { said = said + "BC "; }
+    if (of.has(feature: Feature::TextureCompressionETC2)) { said = said + "ETC2 "; }
+    if (of.has(feature: Feature::TextureCompressionASTC)) { said = said + "ASTC "; }
+    if (of.has(feature: Feature::TimestampQuery)) { said = said + "timestamps "; }
+    if (of.has(feature: Feature::DepthClipControl)) { said = said + "depth clip "; }
+    TextureOptions takes = compressionOf(features: of);
+    string bc = takes.bc ? " bc" : "";
+    string etc2 = takes.etc2 ? " etc2" : "";
+    string astc = takes.astc ? " astc" : "";
+    return said + "->" + bc + etc2 + astc;
+}
+
+unsafe fn void compressedTextureCases(ref Verdicts found) {
+    // each format an adapter offers, alone, and what a program wants kept, with nothing else the adapter has
+    InlineArray<Feature>#(3) formats = [Feature::TextureCompressionBC, Feature::TextureCompressionETC2, Feature::TextureCompressionASTC];
+    InlineArray<string>#(3) words = ["BC timestamps -> bc", "ETC2 timestamps -> etc2", "ASTC timestamps -> astc"];
+    FeatureSet wanted = FeatureSet.empty().with(feature: Feature::TimestampQuery);
+    string asked3 = expect(got: asksFor(of: compressedIn(offered: FeatureSet.empty(), wanted: wanted)), want: "timestamps ->");
+    for (isize i = 0; i < 3; i = i + 1) {
+        FeatureSet offered = FeatureSet.empty().with(feature: formats[i]).with(feature: Feature::DepthClipControl);
+        asked3 = asked3 + expect(got: asksFor(of: compressedIn(offered: offered, wanted: wanted)), want: words[i]);
+    }
+    found.add(name: "ktx2: a renderer's own device is asked for each of BC, ETC2 and ASTC its adapter offers beside what the program wants, and a KTX2 told of each it has",
+              why: give asked3);
+
+    Shared<TextureSource> held = new TextureSource.holding(data: dataOf(format: TextureFormat::Bc7RgbaUnorm));
+    bool asks = held.poll();
+    found.add(name: "ktx2: a source made of it holds it, no image, and its size, and is not pending",
+              why: asks ? "it is pending" : expect(got: saysOf(s: copy held), want: "settled, of data, holds Bc7RgbaUnorm, 16 x 16")
+                  + expect(got: saysOf(s: new TextureSource.holding(data: zeros(format: TextureFormat::Rgba8Unorm, width: 8, height: 4, depth: 1, layers: 1, faces: 1))),
+                           want: "settled, of data, holds Rgba8Unorm, 8 x 4"));
+    Shared<TextureSource> image = new TextureSource.make(image: plain(high: 2, r: 1, g: 2, b: 3));
+    found.add(name: "ktx2: a texture of one starts with its rows not flipped and no level made, and an image's as three.js's Texture",
+              why: expect(got: settingsOf(t: new Texture.sharing(source: copy held)), want: "not flipped, none made")
+                  + expect(got: settingsOf(t: new Texture.holding(data: dataOf(format: TextureFormat::Rgba8Unorm))), want: "not flipped, none made")
+                  + expect(got: settingsOf(t: new Texture.sharing(source: copy image)), want: "flipped, levels made"));
+    uint32 before = held.version();
+    held.imageMut() = Optional::Some(value: plain(high: 3, r: 1, g: 2, b: 3));
+    string why = held.version() == before + 1 ? "" : "its version did not move; ";
+    why = why + expect(got: saysOf(s: copy held), want: "settled, of image, holds an image, 1 x 3");
+    before = image.version();
+    image.textureDataMut() = Optional::Some(value: dataOf(format: TextureFormat::Rgba8Unorm));
+    why = why + (image.version() == before + 1 ? "" : "its version did not move; ")
+        + expect(got: saysOf(s: copy image), want: "settled, of data, holds Rgba8Unorm, 16 x 16");
+    found.add(name: "ktx2: given an image a source holds that alone, and given texture data in place of an image that alone, its version moved", why: give why);
+
+    Shared<TextureSource> file = new TextureSource.ktx2(file: fourKtx2(etc1s: false), workers: Optional::None);
+    before = file.version();
+    bool one = file.poll();
+    bool two = file.poll();
+    found.add(name: "ktx2: a KTX2's file waits for a renderer, and polled by a program asks for nothing and stays so",
+              why: one && two && file.version() == before ? expect(got: saysOf(s: copy file), want: "pending and unasked, of data, holds, 0 x 0") : "it is not pending, or moved");
+    found.add(name: "ktx2: ...and a texture of it starts as one of texture data does", why: expect(got: settingsOf(t: new Texture.sharing(source: copy file)), want: "not flipped, none made"));
+    file.imageMut() = Optional::Some(value: plain(high: 1, r: 1, g: 2, b: 3));
+    found.add(name: "ktx2: ...given an image, it waits for none", why: expect(got: saysOf(s: copy file), want: "settled, of image, holds an image, 1 x 1"));
+
+    Shared<TextureSource> asked = new TextureSource.transcoding(request: ktx2Request(bytes: fourKtx2(etc1s: false).view(), options: optionsFor(format: TextureFormat::Astc4x4Unorm)));
+    why = expect(got: saysOf(s: copy asked), want: "pending, of data, holds, 0 x 0");
+    before = asked.version();
+    if (threadsHere()) {
+        asked.poll();
+        why = why + expect(got: saysOf(s: copy asked), want: "settled, of data, holds Astc4x4Unorm, 16 x 16") + (asked.version() == before + 1 ? "" : "its version did not move; ");
+    }
+    found.add(name: "ktx2: @kama/image's request asked already is pending and not unasked, and polled gives its texture, its version moved, natively at once", why: give why);
+    Shared<TextureSource> refused = new TextureSource.transcoding(request: ktx2Request(bytes: damaged().view().slice(from: 0, count: 60), options: TextureOptions.defaults()));
+    refused.poll();
+    why = expect(got: saysOf(s: copy refused), want: "settled, of image, holds an image, 1 x 1, truncated at byte 60");
+    found.add(name: "ktx2: one that does not decode leaves one white texel, an image, and says why", why: give why);
+
+    // given texture data: after a failure, with texture data on its way and with an image on its way
+    Shared<TextureSource> second = new TextureSource.ktx2(file: fourKtx2(etc1s: true), workers: Optional::None);
+    Shared<TextureSource> third = new TextureSource.decoding(request: jpegRequest(bytes: damaged().view(), options: DecodeOptions.defaults()));
+    why = expect(got: saysOf(s: copy third), want: "pending, of image, holds, 0 x 0");
+    refused.textureDataMut() = Optional::Some(value: dataOf(format: TextureFormat::Rgba8Unorm));
+    second.textureDataMut() = Optional::Some(value: dataOf(format: TextureFormat::Bc7RgbaUnorm));
+    third.textureDataMut() = Optional::Some(value: dataOf(format: TextureFormat::Etc2Rgb8Unorm));
+    why = why + expect(got: saysOf(s: copy refused), want: "settled, of data, holds Rgba8Unorm, 16 x 16")
+        + expect(got: saysOf(s: copy second), want: "settled, of data, holds Bc7RgbaUnorm, 16 x 16")
+        + expect(got: saysOf(s: copy third), want: "settled, of data, holds Etc2Rgb8Unorm, 16 x 16");
+    found.add(name: "ktx2: a source given texture data forgets a failure, and gives up texture data or an image on its way", why: give why);
+}
+
+// What a drawn case shows: the level of `fourKtx2` it reads, its map repeated 2^level times across the quad.
+// ...and its last as step 5, in no colour space.
+fn string levelWord(int32 level) { return level == 0 ? "its first level's quarters" : level == 5 ? "its values as they are in no colour space" : "its own mip level ${level}"; }
+
+type resource CompressedTexturesRun {
+    int32 stage = 0;
+    isize format = 0;       // which of the five
+    int32 level = 0;
+    int32 other = 0;        // which of the cases after them
+    bool full = false;      // on the device of its own, asked for each compressed format its adapter has
+    bool reading = false;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    GpuOpen opening;
+    TextureOptions takes = TextureOptions.defaults();
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Shared<Scene>> scene = Optional::None;
+    Optional<Shared<PerspectiveCamera>> camera = Optional::None;
+    Optional<Shared<RenderTarget>> target = Optional::None;
+    Optional<PixelRead> read = Optional::None;
+    Optional<Shared<Texture>> map = Optional::None;
+    Shared<Held> workers;
+    string why = "";
+
+    public unsafe ctor make(Device device, Queue queue, string gpu) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        this.opening = GpuOpen.compressing(gpu: give gpu);
+        Shared<Held> none = new Held.make();
+        this.workers = give none;
+    }
+    public fn ref Verdicts verdicts() { return this.found; }
+    // The device it ended on, given each format its adapter has, for the glTF loader's cases after it.
+    public unsafe const fn Device deviceCopy() { return copy this.device; }
+    public unsafe const fn Queue queueCopy() { return copy this.queue; }
+
+    fn void note(string more) { this.why = this.why + more; }
+    fn void settle(string name) {
+        string where = this.full ? "ktx2: on a device given what its adapter compresses, " : "ktx2: on a device given no compressed format, ";
+        this.found.add(name: where + name, why: copy this.why);
+        this.why = "";
+    }
+    const fn bool patient() { return this.began.elapsed().asMillis() < PATIENCE_MS; }
+    const fn bool taken(TextureFormat f) {
+        return match (f) { case Rgba8Unorm: true; case Bc7RgbaUnorm: this.takes.bc; case Astc4x4Unorm: this.takes.astc; case _: this.takes.etc2; };
+    }
+    const fn TextureFormat formatHere() {
+        InlineArray<TextureFormat>#(5) all = [TextureFormat::Rgba8Unorm, TextureFormat::Bc7RgbaUnorm, TextureFormat::Etc2Rgb8Unorm, TextureFormat::Etc2Rgba8Unorm, TextureFormat::Astc4x4Unorm];
+        return all[this.format];
+    }
+
+    // A quad under a map of `source`, read in sRGB at its nearest texel and nearest level, on a renderer of its own.
+    unsafe fn void show(Shared<TextureSource> source, bool flip) {
+        Shared<Texture> t = new Texture.sharing(source: give source);
+        t.colorSpaceMut() = ColorSpace::SRGB;
+        t.magFilterMut() = MagnificationTextureFilter::Nearest;
+        t.minFilterMut() = MinificationTextureFilter::NearestMipmapNearest;
+        t.wrapSMut() = Wrapping::Repeat;
+        t.wrapTMut() = Wrapping::Repeat;
+        if (flip) { t.flipYMut() = true; }
+        Shared<MeshBasicMaterial> look = new MeshBasicMaterial.make();
+        look.mapMut() = Optional::Some(value: copy t);
+        this.map = Optional::Some(value: give t);
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.whileCompilingMut() = WhileCompiling::Wait;
+        r.printErrorsMut() = false;
+        r.clearColorMut() = Color.fromHex(hex: 0x000000);
+        this.renderer = Optional::Some(value: give r);
+        Shared<RenderTarget> into = new RenderTarget.make(width: EDGE, height: EDGE);
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 2.0);
+        cam.targetMut() = Optional::Some(value: copy into);
+        Shared<Mesh> shownQuad = new Mesh.make(geometry: topDown(), material: look);
+        Shared<Scene> s = new Scene.make();
+        s.add(object: shownQuad);
+        this.scene = Optional::Some(value: give s);
+        this.camera = Optional::Some(value: give cam);
+        this.target = Optional::Some(value: give into);
+        this.reading = false;
+        this.began = monotonicNow();
+    }
+    unsafe fn Shared<TextureSource> shown() {
+        return match (this.map) { case Some(value: t): t.source(); case None: { panic(msg: "staged first"); } };
+    }
+    // The scene drawn: how many of its meshes were skipped.
+    unsafe fn int32 drawOnce() {
+        Shared<Scene> s = match (this.scene) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        Shared<PerspectiveCamera> c = match (this.camera) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        return match (this.renderer) {
+            case Some(value: r): { r.render(scene: copy s, camera: copy c); := r.info().skipped; }
+            case None: { panic(msg: "staged first"); }
+        };
+    }
+    // The scene drawn until its mesh is, then read back into `frame`: true then.
+    unsafe fn bool pictured(ref DynamicArray<uint8> frame) {
+        if (!this.reading) {
+            int32 skipped = this.drawOnce();
+            if (skipped > 0 && this.patient()) { return false; }
+            if (skipped > 0) { this.note(more: "its mesh was still skipped after ${PATIENCE_MS} ms; "); }
+            Shared<RenderTarget> into = match (this.target) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+            match (this.renderer) { case Some(value: r): { this.read = Optional::Some(value: r.readRenderTargetPixels(target: copy into)); } case None: { } };
+            this.reading = true;
+            this.began = monotonicNow();
+            return false;
+        }
+        PixelStatus s = match (this.read) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
+        bool pending = match (s) { case Pending: true; case _: false; };
+        if (pending && this.patient()) { return false; }
+        this.read = Optional::None;
+        this.reading = false;
+        this.began = monotonicNow();
+        match (give s) {
+            case Ready(image: img): { borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { frame.add(item: px[i]); } } }
+            case Failed(error: e): { this.note(more: "the read failed: " + e.message() + "; "); }
+            case Pending: { this.note(more: "the read never answered; "); }
+        };
+        return true;
+    }
+    fn void hold(const ref DynamicArray<uint8> frame, isize x, isize y, uint32 colour) {
+        isize at = (y * cast<isize>(EDGE) + x) * 4;
+        if (frame.length() < at + 3) { this.note(more: "too few bytes read; "); return; }
+        bool near = true;
+        for (isize i = 0; i < 3; i = i + 1) {
+            int32 off = cast<int32>(frame[at + i]) - cast<int32>((colour >> (16 - 8 * i)) & 0xffui32);
+            if (off > 4 || off < -4) { near = false; }
+        }
+        int32 r = cast<int32>(frame[at]);
+        int32 g = cast<int32>(frame[at + 1]);
+        int32 b = cast<int32>(frame[at + 2]);
+        if (!near) { this.note(more: "the texel at (${x}, ${y}) is ${r} ${g} ${b}; "); }
+    }
+    // The frame held to level `level` of `fourKtx2`: its quarters upright, or its one colour in each.
+    fn void holdLevel(const ref DynamicArray<uint8> frame, int32 level) {
+        InlineArray<uint32>#(6) flat = [0, 0xffff00, 0x00ffff, 0xff00ff, 0x808080, 0xbcbcbc];   // 128 of 255 is 188 in sRGB
+        uint32 one = flat[cast<isize>(level)];
+        this.hold(frame: frame, x: 12, y: 12, colour: level == 0 ? 0xff0000ui32 : one);
+        this.hold(frame: frame, x: 19, y: 12, colour: level == 0 ? 0x00ff00ui32 : one);
+        this.hold(frame: frame, x: 12, y: 19, colour: level == 0 ? 0x0000ffui32 : one);
+        this.hold(frame: frame, x: 19, y: 19, colour: level == 0 ? 0xffffffui32 : one);
+    }
+    unsafe fn isize reported(ref string first) {
+        isize n = 0;
+        match (this.renderer) {
+            case Some(value: r): { RendererErrors errs = r.takeErrors(); n = errs.reports().length(); if (n > 0) { first = errs.reports()[0].message(); } }
+            case None: { }
+        };
+        return n;
+    }
+    // Drawn twice, it is refused once, in `words`, and its mesh drawn by neither.
+    unsafe fn void refusedAs(const ref string words) {
+        this.drawOnce();
+        this.drawOnce();
+        string first = "";
+        isize n = this.reported(first: ref first);
+        this.note(more: (n >= 1 ? "" : "it reported nothing; ") + expect(got: first, want: words));
+    }
+    unsafe fn void nothingReported() {
+        string first = "";
+        isize n = this.reported(first: ref first);
+        if (n > 0) { this.note(more: "it reported ${n}: " + first + "; "); }
+    }
+
+    // The next format shown, or the cases after the five.
+    unsafe fn void nextFormat() {
+        this.format = this.format + 1;
+        this.level = 0;
+        if (this.format < 5) { this.showFormat(); return; }
+        this.other = 0;
+        this.stage = 3;
+        this.showOther();
+    }
+    // This format's data in a source, refused at once where the device does not take it.
+    unsafe fn void showFormat() {
+        TextureFormat f = this.formatHere();
+        Shared<TextureSource> s = new TextureSource.holding(data: dataOf(format: f));
+        this.show(source: give s, flip: false);
+        this.stage = 2;
+        if (this.taken(f: f)) { return; }
+        string family = f == TextureFormat::Bc7RgbaUnorm ? "BC7" : f == TextureFormat::Astc4x4Unorm ? "ASTC" : "ETC2";
+        this.refusedAs(words: "a texture's data is " + family + ", which this device does not take, so nothing draws with it: Renderer.textureOptions() says what it does, for the request that makes one");
+        this.settle(name: formatName(f: f) + " is refused, saying so");
+        this.nextFormat();
+    }
+
+    // The cases after the formats, each shown: 0 and 1 a KTX2's file, of UASTC and of ETC1S, 2 one on workers, 3 data let
+    // go once uploaded, 4 a file that does not decode; and first those refused as they are drawn.
+    unsafe fn void showOther() {
+        if (this.other == 0) {
+            Shared<TextureSource> flipped = new TextureSource.holding(data: dataOf(format: TextureFormat::Rgba8Unorm));
+            this.show(source: give flipped, flip: true);
+            this.refusedAs(words: "a texture's rows are to be flipped, which a texture of texture data's cannot be, a KTX2's, so nothing draws with it: turn it off with flipYMut() = false, and its v = 0 is its top row");
+            this.settle(name: "one whose rows are to be flipped is refused, saying so, texels though it is");
+            for (isize i = 0; i < 3; i = i + 1) {
+                Shared<TextureSource> deep = new TextureSource.holding(data: zeros(format: TextureFormat::Rgba8Unorm, width: 4, height: 4, depth: i == 0 ? 2 : 1,
+                                                                                   layers: i == 1 ? 2 : 1, faces: i == 2 ? 6 : 1));
+                this.show(source: give deep, flip: false);
+                this.refusedAs(words: "a texture's data is a cube map, an array or a 3D texture, which the renderer does not upload yet, so nothing draws with it");
+            }
+            this.settle(name: "a 3D texture's, an array's and a cube map's are refused, saying so");
+            if (this.full) {
+                // WebGPU gives every adapter BC, or both ETC2 and ASTC
+                TextureFormat f = this.takes.bc ? TextureFormat::Bc7RgbaUnorm : TextureFormat::Astc4x4Unorm;
+                Shared<TextureSource> low = new TextureSource.holding(data: zeros(format: f, width: 8, height: 6, depth: 1, layers: 1, faces: 1));
+                this.show(source: give low, flip: false);
+                this.refusedAs(words: "a texture's data is blocks of 8 x 6 texels, and WebGPU makes a texture of blocks only of whole ones, so nothing draws with it: each side a multiple of 4");
+                Shared<TextureSource> thin = new TextureSource.holding(data: zeros(format: f, width: 6, height: 8, depth: 1, layers: 1, faces: 1));
+                this.show(source: give thin, flip: false);
+                this.refusedAs(words: "a texture's data is blocks of 6 x 8 texels, and WebGPU makes a texture of blocks only of whole ones, so nothing draws with it: each side a multiple of 4");
+                this.settle(name: "blocks of a size WebGPU makes no texture of are refused, saying so");
+            }
+        }
+        if (this.other < 2) {
+            Shared<TextureSource> s = new TextureSource.ktx2(file: fourKtx2(etc1s: this.other == 1), workers: Optional::None);
+            this.show(source: give s, flip: false);
+            return;
+        }
+        if (this.other == 2) {
+            Shared<Held> held = new Held.make();
+            this.workers = copy held;
+            Shared<Workers> handed = give held;
+            Shared<TextureSource> s = new TextureSource.ktx2(file: fourKtx2(etc1s: false), workers: Optional::Some(value: give handed));
+            this.show(source: give s, flip: false);
+            int32 skipped = this.drawOnce();
+            this.drawOnce();
+            isize jobs = this.workers.count();
+            isize want = threadsHere() ? 1 : 0;
+            this.note(more: (skipped == 1 ? "" : "its mesh was drawn before it was in; ") + (jobs == want ? "" : "${jobs} jobs were handed over, not ${want}; "));
+            this.workers.runAll();
+            return;
+        }
+        if (this.other == 3) {
+            Shared<TextureSource> once = new TextureSource.holding(data: dataOf(format: TextureFormat::Rgba8Unorm));
+            once.keepsImageMut() = false;
+            this.show(source: give once, flip: false);
+            return;
+        }
+        Shared<TextureSource> bad = new TextureSource.ktx2(file: damaged(), workers: Optional::None);
+        this.show(source: give bad, flip: false);
+    }
+    // The format a KTX2 of this kind is transcoded to for this device.
+    const fn string wanted(bool etc1s) {
+        TextureFormat f = etc1s ? (this.takes.etc2 ? TextureFormat::Etc2Rgb8Unorm : this.takes.bc ? TextureFormat::Bc7RgbaUnorm : TextureFormat::Rgba8Unorm)
+                                : (this.takes.astc ? TextureFormat::Astc4x4Unorm : this.takes.bc ? TextureFormat::Bc7RgbaUnorm : TextureFormat::Rgba8Unorm);
+        return formatName(f: f);
+    }
+
+    unsafe fn string givenIs(TextureOptions o) {
+        string b = o.bc ? "bc " : "";
+        string e = o.etc2 ? "etc2 " : "";
+        string a = o.astc ? "astc" : "";
+        return b + e + a;
+    }
+
+    public unsafe fn bool step() {
+        if (this.stage == 0) {
+            // this device's formats, and what its renderer says of them
+            this.takes.bc = this.device.features().has(feature: Feature::TextureCompressionBC);
+            this.takes.etc2 = this.device.features().has(feature: Feature::TextureCompressionETC2);
+            this.takes.astc = this.device.features().has(feature: Feature::TextureCompressionASTC);
+            Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+            Optional<TextureOptions> said = r.textureOptions();
+            string words = match (said) { case Some(value: o): this.givenIs(o: o); case None: "none"; };
+            this.note(more: expect(got: words, want: this.givenIs(o: this.takes)));
+            if (this.full && !this.takes.bc && !(this.takes.etc2 && this.takes.astc)) { this.note(more: "it was given neither BC nor both ETC2 and ASTC, which WebGPU gives every adapter; "); }
+            if (!this.full && (this.takes.bc || this.takes.etc2 || this.takes.astc)) { this.note(more: "it was given a compressed format; "); }
+            this.settle(name: "its renderer's textureOptions() is what the device was given");
+            this.format = 0;
+            this.level = 0;
+            this.showFormat();
+            return false;
+        }
+        if (this.stage == 2) {
+            DynamicArray<uint8> frame = DynamicArray.empty();
+            if (!this.pictured(frame: ref frame)) { return false; }
+            this.holdLevel(frame: frame, level: this.level);
+            this.nothingReported();
+            this.settle(name: formatName(f: this.formatHere()) + " is drawn, " + levelWord(level: this.level));
+            this.level = this.level + 1;
+            if (this.level == 6) { this.nextFormat(); return false; }
+            if (this.level == 5) {
+                match (this.map) { case Some(value: t): { t.colorSpaceMut() = ColorSpace::None; } case None: { } };
+                return false;
+            }
+            float32 times = cast<float32>(1 << this.level);
+            match (this.map) { case Some(value: t): { t.repeatMut() = F32Vec2.of(x: times, y: times); } case None: { } };
+            return false;
+        }
+        if (this.stage == 3) {
+            if (this.other == 0 && !this.reading && this.shown().isUnasked()) { this.note(more: expect(got: saysOf(s: this.shown()), want: "pending and unasked, of data, holds, 0 x 0")); }
+            DynamicArray<uint8> frame = DynamicArray.empty();
+            if (!this.pictured(frame: ref frame)) { return false; }
+            if (this.other < 3) {
+                this.holdLevel(frame: frame, level: 0);
+                this.nothingReported();
+                string f = this.wanted(etc1s: this.other == 1);
+                this.note(more: expect(got: saysOf(s: this.shown()), want: "settled, of data, holds " + f + ", 16 x 16"));
+                this.settle(name: this.other == 0 ? "a KTX2's file of UASTC is transcoded for the device by the renderer that draws it, and drawn"
+                                  : this.other == 1 ? "...and one of ETC1S" : "...and on workers where it was handed some, natively, one job however often it is drawn meanwhile");
+                this.other = this.other + 1;
+                this.showOther();
+                return false;
+            }
+            if (this.other == 3) {
+                this.holdLevel(frame: frame, level: 0);
+                this.note(more: expect(got: saysOf(s: this.shown()), want: "settled, of data, holds, 16 x 16"));
+                match (this.map) { case Some(value: t): { t.generateMipmapsMut() = true; } case None: { } };
+                int32 skipped = this.drawOnce();
+                if (skipped != 0) { this.note(more: "with levels asked for, which it has of its own, its mesh was skipped; "); }
+                this.nothingReported();
+                this.settle(name: "data its source does not keep is let go once uploaded, its size kept, and drawn the same with levels asked for, since it has its own");
+                this.other = this.other + 1;
+                this.showOther();
+                return false;
+            }
+            this.hold(frame: frame, x: 12, y: 12, colour: 0xffffff);
+            this.hold(frame: frame, x: 19, y: 19, colour: 0xffffff);
+            this.drawOnce();
+            string first = "";
+            isize n = this.reported(first: ref first);
+            string start = "a texture's image did not decode, so it is drawn as one white texel: image data at byte ";
+            if (n != 1 || !first.startsWith(prefix: start)) { this.note(more: "it reported ${n}: " + first + "; "); }
+            this.settle(name: "...and one that does not decode is drawn as one white texel, and reported once");
+            if (this.full) { return true; }
+            this.stage = 4;
+            return false;
+        }
+        // the device of its own
+        if (!this.opening.step()) { return false; }
+        for (isize i = 0; i < this.opening.verdicts().count(); i = i + 1) {
+            this.found.add(name: "ktx2: a device of its own, " + this.opening.verdicts().nameAt(at: i), why: this.opening.verdicts().whyAt(at: i));
+        }
+        Optional<Device> d = this.opening.takeDevice();
+        Optional<Queue> q = this.opening.takeQueue();
+        this.renderer = Optional::None;
+        match (give d) { case Some(value: x): { this.device = give x; } case None: { this.found.add(name: "ktx2: a device of its own", why: "none was opened"); return true; } };
+        match (give q) { case Some(value: x): { this.queue = give x; } case None: { return true; } };
+        this.full = true;
+        this.stage = 0;
+        return false;
+    }
+}

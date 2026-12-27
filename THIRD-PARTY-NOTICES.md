@@ -3,6 +3,12 @@
 `@kama/graphics` is licensed MIT OR Apache-2.0 (`LICENSE-MIT`, `LICENSE-APACHE`). This file holds the notices of other
 people's work that the library carries, which travel with every copy of a program built on it.
 
+## Through `@kama/image`
+
+A program that loads a glTF model, or makes a `TextureSource.ktx2`, decodes a KTX2 through `@kama/image`, so it contains
+Basis Universal's transcoder and Zstandard's decoder, compiled in, and carries their notices, which are that package's
+`THIRD-PARTY-NOTICES.md`. This library holds no copy of either.
+
 ## three.js
 
 `src/dfg.kama` holds three.js r187's DFG table, its `src/nodes/functions/BSDF/DFGLUT.js` (16 x 16 texels of two half

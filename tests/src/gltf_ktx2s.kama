@@ -1,0 +1,439 @@
+// glTF's KTX2 textures drawn, GFX-2 (kyoten's rendering.md § Decided, 2026-12-27: told at the load what a renderer's
+// GPU takes, or else transcoded for the first renderer that draws them). With no GPU: a texture is drawn from its
+// KHR_texture_basisu's image where the file lists the extension and from its own `source` where not, one image a
+// source, with nothing listed as not drawn, waiting for a renderer and not counted by `imagesPending()`; one that names
+// no other image where it is not listed is listed, and so is a KTX2 that is a texture's own `source`; and
+// `loadTextures()` off asks for none. Then on the device the check opened, a step a tick:
+// - a loader told of a renderer has each asked for as the file is read: natively in as `parse` returns, or on the
+//   workers it was handed, and on the web on its way; one that does not decode is IMAGE_DATA_INVALID at its image;
+// - ...and told of one on a device given each format its adapter has, each is in the format that device takes;
+// - a quad under one, the loader told nothing, is drawn upright by the first renderer that draws it, transcoded on the
+//   workers the loader was handed, as the same quad built by hand is, byte for byte, with nothing on its way after and
+//   no issue;
+// - ...and one that does not decode is found once it is drawn, IMAGE_DATA_INVALID at its image, once.
+
+import {
+    std::collections::DynamicArray, std::memory::Shared, std::memory::sameObject, std::math::F32Vec3, std::math::radians,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue, gpu::Feature, image::ImageError, image::TextureData, image::TextureFormat, image::Workers,
+    graphics::Scene, graphics::Group, graphics::Mesh, graphics::Color, graphics::Renderer, graphics::RenderTarget,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::DirectionalLight, graphics::PixelRead, graphics::PixelStatus,
+    graphics::MeshStandardMaterial, graphics::Texture, graphics::TextureSource, graphics::ColorSpace, graphics::Wrapping,
+    graphics::MagnificationTextureFilter, graphics::MinificationTextureFilter, graphics::BufferGeometry, graphics::BufferAttribute,
+    graphics::GeometryError, graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFLoader, graphics::loaders::NoFiles,
+    Verdicts, Bin, Held, gpuResolved, quad, gltfUvs, heldMaps, colourMap, roughMap, glowMap, pointersOf, issuesNamed, fourPng,
+    fourKtx2, fourKtx2Text, dataOf, formatName,
+};
+export { gltfKtx2Cases, GltfKtx2Run };
+
+comptime int64 PATIENCE_MS = 10000;
+comptime uint32 EDGE = 32;
+
+@compileFor(ARCH_WASM32) fn bool onWeb() { return true; }
+@compileFor(!ARCH_WASM32) fn bool onWeb() { return false; }
+
+fn string expect(const ref string got, const ref string want) { return got == want ? "" : "it says '" + got + "', not '" + want + "'; "; }
+fn string counts(const ref string what, isize got, isize want) { return got == want ? "" : "${got} ${what}, not ${want}; "; }
+
+// What a map's source says of itself: of an image or of texture data, held in which size, and whether it waits.
+unsafe fn string mapSays(const ref Optional<Shared<Texture>> map) {
+    match (map) {
+        case Some(value: t): {
+            const Shared<TextureSource> s = t.source();
+            string of = s.isData() ? "data" : "an image";
+            string way = s.isUnasked() ? ", waiting for a renderer" : s.isPending() ? ", on its way" : "";
+            string flip = t.flipY() ? ", flipped" : "";
+            string mips = t.generateMipmaps() ? ", levels made" : "";
+            isize w = s.width();
+            return "of " + of + " ${w} wide" + way + flip + mips;
+        }
+        case None: { return "none"; }
+    };
+}
+// The format a map's texture data is in.
+unsafe fn string mapFormat(const ref Optional<Shared<Texture>> map) {
+    match (map) {
+        case Some(value: t): {
+            const Shared<TextureSource> s = t.source();
+            return match (s.textureData()) { case Some(value: d): formatName(f: d.format()); case None: "no data"; };
+        }
+        case None: { return "none"; }
+    };
+}
+unsafe fn string sameSource(const ref Optional<Shared<Texture>> a, const ref Optional<Shared<Texture>> b) {
+    match (a) {
+        case Some(value: x): { match (b) { case Some(value: y): { return sameObject(a: x.source(), b: y.source()) ? "one" : "two"; } case None: { return "none"; } }; }
+        case None: { return "none"; }
+    };
+}
+
+// A file of a material whose base color and emissive maps are texture 0, a PNG and `first`, a KTX2, under the
+// extension, and whose metallic-roughness map is texture 1, an ETC1S KTX2 in a data URI alone. `used` is whether the
+// extension is listed.
+unsafe fn DynamicArray<uint8> twoKtx2s(const ref DynamicArray<uint8> first, bool used) {
+    Bin bin = Bin.make();
+    isize png = bin.rawView(data: fourPng(), members: "");
+    isize ktx = bin.rawView(data: first, members: "");
+    string listed = used ? ", \"extensionsUsed\": [\"KHR_texture_basisu\"]" : "";
+    string uri = "data:image/ktx2;base64," + fourKtx2Text(etc1s: true);
+    return bin.file(rest: "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}, \"metallicRoughnessTexture\": {\"index\": 1}}, \"emissiveTexture\": {\"index\": 0}}], "
+        + "\"textures\": [{\"source\": 0, \"extensions\": {\"KHR_texture_basisu\": {\"source\": 1}}}, {\"extensions\": {\"KHR_texture_basisu\": {\"source\": 2}}}], "
+        + "\"images\": [{\"bufferView\": ${png}, \"mimeType\": \"image/png\"}, {\"bufferView\": ${ktx}, \"mimeType\": \"image/ktx2\"}, {\"uri\": \"" + uri + "\"}]" + listed);
+}
+unsafe fn Result<GLTF, GLTFError> readWith(ref GLTFLoader loader, const ref DynamicArray<uint8> file) {
+    loader.printNoticesMut() = false;
+    NoFiles none = NoFiles.make();
+    return loader.parse(bytes: file.view(), resolver: none);
+}
+// A KTX2 whose first level is no Zstandard frame, and the byte it starts at.
+fn DynamicArray<uint8> damaged(ref isize at) {
+    DynamicArray<uint8> file = fourKtx2(etc1s: false);
+    at = cast<isize>(file[80]) + 256 * cast<isize>(file[81]);
+    for (isize i = 0; i < 4; i = i + 1) { file[at + i] = 0; }
+    return file;
+}
+
+unsafe fn void gltfKtx2Cases(ref Verdicts found) {
+    DynamicArray<uint8> ktx = fourKtx2(etc1s: false);
+    string why = "";
+    GLTFLoader plain = GLTFLoader.make();
+    match (readWith(loader: ref plain, file: twoKtx2s(first: ktx, used: true))) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            why = expect(got: heldMaps(g: ref g, m: 0), want: " map rough metal glow") + expect(got: pointersOf(g: g), want: "")
+                + expect(got: issuesNamed(g: g, code: "IMAGE_DATA_INVALID"), want: "")
+                + expect(got: mapSays(map: colourMap(g: ref g, m: 0)), want: "of data 0 wide, waiting for a renderer")
+                + expect(got: mapSays(map: roughMap(g: ref g, m: 0)), want: "of data 0 wide, waiting for a renderer")
+                + expect(got: sameSource(a: colourMap(g: ref g, m: 0), b: glowMap(g: ref g, m: 0)), want: "one")
+                + expect(got: sameSource(a: colourMap(g: ref g, m: 0), b: roughMap(g: ref g, m: 0)), want: "two")
+                + counts(what: "images on their way", got: g.imagesPending(), want: 0);
+        }
+    };
+    found.add(name: "gltf-geometry: KTX2s, a texture is drawn from its KHR_texture_basisu's image, in a buffer view or a data URI, its own source passed over, rows not flipped and no level made, waiting for a renderer and not counted as on its way, with nothing listed as not drawn",
+              why: copy why);
+    match (readWith(loader: ref plain, file: twoKtx2s(first: ktx, used: false))) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            why = expect(got: heldMaps(g: ref g, m: 0), want: " map glow") + expect(got: pointersOf(g: g), want: "/materials/0/pbrMetallicRoughness/metallicRoughnessTexture")
+                + expect(got: mapSays(map: colourMap(g: ref g, m: 0)), want: "of an image 2 wide, levels made");
+        }
+    };
+    found.add(name: "gltf-geometry: KTX2s, where the file does not list the extension a texture is drawn from its own source, and one with none is listed as not drawn", why: copy why);
+    GLTFLoader off = GLTFLoader.make();
+    off.loadTexturesMut() = false;
+    match (readWith(loader: ref off, file: twoKtx2s(first: ktx, used: true))) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): {
+            isize off3 = 0;
+            for (isize i = 0; i < g.notDrawn().length(); i = i + 1) { bool so = match (g.notDrawn()[i].reason()) { case NotLoaded: true; case NotYet: false; }; if (so) { off3 = off3 + 1; } }
+            why = expect(got: heldMaps(g: ref g, m: 0), want: "none") + counts(what: "maps listed", got: g.notDrawn().length(), want: 3) + counts(what: "of them as not loaded", got: off3, want: 3);
+        }
+    };
+    found.add(name: "gltf-geometry: KTX2s, with loadTextures off none is made, each map listed as not loaded", why: copy why);
+    Bin bin = Bin.make();
+    isize alone = bin.rawView(data: ktx, members: "");
+    match (readWith(loader: ref plain, file: bin.file(rest: "\"materials\": [{\"pbrMetallicRoughness\": {\"baseColorTexture\": {\"index\": 0}}}], \"textures\": [{\"source\": 0}], "
+        + "\"images\": [{\"bufferView\": ${alone}, \"mimeType\": \"image/ktx2\"}], \"extensionsUsed\": [\"KHR_texture_basisu\"]"))) {
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+        case Ok(value: g): { why = expect(got: heldMaps(g: ref g, m: 0), want: "none") + expect(got: pointersOf(g: g), want: "/materials/0/pbrMetallicRoughness/baseColorTexture"); }
+    };
+    found.add(name: "gltf-geometry: KTX2s, one that is a texture's own source, which glTF has a PNG or a JPEG, is not drawn, and listed", why: copy why);
+}
+
+// A file's quad under a sun, its base color map the KTX2 `file`, sampled at its nearest texel.
+unsafe fn DynamicArray<uint8> quadFile(const ref DynamicArray<uint8> file) {
+    Bin bin = Bin.make();
+    DynamicArray<float32> corners = DynamicArray.empty();
+    InlineArray<float32>#(12) at = [-0.5, -0.5, 0.0, 0.5, -0.5, 0.0, 0.5, 0.5, 0.0, -0.5, 0.5, 0.0];
+    for (isize i = 0; i < 12; i = i + 1) { corners.add(item: at[i]); }
+    DynamicArray<float32> up = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) { up.add(item: 0.0); up.add(item: 0.0); up.add(item: 1.0); }
+    InlineArray<uint16>#(6) facing = [0, 1, 2, 0, 2, 3];
+    DynamicArray<uint16> order = DynamicArray.empty();
+    for (isize i = 0; i < 6; i = i + 1) { order.add(item: facing[i]); }
+    isize pos = bin.floatsBounded(values: corners, shape: "VEC3", size: 3);
+    isize nrm = bin.floats(values: up, shape: "VEC3", size: 3);
+    isize uv = bin.floats(values: gltfUvs(), shape: "VEC2", size: 2);
+    isize index = bin.u16s(values: order, shape: "SCALAR", size: 1, normalized: false);
+    isize four = bin.rawView(data: file, members: "");
+    return bin.file(rest: "\"materials\": [{\"pbrMetallicRoughness\": {\"metallicFactor\": 0.0, \"roughnessFactor\": 0.5, \"baseColorTexture\": {\"index\": 0}}}], "
+        + "\"textures\": [{\"extensions\": {\"KHR_texture_basisu\": {\"source\": 0}}, \"sampler\": 0}], \"samplers\": [{\"magFilter\": 9728, \"minFilter\": 9984}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"image/ktx2\"}], \"extensionsUsed\": [\"KHR_texture_basisu\"], \"extensionsRequired\": [\"KHR_texture_basisu\"], "
+        + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${pos}, \"NORMAL\": ${nrm}, \"TEXCOORD_0\": ${uv}}, \"indices\": ${index}, \"material\": 0}]}], "
+        + "\"nodes\": [{\"mesh\": 0}], \"scenes\": [{\"nodes\": [0]}]");
+}
+// The same quad built by hand, under texture data of the same KTX2, as the check's device takes it, or with no map.
+unsafe fn Shared<Scene> twin(bool mapped) {
+    Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
+    m.colorMut() = Color.fromLinear(r: 1.0, g: 1.0, b: 1.0);
+    m.metalnessMut() = 0.0;
+    m.roughnessMut() = 0.5;
+    m.emissiveMut() = Color.fromLinear(r: 0.0, g: 0.0, b: 0.0);
+    if (mapped) {
+        Shared<Texture> t = new Texture.holding(data: dataOf(format: TextureFormat::Rgba8Unorm));
+        t.colorSpaceMut() = ColorSpace::SRGB;
+        t.magFilterMut() = MagnificationTextureFilter::Nearest;
+        t.minFilterMut() = MinificationTextureFilter::NearestMipmapNearest;
+        t.wrapSMut() = Wrapping::Repeat;
+        t.wrapTMut() = Wrapping::Repeat;
+        m.mapMut() = Optional::Some(value: give t);
+    }
+    Shared<BufferGeometry> q = quad(normals: true);
+    Result<BufferAttribute, GeometryError> uvs = BufferAttribute.ofFloat32(array: gltfUvs(), itemSize: 2);
+    match (give uvs) { case Ok(value: a): { q.setAttribute(name: "uv", attribute: give a); } case Err(error: _): { panic(msg: "the uvs were refused"); } };
+    Shared<Mesh> made = new Mesh.make(geometry: give q, material: m);
+    Shared<Scene> s = new Scene.make();
+    s.add(object: made);
+    return s;
+}
+
+type resource GltfKtx2Run {
+    int32 stage = 0;
+    bool reading = false;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Device full;                        // ...and one given each compressed format its adapter has
+    Queue fullQueue;
+    Shared<Held> workers;
+    Optional<GLTF> file = Optional::None;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Shared<Scene>> scene = Optional::None;
+    Optional<Shared<PerspectiveCamera>> camera = Optional::None;
+    Optional<PixelRead> read = Optional::None;
+    string why = "";
+    isize broken = 0;                   // the byte the damaged file's first level starts at
+    DynamicArray<uint8> kept;           // the file's quad's frame, to hold the other to
+
+    public unsafe ctor make(Device device, Queue queue, Device full, Queue fullQueue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        this.full = give full;
+        this.fullQueue = give fullQueue;
+        Shared<Held> none = new Held.make();
+        this.workers = give none;
+        this.kept = DynamicArray.empty();
+    }
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    fn void note(string more) { this.why = this.why + more; }
+    fn void settle(string name) { this.found.add(name: give name, why: copy this.why); this.why = ""; }
+    const fn bool patient() { return this.began.elapsed().asMillis() < PATIENCE_MS; }
+
+    // A loader told of a renderer on the check's device, or on the one given each format.
+    unsafe fn GLTFLoader told(bool full) {
+        GLTFLoader l = GLTFLoader.make();
+        Renderer r = full ? gpuResolved(device: copy this.full, queue: copy this.fullQueue) : gpuResolved(device: copy this.device, queue: copy this.queue);
+        bool so = l.detectSupport(renderer: r);
+        if (!so) { this.note(more: "detectSupport found nothing; "); }
+        return l;
+    }
+    unsafe fn void keep(Result<GLTF, GLTFError> read) {
+        match (give read) {
+            case Ok(value: g): { this.file = Optional::Some(value: give g); }
+            case Err(error: e): { this.file = Optional::None; this.note(more: "it was refused: " + e.message() + "; "); }
+        };
+        this.began = monotonicNow();
+    }
+    // The kept file's images still on their way, its maps, and its IMAGE_DATA_INVALID.
+    unsafe fn isize pendingNow(ref string maps, ref string issues) {
+        isize n = 0;
+        match (this.file) {
+            case Some(value: g): {
+                n = g.imagesPending();
+                maps = heldMaps(g: ref g, m: 0) + ": " + mapSays(map: colourMap(g: ref g, m: 0));
+                issues = issuesNamed(g: g, code: "IMAGE_DATA_INVALID");
+            }
+            case None: { }
+        };
+        return n;
+    }
+
+    unsafe fn void show(Shared<Scene> s) {
+        Shared<DirectionalLight> sun = new DirectionalLight.make();
+        sun.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 5.0);
+        sun.intensityMut() = 2.0;
+        s.add(object: sun);
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.clearColorMut() = Color.fromHex(hex: 0x000000);
+        r.printErrorsMut() = false;
+        Shared<RenderTarget> t = new RenderTarget.make(width: EDGE, height: EDGE);
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 2.0);
+        cam.targetMut() = Optional::Some(value: give t);
+        this.renderer = Optional::Some(value: give r);
+        this.camera = Optional::Some(value: give cam);
+        this.scene = Optional::Some(value: give s);
+        this.reading = false;
+        this.began = monotonicNow();
+    }
+    // The quad of a file of `ktx`, read by a loader told nothing, and handed the workers with `working`, on show.
+    unsafe fn void showFile(const ref DynamicArray<uint8> ktx, bool working) {
+        GLTFLoader l = GLTFLoader.make();
+        if (working) { l.setWorkers(workers: copy this.workers); }
+        this.keep(read: readWith(loader: ref l, file: quadFile(file: ktx)));
+        Shared<Scene> s = new Scene.make();
+        string said = "";
+        match (this.file) {
+            case Some(value: g): {
+                Optional<Shared<Group>> root = g.scene();
+                match (give root) { case Some(value: x): { s.add(object: give x); } case None: { said = "it has no scene; "; } };
+                said = said + expect(got: pointersOf(g: g), want: "");
+            }
+            case None: { }
+        };
+        this.note(more: give said);
+        this.show(s: give s);
+    }
+    // The scene drawn until its mesh is, then read back into `frame`: true then.
+    unsafe fn bool pictured(ref DynamicArray<uint8> frame) {
+        if (!this.reading) {
+            Shared<Scene> s = match (this.scene) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+            Shared<PerspectiveCamera> c = match (this.camera) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+            int32 skipped = 0;
+            match (this.renderer) { case Some(value: r): { r.render(scene: copy s, camera: copy c); skipped = r.info().skipped; } case None: { } };
+            if (skipped > 0 && this.patient()) { return false; }
+            if (skipped > 0) { this.note(more: "its mesh was still skipped after ${PATIENCE_MS} ms; "); }
+            Optional<Shared<RenderTarget>> t = c.target();
+            Shared<RenderTarget> into = match (give t) { case Some(value: x): give x; case None: { panic(msg: "staged first"); } };
+            match (this.renderer) { case Some(value: r): { this.read = Optional::Some(value: r.readRenderTargetPixels(target: copy into)); } case None: { } };
+            this.reading = true;
+            this.began = monotonicNow();
+            return false;
+        }
+        PixelStatus s = match (this.read) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
+        bool pending = match (s) { case Pending: true; case _: false; };
+        if (pending && this.patient()) { return false; }
+        this.read = Optional::None;
+        this.reading = false;
+        match (give s) {
+            case Ready(image: img): { borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { frame.add(item: px[i]); } } }
+            case Failed(error: e): { this.note(more: "the read failed: " + e.message() + "; "); }
+            case Pending: { this.note(more: "the read never answered; "); }
+        };
+        return true;
+    }
+    fn void dominant(const ref DynamicArray<uint8> frame, isize x, isize y, int32 which) {
+        isize at = (y * cast<isize>(EDGE) + x) * 4;
+        if (frame.length() < at + 3) { this.note(more: "too few bytes read; "); return; }
+        int32 r = cast<int32>(frame[at]);
+        int32 g = cast<int32>(frame[at + 1]);
+        int32 b = cast<int32>(frame[at + 2]);
+        bool fits = which == 0 ? r > 40 && r > 2 * g && r > 2 * b : which == 1 ? g > 40 && g > 2 * r && g > 2 * b
+                  : which == 2 ? b > 40 && b > 2 * r && b > 2 * g : r > 40 && g > 40 && b > 40;
+        if (!fits) { this.note(more: "the texel at (${x}, ${y}) is ${r} ${g} ${b}, not colour ${which}; "); }
+    }
+    fn void sameAsKept(const ref DynamicArray<uint8> frame) {
+        isize differ = 0;
+        for (isize i = 0; i < frame.length() && i < this.kept.length(); i = i + 1) { if (frame[i] != this.kept[i]) { differ = differ + 1; } }
+        if (differ > 0 || frame.length() != this.kept.length()) { this.note(more: "${differ} bytes differ; "); }
+    }
+
+    public unsafe fn bool step() {
+        string maps = "";
+        string issues = "";
+        if (this.stage == 0) {
+            GLTFLoader l = this.told(full: false);
+            this.keep(read: readWith(loader: ref l, file: twoKtx2s(first: fourKtx2(etc1s: false), used: true)));
+            isize n = this.pendingNow(maps: ref maps, issues: ref issues);
+            this.note(more: counts(what: "images on their way as it is read", got: n, want: onWeb() ? 2 : 0));
+            this.stage = 1;
+            return false;
+        }
+        if (this.stage == 1) {
+            isize n = this.pendingNow(maps: ref maps, issues: ref issues);
+            if (n > 0 && this.patient()) { return false; }
+            this.note(more: counts(what: "images on their way", got: n, want: 0) + expect(got: maps, want: " map rough metal glow: of data 16 wide") + expect(got: issues, want: ""));
+            this.settle(name: "gltf-geometry: KTX2s, a loader told of a renderer asks for each as the file is read, in as parse returns natively, and on the web once a worker has it, imagesPending counting them");
+            // on workers
+            Shared<Held> held = new Held.make();
+            GLTFLoader l = this.told(full: false);
+            l.setWorkers(workers: copy held);
+            this.keep(read: readWith(loader: ref l, file: twoKtx2s(first: fourKtx2(etc1s: false), used: true)));
+            if (!onWeb()) {
+                n = this.pendingNow(maps: ref maps, issues: ref issues);
+                this.note(more: counts(what: "jobs handed over", got: held.count(), want: 2) + counts(what: "images on their way", got: n, want: 2));
+                held.runAll();
+                n = this.pendingNow(maps: ref maps, issues: ref issues);
+                this.note(more: counts(what: "images on their way once they are run", got: n, want: 0) + expect(got: maps, want: " map rough metal glow: of data 16 wide"));
+            } else { this.note(more: counts(what: "jobs handed over", got: held.count(), want: 0)); }
+            this.settle(name: "gltf-geometry: KTX2s, ...on the workers it was handed, a job an image, natively");
+            GLTFLoader best = this.told(full: true);
+            this.keep(read: readWith(loader: ref best, file: twoKtx2s(first: fourKtx2(etc1s: false), used: true)));
+            this.stage = 7;
+            return false;
+        }
+        if (this.stage == 7) {
+            isize n = this.pendingNow(maps: ref maps, issues: ref issues);
+            if (n > 0 && this.patient()) { return false; }
+            bool bc = this.full.features().has(feature: Feature::TextureCompressionBC);
+            string uastc = this.full.features().has(feature: Feature::TextureCompressionASTC) ? "Astc4x4Unorm" : bc ? "Bc7RgbaUnorm" : "Rgba8Unorm";
+            string etc1s = this.full.features().has(feature: Feature::TextureCompressionETC2) ? "Etc2Rgb8Unorm" : bc ? "Bc7RgbaUnorm" : "Rgba8Unorm";
+            string said = match (this.file) {
+                case Some(value: g): mapFormat(map: colourMap(g: ref g, m: 0)) + ", " + mapFormat(map: roughMap(g: ref g, m: 0));
+                case None: "no file";
+            };
+            this.note(more: counts(what: "images on their way", got: n, want: 0) + expect(got: said, want: uastc + ", " + etc1s));
+            this.settle(name: "gltf-geometry: KTX2s, ...and told of a renderer whose device takes compressed textures, each is in the format it takes, UASTC's and ETC1S's");
+            GLTFLoader again = this.told(full: false);
+            this.keep(read: readWith(loader: ref again, file: twoKtx2s(first: damaged(at: ref this.broken), used: true)));
+            this.stage = 2;
+            return false;
+        }
+        if (this.stage == 2) {
+            isize n = this.pendingNow(maps: ref maps, issues: ref issues);
+            if (n > 0 && this.patient()) { return false; }
+            isize at = this.broken;
+            this.note(more: counts(what: "images on their way", got: n, want: 0) + expect(got: issues, want: "/images/1 Error its KTX2 does not decode: image data at byte ${at}")
+                          + expect(got: maps, want: onWeb() ? " map rough metal glow: of an image 1 wide" : " rough metal: none"));
+            this.settle(name: "gltf-geometry: KTX2s, ...and one that does not decode is IMAGE_DATA_INVALID at its image, once, its maps none natively, as a JPEG's");
+            this.showFile(ktx: fourKtx2(etc1s: false), working: true);
+            // the first render has it asked for, on the workers natively
+            DynamicArray<uint8> none = DynamicArray.empty();
+            this.pictured(frame: ref none);
+            this.note(more: counts(what: "jobs handed over", got: this.workers.count(), want: onWeb() ? 0 : 1));
+            this.workers.runAll();
+            this.stage = 3;
+            return false;
+        }
+        DynamicArray<uint8> frame = DynamicArray.empty();
+        if (!this.pictured(frame: ref frame)) { return false; }
+        if (this.stage == 3) {
+            this.dominant(frame: frame, x: 12, y: 12, which: 0);
+            this.dominant(frame: frame, x: 19, y: 12, which: 1);
+            this.dominant(frame: frame, x: 12, y: 19, which: 2);
+            this.dominant(frame: frame, x: 19, y: 19, which: 3);
+            isize n = this.pendingNow(maps: ref maps, issues: ref issues);
+            this.note(more: counts(what: "images on their way", got: n, want: 0) + expect(got: maps, want: " map: of data 16 wide") + expect(got: issues, want: ""));
+            this.kept = give frame;
+            this.show(s: twin(mapped: true));
+            this.stage = 4;
+            return false;
+        }
+        if (this.stage == 4) {
+            this.sameAsKept(frame: frame);
+            this.settle(name: "gltf-geometry: KTX2s, a base color texture of one, the loader told nothing, is drawn upright by the first renderer that draws it, transcoded natively on the workers the loader was handed, as the same quad built by hand, byte for byte");
+            this.showFile(ktx: damaged(at: ref this.broken), working: false);
+            isize n = this.pendingNow(maps: ref maps, issues: ref issues);
+            this.note(more: counts(what: "images on their way before it is drawn", got: n, want: 0) + expect(got: issues, want: ""));
+            this.stage = 5;
+            return false;
+        }
+        if (this.stage == 5) {
+            this.pendingNow(maps: ref maps, issues: ref issues);
+            isize n = this.pendingNow(maps: ref maps, issues: ref issues);
+            isize at = this.broken;
+            this.note(more: counts(what: "images on their way once it is drawn", got: n, want: 0) + expect(got: issues, want: "/images/0 Error its KTX2 does not decode: image data at byte ${at}"));
+            this.kept = give frame;
+            this.show(s: twin(mapped: false));
+            this.stage = 6;
+            return false;
+        }
+        this.sameAsKept(frame: frame);
+        this.settle(name: "gltf-geometry: KTX2s, ...and one that does not decode is found once it is drawn, IMAGE_DATA_INVALID at its image, once, its quad drawn as with no map, byte for byte");
+        return true;
+    }
+}

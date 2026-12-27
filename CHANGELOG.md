@@ -5,6 +5,18 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: glTF's KTX2 textures drawn, and textures in a GPU's own compressed formats** (GFX-2; kyoten's rendering.md §
+  Decided, 2026-12-27). The loader draws each map from the KTX2 its texture's `KHR_texture_basisu` names, where the file
+  lists the extension, and reads a file that requires it, which it refused before. `@kama/image` transcodes it to ASTC,
+  BC7 or ETC2 as the GPU takes them, a quarter or an eighth of the memory a PNG takes there, on the web in a Web Worker.
+  - `GLTFLoader.detectSupport(renderer:)`, as three.js's `KTX2Loader.detectSupport`, has each transcoded from the load
+    on. A loader told nothing loads the file alike, and each is transcoded by the first renderer that draws it.
+  - `TextureSource.holding(data:)` and `Texture.holding(data:)` take `@kama/image`'s `TextureData`,
+    `TextureSource.transcoding(request:)` its request, and `TextureSource.ktx2(file:, workers:)` a KTX2's bytes, for the
+    renderer that draws it. `textureData()`, `textureDataMut()`, `isData()` and `isUnasked()` are the source's.
+  - `Renderer.textureOptions()` says which compressed formats its GPU takes. A renderer made with a window now asks its
+    device for each its adapter has.
+- **Changed: `@kama/image` `^0.1.4`,** whose `image::ktx2` transcodes a KTX2 (its IMG-5).
 - **Added: a glTF's images decoded on threads the program hands in** (GFX-2; kyoten's frame-phases.md § Decided,
   2026-12-27, question 11): `GLTFLoader.setWorkers(workers:)` takes anything that implements `@kama/image`'s `Workers`,
   and `WorkerThreads` is a set ready made, `make()` a quarter of the cores and `of(threads:)` as many as it is told.

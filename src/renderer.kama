@@ -60,12 +60,12 @@ import {
     gpu::DeviceStatus, gpu::PowerPreference, gpu::Surface, gpu::SurfaceCapabilities, gpu::SurfaceConfig, gpu::SurfaceTexture,
     gpu::SurfaceError, gpu::ConfigureError, gpu::PresentMode, gpu::AlphaMode as SurfaceAlpha,
     window::Window, window::NativeWindow, window::Size,
-    image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace,
+    image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace, image::TextureOptions,
     Color, RenderTarget, depthTexture, Scene, Walk, FlatRenderScene, PerspectiveCamera, Geometry, BufferGeometry, VertexLayout, Material, MaterialSettings, NodeBuilder,
     MeshStandardMaterial, Side, View, ViewClear, ViewDrawn, ViewRect, Cell, Background,
     dfgTable, ToneMapping, outputWgsl, readsTable, blenderAgxTable, blenderAgxSize, Antialiasing, samplesOf, resolveWgsl,
     Quality, scatterWgsl, scatterGroups, ScatterGroups, SCATTER_ROW,
-    Texture as MapTexture, Wrapping, MagnificationTextureFilter,
+    Texture as MapTexture, Wrapping, MagnificationTextureFilter, compressionOf, compressedIn,
 };
 export {
     Renderer, RendererOptions, RenderInfo, PixelRead, PixelStatus, GraphicsErrorKind, GraphicsErrorReport, RendererErrors,
@@ -714,7 +714,8 @@ type value RendererOptions {
     public PowerPreference power = PowerPreference::HighPerformance;
     // WebGPU's `forceFallbackAdapter`: only a software GPU may answer, as a test held to a golden asks.
     public bool forceFallbackAdapter = false;
-    // The device asked for: WebGPU's limits and features, and whether its errors are printed.
+    // The device asked for: WebGPU's limits and features, and whether its errors are printed. The renderer adds each of
+    // BC, ETC2 and ASTC its GPU takes, for its textures.
     public DeviceOptions device = DeviceOptions.defaults();
 
     public ctor defaults() { }
@@ -849,6 +850,7 @@ type resource RendererGpu {
     DynamicArray<BindGroupLayout> materialLayouts;   // group 1: a material's settings, and its textures, by how many
     DynamicArray<PipelineLayout> layouts;            // ...and a mesh's pipeline layout over each
     MipMaker mips;                     // the passes that make the materials' textures' mip levels
+    TextureOptions takes;              // the compressed formats the device takes, for the materials' textures still to be asked for
     DynamicArray<uint32> samplerKeys;  // the materials' textures' samplers, by their settings (`samplerKey`)
     DynamicArray<Sampler> samplers;
     DynamicArray<Buffer> frames;      // each view's frame block, the first view of a render's first: its camera, its lights
@@ -903,7 +905,7 @@ type resource RendererGpu {
                     generalStandIn, outputLayout, outputPipelineLayout, tableLayout, tablePipelineLayout, agxTableView,
                     outputCurves, outputFormats, outputBlended, outputs, resolveLayout, resolvePipelineLayout, resolving,
                     windowTarget, blitLayout, blitPipelineLayout, blitFormats, blits, scatterLayout, scatterPipelineLayout,
-                    scatter, kept, origins, pool, renders, layoutId, layoutsMet];
+                    scatter, kept, origins, pool, renders, layoutId, layoutsMet, takes];
 
     unsafe ctor make(Device device, Queue queue) {
         BindGroupLayoutDescriptor g0 = BindGroupLayoutDescriptor.make();
@@ -927,6 +929,7 @@ type resource RendererGpu {
         this.materialLayouts = DynamicArray.empty();
         this.layouts = DynamicArray.empty();
         this.mips = MipMaker.make();
+        this.takes = compressionOf(features: device.features());
         this.samplerKeys = DynamicArray.empty();
         this.samplers = DynamicArray.empty();
         this.frames = DynamicArray.empty();
@@ -1266,6 +1269,7 @@ type resource Renderer {
                         }
                     };
                     DeviceOptions device = this.requested.device;
+                    device.features = compressedIn(offered: a.features(), wanted: device.features);
                     this.deviceAsked = Optional::Some(value: a.requestDevice(options: device));
                 }
                 case Failed(error: e): {
@@ -1982,6 +1986,16 @@ type resource Renderer {
     public unsafe const fn Optional<AdapterInfo> adapterInfo() {
         return match (this.gpu) {
             case Some(value: g): Optional::Some(value: g.device.adapterInfo());
+            case None: Optional::None;
+        };
+    }
+
+    // Which compressed formats its device takes, for a KTX2's request (`image::ktx2::request`): BC, ETC2 and ASTC,
+    // those its GPU has where the renderer asked for its own, and those the device was given where it was made
+    // `withDevice`. None until its GPU has answered, as `adapterInfo()`.
+    public const fn Optional<TextureOptions> textureOptions() {
+        return match (this.gpu) {
+            case Some(value: g): Optional::Some(value: g.takes);
             case None: Optional::None;
         };
     }
@@ -2951,7 +2965,7 @@ type resource Renderer {
         bool awaited = false;
         for (isize k = 0; k < held; k = k + 1) {
             Shared<MapTexture> t = material.gpuMut().heldAt(k: k);
-            if (t.awaitedAt(render: gpu.renders)) { awaited = true; }
+            if (t.awaitedAt(render: gpu.renders, takes: gpu.takes)) { awaited = true; }
             string failed = t.failureUntold();
             if (!failed.isEmpty()) { this.refuse(kind: GraphicsErrorKind::Material, message: copy failed); }
         }

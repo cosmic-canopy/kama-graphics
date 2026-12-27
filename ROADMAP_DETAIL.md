@@ -47,7 +47,7 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
   texture path first, on PNG, which `@kama/image` decodes on every leg: a `Texture`, its sampler, upload, mipmaps,
   colour space and a material's maps; then JPEG, natively `@kama/image`'s own decoder held to libjpeg-turbo at the
   browsers' settings (its IMG-4), and KTX2 through Basis Universal's own transcoder, vendored there (its IMG-5). Each
-  image's bytes are kept on the `GLTF` until its decode reads them.
+  image's bytes are kept on the `GLTF` until its decode reads them. The three are built; a normal map's draw is left.
 - **Questions for when it comes up:**
   - meshoptimizer's decoder as vendored C;
   - a flat scene past 699,050 records: they are bound whole, WebGPU's default `maxStorageBufferBindingSize`, 128 MiB,

@@ -285,9 +285,10 @@ type resource RendererErrors {
 // What the last render did, as three.js's `renderer.info`: its draw calls and triangles, the meshes its scene holds a
 // record for, and the world matrices its walk made (none, when nothing in the scene changed). Then what its pipelines
 // compiling cost it (part 5): `misses`, what it drew other than as asked, each mesh skipped or drawn by its material's
-// general form or by the stand-in while its own pipelines compile, and each frame pass not run as asked (the GPU
-// resolving while the tone-mapped resolve compiles, the output pass left out), 0 when the render is the one asked for,
-// which a loading screen or a test waits for; `skipped`, the meshes skipped; `general`, the meshes drawn by their
+// general form or by the stand-in while its own pipelines compile, each skipped while an image its material samples is on
+// its way, and each frame pass not run as asked (the GPU resolving while the tone-mapped resolve compiles, the output
+// pass left out), 0 when the render is the one asked for, which a loading screen or a test waits for; `skipped`, the
+// meshes skipped; `general`, the meshes drawn by their
 // material's general form; `standIn`, the meshes drawn by the stand-in; and `waited`, the pipelines it compiled itself,
 // each a hitch, under `WhileCompiling::Wait`. A refused material is no miss, since it never draws. `lights`, the
 // directional lights its flat scenes' uploads wrote: none when no light changed.
@@ -389,8 +390,9 @@ type resource KeptDraws {
 //   tool, a test or a cutscene. On the web the page does not freeze, but the browser's GPU process waits at the submit.
 // The frame's own passes take the renderer's way, never a mesh's: while the tone-mapped resolve compiles, the GPU
 // resolves (the ladder's next rung), and while the output pass compiles it is left out, the target left as it was;
-// under `Wait` they are made during the render. A later way joins the list, so a program's `match` on it has a
-// `case _:`.
+// under `Wait` they are made during the render. A mesh whose material samples an image still on its way draws nothing
+// until it is in, whatever its way, its pipelines asked for meanwhile as its way says (rendering.md § Decided,
+// 2026-12-26). A later way joins the list, so a program's `match` on it has a `case _:`.
 @nonExhaustive
 type enum WhileCompiling { General, StandIn, Skip, Wait }
 
@@ -588,6 +590,10 @@ type resource StandInFound {
     }
     public fn void keep(uint32 layout, isize entry) { this.layouts.add(item: layout); this.entries.add(item: entry); }
 }
+
+// What a material's group 1 came to at a render: ready to draw with; awaited, one of its images still on its way; or
+// refused, and reported.
+type enum GroupFound { Ready(BindGroup group), Awaited, Refused }
 
 // What one render made of one flat scene, the first time it reached a view drawing it (kyoten's rendering.md § Decided,
 // 2026-12-03, GFX-21's part 2): its records and lights uploaded once, so a frame stays one upload of its records whatever
@@ -2916,10 +2922,11 @@ type resource Renderer {
     // textures changed, since they hold each texture's matrix, and its `textures` textures, each its source's texture on
     // the device, uploaded the first time and once its image changed, with its sampler, the group made again when one of
     // them changed; a group found current lets go each image whose source no
-    // longer keeps it, its switch turned off after its upload. None when one of its images is not uploaded, which is
-    // reported once, or when its settings declare another number of textures than its WGSL, which is reported once a
-    // version, since a texture added or taken away moves its `graphVersion()`.
-    unsafe fn Optional<BindGroup> materialGroup(ref RendererGpu gpu, Shared<Material> material, isize textures) {
+    // longer keeps it, its switch turned off after its upload. `Awaited` while one of its images is on its way, each of
+    // them asked for, once a render however many materials hold it, and one that failed reported once. `Refused` when one
+    // is not uploaded, which is reported once, or when its settings declare another number of textures than its WGSL,
+    // which is reported once a version, since a texture added or taken away moves its `graphVersion()`.
+    unsafe fn GroupFound materialGroup(ref RendererGpu gpu, Shared<Material> material, isize textures) {
         uint32 version = material.version();
         isize at = material.gpuMut().currentOn(device: gpu.device, version: version);
         if (at >= 0) {
@@ -2927,7 +2934,7 @@ type resource Renderer {
                 Shared<MapTexture> t = material.gpuMut().heldAt(k: k);
                 t.letGoDrawn();
             }
-            return Optional::Some(value: material.gpuMut().groupAt(i: at));
+            return GroupFound::Ready(group: material.gpuMut().groupAt(i: at));
         }
         MaterialSettings declared = MaterialSettings.make();
         material.settings(into: ref declared);
@@ -2939,8 +2946,16 @@ type resource Renderer {
                 this.refuse(kind: GraphicsErrorKind::Material,
                             message: "a material's settings declare ${held} textures and its WGSL ${textures}, so nothing draws with it: one added or taken away moves its graphVersion()");
             }
-            return Optional::None;
+            return GroupFound::Refused;
         }
+        bool awaited = false;
+        for (isize k = 0; k < held; k = k + 1) {
+            Shared<MapTexture> t = material.gpuMut().heldAt(k: k);
+            if (t.awaitedAt(render: gpu.renders)) { awaited = true; }
+            string failed = t.failureUntold();
+            if (!failed.isEmpty()) { this.refuse(kind: GraphicsErrorKind::Material, message: copy failed); }
+        }
+        if (awaited) { return GroupFound::Awaited; }
         DynamicArray<TextureView> views = DynamicArray.empty();
         DynamicArray<Sampler> samplers = DynamicArray.empty();
         DynamicArray<uint64> stamps = DynamicArray.empty();
@@ -2949,15 +2964,15 @@ type resource Renderer {
             string refused = "";
             Optional<TextureView> view = t.viewOn(device: ref gpu.device, queue: ref gpu.queue, mips: ref gpu.mips, refused: ref refused);
             if (!refused.isEmpty()) { this.refuse(kind: GraphicsErrorKind::Material, message: copy refused); }
-            match (give view) { case Some(value: v): { views.add(item: give v); } case None: { return Optional::None; } };
+            match (give view) { case Some(value: v): { views.add(item: give v); } case None: { return GroupFound::Refused; } };
             samplers.add(item: gpu.samplerFor(texture: t.deref()));
             stamps.add(item: t.stamp());
         }
         gpu.layoutsUpTo(textures: textures);
-        return Optional::Some(value: material.gpuMut().groupOn(device: ref gpu.device, queue: ref gpu.queue,
-                                                              layout: gpu.materialLayouts[textures], settings: settings,
-                                                              version: version, views: views, samplers: samplers,
-                                                              stamps: give stamps));
+        return GroupFound::Ready(group: material.gpuMut().groupOn(device: ref gpu.device, queue: ref gpu.queue,
+                                                                  layout: gpu.materialLayouts[textures], settings: settings,
+                                                                  version: version, views: views, samplers: samplers,
+                                                                  stamps: give stamps));
     }
 
     // What this render makes of `flat`, the first time a view drawing it is reached: its records and lights uploaded, where
@@ -3010,9 +3025,11 @@ type resource Renderer {
             }
             if (e < 0) { continue; }
             // its group: its settings, and its textures, each uploaded the first time and once it changed; a material one of
-            // whose images is not uploaded draws nothing, as a refused one
-            Optional<BindGroup> own = this.materialGroup(gpu: ref gpu, material: copy material, textures: gpu.textureCounts[e]);
-            BindGroup look = match (give own) { case Some(value: g): give g; case None: { continue; } };
+            // whose images is not uploaded draws nothing, as a refused one, nor one whose image is on its way
+            GroupFound found = this.materialGroup(gpu: ref gpu, material: copy material, textures: gpu.textureCounts[e]);
+            bool awaited = match (found) { case Awaited: true; case _: false; };
+            Optional<BindGroup> own = match (give found) { case Ready(group: g): Optional::Some(value: give g); case _: Optional::None; };
+            if (own.isNone() && !awaited) { continue; }
             WhileCompiling drawWay = match (flat.wayAt(slot: slot)) { case Some(value: w): w; case None: this.way; };
             waited = waited + this.provide(gpu: ref gpu, i: e, now: drawWay == WhileCompiling::Wait);
             // what the pipeline it is drawn by takes of its geometry: its own, which is its general form's too, their
@@ -3020,6 +3037,18 @@ type resource Renderer {
             isize byStandIn = -1;
             Shared<PipelineSlot> shadedSlot = copy gpu.pipelines[e];
             Shared<PipelineSlot> depthSlot = copy gpu.prepasses[e];
+            if (awaited) {
+                // its pipelines asked for meanwhile, and its general form's where it may be drawn by it first, so it waits
+                // for the longer of the two and not for both; no miss where the device refused them, since no image would
+                // have it drawn
+                if (shadedSlot.refusedNow() || depthSlot.refusedNow()) { continue; }
+                if (drawWay == WhileCompiling::General && !(shadedSlot.ready() && depthSlot.ready())) {
+                    this.provideGeneral(gpu: ref gpu, g: gpu.generalOf[e]);
+                }
+                d.skipped = d.skipped + 1;
+                continue;
+            }
+            BindGroup look = match (give own) { case Some(value: g): give g; case None: { continue; } };
             if (shadedSlot.ready() && depthSlot.ready()) {
                 d.chosen.add(item: e);
                 d.shadedWith.add(item: shadedSlot.pipeline());
@@ -3060,7 +3089,8 @@ type resource Renderer {
                         Shared<PipelineSlot> depthStandIn = copy gpu.generalDepth[s];
                         Optional<BindGroup> standInLook = Optional::None;
                         if (shadedStandIn.ready() && depthStandIn.ready()) {
-                            standInLook = this.materialGroup(gpu: ref gpu, material: this.standIn(), textures: gpu.generalTextures[s]);
+                            GroupFound stood = this.materialGroup(gpu: ref gpu, material: this.standIn(), textures: gpu.generalTextures[s]);
+                            standInLook = match (give stood) { case Ready(group: g): Optional::Some(value: give g); case _: Optional::None; };
                         }
                         match (give standInLook) {
                             case Some(value: g): {

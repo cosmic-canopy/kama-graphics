@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a texture whose image is still on its way** (GFX-2; kyoten's rendering.md § Decided, 2026-12-26):
+  `TextureSource.decoding(request:)` takes `@kama/image`'s `DecodeRequest`, a JPEG's, which on the web the browser answers
+  a frame or more later, and `TextureSource.awaiting(request:)` an `ImageRequest`, a new contract, for a program's own. A
+  renderer asks for it once a render as it draws, and a mesh that samples it draws nothing until it is in, a skip and a
+  miss in `info()`, its pipelines asked for meanwhile, where three.js r187 draws an empty texel. `isPending()`, `poll()`
+  and `failure()` are the source's. One that fails draws as no map does and is reported once, as `Material`.
 - **Changed: `@kama/image` `^0.1.2`,** whose `image::jpeg::request` decodes a JPEG on every leg (its IMG-4), for the glTF
   loader's JPEG maps.
 - **Added: `GLTFLoader.loadTextures()`, a read that decodes no image** (GFX-2; kyoten's content-delivery-tool.md

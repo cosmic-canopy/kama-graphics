@@ -240,7 +240,8 @@ a resource the program owns.
   drawing into the window, at the window's format, with the window read's pass onto the window (§ Reading the window
   back). It places the scene as a render does. It hands back a `CompileRequest`, polled to a `CompileStatus`: `Pending` while any pipeline it asked
   for compiles, `Ready` once each has answered, made or refused. A render then draws everything with no miss, while
-  nothing new joins the scene and the method and the camera's tone mapping stay as they were. A loading screen polls
+  nothing new joins the scene and the method and the camera's tone mapping stay as they were, but a mesh one of whose
+  images is still on its way (§ Textures), which it does not wait for. A loading screen polls
   it, and so does a test before it renders. Dropping it while it is pending is safe: the renderer keeps what it asked
   for. **A compile asked before a renderer made with a window has its GPU is asked for by the first render that finds
   the GPU,** and is `Pending` until then, so a loading screen that renders while it polls is ready with no miss. On a
@@ -252,8 +253,8 @@ a resource the program owns.
   buffer was written whole, § The flat scene), `scattered` (of those, the records its compute pass placed: 0 when the
   buffer was written whole) and `lights` (the directional lights it wrote: 0 when none changed). The output pass is the frame's, not the scene's, so it is not counted. Then what its pipelines
   compiling cost it: `misses`, what it drew other than as asked, each mesh skipped, drawn by its material's general
-  form or drawn by the stand-in, and each frame pass not run as asked, 0 when the render is the one asked for, which a
-  loading screen or a test waits for; `skipped`, the meshes skipped; `general`, the meshes drawn by their material's
+  form or drawn by the stand-in, each skipped while an image its material samples is on its way (§ Textures), and each
+  frame pass not run as asked, 0 when the render is the one asked for, which a loading screen or a test waits for; `skipped`, the meshes skipped; `general`, the meshes drawn by their material's
   general form; `standIn`, the meshes drawn by the stand-in; and `waited`, the pipelines it compiled itself under
   `Wait`, each a hitch. A refused material is no miss, since it
   never draws, so a program waiting for none is never held by one.
@@ -314,6 +315,9 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   uploaded again and nothing draws with it: keep it with keepsImageMut() = true, or give it a new image"). A program's
   own material whose settings declare
   another number of textures than its WGSL, having moved neither number, draws nothing, said once a version.
+- **A texture whose image was on its way and failed is drawn as one white texel** (§ Textures), and the renderer records
+  it once for each source, of kind `GraphicsErrorKind::Material`, in its error's words ("a texture's image did not
+  decode, so it is drawn as one white texel: truncated at byte 7").
 - **A material whose pipeline the device refuses draws nothing,** such as one passing more values from its vertex
   stage to its fragment stage than the device's `maxInterStageShaderVariables`: every mesh drawing its WGSL is skipped,
   the meshes beside it draw, and the renderer records the error once, of kind `GraphicsErrorKind::Material`, its words
@@ -872,6 +876,21 @@ kyoten's rendering.md § Decided, 2026-12-22, the texture path's first four ques
 - **Its image is its `TextureSource`, three.js's `Source`:** `source()`; `image()`, an `Optional<Image>`, and
   `imageMut()`, which moves the source's `version()`, so a renderer uploads it again before its next draw, as three.js's
   `needsUpdate`, the image changed in place or replaced; `width()` and `height()`.
+- **An image may still be on its way as its source is made,** a JPEG the browser is decoding (kyoten's rendering.md
+  § Decided, 2026-12-26):
+  - `TextureSource.decoding(request:)` takes `@kama/image`'s own `DecodeRequest`, `image::jpeg::request`'s, and
+    `TextureSource.awaiting(request:)` an `Owned<ImageRequest>`, a contract of one method, `poll()`, giving a
+    `DecodeStatus`, for anything else, such as a file fetched and then decoded;
+  - `isPending()` says whether it still is, as it was last asked; `image()` is then None and `width()` and `height()` 0.
+    A renderer asks as it draws, once a render however many materials sample it, so a program need not. One that waits
+    before it draws calls `poll()`, true while the image is on its way;
+  - **a mesh whose material samples an image on its way draws nothing until it is in,** then appears whole, where
+    three.js r187 draws an empty texel in its place. It is counted in `info()`'s `skipped` and `misses`, whatever its
+    `whileCompiling()`, which is about pipelines alone, and its pipelines are asked for meanwhile, so the two waits
+    overlap. A material waiting for several images asks for all of them at each render;
+  - **one that fails** leaves one white texel in its place, so what it is a map of draws as with no map, since every map
+    of a library material multiplies. `failure()` says why, and a renderer names it once (§ Misuse);
+  - `imageMut()` gives up an image on its way, and forgets a failure: the program's stands.
 - **A source keeps its image once uploaded by default, and `keepsImageMut() = false` lets it go** (kyoten's rendering.md
   § Decided, 2026-12-22, the texture path's second question), so a program that does not read, change or upload it again
   halves what it costs, as Bevy's image without `RenderAssetUsages::MAIN_WORLD`. The switch is the source's, as Bevy's
@@ -2672,6 +2691,15 @@ Firefox's WebGPU does.
   offset moving them half their width, a repeat of (2, 2) drawn byte for byte as uvs from 0 to 2, a quarter turn about
   the middle drawn counter-clockwise, a matrix written with `matrixAutoUpdate` off drawn as written, and an offset
   moved after a render drawn at the next.
+- **A texture whose image is on its way, `texture on its way:`, `a map on its way:`, `a map that fails:` and `a map
+  given another image:`** (`tests/src/pending_textures.kama`; kyoten's rendering.md § Decided, 2026-12-26), on a request
+  that answers after as many asks as a case says, since natively `@kama/image`'s own answers at the first: a source's
+  state while its image is on its way, once it is in, once it failed and once it was given another; its mesh skipped, a
+  miss, its request asked once a render and its pipelines compiled meanwhile, then drawn whole at the render that finds
+  it in, and asked no more; a general form and a pipeline the device refuses reported while the image is on its way; two
+  materials over one source asking once; a material of two asking for both; one that fails drawn byte for byte as with
+  no map and reported once; another image given after a failure or in one's place; and a JPEG asked of `@kama/image`,
+  which on the web the browser decodes.
 - **Khronos' sample models, `glTF corpus:`** (`tests/src/gltf_corpus.kama`; kyoten's rendering.md § Decided,
   2026-12-21). Twenty-six models of glTF-Sample-Assets, one for each feature the loader reads, TextureTransformTest
   since 2026-12-25, are kept in every form Khronos gives, 58 files in `tests/assets/gltf/<model>/<form>/`, with each model's licence and its credits in that

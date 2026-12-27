@@ -1,0 +1,538 @@
+// A texture whose image is on its way (kyoten's rendering.md § Decided, 2026-12-26: "Nothing until its maps are in"): a
+// `TextureSource` made from an `ImageRequest`, which a renderer asks as it draws. The cases run on a request that answers
+// after as many asks as they say, since natively @kama/image's own answers at the first, and one runs on that, a JPEG's,
+// which on the web the browser decodes. With no GPU: what a source says while its image is on its way, once it is in, once
+// it failed, and once a program gave it another. Then on the device the check opened, a step a tick:
+// - a quad whose map is on its way draws nothing, counted in `skipped` and `misses` though its renderer waits for its
+//   pipelines, its request asked once a render, and its pipelines compiled meanwhile; the render that finds it in draws
+//   it, and asks no more; a source told to keep no image lets it go then;
+// - a mesh waiting for its map has its own pipelines asked for and, by the default way, its general form's: a material
+//   whose general form the device refuses is reported so while its map is still on its way, and one whose own pipelines it
+//   refuses too, and is then no miss, since no image would have it drawn;
+// - two materials whose textures share a source ask it once a render, and are drawn at the same one;
+// - a material waiting for two maps asks for both in the same render;
+// - an image that fails draws as no map does, byte for byte, and is reported once, as `Material`, in its error's words;
+// - ...given another image after, it is drawn, with nothing reported;
+// - an image given while another is on its way is drawn at once, and the request is dropped, unasked.
+
+import {
+    std::collections::DynamicArray, std::collections::FixedArray, std::memory::Owned, std::memory::replace,
+    std::math::F32Vec3, std::math::radians, std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue,
+    image::Image, image::ImageError, image::ImageErrorKind, image::PixelFormat, image::AlphaMode, image::ColorSpace as ImageColorSpace,
+    image::DecodeStatus, image::DecodeOptions, image::jpeg::request as jpegRequest,
+    graphics::Color, graphics::Renderer, graphics::RenderInfo, graphics::RenderTarget, graphics::Scene, graphics::Mesh, graphics::Material,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::MeshBasicMaterial, graphics::MeshStandardMaterial,
+    graphics::PixelRead, graphics::PixelStatus, graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError,
+    graphics::MaterialState, graphics::MaterialGpu, graphics::MaterialSettings, graphics::NodeBuilder, graphics::FloatNode,
+    graphics::Vec4Node, graphics::vec3, graphics::vec4, graphics::constant, graphics::varying, graphics::uv, graphics::texture,
+    graphics::Texture, graphics::TextureSource, graphics::ImageRequest, graphics::ColorSpace, graphics::MagnificationTextureFilter,
+    graphics::WhileCompiling, graphics::GraphicsErrorKind, graphics::RendererErrors,
+    gpuResolved, Verdicts, quad, fourJpeg,
+};
+export { pendingTextureCases, PendingTexturesRun };
+
+comptime int64 PATIENCE_MS = 10000;   // how long a case waits for a pipeline, an image or a read before it fails
+comptime uint32 EDGE = 32;
+comptime uint32 BACKDROP = 0x336699;
+
+// How often a request was asked, and whether it is still held.
+type resource Asked {
+    int32 times = 0;
+    bool dropped = false;
+    public ctor make() { }
+    public fn void more() { this.times = this.times + 1; }
+    public fn void gone() { this.dropped = true; }
+    public const fn int32 count() { return this.times; }
+    public const fn bool isGone() { return this.dropped; }
+}
+
+// A request on its way for `after` asks, then `image`, or, with none, a file cut short at byte 7.
+type resource Later implements ImageRequest {
+    int32 after;
+    Optional<Image> image;
+    Shared<Asked> asked;
+    public ctor of(int32 after, Optional<Image> image, Shared<Asked> asked) {
+        this.after = after;
+        this.image = give image;
+        this.asked = give asked;
+    }
+    ~Later() { this.asked.gone(); }
+    public fn DecodeStatus poll() {
+        this.asked.more();
+        if (this.after > 0) { this.after = this.after - 1; return DecodeStatus::Pending; }
+        Optional<Image> answer = replace(place: ref this.image, with: Optional::None);
+        return match (give answer) {
+            case Some(value: i): DecodeStatus::Ready(image: give i);
+            case None: DecodeStatus::Failed(error: ImageError.make(kind: ImageErrorKind::Truncated, at: 7, chunk: 0));
+        };
+    }
+}
+
+// An image one texel wide and `high` high of one colour.
+fn Image plain(isize high, uint8 r, uint8 g, uint8 b) {
+    FixedArray<uint8> samples = FixedArray.make(size: 4 * high);
+    for (isize i = 0; i < high; i = i + 1) { samples[4 * i] = r; samples[4 * i + 1] = g; samples[4 * i + 2] = b; samples[4 * i + 3] = 255; }
+    Result<Image, ImageError> made = Image.fromSamples8(width: 1, height: high, format: PixelFormat::Rgba8Unorm, alpha: AlphaMode::Opaque,
+                                                        colorSpace: ImageColorSpace.srgb(), samples: give samples);
+    return match (give made) { case Ok(value: i): give i; case Err(error: _): { panic(msg: "a test image was refused"); } };
+}
+
+unsafe fn Shared<TextureSource> later(int32 after, Optional<Image> image, Shared<Asked> asked) {
+    Owned<ImageRequest> r = new Later.of(after: after, image: give image, asked: give asked);
+    Shared<TextureSource> s = new TextureSource.awaiting(request: give r);
+    return s;
+}
+
+// What `s` says of itself: whether it is on its way, holds an image or failed, and its size.
+unsafe fn string saysOf(Shared<TextureSource> s) {
+    string pending = s.isPending() ? "pending" : "settled";
+    string held = s.image().isSome() ? "held" : "none";
+    Optional<ImageError> failure = s.failure();
+    string why = match (failure) { case Some(value: e): e.message(); case None: "no failure"; };
+    isize w = s.width();
+    isize h = s.height();
+    return pending + ", " + held + ", ${w} x ${h}, " + why;
+}
+fn string expect(const ref string got, const ref string want) { return got == want ? "" : "it says '" + got + "', not '" + want + "'"; }
+
+unsafe fn void pendingTextureCases(ref Verdicts found) {
+    Shared<Asked> asked = new Asked.make();
+    Shared<TextureSource> s = later(after: 1, image: Optional::Some(value: plain(high: 2, r: 255, g: 0, b: 0)), asked: copy asked);
+    found.add(name: "texture on its way: a source made awaiting a request is pending, holds no image and has no size, and asks nothing yet",
+              why: asked.count() == 0 ? expect(got: saysOf(s: copy s), want: "pending, none, 0 x 0, no failure") : "it asked");
+    uint32 before = s.version();
+    bool first = s.poll();
+    found.add(name: "texture on its way: ...polled, it asks once, and is pending still, its version unmoved",
+              why: first && asked.count() == 1 && s.version() == before ? expect(got: saysOf(s: copy s), want: "pending, none, 0 x 0, no failure") : "it asked another number of times, or moved");
+    bool second = s.poll();
+    found.add(name: "texture on its way: ...polled as it answers, it holds its image, its version moved, its request let go",
+              why: !second && asked.count() == 2 && asked.isGone() && s.version() == before + 1
+                  ? expect(got: saysOf(s: copy s), want: "settled, held, 1 x 2, no failure") : "it is pending, or did not move, or keeps its request");
+    bool third = s.poll();
+    found.add(name: "texture on its way: ...polled after, it asks nothing and nothing moves",
+              why: !third && asked.count() == 2 && s.version() == before + 1 ? "" : "it asked again, or moved");
+
+    Shared<Asked> failing = new Asked.make();
+    Shared<TextureSource> f = later(after: 0, image: Optional::None, asked: copy failing);
+    uint32 was = f.version();
+    bool still = f.poll();
+    string white = match (f.image()) {
+        case Some(value: i): i.samples8().length() == 4 && i.samples8()[0] == 255 && i.samples8()[1] == 255 && i.samples8()[2] == 255 && i.samples8()[3] == 255 ? "" : "it is another colour";
+        case None: "it holds none";
+    };
+    if (white.isEmpty()) { white = expect(got: saysOf(s: copy f), want: "settled, held, 1 x 1, truncated at byte 7"); }
+    if (still || f.version() != was + 1) { white = "it is pending, or did not move"; }
+    found.add(name: "texture on its way: one that fails says why in failure(), and holds one white texel", why: give white);
+    f.imageMut() = Optional::Some(value: plain(high: 3, r: 0, g: 0, b: 255));
+    found.add(name: "texture on its way: ...given another image, it holds that, its failure forgotten",
+              why: expect(got: saysOf(s: copy f), want: "settled, held, 1 x 3, no failure"));
+
+    Shared<Asked> dropped = new Asked.make();
+    Shared<TextureSource> d = later(after: 3, image: Optional::Some(value: plain(high: 1, r: 255, g: 0, b: 0)), asked: copy dropped);
+    d.imageMut() = Optional::Some(value: plain(high: 4, r: 0, g: 255, b: 0));
+    found.add(name: "texture on its way: one given an image while another is on its way holds it, and drops the request unasked",
+              why: dropped.isGone() && dropped.count() == 0 ? expect(got: saysOf(s: copy d), want: "settled, held, 1 x 4, no failure") : "it asked, or keeps its request");
+    Shared<TextureSource> made = new TextureSource.make(image: plain(high: 1, r: 1, g: 2, b: 3));
+    bool one = made.poll();
+    found.add(name: "texture on its way: a source made of an image is not pending, and polled asks nothing",
+              why: !one && made.version() == 0 ? expect(got: saysOf(s: copy made), want: "settled, held, 1 x 1, no failure") : "it is pending, or moved");
+}
+
+// A program's own material sampling its map and passing `passed` values from its vertex stage to its fragment stage beside
+// the map's coordinates' two: past 16, WebGPU's `maxInterStageShaderVariables`, the device refuses its pipelines, and past
+// 14 its general form's (tests/src/general.kama).
+type resource Passing implements Material {
+    Shared<Texture> held;
+    int32 passed;
+    MaterialGpu cache;
+    public ctor make(Shared<Texture> held, int32 passed) { this.held = give held; this.passed = passed; this.cache = MaterialGpu.make(); }
+    public const fn MaterialState state() { return MaterialState.defaults(); }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return 0; }
+    public const fn uint32 graphVersion() { return 0; }
+    public fn void settings(ref MaterialSettings into) { into.addTexture(name: "map", texture: copy this.held); }
+    public fn void shade(ref NodeBuilder builder) {
+        Vec4Node texel = texture(name: "map", at: uv(index: 0));
+        FloatNode sum = texel.w();
+        for (int32 i = 1; i <= this.passed; i = i + 1) { sum = sum + varying(value: constant(value: cast<float32>(i) * 0.001)); }
+        builder.fragmentColor(node: vec4(xyz: vec3(x: sum, y: sum, z: sum), w: constant(value: 1.0)));
+    }
+}
+
+fn BufferAttribute taken(Result<BufferAttribute, GeometryError> made) {
+    return match (give made) {
+        case Ok(value: a): give a;
+        case Err(error: e): { panic(msg: "an attribute was refused: " + e.message()); }
+    };
+}
+// A quad with normals and uvs over the whole of a texture.
+unsafe fn Shared<BufferGeometry> mapped() {
+    Shared<BufferGeometry> q = quad(normals: true);
+    InlineArray<float32>#(8) corners = [0.0, 0.0, 1.0, 0.0, 1.0, 1.0, 0.0, 1.0];
+    DynamicArray<float32> u = DynamicArray.empty();
+    for (isize i = 0; i < 8; i = i + 1) { u.add(item: corners[i]); }
+    q.setAttribute(name: "uv", attribute: taken(made: BufferAttribute.ofFloat32(array: give u, itemSize: 2)));
+    return q;
+}
+unsafe fn Shared<Texture> nearest(Shared<TextureSource> source) {
+    Shared<Texture> t = new Texture.sharing(source: give source);
+    t.magFilterMut() = MagnificationTextureFilter::Nearest;
+    return t;
+}
+unsafe fn Shared<Material> showing(Shared<TextureSource> source, uint32 colour) {
+    Shared<MeshBasicMaterial> m = new MeshBasicMaterial.make();
+    m.colorMut() = Color.fromHex(hex: colour);
+    m.mapMut() = Optional::Some(value: nearest(source: give source));
+    return m;
+}
+
+// What a render said of its meshes, held to what a case wants: "" when it says so.
+fn string infoIs(RenderInfo got, int32 calls, int32 misses, int32 skipped, int32 waited) {
+    int32 c = got.calls;
+    int32 m = got.misses;
+    int32 s = got.skipped;
+    int32 w = got.waited;
+    return c == calls && m == misses && s == skipped && w == waited ? "" : "it says ${c} calls, ${m} misses, ${s} skipped and ${w} waited; ";
+}
+
+type resource PendingTexturesRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Shared<Scene>> scene = Optional::None;
+    Optional<Shared<PerspectiveCamera>> camera = Optional::None;
+    Optional<Shared<RenderTarget>> target = Optional::None;
+    Optional<PixelRead> reading = Optional::None;
+    Optional<Shared<TextureSource>> source = Optional::None;   // the one the case holds
+    Shared<Asked> asked;
+    string why = "";                    // what the case has found so far
+    DynamicArray<uint8> kept;           // a frame, to hold another to
+
+    public unsafe ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        Shared<Asked> none = new Asked.make();
+        this.asked = give none;
+        this.kept = DynamicArray.empty();
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    // A renderer of its own over #336699, drawing `way`, its errors read here rather than printed, and an empty scene.
+    unsafe fn void fresh(WhileCompiling way) {
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.whileCompilingMut() = way;
+        r.printErrorsMut() = false;
+        r.clearColorMut() = Color.fromHex(hex: BACKDROP);
+        this.renderer = Optional::Some(value: give r);
+        Shared<RenderTarget> t = new RenderTarget.make(width: EDGE, height: EDGE);
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 2.0);
+        cam.targetMut() = Optional::Some(value: copy t);
+        Shared<Scene> s = new Scene.make();
+        this.target = Optional::Some(value: give t);
+        this.camera = Optional::Some(value: give cam);
+        this.scene = Optional::Some(value: give s);
+        Shared<Asked> none = new Asked.make();
+        this.asked = give none;
+        this.why = "";
+        this.began = monotonicNow();
+    }
+    // A quad of `look`, `x` across, in the scene.
+    unsafe fn void add(Shared<Material> look, float32 x) {
+        Shared<Mesh> m = new Mesh.make(geometry: mapped(), material: give look);
+        m.positionMut() = F32Vec3.of(x: x, y: 0.0, z: 0.0);
+        match (this.scene) { case Some(value: s): { s.add(object: copy m); } case None: { } };
+    }
+    // The scene drawn once; what `info()` then says.
+    unsafe fn RenderInfo renderNow() {
+        Shared<Scene> s = match (this.scene) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        Shared<PerspectiveCamera> c = match (this.camera) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        return match (this.renderer) {
+            case Some(value: r): { r.render(scene: copy s, camera: copy c); := r.info(); }
+            case None: { panic(msg: "staged first"); }
+        };
+    }
+    unsafe fn void startRead() {
+        Shared<RenderTarget> t = match (this.target) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        match (this.renderer) { case Some(value: r): { this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy t)); } case None: { } };
+        this.began = monotonicNow();
+    }
+    // The read's texels once it answers, or why there are none; false while it is on its way.
+    unsafe fn bool polled(ref DynamicArray<uint8> frame) {
+        PixelStatus s = match (this.reading) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
+        bool pending = match (s) { case Pending: true; case _: false; };
+        if (pending && this.patient()) { return false; }
+        this.reading = Optional::None;
+        match (give s) {
+            case Ready(image: img): { borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { frame.add(item: px[i]); } } }
+            case Failed(error: e): { this.why = this.why + "the read failed: " + e.message() + "; "; }
+            case Pending: { this.why = this.why + "the read never answered; "; }
+        };
+        return true;
+    }
+    const fn bool patient() { return this.began.elapsed().asMillis() < PATIENCE_MS; }
+
+    unsafe fn Shared<TextureSource> theSource() {
+        return match (this.source) { case Some(value: s): copy s; case None: { panic(msg: "staged first"); } };
+    }
+    unsafe fn string sourceSays() { return saysOf(s: this.theSource()); }
+
+    fn void note(string more) { this.why = this.why + more; }
+    // What is wrong with the texel at (`x`, `y`), held to `colour` within `slack`, noted.
+    fn void hold(const ref DynamicArray<uint8> frame, isize x, isize y, uint32 colour, int32 slack) {
+        isize at = (y * cast<isize>(EDGE) + x) * 4;
+        if (frame.length() < at + 3) { this.note(more: "too few bytes read; "); return; }
+        bool near = true;
+        for (isize i = 0; i < 3; i = i + 1) {
+            int32 want = cast<int32>((colour >> (16 - 8 * i)) & 0xffui32);
+            int32 off = cast<int32>(frame[at + i]) - want;
+            if (off > slack || off < -slack) { near = false; }
+        }
+        int32 r = cast<int32>(frame[at]);
+        int32 g = cast<int32>(frame[at + 1]);
+        int32 b = cast<int32>(frame[at + 2]);
+        if (!near) { this.note(more: "the texel at (${x}, ${y}) is ${r} ${g} ${b}; "); }
+    }
+    fn void askedIs(int32 want) {
+        int32 n = this.asked.count();
+        if (n != want) { this.note(more: "its request was asked ${n} times, not ${want}; "); }
+    }
+    // How many misuses the renderer has to say, and the first, its kind `Material` or named.
+    unsafe fn isize reported(ref string first) {
+        isize n = 0;
+        match (this.renderer) {
+            case Some(value: r): {
+                RendererErrors errs = r.takeErrors();
+                n = errs.reports().length();
+                if (n > 0) {
+                    bool material = match (errs.reports()[0].kind()) { case Material: true; case _: false; };
+                    first = (material ? "" : "of another kind: ") + errs.reports()[0].message();
+                }
+            }
+            case None: { }
+        };
+        return n;
+    }
+    unsafe fn void nothingReported() {
+        string first = "";
+        isize n = this.reported(first: ref first);
+        if (n > 0) { this.note(more: "it reported ${n}: " + first + "; "); }
+    }
+    fn void settle(string name) {
+        this.found.add(name: give name, why: copy this.why);
+        this.why = "";
+    }
+
+    public unsafe fn bool step() {
+        isize mid = cast<isize>(EDGE) / 2;
+        if (this.stage == 0) {
+            this.fresh(way: WhileCompiling::Wait);
+            Shared<TextureSource> s = later(after: 2, image: Optional::Some(value: plain(high: 2, r: 255, g: 0, b: 0)), asked: copy this.asked);
+            s.keepsImageMut() = false;
+            this.add(look: showing(source: copy s, colour: 0xffffff), x: 0.0);
+            this.source = Optional::Some(value: give s);
+            // a mesh drawn is two calls, its depth's and its shaded; the output pass and the quad's own two pipelines are
+            // compiled in this render though the quad waits
+            this.note(more: infoIs(got: this.renderNow(), calls: 0, misses: 1, skipped: 1, waited: 3));
+            this.askedIs(want: 1);
+            this.startRead();
+            this.stage = 1;
+            return false;
+        }
+        if (this.stage == 1) {
+            DynamicArray<uint8> frame = DynamicArray.empty();
+            if (!this.polled(frame: ref frame)) { return false; }
+            this.hold(frame: frame, x: mid, y: mid, colour: BACKDROP, slack: 1);
+            this.settle(name: "a map on its way: its mesh draws nothing, skipped and a miss, its request asked once and its pipelines compiled meanwhile");
+            this.note(more: infoIs(got: this.renderNow(), calls: 0, misses: 1, skipped: 1, waited: 0));
+            this.askedIs(want: 2);
+            this.settle(name: "a map on its way: ...drawn again, it is asked once more and skipped again");
+            this.note(more: infoIs(got: this.renderNow(), calls: 2, misses: 0, skipped: 0, waited: 0));
+            this.askedIs(want: 3);
+            this.startRead();
+            this.stage = 2;
+            return false;
+        }
+        if (this.stage == 2) {
+            DynamicArray<uint8> frame = DynamicArray.empty();
+            if (!this.polled(frame: ref frame)) { return false; }
+            this.hold(frame: frame, x: mid, y: mid, colour: 0xff0000, slack: 0);
+            this.settle(name: "a map on its way: ...and once it is in, the same render draws the mesh with it, nothing missed and nothing waited for");
+            this.note(more: infoIs(got: this.renderNow(), calls: 2, misses: 0, skipped: 0, waited: 0));
+            this.askedIs(want: 3);
+            this.note(more: expect(got: this.sourceSays(), want: "settled, none, 1 x 2, no failure"));
+            this.nothingReported();
+            this.settle(name: "a map on its way: ...then it is asked no more, and a source that keeps no image has let it go, its size kept");
+            // 14 values and the map's two: its own pipelines made, its general form's refused
+            this.fresh(way: WhileCompiling::General);
+            Shared<TextureSource> s = later(after: 1000000, image: Optional::None, asked: copy this.asked);
+            Shared<Passing> look = new Passing.make(held: nearest(source: give s), passed: 14);
+            this.add(look: look, x: 0.0);
+            this.stage = 3;
+            return false;
+        }
+        if (this.stage == 3 || this.stage == 4) {
+            RenderInfo got = this.renderNow();
+            string first = "";
+            isize n = this.reported(first: ref first);
+            if (n == 0 && this.patient()) { return false; }
+            bool general = first.startsWith(prefix: "a material's general form was refused by the device");
+            if (n != 1) { this.note(more: "it reported ${n}: " + first + "; "); }
+            if (this.stage == 3) {
+                if (!general) { this.note(more: "it reported: " + first + "; "); }
+                int32 skipped = got.skipped;
+                if (skipped != 1) { this.note(more: "${skipped} were skipped; "); }
+                this.settle(name: "a map on its way: its material's general form is asked for meanwhile, so one the device refuses is reported while it is");
+                this.fresh(way: WhileCompiling::General);
+                Shared<TextureSource> s = later(after: 1000000, image: Optional::None, asked: copy this.asked);
+                Shared<Passing> look = new Passing.make(held: nearest(source: give s), passed: 40);
+                this.add(look: look, x: 0.0);
+                this.stage = 4;
+                return false;
+            }
+            bool own = first.startsWith(prefix: "a material's pipeline was refused by the device")
+                || first.startsWith(prefix: "a material's depth-only pipeline was refused by the device");
+            if (!own) { this.note(more: "it reported: " + first + "; "); }
+            int32 after = this.renderNow().skipped;
+            if (after != 0) { this.note(more: "${after} were skipped after; "); }
+            this.settle(name: "a map on its way: its material's own pipelines are too, and once the device refused them its mesh is no miss");
+            this.fresh(way: WhileCompiling::Wait);
+            Shared<TextureSource> s = later(after: 1, image: Optional::Some(value: plain(high: 1, r: 0, g: 255, b: 0)), asked: copy this.asked);
+            this.add(look: showing(source: copy s, colour: 0xffffff), x: -0.55);
+            this.add(look: showing(source: give s, colour: 0xffff00), x: 0.55);
+            RenderInfo waiting = this.renderNow();
+            this.note(more: infoIs(got: waiting, calls: 0, misses: 2, skipped: 2, waited: 3));
+            this.askedIs(want: 1);
+            this.note(more: infoIs(got: this.renderNow(), calls: 4, misses: 0, skipped: 0, waited: 0));
+            this.askedIs(want: 2);
+            this.startRead();
+            this.stage = 5;
+            return false;
+        }
+        if (this.stage == 5) {
+            DynamicArray<uint8> frame = DynamicArray.empty();
+            if (!this.polled(frame: ref frame)) { return false; }
+            this.hold(frame: frame, x: 6, y: mid, colour: 0x00ff00, slack: 0);
+            this.hold(frame: frame, x: 25, y: mid, colour: 0x00ff00, slack: 0);
+            this.settle(name: "a map on its way: two materials over one source ask it once a render, and are drawn at the same one");
+            this.fresh(way: WhileCompiling::Wait);
+            Shared<Asked> other = new Asked.make();
+            Shared<MeshStandardMaterial> two = new MeshStandardMaterial.make();
+            two.mapMut() = Optional::Some(value: nearest(source: later(after: 1, image: Optional::Some(value: plain(high: 1, r: 9, g: 9, b: 9)), asked: copy this.asked)));
+            two.emissiveMapMut() = Optional::Some(value: nearest(source: later(after: 1, image: Optional::Some(value: plain(high: 1, r: 9, g: 9, b: 9)), asked: copy other)));
+            this.add(look: two, x: 0.0);
+            int32 skipped = this.renderNow().skipped;
+            int32 second = other.count();
+            this.askedIs(want: 1);
+            if (skipped != 1 || second != 1) { this.note(more: "${skipped} were skipped, the second map asked ${second} times; "); }
+            int32 after = this.renderNow().skipped;
+            if (after != 0) { this.note(more: "${after} were skipped once both were in; "); }
+            this.settle(name: "a map on its way: a material waiting for two asks for both in the same render, so it is drawn at the next");
+            this.fresh(way: WhileCompiling::Wait);
+            Shared<TextureSource> s = later(after: 1, image: Optional::None, asked: copy this.asked);
+            this.add(look: showing(source: copy s, colour: 0x80c040), x: 0.0);
+            this.source = Optional::Some(value: give s);
+            this.note(more: infoIs(got: this.renderNow(), calls: 0, misses: 1, skipped: 1, waited: 3));
+            this.nothingReported();
+            this.note(more: infoIs(got: this.renderNow(), calls: 2, misses: 0, skipped: 0, waited: 0));
+            this.startRead();
+            this.stage = 6;
+            return false;
+        }
+        if (this.stage == 6) {
+            DynamicArray<uint8> frame = DynamicArray.empty();
+            if (!this.polled(frame: ref frame)) { return false; }
+            this.kept = give frame;
+            string first = "";
+            isize n = this.reported(first: ref first);
+            if (n != 1 || first != "a texture's image did not decode, so it is drawn as one white texel: truncated at byte 7") {
+                this.note(more: "it reported ${n}: " + first + "; ");
+            }
+            this.renderNow();
+            this.nothingReported();
+            this.askedIs(want: 2);
+            this.settle(name: "a map that fails: its mesh is drawn from the render that finds it, and it is reported once, as Material, in its error's words");
+            // the same quad of the same colour with no map
+            Optional<Shared<TextureSource>> failed = copy this.source;
+            this.fresh(way: WhileCompiling::Wait);
+            Shared<MeshBasicMaterial> bare = new MeshBasicMaterial.make();
+            bare.colorMut() = Color.fromHex(hex: 0x80c040);
+            this.add(look: bare, x: 0.0);
+            this.renderNow();
+            this.source = give failed;
+            this.startRead();
+            this.stage = 7;
+            return false;
+        }
+        if (this.stage == 7) {
+            DynamicArray<uint8> frame = DynamicArray.empty();
+            if (!this.polled(frame: ref frame)) { return false; }
+            this.hold(frame: frame, x: mid, y: mid, colour: 0x80c040, slack: 1);
+            isize differ = frame.length() == this.kept.length() ? 0 : -1;
+            for (isize i = 0; differ >= 0 && i < frame.length(); i = i + 1) { if (frame[i] != this.kept[i]) { differ = differ + 1; } }
+            if (differ != 0) { this.note(more: "${differ} bytes differ; "); }
+            this.settle(name: "a map that fails: ...as the same quad with no map is, byte for byte");
+            this.fresh(way: WhileCompiling::Wait);
+            Shared<TextureSource> failed = this.theSource();
+            failed.imageMut() = Optional::Some(value: plain(high: 1, r: 255, g: 0, b: 0));
+            this.add(look: showing(source: give failed, colour: 0xffffff), x: -0.55);
+            Shared<TextureSource> given = later(after: 1000000, image: Optional::None, asked: copy this.asked);
+            given.imageMut() = Optional::Some(value: plain(high: 1, r: 0, g: 0, b: 255));
+            this.add(look: showing(source: give given, colour: 0xffffff), x: 0.55);
+            this.note(more: infoIs(got: this.renderNow(), calls: 4, misses: 0, skipped: 0, waited: 3));
+            this.askedIs(want: 0);
+            this.nothingReported();
+            this.startRead();
+            this.stage = 8;
+            return false;
+        }
+        if (this.stage == 8) {
+            DynamicArray<uint8> frame = DynamicArray.empty();
+            if (!this.polled(frame: ref frame)) { return false; }
+            this.hold(frame: frame, x: 6, y: mid, colour: 0xff0000, slack: 0);
+            this.hold(frame: frame, x: 25, y: mid, colour: 0x0000ff, slack: 0);
+            this.settle(name: "a map given another image: after it failed, or while it is on its way, that is drawn at the next render, with nothing asked and nothing reported");
+            this.fresh(way: WhileCompiling::Wait);
+            DynamicArray<uint8> file = fourJpeg();
+            Shared<TextureSource> s = new TextureSource.decoding(request: jpegRequest(bytes: file.view(), options: DecodeOptions.defaults()));
+            Shared<Texture> t = nearest(source: copy s);
+            t.colorSpaceMut() = ColorSpace::SRGB;
+            Shared<MeshBasicMaterial> look = new MeshBasicMaterial.make();
+            look.mapMut() = Optional::Some(value: give t);
+            this.add(look: look, x: 0.0);
+            this.source = Optional::Some(value: give s);
+            this.stage = 9;
+            return false;
+        }
+        if (this.stage == 9) {
+            RenderInfo got = this.renderNow();
+            bool pending = this.theSource().isPending();
+            if (pending && this.patient()) {
+                if (got.skipped != 1) { this.note(more: "it is pending and not skipped; "); }
+                return false;
+            }
+            int32 calls = got.calls;
+            if (calls != 2) { this.note(more: "it made ${calls} calls; "); }
+            this.startRead();
+            this.stage = 10;
+            return false;
+        }
+        DynamicArray<uint8> frame = DynamicArray.empty();
+        if (!this.polled(frame: ref frame)) { return false; }
+        // the quad's quarters: red and green over blue and white
+        this.hold(frame: frame, x: 13, y: 13, colour: 0xff0000, slack: 3);
+        this.hold(frame: frame, x: 18, y: 13, colour: 0x00ff00, slack: 3);
+        this.hold(frame: frame, x: 13, y: 18, colour: 0x0000ff, slack: 3);
+        this.hold(frame: frame, x: 18, y: 18, colour: 0xffffff, slack: 3);
+        this.nothingReported();
+        this.settle(name: "a map on its way: a JPEG asked of @kama/image is drawn once it is decoded, natively at the first render");
+        return true;
+    }
+}

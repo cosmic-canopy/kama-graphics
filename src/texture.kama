@@ -3,18 +3,20 @@
 // its defaults; its image is its `TextureSource`, which textures may share, so one image sampled two ways is one GPU
 // texture and two samplers. A renderer uploads a source the first time it draws with it, on its own device, as it makes
 // a target's textures, and again once its image changed, and makes its mip levels on the GPU where its texture reads
-// them.
+// them. An image may still be on its way as its source is made, a JPEG the browser is decoding, and nothing is drawn with
+// it until it is in (kyoten's rendering.md § Decided, 2026-12-26).
 
 import {
-    std::collections::DynamicArray, std::math::F32Vec2, std::math::F32Vec3, std::math::F32Mat3, std::math::cos, std::math::sin,
+    std::collections::DynamicArray, std::collections::FixedArray, std::memory::Owned, std::math::F32Vec2, std::math::F32Vec3, std::math::F32Mat3, std::math::cos, std::math::sin,
     gpu::Device, gpu::Queue, gpu::Texture as GpuTexture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureDescriptor,
     gpu::TextureFormat, gpu::TextureUsage, gpu::TexelCopyTextureInfo, gpu::TexelCopyBufferLayout, gpu::Extent3D,
-    image::Image, image::PixelFormat,
+    image::Image, image::PixelFormat, image::AlphaMode, image::ColorSpace as ImageColorSpace, image::ImageError, image::DecodeRequest,
+    image::DecodeStatus,
     graphics::mipmaps::MipMaker, graphics::mipmaps::mipLevels,
     graphics::encoding::srgbToLinear, graphics::encoding::halfOf, graphics::encoding::valueOfHalf,
     Renderer, MaterialGpu,
 };
-export { Texture, TextureSource, ColorSpace, Wrapping, MagnificationTextureFilter, MinificationTextureFilter };
+export { Texture, TextureSource, ImageRequest, ColorSpace, Wrapping, MagnificationTextureFilter, MinificationTextureFilter };
 
 // How a texture's values are read, as three.js's colour spaces: `None`, as they are, three.js's `NoColorSpace` and a
 // texture's default; `SRGB`, encoded by sRGB's curve and read back linear, `SRGBColorSpace`, a colour map's; and
@@ -72,31 +74,115 @@ type resource TextureSourceGpu {
     }
 }
 
+// An image on its way to a `TextureSource`: `@kama/image`'s decode request is one, through `TextureSource.decoding`, and a
+// program's own, a file fetched and then decoded, another (kyoten's rendering.md § Decided, 2026-12-26).
+type contract ImageRequest for resource {
+    // `Pending` until the image is in; then `Ready` with it, or `Failed` with why there is none, and it is asked no more.
+    fn DecodeStatus poll();
+}
+
+// `@kama/image`'s decode request as one.
+type resource Decode implements ImageRequest {
+    DecodeRequest request;
+    public ctor of(DecodeRequest request) { this.request = give request; }
+    public fn DecodeStatus poll() { return this.request.poll(); }
+}
+
+// One white texel, what a source whose image failed holds: a map times white is no map.
+fn Optional<Image> whiteTexel() {
+    FixedArray<uint8> samples = FixedArray.make(size: 4);
+    for (isize i = 0; i < 4; i = i + 1) { samples[i] = 255; }
+    Result<Image, ImageError> made = Image.fromSamples8(width: 1, height: 1, format: PixelFormat::Rgba8Unorm, alpha: AlphaMode::Opaque,
+                                                        colorSpace: ImageColorSpace.srgb(), samples: give samples);
+    return match (give made) { case Ok(value: i): Optional::Some(value: give i); case Err(error: _): Optional::None; };
+}
+
 // The image a texture samples, as three.js's `Source`: shared by every texture made from it, so they upload it once. It
 // keeps its image once uploaded by default, so a program can read it, change it, or have another renderer upload it; a
 // source told not to lets it go once a renderer has it uploaded (kyoten's rendering.md § Decided, 2026-12-22, the
 // texture path's second question), as Bevy's image without `RenderAssetUsages::MAIN_WORLD`, halving what it costs.
+//
+// Made by `awaiting` or `decoding`, its image is still on its way: a renderer asks for it once a render, as it reaches the
+// first draw that samples it, and draws nothing with it until it is in, and a program that draws none asks with `poll()`.
+// One that fails leaves a white texel, so what it is a map of draws as with no map, and `failure()` says why.
 type resource TextureSource {
     Optional<Image> pixels;
     bool keep = true;
     isize goneWidth = 0;    // its image's size, once let go
     isize goneHeight = 0;
     uint32 changes = 0;
+    Optional<Owned<ImageRequest>> coming = Optional::None;  // its image's request, until it answers
+    Optional<ImageError> refusal = Optional::None;          // why that failed...
+    bool told = false;                                      // ...and that a renderer has said so
+    uint64 askedAt = 0;                                     // the render that last asked it, a renderer's own number
     TextureSourceGpu gpu;
 
-    friend Texture[viewOn, letGo];
+    friend Texture[viewOn, letGo, awaitedAt, failureUntold];
 
     public ctor make(Image image) {
         this.pixels = Optional::Some(value: give image);
         this.gpu = TextureSourceGpu.make();
     }
+    // A source whose image is on its way, `request`'s answer.
+    public ctor awaiting(Owned<ImageRequest> request) {
+        this.pixels = Optional::None;
+        this.coming = Optional::Some(value: give request);
+        this.gpu = TextureSourceGpu.make();
+    }
+    // ...`@kama/image`'s: `TextureSource.decoding(request: image::jpeg::request(…))`.
+    public ctor decoding(DecodeRequest request) {
+        Owned<ImageRequest> own = new Decode.of(request: give request);
+        this.pixels = Optional::None;
+        this.coming = Optional::Some(value: give own);
+        this.gpu = TextureSourceGpu.make();
+    }
 
-    // Its image, as three.js's `source.data`; None once let go.
+    // Whether its image is still on its way, as it was last asked.
+    public const fn bool isPending() { return this.coming.isSome(); }
+    // Its image asked for, where it is on its way: true while it still is. A renderer asks as it draws, so only a program
+    // that waits before it draws, a loading screen's, needs to.
+    public fn bool poll() {
+        DecodeStatus answer = match (this.coming) { case Some(value: r): r.poll(); case None: { return false; } };
+        match (give answer) {
+            case Pending: { return true; }
+            case Ready(image: i): { this.pixels = Optional::Some(value: give i); }
+            case Failed(error: e): { this.refusal = Optional::Some(value: e); this.pixels = whiteTexel(); }
+        };
+        this.coming = Optional::None;
+        this.changes = this.changes + 1;
+        return false;
+    }
+    // Why its image never came, one white texel standing for it; None where it came, or may yet.
+    public const fn Optional<ImageError> failure() { return copy this.refusal; }
+
+    // Whether its image is still on its way at the render numbered `render`, asked once in it, so every mesh drawn with it
+    // agrees.
+    fn bool awaitedAt(uint64 render) {
+        if (!this.isPending()) { return false; }
+        if (this.askedAt == render) { return true; }
+        this.askedAt = render;
+        return this.poll();
+    }
+    // Why its image never came, for a renderer to say, the first time; "" after, and where none failed.
+    fn string failureUntold() {
+        if (this.told) { return ""; }
+        string why = match (this.refusal) { case Some(value: e): e.message(); case None: { return ""; } };
+        this.told = true;
+        return "a texture's image did not decode, so it is drawn as one white texel: " + why;
+    }
+
+    // Its image, as three.js's `source.data`; None once let go, and while it is on its way.
     public const fn const ref Optional<Image> image() { return this.pixels; }
     // ...to change, in place or by a new one: a renderer uploads it again before its next draw, as three.js's
-    // `source.needsUpdate = true`.
-    public fn ref Optional<Image> imageMut() { this.changes = this.changes + 1; return this.pixels; }
-    // Its image's size, kept once it is let go.
+    // `source.needsUpdate = true`. An image on its way is given up, and one that failed forgotten: the program's stands.
+    public fn ref Optional<Image> imageMut() {
+        this.coming = Optional::None;
+        this.refusal = Optional::None;
+        this.told = false;
+        this.changes = this.changes + 1;
+        return this.pixels;
+    }
+    // Its image's size, kept once it is let go; 0 while it is on its way.
     public const fn isize width() { return match (this.pixels) { case Some(value: i): i.width(); case None: this.goneWidth; }; }
     public const fn isize height() { return match (this.pixels) { case Some(value: i): i.height(); case None: this.goneHeight; }; }
     // Whether it keeps its image once a renderer has it uploaded, true by default; false lets it go then, and a renderer
@@ -348,7 +434,7 @@ type resource Texture {
     string called = "";
     uint32 changes = 0;
 
-    friend Renderer::materialGroup[viewOn, letGoDrawn, stamp];
+    friend Renderer::materialGroup[viewOn, letGoDrawn, stamp, awaitedAt, failureUntold];
     friend MaterialGpu::currentOn[stamp];
     friend declared[drawnMatrix];
 
@@ -454,4 +540,7 @@ type resource Texture {
     // texture on the renderer's device: a switch turned off after the upload lets it go then, as one turned off before
     // lets it go at the upload.
     fn void letGoDrawn() { this.src.letGo(); }
+    // Whether its image is still on its way at a render, and why it never came, said once (`TextureSource`).
+    fn bool awaitedAt(uint64 render) { return this.src.awaitedAt(render: render); }
+    fn string failureUntold() { return this.src.failureUntold(); }
 }

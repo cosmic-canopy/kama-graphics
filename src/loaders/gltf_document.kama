@@ -1,15 +1,17 @@
-// A glTF file read as a document, with no GPU, for a program that only needs to know what a model holds: its asset and
-// each mesh's name, as gltf-rs's `Gltf::from_slice` and glTF-Transform's `NodeIO.read` read one. What was wrong with a
-// file and the asset `GLTF` gives are here too, since a document's read gives them. Nothing here names the GPU, nor
-// imports a file that does (`gltf/file.kama`).
+// A glTF file read as a document, with no GPU, for a program that only needs to know what a model holds: its asset, its
+// meshes' names, and its nodes and scenes, as gltf-rs's `Gltf::from_slice` and glTF-Transform's `NodeIO.read` read one.
+// What was wrong with a file and the asset `GLTF` gives are here too, since a document's read gives them. Nothing here
+// names the GPU, nor imports a file that does (`gltf/file.kama`).
 
 import {
-    std::collections::DynamicArray, std::collections::ConstView,
-    graphics::loaders::gltf::GltfAssetJson, graphics::loaders::gltf::GltfFile, graphics::loaders::gltf::readFile,
+    std::collections::DynamicArray, std::collections::ConstView, std::math::F32Vec3, std::math::F32Quat,
+    graphics::loaders::gltf::GltfAssetJson, graphics::loaders::gltf::GltfNodeJson,
+    graphics::loaders::gltf::GltfSceneJson, graphics::loaders::gltf::NodeTransform,
+    graphics::loaders::gltf::transformOf, graphics::loaders::gltf::GltfFile, graphics::loaders::gltf::readFile,
     graphics::loaders::gltf::failed,
     Resolver,
 };
-export { GLTFDocument, GLTFAsset, GLTFError, GLTFErrorKind };
+export { GLTFDocument, GLTFNode, GLTFScene, GLTFAsset, GLTFError, GLTFErrorKind };
 
 // What was wrong with a file.
 type enum GLTFErrorKind {
@@ -68,6 +70,77 @@ type resource GLTFAsset {
     public const fn string minVersion() { return copy this.min; }
 }
 
+fn Optional<isize> indexOf(Optional<int64> v) {
+    return match (v) { case Some(value: i): Optional::Some(value: cast<isize>(i)); case None: Optional::None; };
+}
+
+// A file's indices, each held to what it points into as the file was read.
+fn DynamicArray<isize> indicesOf(const ref DynamicArray<int64> list) {
+    DynamicArray<isize> out = DynamicArray.empty();
+    foreach (int64 i in list) { out.add(item: cast<isize>(i)); }
+    return give out;
+}
+
+// A node of a glTF file as the file gives it, as gltf-rs's `Node` and glTF-Transform's: what it is named, where it is,
+// and what it holds, each another of the file's by its index.
+type resource GLTFNode {
+    string text;
+    Optional<isize> above;
+    DynamicArray<isize> below;
+    Optional<isize> meshAt;
+    Optional<isize> cameraAt;
+    Optional<isize> lightAt;
+    Optional<isize> skinAt;
+    NodeTransform placed;
+
+    friend GLTFDocument[from];
+
+    ctor from(const ref GltfNodeJson json, isize parent) {
+        this.text = match (json.nameText()) { case Some(value: t): give t; case None: ""; };
+        this.above = parent < 0 ? Optional::None : Optional::Some(value: parent);
+        this.below = indicesOf(list: json.kids());
+        this.meshAt = indexOf(v: json.meshIndex());
+        this.cameraAt = indexOf(v: json.cameraIndex());
+        this.lightAt = indexOf(v: json.lightIndex());
+        this.skinAt = indexOf(v: json.skinIndex());
+        this.placed = transformOf(node: json);
+    }
+
+    // Its name as the file writes it, "" where it gives none. glTF lets two nodes give one name, and `GLTF`'s objects
+    // carry three.js's names, cleaned and numbered, where this is neither.
+    public const fn string name() { return copy this.text; }
+    // The node it is a child of, None for one that is no node's.
+    public const fn Optional<isize> parent() { return this.above; }
+    // Its children, in the file's order.
+    public const fn const ref DynamicArray<isize> children() { return this.below; }
+    // The mesh, the camera, the `KHR_lights_punctual` light and the skin it names, None for each it names none of.
+    public const fn Optional<isize> mesh() { return this.meshAt; }
+    public const fn Optional<isize> camera() { return this.cameraAt; }
+    public const fn Optional<isize> light() { return this.lightAt; }
+    public const fn Optional<isize> skin() { return this.skinAt; }
+    // Where it is under its parent, as `parse` places the object it builds: glTF's defaults where it gives none, and a
+    // matrix taken apart as three.js r187's `Matrix4.decompose` takes it.
+    public const fn F32Vec3 position() { return this.placed.position; }
+    public const fn F32Quat quaternion() { return this.placed.quaternion; }
+    public const fn F32Vec3 scale() { return this.placed.scale; }
+}
+
+// A scene of a glTF file as the file gives it: its name, "" where it gives none, and its root nodes, in its order.
+type resource GLTFScene {
+    string text;
+    DynamicArray<isize> roots;
+
+    friend GLTFDocument[from];
+
+    ctor from(const ref GltfSceneJson json) {
+        this.text = match (json.nameText()) { case Some(value: t): give t; case None: ""; };
+        this.roots = indicesOf(list: json.roots());
+    }
+
+    public const fn string name() { return copy this.text; }
+    public const fn const ref DynamicArray<isize> nodes() { return this.roots; }
+}
+
 // A glTF file read as a document alone, with no GPU (kyoten's content-delivery-tool.md § Decided, 2026-12-23): the
 // `.gltf` JSON or `.glb` read as `GLTFLoader.parse` reads it before building anything, so a file this refuses `parse`
 // refuses in the same words, `parse` being this read and then the build. It prints nothing and lists no issue, since
@@ -76,8 +149,25 @@ type resource GLTFAsset {
 // `Gltf::from_slice` and glTF-Transform's `NodeIO.read` read a document.
 type resource GLTFDocument {
     GltfFile f;
+    DynamicArray<GLTFNode> nodeList;
+    DynamicArray<GLTFScene> sceneList;
+    Optional<isize> first;
 
-    ctor holding(GltfFile file) { this.f = give file; }
+    // The nodes and scenes are made here and not as the file is read, so `parse`, which makes objects of them, carries
+    // none of this.
+    ctor holding(GltfFile file) {
+        this.nodeList = DynamicArray.empty();
+        for (isize i = 0; i < file.document().nodeCount(); i = i + 1) {
+            this.nodeList.add(item: GLTFNode.from(json: file.document().nodeAt(at: i), parent: file.parents()[i]));
+        }
+        this.sceneList = DynamicArray.empty();
+        for (isize i = 0; i < file.document().sceneCount(); i = i + 1) {
+            this.sceneList.add(item: GLTFScene.from(json: file.document().sceneAt(at: i)));
+        }
+        this.first = indexOf(v: file.document().sceneIndex());
+        if (this.first.isNone() && this.sceneList.length() > 0) { this.first = Optional::Some(value: 0); }
+        this.f = give file;
+    }
 
     // The `.gltf` JSON or `.glb` in `bytes`, its buffers' files read through `resolver`: its container, its JSON, its
     // version, the extensions it requires and its buffers, then each reference and bound the file can be held to before
@@ -95,6 +185,14 @@ type resource GLTFDocument {
     // Each mesh's name as the file gives it, in the file's order, "" where it gives none: mesh i's at i, as
     // `GLTF.meshes()[i].name()` gives the mesh `parse` builds from it. A name two meshes give is kept at each.
     public const fn const ref DynamicArray<string> meshNames() { return this.f.meshNames(); }
+    // Each node of the file, node i at i, in a scene or in none, held to glTF's rules as the file was read: no node is
+    // two nodes' child, nor its own ancestor.
+    public const fn const ref DynamicArray<GLTFNode> nodes() { return this.nodeList; }
+    // Each scene of the file, scene i at i.
+    public const fn const ref DynamicArray<GLTFScene> scenes() { return this.sceneList; }
+    // The scene `GLTF.scene()` gives: the one the file's `scene` names, or with none its first; None for a file with no
+    // scenes.
+    public const fn Optional<isize> defaultScene() { return this.first; }
     // Each file the document names, once, in the order it first names it, for a program to resolve beside the model as
     // `resolveBeside` does: each buffer's and each image's path as `parse` asks its resolver for it, its uri
     // percent-decoded, its buffers' first. A data URI, an image held in a buffer view and a .glb's BIN chunk name none,

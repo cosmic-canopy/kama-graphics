@@ -769,7 +769,7 @@ fi
 # none of @kama/gpu's or @kama/window's files, its C kept and read: kama reaches a package's files by what each imports,
 # so a document file that came to import a GPU type would bring the GPU's in, which a machine whose compiler finds
 # webgpu.h anyway would build. It names NegativeScaleTest's eight meshes from its .glb and its .gltf as the loader builds
-# them, refuses the Draco Box in the loader's words, and says how it is run when given no model.
+# them, and each scene's nodes under one another as the file's own JSON gives them, refuses the Draco Box in the loader's words, and says how it is run when given no model.
 step "examples/inspect natively, debug and release: a model read as a document alone, built with no webgpu"
 if grep -q '"webgpu"' examples/inspect/kama.json; then
     echo "FAIL examples/inspect's manifest names webgpu, which a document's read needs none of"; failed=1
@@ -786,6 +786,22 @@ mesh 4: 'NegativeScaleFrontMesh'
 mesh 5: 'Icosphere'
 mesh 6: 'Icosphere'
 mesh 7: 'Icosphere'
+nodes: 14
+scene 0: 'Scene', the default
+  node 0: 'NegativeScaleBack', mesh 0
+  node 1: 'BackgroundMesh', mesh 1
+  node 2: 'Labels', mesh 2
+  node 3: 'PositiveScaleTest', mesh 3
+  node 4: 'NegativeScaleFront', mesh 4
+  node 7: 'Not Shiny Parent'
+    node 5: 'NotShiny1', mesh 5
+    node 6: 'NotShinyMinus1', mesh 5
+  node 10: 'Shiny Parent'
+    node 8: 'Shiny1', mesh 6
+    node 9: 'ShinyMinus1', mesh 6
+  node 13: 'Dark Parent'
+    node 11: 'Dark1', mesh 7
+    node 12: 'DarkMinus1', mesh 7
 exit 0"
 dracoBox="inspect: tests/assets/gltf/Box/glTF-Draco/Box.gltf is refused: glTF, at /extensionsRequired/0: the file requires KHR_draco_mesh_compression, which this loader does not read
 exit 1"
@@ -815,7 +831,7 @@ for mode in debug release; do
     for model in NegativeScaleTest/glTF-Binary/NegativeScaleTest.glb NegativeScaleTest/glTF/NegativeScaleTest.gltf; do
         said="$("$exe" "tests/assets/gltf/$model" < /dev/null 2>&1 | tr -d '\r'; echo "exit ${PIPESTATUS[0]}")"
         if [ "$said" = "$negativeScale" ]; then
-            echo "ok   examples/inspect, $mode, names $model's asset and its eight meshes as the loader builds them"
+            echo "ok   examples/inspect, $mode, names $model's asset, its eight meshes and its scene's nodes as the loader builds them"
         else
             echo "FAIL examples/inspect, $mode, on $model said: $(echo "$said" | tr '\n' '|' | cut -c1-300)"; failed=1
         fi

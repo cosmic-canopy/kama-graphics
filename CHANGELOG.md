@@ -5,6 +5,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `GLTFDocument.nodes()`, `scenes()` and `defaultScene()`, a model's nodes read with no GPU** (GFX-25; kyoten's
+  components.md § Decided, 2026-12-28, questions 53 and 54). A `GLTFNode` gives its name as the file writes it, its
+  parent and children, the mesh, camera, light and skin it names, and where it is, as `parse` places the object it
+  builds; a `GLTFScene` its name and its root nodes. `examples/inspect` prints them.
 - **Added: glTF's KTX2 textures drawn, and textures in a GPU's own compressed formats** (GFX-2; kyoten's rendering.md §
   Decided, 2026-12-27). The loader draws each map from the KTX2 its texture's `KHR_texture_basisu` names, where the file
   lists the extension, and reads a file that requires it, which it refused before. `@kama/image` transcodes it to ASTC,

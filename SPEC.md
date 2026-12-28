@@ -1374,7 +1374,14 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   `parse` is this read, then its images' files, then the build. It reads none of the file's images, prints nothing and
   lists no issue. A `GLTFDocument` gives `asset()`, as `GLTF.asset()` gives it, and `meshNames()`, each mesh's name in
   the file's order, "" where it gives none, mesh i's at i as `GLTF.meshes()[i].name()` gives the mesh `parse` builds from
-  it, a name two meshes give at each. **`files()` lists each file the document names** (GFX-24; kyoten's
+  it, a name two meshes give at each. **`nodes()` gives each node of the file, node i at i,** in a scene or in none
+  (GFX-25; kyoten's components.md § Decided, 2026-12-28, questions 53 and 54): a `GLTFNode`'s `name()` as the file
+  writes it, "" where it gives none, neither cleaned nor numbered as a built object's is; its `parent()` and its
+  `children()`; the `mesh()`, `camera()`, `light()` and `skin()` it names, each by its index in the file; and its
+  `position()`, `quaternion()` and `scale()` as `parse` places the object it builds, a matrix taken apart alike.
+  **`scenes()` gives each scene,** a `GLTFScene`'s `name()` and its root `nodes()`, and `defaultScene()` the one
+  `GLTF.scene()` gives, `None` for a file with none. So a tool names a model's parts, places them and refuses one the
+  file does not hold, with no GPU. **`files()` lists each file the document names** (GFX-24; kyoten's
   content-delivery-tool.md § Decided, 2026-12-25, question 49): each buffer's and each image's path as `parse` asks its
   resolver for it, its uri percent-decoded, its buffers' first, each path once, where it is first named, for a program
   to resolve beside the model as `resolveBeside` does, such as a build that lists and hashes a model's files with no
@@ -2195,13 +2202,15 @@ tick; Escape or the close button quits. It reaches the GPU only through the libr
 
 ## The example, `examples/inspect`
 
-What a glTF model holds, said as a build tool or an asset pipeline reads a model, where no GPU is: its asset and each
-mesh's name, read as a document alone (`GLTFDocument.read`), a package of its own naming `@kama/graphics` by path. Its
+What a glTF model holds, said as a build tool or an asset pipeline reads a model, where no GPU is: its asset, each
+mesh's name and each scene's nodes, read as a document alone (`GLTFDocument.read`), a package of its own naming `@kama/graphics` by path. Its
 manifest names no `webgpu`, and it is built natively. The files a model names are read beside it, through a resolver of
 its own on `std::fs`.
 
 - **`inspect <model>`** reads the `.gltf` or `.glb` at the path `model` and prints `asset: glTF <version>, generator
-  '<generator>'`, `meshes: <n>`, then `mesh <i>: '<name>'` for each mesh in the file's order. A model it cannot read is
+  '<generator>'`, `meshes: <n>`, then `mesh <i>: '<name>'` for each mesh in the file's order; then `nodes: <n>`, and
+  `scene <i>: '<name>'` for each scene, `, the default` after the one drawn by default, its nodes under it, each `node
+  <i>: '<name>'` two spaces in for each node above it, with `, mesh <i>` where it names one. A model it cannot read is
   `inspect: <model> cannot be read: <why>`, and one the loader refuses `inspect: <model> is refused: <the GLTFError's
   message>`, each exiting 1. Given anything but one path it prints its usage and exits 2.
 - **The gate** builds it natively, debug and release, and holds its manifest to naming no `webgpu` and the C it compiles

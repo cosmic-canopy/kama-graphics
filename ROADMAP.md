@@ -29,7 +29,6 @@ programs ask, each technique a ladder of methods, best first.
 | GFX-2 | *Claimed: Linux box, 2026-12-13, its first part, the loader core, and 2026-12-19, its second part, textures and images.* **A level**: glTF with KTX2 textures, about 10⁴ draws by automatic instancing, frustum culling, and GPU time per pass | [detail](ROADMAP_DETAIL.md#level) |
 | GFX-22 | **Frames in flight bounded with no window**: natively, drawing with no surface waits for the oldest frame past `framesInFlight`, 2 by default, as a surface bounds them with one; on `@kama/gpu`'s `onSubmittedWorkDone`, brought forward from its GPU-8 | [detail](ROADMAP_DETAIL.md#frames-in-flight) |
 | GFX-23 | **A geometry's arrays let go once uploaded**, a geometry's switch as a texture source's `keepsImageMut()` is, so a program that reads, changes and uploads them no more holds them on the GPU alone, as Bevy's render-only usage and Filament's `releaseSourceData()`; kyoten's KYR-93 | [detail](ROADMAP_DETAIL.md#arrays-let-go) |
-| GFX-25 | *Claimed: Windows box, 2026-12-28.* **A model's nodes and scenes read with no GPU**: `GLTFDocument` gives each node's name, parent, children, place, mesh, camera and light, and the scenes, so a build tool names a model's parts; kyoten's KYR-10, part 4 | [detail](ROADMAP_DETAIL.md#nodes-read) |
 
 ## NEXT: a slice per example
 

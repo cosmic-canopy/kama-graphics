@@ -7,7 +7,10 @@
 
 import {
     std::collections::DynamicArray,
-    graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFDocument,
+    std::memory::sameObject,
+    std::math::F32Vec3, std::math::F32Quat,
+    graphics::Object3D, graphics::Group,
+    graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFDocument, graphics::loaders::GLTFNode,
     graphics::loaders::GLTFError, graphics::loaders::NoFiles,
     Verdicts, Bin, positions, glb, textBytes, kindName, FakeFiles,
 };
@@ -30,9 +33,84 @@ fn string builtNames(const ref GLTF g) {
     return all;
 }
 
+// An index as text, "-" for none.
+fn string at(Optional<isize> v) { return match (v) { case Some(value: x): "${x}"; case None: "-"; }; }
+
+// How many nodes scene `s` of `doc` holds, its roots and all below them.
+fn isize nodesUnder(const ref GLTFDocument doc, isize s) {
+    DynamicArray<isize> todo = DynamicArray.empty();
+    foreach (isize root in doc.scenes()[s].nodes()) { todo.add(item: root); }
+    isize n = 0;
+    while (todo.length() > 0) {
+        isize i = match (todo.pop()) { case Some(value: v): v; case None: -1; };
+        n = n + 1;
+        foreach (isize k in doc.nodes()[i].children()) { todo.add(item: k); }
+    }
+    return n;
+}
+
+// "" when `n`, node `i` of a document, is under node `up`, -1 for none, and placed as the object `parse` built of it is.
+fn string nodeAlike(const ref GLTFNode n, isize i, isize up, F32Vec3 p, F32Quat q, F32Vec3 s) {
+    isize parent = match (n.parent()) { case Some(value: v): v; case None: -1; };
+    if (parent != up) { return "the document puts node ${i} under ${parent}, where parse builds it under ${up}; "; }
+    F32Quat t = n.quaternion();
+    if (!(p == n.position() && s == n.scale() && q.x == t.x && q.y == t.y && q.z == t.z && q.w == t.w)) {
+        return "the document places node ${i} elsewhere than parse builds it; ";
+    }
+    return "";
+}
+
+// "" when `o`, built under node `up`, -1 for none, and all below it are the nodes `doc` gives there, those met counted in
+// `met`; else how the first differs. What the file made no node of, a scene or a mesh's primitive, is passed through.
+unsafe fn string belowAlike(const ref GLTFDocument doc, const ref GLTF g, const Shared<Object3D> o, isize up, ref isize met) {
+    isize here = up;
+    isize i = match (g.nodeIndexOf(object: copy o)) { case Some(value: v): v; case None: -1; };
+    if (i >= 0) {
+        met = met + 1;
+        string differs = nodeAlike(n: doc.nodes()[i], i: i, up: up, p: o.node().position(), q: o.node().quaternion(),
+                                   s: o.node().scale());
+        if (!differs.isEmpty()) { return differs; }
+        here = i;
+    }
+    for (isize k = 0; k < o.node().childCount(); k = k + 1) {
+        const Shared<Object3D> c = o.node().child(index: k);
+        string below = belowAlike(doc: doc, g: g, o: c, up: here, met: ref met);
+        if (!below.isEmpty()) { return below; }
+    }
+    return "";
+}
+
+// "" when `doc` gives each scene and each node as `g`, parsed from the same file, builds it: as many scenes, the one
+// drawn by default the same, and in each every node built once, under the node the document gives as its parent, or
+// under the scene where it gives none, at the place it gives; else how the first differs.
+unsafe fn string nodesAlike(const ref GLTFDocument doc, const ref GLTF g) {
+    isize scenes = g.scenes().length();
+    isize read = doc.scenes().length();
+    if (read != scenes) { return "the document gives ${read} scenes, where parse builds ${scenes}; "; }
+    const Optional<Shared<Group>> chosen = g.scene();
+    bool drawn = match (chosen) {
+        case Some(value: c): match (doc.defaultScene()) { case Some(value: s): sameObject(a: c, b: g.scenes()[s]); case None: false; };
+        case None: doc.defaultScene().isNone();
+    };
+    if (!drawn) {
+        string said = at(v: doc.defaultScene());
+        return "the document's default scene is ${said}, not the one parse gives; ";
+    }
+    for (isize s = 0; s < scenes; s = s + 1) {
+        const Shared<Object3D> top = copy g.scenes()[s];
+        isize met = 0;
+        string differs = belowAlike(doc: doc, g: g, o: top, up: -1, met: ref met);
+        if (!differs.isEmpty()) { return differs; }
+        isize want = nodesUnder(doc: doc, s: s);
+        if (met != want) { return "the document gives scene ${s} ${want} nodes, where parse builds ${met}; "; }
+    }
+    return "";
+}
+
 // "" when the document `d` read and the GLTF `p` parsed from one file agree: both refused, as the same kind at the same
-// pointer in the same words, or both read, with the same asset and each mesh named alike; else how they differ.
-fn string documentAlike(const ref Result<GLTFDocument, GLTFError> d, const ref Result<GLTF, GLTFError> p) {
+// pointer in the same words, or both read, with the same asset, each mesh named alike and each scene and node placed
+// alike; else how they differ.
+unsafe fn string documentAlike(const ref Result<GLTFDocument, GLTFError> d, const ref Result<GLTF, GLTFError> p) {
     match (d) {
         case Ok(value: doc): {
             match (p) {
@@ -48,7 +126,7 @@ fn string documentAlike(const ref Result<GLTFDocument, GLTFError> d, const ref R
                     if (dv != pv || dg != pg) {
                         why = why + "the document's asset is '${dv}' by '${dg}', where parse's is '${pv}' by '${pg}'; ";
                     }
-                    return why;
+                    return why + nodesAlike(doc: doc, g: g);
                 }
                 case Err(error: e): {
                     string said = e.message();
@@ -80,7 +158,7 @@ fn string documentAlike(const ref Result<GLTFDocument, GLTFError> d, const ref R
 }
 
 // "" when `d` and `p` were refused alike; else how they differ, or that neither refused.
-fn string refusedAlike(const ref Result<GLTFDocument, GLTFError> d, const ref Result<GLTF, GLTFError> p) {
+unsafe fn string refusedAlike(const ref Result<GLTFDocument, GLTFError> d, const ref Result<GLTF, GLTFError> p) {
     if (d.isOk()) { return "the document was read; "; }
     return documentAlike(d: d, p: p);
 }
@@ -109,6 +187,7 @@ unsafe fn void gltfReadDocumentCases(ref Verdicts found) {
     gltfDocumentFilesCases(found: ref found);
     gltfDocumentRefusalCases(found: ref found);
     gltfDocumentBuildCases(found: ref found);
+    gltfDocumentNodesCases(found: ref found);
 }
 
 // Four bytes, a buffer's whole file in the cases below.
@@ -366,6 +445,126 @@ unsafe fn void gltfDocumentRefusalCases(ref Verdicts found) {
     isize n = files.length();
     found.add(name: "glTF document read: each of ${n} files refused before building is refused by the document as parse refuses it, in its words",
               why: give why);
+}
+
+// `n` as `'name' ^parent [children] m c l s`, its mesh, camera, light and skin, "-" for none.
+fn string nodeSaid(const ref GLTFNode n) {
+    string kids = "";
+    foreach (isize k in n.children()) { kids = kids.isEmpty() ? "${k}" : kids + " ${k}"; }
+    string name = n.name();
+    string up = at(v: n.parent());
+    string m = at(v: n.mesh());
+    string c = at(v: n.camera());
+    string l = at(v: n.light());
+    string s = at(v: n.skin());
+    return "'${name}' ^${up} [${kids}] m${m} c${c} l${l} s${s}";
+}
+
+// Scene `i` of `doc` as `'name' [roots]`.
+fn string sceneSaid(const ref GLTFDocument doc, isize i) {
+    string roots = "";
+    foreach (isize k in doc.scenes()[i].nodes()) { roots = roots.isEmpty() ? "${k}" : roots + " ${k}"; }
+    string name = doc.scenes()[i].name();
+    return "'${name}' [${roots}]";
+}
+
+// Each node and then each scene of `doc`, a line each, and its default scene.
+fn string allSaid(const ref GLTFDocument doc) {
+    string all = "";
+    for (isize i = 0; i < doc.nodes().length(); i = i + 1) { all = all + nodeSaid(n: doc.nodes()[i]) + "; "; }
+    for (isize i = 0; i < doc.scenes().length(); i = i + 1) { all = all + "scene " + sceneSaid(doc: doc, i: i) + "; "; }
+    string first = at(v: doc.defaultScene());
+    return all + "default ${first}";
+}
+
+// The file whose JSON holds `rest` beside its asset read as a document, said as `allSaid` says it, held to `want` and to
+// what `parse` builds of the file.
+unsafe fn string nodesAre(const ref string rest, const ref string want) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    NoFiles none = NoFiles.make();
+    Bin bin = Bin.make();
+    isize p = bin.floatsBounded(values: positions(n: 3), shape: "VEC3", size: 3);
+    DynamicArray<uint8> file = bin.file(rest: "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}}}]}], " + rest);
+    Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: file.view(), resolver: none);
+    Result<GLTF, GLTFError> r = loader.parse(bytes: file.view(), resolver: none);
+    string why = documentAlike(d: d, p: r);
+    match (d) {
+        case Ok(value: doc): {
+            string said = allSaid(doc: doc);
+            if (said != want) { why = "it gives " + said + ", not " + want + "; " + why; }
+        }
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+    };
+    return why;
+}
+
+fn bool nearly(float32 a, float32 b) { float32 d = a - b; return d < 0.00001 && d > -0.00001; }
+
+// Whether `n` is placed so: its position, its turn and its scale.
+fn string placedAt(const ref GLTFNode n, F32Vec3 p, F32Quat q, F32Vec3 s) {
+    F32Vec3 a = n.position();
+    F32Quat t = n.quaternion();
+    F32Vec3 z = n.scale();
+    bool so = nearly(a: a.x, b: p.x) && nearly(a: a.y, b: p.y) && nearly(a: a.z, b: p.z)
+        && nearly(a: t.x, b: q.x) && nearly(a: t.y, b: q.y) && nearly(a: t.z, b: q.z) && nearly(a: t.w, b: q.w)
+        && nearly(a: z.x, b: s.x) && nearly(a: z.y, b: s.y) && nearly(a: z.z, b: s.z);
+    if (so) { return ""; }
+    float32 ax = a.x; float32 ay = a.y; float32 az = a.z;
+    float32 tx = t.x; float32 ty = t.y; float32 tz = t.z; float32 tw = t.w;
+    float32 zx = z.x; float32 zy = z.y; float32 zz = z.z;
+    return "it is at (${ax}, ${ay}, ${az}), turned (${tx}, ${ty}, ${tz}, ${tw}), scaled (${zx}, ${zy}, ${zz}); ";
+}
+
+// A file's nodes and scenes (GFX-25; kyoten's components.md § Decided, 2026-12-28, questions 53, 54 and 56): each node
+// as the file gives it, its name never cleaned or numbered as the built one's is, and each scene, for a build that holds
+// a record to a model's parts with no GPU.
+unsafe fn void gltfDocumentNodesCases(ref Verdicts found) {
+    found.add(name: "glTF document read: each node's name is as the file writes it, a repeat, a dot, a space and a slash kept, \"\" where it gives none",
+              why: nodesAre(rest: "\"nodes\": [{\"name\": \"house\", \"children\": [1, 2, 3, 4, 5]}, {\"name\": \"door\"}, {\"name\": \"door\"},"
+                                + " {}, {\"name\": \"Crate.001\"}, {\"name\": \"left/wheel 2\"}], \"scenes\": [{\"nodes\": [0]}]",
+                            want: "'house' ^- [1 2 3 4 5] m- c- l- s-; 'door' ^0 [] m- c- l- s-; 'door' ^0 [] m- c- l- s-;"
+                                + " '' ^0 [] m- c- l- s-; 'Crate.001' ^0 [] m- c- l- s-; 'left/wheel 2' ^0 [] m- c- l- s-;"
+                                + " scene '' [0]; default 0"));
+    found.add(name: "glTF document read: each node gives its parent, its children in the file's order, and its mesh, camera, light and skin by their indices",
+              why: nodesAre(rest: "\"extensionsUsed\": [\"KHR_lights_punctual\"], \"extensions\": {\"KHR_lights_punctual\": {\"lights\":"
+                                + " [{\"type\": \"point\"}, {\"type\": \"directional\"}]}}, \"cameras\": [{\"type\": \"perspective\","
+                                + " \"perspective\": {\"yfov\": 1, \"znear\": 0.1}}], \"skins\": [{\"joints\": [4]}], \"nodes\": [{\"mesh\": 0,"
+                                + " \"name\": \"a\"}, {\"name\": \"b\", \"children\": [3, 0]}, {\"name\": \"c\", \"camera\": 0}, {\"name\": \"d\","
+                                + " \"extensions\": {\"KHR_lights_punctual\": {\"light\": 1}}, \"children\": [2]}, {\"name\": \"e\"},"
+                                + " {\"name\": \"f\", \"mesh\": 0, \"skin\": 0}], \"scenes\": [{\"nodes\": [1, 4, 5]}]",
+                            want: "'a' ^1 [] m0 c- l- s-; 'b' ^- [3 0] m- c- l- s-; 'c' ^3 [] m- c0 l- s-; 'd' ^1 [2] m- c- l1 s-;"
+                                + " 'e' ^- [] m- c- l- s-; 'f' ^- [] m0 c- l- s0; scene '' [1 4 5]; default 0"));
+    found.add(name: "glTF document read: each scene gives its name and its roots, a node in no scene still a node, and the default is the one the file names",
+              why: nodesAre(rest: "\"nodes\": [{\"name\": \"a\"}, {\"name\": \"b\"}, {\"name\": \"loose\"}], \"scene\": 1,"
+                                + " \"scenes\": [{\"name\": \"day\", \"nodes\": [0]}, {\"nodes\": [1, 0]}, {\"name\": \"day\"}]",
+                            want: "'a' ^- [] m- c- l- s-; 'b' ^- [] m- c- l- s-; 'loose' ^- [] m- c- l- s-;"
+                                + " scene 'day' [0]; scene '' [1 0]; scene 'day' []; default 1"));
+    found.add(name: "glTF document read: a file that names no default scene gives its first, and one with no scenes none",
+              why: nodesAre(rest: "\"nodes\": [{}], \"scenes\": [{\"name\": \"x\"}, {\"name\": \"y\", \"nodes\": [0]}]",
+                            want: "'' ^- [] m- c- l- s-; scene 'x' []; scene 'y' [0]; default 0")
+                   + nodesAre(rest: "\"nodes\": [{\"name\": \"n\"}]", want: "'n' ^- [] m- c- l- s-; default -"));
+    {
+        // Node 2's matrix, column-major: 2 along X, a quarter turn about Y, at (1, 2, 3).
+        NoFiles none = NoFiles.make();
+        DynamicArray<uint8> file = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, \"nodes\": [{}, {\"translation\": [4, 5, 6],"
+            + " \"rotation\": [1, 0, 0, 0], \"scale\": [1, 2, 3]}, {\"matrix\": [0, 0, -2, 0, 0, 1, 0, 0, 1, 0, 0, 0, 1, 2, 3, 1]}],"
+            + " \"scenes\": [{\"nodes\": [0, 1, 2]}]}");
+        Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: file.view(), resolver: none);
+        string why = "";
+        match (d) {
+            case Ok(value: doc): {
+                why = placedAt(n: doc.nodes()[0], p: F32Vec3.zero(), q: F32Quat.identity(), s: F32Vec3.one())
+                    + placedAt(n: doc.nodes()[1], p: F32Vec3.of(x: 4.0, y: 5.0, z: 6.0), q: F32Quat.of(x: 1.0, y: 0.0, z: 0.0, w: 0.0),
+                               s: F32Vec3.of(x: 1.0, y: 2.0, z: 3.0))
+                    + placedAt(n: doc.nodes()[2], p: F32Vec3.of(x: 1.0, y: 2.0, z: 3.0),
+                               q: F32Quat.of(x: 0.0, y: 0.70710677, z: 0.0, w: 0.70710677), s: F32Vec3.of(x: 2.0, y: 1.0, z: 1.0));
+            }
+            case Err(error: e): { why = "it was refused: " + e.message(); }
+        };
+        found.add(name: "glTF document read: each node gives its place, glTF's defaults where it gives none, and a matrix's position, turn and scale",
+                  why: give why);
+    }
 }
 
 // What only building a file finds: the document reads it, and parse refuses it.

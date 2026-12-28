@@ -1021,8 +1021,8 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
   - `modelPreviousWorldMatrix()`, the object's world matrix as of the previous frame, in the same space, read in the
     vertex stage alone: where a motion vector starts. An object that did not move, or was teleported, reads its world
     matrix;
-  - `cameraViewProjectionMatrix()`, and `cameraPosition()`, the camera's position in world space, read by either stage
-    from the frame;
+  - `cameraViewProjectionMatrix()`, `cameraViewMatrix()`, world space to the camera's view space, and `cameraPosition()`,
+    the camera's position in world space, each read by either stage from the frame;
   - `normalWorld()`, the surface's normal in world space: the normal matrix times the vertex's normal, through a varying,
     normalized, then negated on the face drawn where that is a back face, as TSL's `normalWorld` through three.js's
     `negateOnBackSide`: under `Side::Back` always, under `Side::Double` by `faceDirection()`, under `Side::Front` never.
@@ -1052,9 +1052,11 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
     dotVH:)` (`F_Schlick`, Epic's spherical-Gaussian form), `vGgxSmithCorrelated(alpha:, dotNL:, dotNV:)`
     (`V_GGX_SmithCorrelated`, at least r187's `EPSILON`, 1e-6, below its fraction), `dGgx(alpha:, dotNH:)` (`D_GGX`) and
     `brdfGgx(lightDirection:, viewDirection:, normal:, f0:, f90:, roughness:)` (`BRDF_GGX`, its roughness at least 0.045);
-  - `getRoughness(roughness:)` (`getRoughness`): at least 0.045 and at most 1. r187 adds the geometry's roughness, the
-    largest change of its normal in view space across a pixel, which is 0 on a flat face: every geometry here is
-    flat-faced, so it comes with the first whose normals vary (ROADMAP_DETAIL.md);
+  - `getRoughness(roughness:)` (`getRoughness`): at least 0.045, the geometry's own roughness added, and at most 1;
+  - `getGeometryRoughness()` (`getGeometryRoughness`): how far the vertices' normal turns within a pixel, the largest change
+    of it in view space, on any axis, from the pixel to the next across or down, so a highlight narrower than a pixel is
+    spread to it and does not flicker. 0 where each face is shaded by its own normal, its material flat or its geometry
+    with no normals, as r187's is but for rounding;
   - `PhysicalLightingModel.make(diffuseColor:, roughness:, metalness:, normal:)`, a `LightingModel`, as r187's
     `PhysicalLightingModel` lights its standard material:
     - the roughness through `getRoughness`, the view direction towards `cameraPosition()`, and the DFG table read at the
@@ -1105,8 +1107,8 @@ the material's nodes: `vertexPosition(node:)` and `fragmentColor(node:)`, as TSL
 
 - **group 0, what the renderer gives:**
   - `frame`, at binding 0, read by both stages: the view-projection, `ambient` (the ambient lights' sum),
-    `directionalCount`, `cameraPosition`, `exposure`, what the scene's light is scaled by, `cameraCell` and
-    `cellSize`, 112 bytes;
+    `directionalCount`, `cameraPosition`, `exposure`, what the scene's light is scaled by, `cameraCell`,
+    `cellSize` and `view`, 176 bytes;
   - `objects`, at binding 1: each record's `Object`, its `world`, `previous` and `normal` matrices, its `cell` and its
     `flags` (§ The flat scene);
   - `objectShift`, `objectWorld` and `objectPrevious`, the functions that read a record's matrices relative to the
@@ -2478,7 +2480,13 @@ Firefox's WebGPU does.
     roughness 0.2, half metal; the three slots set, a roughness of 1.5 among them, capped at 1; the slots cleared with an
     emissive; and an ambient light alone on the default material;
   - the ambient's indirect diffuse on a program's material, (lit − r187's float64 value) × 128 + 0.5, within a step of
-    mid-grey: its multiple scattering, about 0.2 % of it, is held so. No WebGPU error.
+    mid-grey: its multiple scattering, about 0.2 % of it, is held so. No WebGPU error;
+  - how rough a surface's turning normals make it, on a square whose vertices' normals turn across it, each centre texel
+    within a step of the change worked in float64 from the exact rays through it and the texels beside it: along the
+    view's x, turning either way, and its y, by a camera rolled about its view, so the world's axes say otherwise; along
+    its z, across and down alike, the larger and not the sum; and 0 shaded flat. `cameraViewMatrix()` takes a point to the
+    rolled camera's view space. The square under one sun mirrored into the camera, at roughness 0 and 0.1, is as bright
+    as r187's formulas make it with the geometry's roughness added.
 - **Part 3's third part, step 4, the lit goldens, on each leg's GPU** (`tests/src/lit.kama`): one for each feature part 3
   built, named as FEATURES.md names its test:
   - `light-directional/<gpu>.png`: the default box seen from a corner under two suns of different colours and

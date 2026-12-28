@@ -10,6 +10,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and their bytes, the geometries and the render targets, and the total. It is the same on the web and natively, so a
   leak shows as a count that grows while nothing is added, and the difference of two is what a load took. A mip level
   and a compressed block count at their own bytes, where r187 estimates them. `RenderInfo` is as it was.
+- **Changed: a curved surface's highlight is as three.js r187 draws it** (GFX-1). `MeshStandardMaterial` adds how far a
+  surface's normals turn within a pixel to its roughness, r187's `getGeometryRoughness`, so a highlight narrower than a
+  pixel is spread to one, where it would flicker as it moved. A flat face is drawn as before.
+- **Added: `cameraViewMatrix()`,** TSL's, world space to the camera's view space, read by a material's nodes.
 
 ## [0.2.0] — 2026-12-28
 

@@ -29,8 +29,7 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
   - automatic instancing, `InstancedMesh` and `BatchedMesh`, bounds, CPU frustum culling and render bundles;
   - GPU time per pass and the renderer's statistics;
   - r187's geometry roughness in `getRoughness`, the largest change of the normal in view space across a pixel, with the
-    view matrix in the frame block that it reads: 0 on a flat face, so it comes with the first geometry whose normals
-    vary, which a test can hold (SPEC § Typed nodes, `getRoughness`).
+    view matrix in the frame block that it reads (SPEC § Typed nodes, `getGeometryRoughness`).
 - **It needs** `@kama/gpu`'s timestamps (GPU-6), indirect draws and render bundles (GPU-7), and texture uploads (GPU-8);
   and `@kama/image`'s header read (its IMG-14), each image's facts the glTF-Validator image rules read, a KTX2's among
   them where the file lists `KHR_texture_basisu` (kyoten's rendering.md § Decided, 2026-12-20).

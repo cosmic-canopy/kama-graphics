@@ -15,9 +15,9 @@
 import {
     std::memory::Shared,
     Vec2Node, Vec3Node, FloatNode, ShaderFunction, param, called, constant, vec3, dot, normalize, max, min, mix, saturate,
-    sqrt, exp2, dfg, cameraPosition, positionWorld, ReflectedLight, IndirectInputs, LightingModel,
+    abs, sqrt, exp2, dfg, dFdx, dFdy, cameraPosition, cameraViewMatrix, positionWorld, normalWorld, bySurface, vec4, Vec4Node, ReflectedLight, IndirectInputs, LightingModel,
 };
-export { brdfLambert, fSchlick, vGgxSmithCorrelated, dGgx, brdfGgx, getRoughness, PhysicalLightingModel };
+export { brdfLambert, fSchlick, vGgxSmithCorrelated, dGgx, brdfGgx, getRoughness, getGeometryRoughness, PhysicalLightingModel };
 
 comptime float32 RECIPROCAL_PI = 0.3183098861837907;
 // r187's `EPSILON` (nodes/math/MathNode.js), which keeps the visibility term finite at grazing angles
@@ -93,14 +93,26 @@ fn Vec3Node brdfGgx(Vec3Node lightDirection, Vec3Node viewDirection, Vec3Node no
     return called(function: f, body: fresnel * visibility * distribution);
 }
 
+// r187's `getGeometryRoughness`: how rough a pixel makes a surface whose normal turns within it, the largest change of
+// its vertices' normal in view space, on any axis, from the pixel to the next across or down the screen. A highlight
+// narrower than a pixel would flicker as the surface or the camera moves; one spread as wide as the pixel does not. 0
+// where each face is shaded by its own normal, which does not turn: r187 measures the face's normal there, and finds its
+// rounding, but on a geometry with no normals, 0 too.
+fn FloatNode getGeometryRoughness() {
+    Vec4Node inView = cameraViewMatrix() * vec4(xyz: normalWorld(), w: constant(value: 0.0));
+    Vec3Node n = inView.xyz();
+    Vec3Node change = max(a: abs(x: dFdx(v: n)), b: abs(x: dFdy(v: n)));
+    FloatNode most = max(a: max(a: change.x(), b: change.y()), b: change.z());
+    return bySurface(smooth: most, flat: constant(value: 0.0));
+}
+
 // r187's `getRoughness`, which its standard material applies before its model reads the roughness: at least 0.045, as
-// Filament's desktop minimum, and at most 1. r187 adds the geometry's own roughness, the largest screen-space change of
-// its normal in view space, which is 0 on a flat face; every geometry this library has is flat-faced, so the term comes
-// with the first whose normals vary (ROADMAP_DETAIL.md), with the view matrix it reads.
+// Filament's desktop minimum, the geometry's own (`getGeometryRoughness`) added, and at most 1.
 fn FloatNode getRoughness(FloatNode roughness) {
     Shared<ShaderFunction> f = new ShaderFunction.make(name: "getRoughness");
     FloatNode r = param(function: f, name: "roughness", value: roughness);
-    return called(function: f, body: min(a: max(a: r, b: constant(value: 0.045)), b: constant(value: 1.0)));
+    FloatNode g = param(function: f, name: "geometryRoughness", value: getGeometryRoughness());
+    return called(function: f, body: min(a: max(a: r, b: constant(value: 0.045)) + g, b: constant(value: 1.0)));
 }
 
 // How light reaches a physically based surface, as three.js r187's `PhysicalLightingModel` lights its

@@ -1,9 +1,10 @@
 // The material compiler: a material's typed nodes in, its WGSL out (kyoten's rendering.md § Decided, GFX-1's part 3).
 // It writes what the renderer gives every material (group 0: the frame and the object records), the material's settings
-// as one uniform block (group 1) and its textures after it, each typed function a stage reaches once, its callees first, a `let` for a node a
-// function or a stage uses more than once, the varyings, and the two entry points, `vs` and `fs`. Beside it, in the same
-// pass, the material's general form (`generalWgsl()`): the same module culling in the shader, so one pipeline draws a
-// mirrored object and others while their own pipelines compile (kyoten's rendering.md § Decided, GFX-1's part 5).
+// as one uniform block (group 1) and its textures after it, each typed function a stage reaches once, its callees
+// first, a `let` for a node a function or a stage uses more than once, the varyings, and the two entry points, `vs` and
+// `fs`. Beside it, in the same pass, the material's general form (`generalWgsl()`): the same module culling in the
+// shader, so one pipeline draws a mirrored object and others while their own pipelines compile (kyoten's rendering.md §
+// Decided, GFX-1's part 5).
 //
 // A stage that reads the scene's lights (a lighting model, through `lit`) is written with one loop over the scene's
 // directional lights (kyoten's rendering.md § Decided, GFX-1's part 3, the owner's (A) of 2026-11-16): first a `let` for
@@ -64,12 +65,12 @@ fn string wgslNumber(float32 v) {
     return withPoint(digits: "${whole}");
 }
 
-// What a material's shader reads of its settings: one uniform block, each setting a member with its value now, laid
-// out by WGSL's rules for the uniform address space (an f32 on 4 bytes, a vec3f and a mat3x3f on 16, the block's size a
+// What a material's shader reads of its settings: one uniform block, each setting a member with its value now, laid out
+// by WGSL's rules for the uniform address space (an f32 on 4 bytes, a vec3f and a mat3x3f on 16, the block's size a
 // multiple of 16), and its textures, each with its sampler. Declared by the material (`Material.settings`), read by its
-// nodes through `NodeBuilder.uniformFloat`, `uniformVec3` and `uniformMat3`, and its textures through `texture`. Which textures a material declares is part of its graph: one
-// added or taken away moves its `graphVersion()`, since its WGSL declares them; another texture in a place it declared
-// moves its `version()` alone.
+// nodes through `NodeBuilder.uniformFloat`, `uniformVec3` and `uniformMat3`, and its textures through `texture`. Which
+// textures a material declares is part of its graph: one added or taken away moves its `graphVersion()`, since its WGSL
+// declares them; another texture in a place it declared moves its `version()` alone.
 type resource MaterialSettings {
     DynamicArray<string> names;
     DynamicArray<string> types;
@@ -801,7 +802,8 @@ type resource NodeBuilder {
     bool facingRead = false;           // the fragment stage reads which face it draws (`faceDirection`)
     VertexLayout laidOut = VertexLayout.of(normal: true, color: false, uvs: DynamicArray.empty());   // what the geometry drawn has beside its positions
     bool normalRead = false;           // the vertex stage takes the geometry's normal...
-    bool colorRead = false;            // ...and its colour
+    bool colorRead = false;            // ...its colour...
+    bool tangentRead = false;          // ...its tangent
     DynamicArray<uint32> uvsRead;      // ...and these texture coordinate sets, each as often as it is met
     DynamicArray<string> warned;       // what the compile wrote a constant for and says so, each once
 
@@ -830,21 +832,24 @@ type resource NodeBuilder {
     // (`material.flatShading === true || geometry.hasAttribute( 'normal' ) === false`): the material's `flatShading` is
     // on, or the geometry has no normal. `normalWorld()` is then the face's normal in the fragment stage.
     public const fn bool isFlatShading() { return this.flatShaded || !this.laidOut.normal(); }
-    // The normal a `SurfaceNormal` is in `where`: the face's in the fragment stage of a surface shaded flat, else the
-    // vertices'.
+    // Which of its two a `SurfaceNormal` is in `where`: the face's in the fragment stage of a surface shaded flat, else the
+    // vertices'; and by tangents, the first where the geometry has normals and tangents.
     const fn Shared<Expr> surface(Shared<Expr> e, Scope where) {
-        if (stageOf(where: where) == Scope::Fragment && this.isFlatShading()) { return e.argAt(i: 1); }
+        bool second = e.name() == "byTangents" ? !(this.laidOut.normal() && this.laidOut.tangent())
+                                               : stageOf(where: where) == Scope::Fragment && this.isFlatShading();
+        if (second) { return e.argAt(i: 1); }
         return e.argAt(i: 0);
     }
 
     // Whether the geometry this compile is for has the attribute `name`, as TSL's `builder.hasGeometryAttribute`, of
-    // those the renderer binds: `position`, always; `normal`, `color` and each texture coordinate set, `uv` and
+    // those the renderer binds: `position`, always; `normal`, `color`, `tangent` and each texture coordinate set, `uv` and
     // `uv<n>`, by the geometry's layout. A material asks before it reads one, as three.js's materials ask before they
     // multiply by the vertex colour.
     public const fn bool hasGeometryAttribute(const ref string name) {
         if (name == "position") { return true; }
         if (name == "normal") { return this.laidOut.normal(); }
         if (name == "color") { return this.laidOut.color(); }
+        if (name == "tangent") { return this.laidOut.tangent(); }
         int64 set = uvSetOf(name: name);
         if (set >= 0) { return this.laidOut.uv(set: cast<uint32>(set)); }
         return false;
@@ -852,6 +857,7 @@ type resource NodeBuilder {
     // Which of the geometry's attributes the vertex stage takes beside the position, once `wgsl()` has run: what the
     // renderer binds for a pipeline of it.
     public const fn VertexLayout reads() {
+        if (this.tangentRead) { return VertexLayout.withTangent(normal: this.normalRead, color: this.colorRead, uvs: copy this.uvsRead); }
         return VertexLayout.of(normal: this.normalRead, color: this.colorRead, uvs: copy this.uvsRead);
     }
 
@@ -1306,12 +1312,17 @@ type resource NodeBuilder {
                 this.warning(words: "a material reads the vertex attribute `" + text + "`, which a geometry it draws does not have: it reads zeros in its place");
                 out = "vec2f()"; return;
             }
+            if (text == "tangent") {
+                this.warning(words: "a material reads the vertex attribute `tangent`, which a geometry it draws does not have: it reads zeros in its place");
+                out = "vec4f()"; return;
+            }
             this.warning(words: "a material reads the vertex attribute `" + text + "`, which the renderer binds of no geometry: it reads zeros in its place");
             out = e.wgslType() + "()"; return;
         }
         if (stageOf(where: where) == Scope::Fragment) { isize at = this.varyingOf(e: copy e); out = "v.v${at}"; return; }
         if (text == "normal") { this.normalRead = true; }
         if (text == "color") { this.colorRead = true; }
+        if (text == "tangent") { this.tangentRead = true; }
         int64 set = uvSetOf(name: text);
         if (set >= 0) { this.uvsRead.add(item: cast<uint32>(set)); }
         out = give text;
@@ -1469,9 +1480,9 @@ type resource NodeBuilder {
         if (held.isNone()) { this.problem(words: "the shader function `" + name + "` has no body"); return give held; }
         string named = nameProblem(name: name, what: "the shader function");
         if (!named.isEmpty()) { this.problem(words: copy named); }
-        // the vertex stage's colour and texture coordinate inputs, which a function of its name would be hidden by; a
-        // setting may take the name
-        if (name == "color" || uvSetOf(name: name) >= 0) { this.problem(words: "the shader function `" + name + "` is a name the compiler writes"); }
+        // the vertex stage's colour, tangent and texture coordinate inputs, which a function of its name would be
+        // hidden by; a setting may take the name
+        if (name == "color" || name == "tangent" || uvSetOf(name: name) >= 0) { this.problem(words: "the shader function `" + name + "` is a name the compiler writes"); }
         return give held;
     }
     // `f` written, of type `returns`, its body's lets `letsWritten` and its value `result`. A second function of the
@@ -1631,7 +1642,7 @@ type resource NodeBuilder {
         // pass tests Equal against what it wrote, so both must compute it bit for bit (kyoten's rendering.md § Decided,
         // part 4) the vertex stage's inputs: the position, and the normal and the colour where the stage reads one,
         // each at its own location whatever the others, then each texture coordinate set it reads at the next from 3,
-        // in the order of their numbers, as the renderer binds them
+        // in the order of their numbers, and the tangent, where it reads it, after them, as the renderer binds them
         string inputs = "@location(0) position: vec3f";
         if (this.normalRead) { inputs = inputs + ", @location(1) normal: vec3f"; }
         if (this.colorRead) { inputs = inputs + ", @location(2) color: vec4f"; }
@@ -1639,6 +1650,10 @@ type resource NodeBuilder {
         for (isize i = 0; i < taken.uvSets().length(); i = i + 1) {
             isize at = 3 + i;
             inputs = inputs + ", @location(${at}) " + uvName(set: taken.uvSets()[i]) + ": vec2f";
+        }
+        if (this.tangentRead) {
+            isize at = 3 + taken.uvSets().length();
+            inputs = inputs + ", @location(${at}) tangent: vec4f";
         }
         string vertex = "@vertex fn vs(@builtin(instance_index) object: u32, " + inputs + ") -> Varyings {\n"
             + "  var v: Varyings;\n" + vertLets + vertLoop + vertRest + "  v.clip = " + vertOut + ";\n" + varyingWrites;

@@ -14,7 +14,7 @@ import {
 export {
     Node, Expr, ExprKind, FloatNode, Vec2Node, Vec3Node, Vec4Node, Mat3Node, Mat4Node, ShaderFunction, param, called,
     constant, vec2, vec3, vec4, dfg, dot, normalize, max, min, mix, saturate, abs, sqrt, exp2, pow, varying,
-    positionLocal, normalLocal, vertexColor, uv, texture, modelWorldMatrix, modelPreviousWorldMatrix, modelNormalMatrix, cameraViewProjectionMatrix, cameraViewMatrix, cameraPosition, normalWorld, bySurface,
+    positionLocal, normalLocal, vertexColor, uv, texture, modelWorldMatrix, modelPreviousWorldMatrix, modelNormalMatrix, cameraViewProjectionMatrix, cameraViewMatrix, cameraPosition, normalWorld, bySurface, byTangents, negateOnBackSide, tangentGeometry, tangentSpaceNormal, normalMap,
     positionWorld, faceDirection, cross, dFdx, dFdy, normalFlat,
     ReflectedLight, IndirectInputs, LightingModel, lit,
 };
@@ -39,8 +39,10 @@ export {
 //   `negateOnBackSide`: always under `Side::Back`, by `Facing` under `Side::Double`, never under `Side::Front`;
 // - `Derivative`, how its argument changes from a fragment to the next across the screen, its text WGSL's `dpdx` or
 //   `dpdy`: the fragment stage's alone, as WGSL's derivatives are;
-// - `SurfaceNormal`, the surface's normal as the mesh is drawn: its first argument, the vertices' normal, or, in the
-//   fragment stage of a material shaded flat, its second, the face's (three.js r187's `isFlatShading()`).
+// - `SurfaceNormal`, the surface's normal as the mesh is drawn, or what follows from it: its first argument, the
+//   vertices' normal, or, in the fragment stage of a material shaded flat, its second, the face's (three.js r187's
+//   `isFlatShading()`); and by the name `byTangents`, its first where the geometry has both normals and tangents, else its
+//   second.
 type enum ExprKind { Number, Name, VertexName, Attribute, Param, Call, Binary, Unary, Member, FnCall, Varying, Sample, Light, LightSum,
                      Facing, OnSide, Derivative, SurfaceNormal }
 
@@ -428,6 +430,100 @@ fn Vec3Node normalWorld() {
 fn FloatNode bySurface(FloatNode smooth, FloatNode flat) {
     return FloatNode.of(e: withArgs(e: exprOf(kind: ExprKind::SurfaceNormal, text: "bySurface", wgslType: "f32"), a: smooth.expr(),
                                     b: Optional::Some(value: flat.expr()), c: Optional::None));
+}
+// `with` where the geometry has a `tangent` for each vertex and a `normal`, else `without`: one with tangents and no
+// normals reads none, as glTF says ("When normals are not specified, client implementations MUST calculate flat normals
+// and the provided tangents (if present) MUST be ignored").
+fn Vec3Node byTangents(Vec3Node with, Vec3Node without) {
+    return Vec3Node.of(e: withArgs(e: exprOf(kind: ExprKind::SurfaceNormal, text: "byTangents", wgslType: "vec3f"), a: with.expr(),
+                                   b: Optional::Some(value: without.expr()), c: Optional::None));
+}
+// `v` as it is on a front face, and negated on a back face, by the material's side: TSL's `negateOnBackSide`.
+fn Vec3Node negateOnBackSide(Vec3Node v) {
+    return Vec3Node.of(e: withArgs(e: exprOf(kind: ExprKind::OnSide, text: "", wgslType: "vec3f"), a: v.expr(),
+                                   b: Optional::None, c: Optional::None));
+}
+
+// The vertex's tangent, as TSL's `tangentGeometry`: the geometry's `tangent`, four values, the direction its surface
+// goes as its texture coordinate u grows, and w, 1 or -1, which side of it the bitangent is on: `cross(normal, tangent)
+// * w`, as glTF and MikkTSpace say. Over a geometry with none, zeros, which `warnings()` says.
+fn Vec4Node tangentGeometry() { return Vec4Node.of(e: exprOf(kind: ExprKind::Attribute, text: "tangent", wgslType: "vec4f")); }
+// The normal and the tangent MikkTSpace's frame is made of at a pixel, in world space, on the side the geometry says is
+// its front whichever is drawn: the vertices', through varyings and as they are interpolated, not of length 1, and in
+// the place of that normal, where the surface is shaded flat, the face's, as three.js r187's. The tangent's w is turned
+// for a mirrored object, whose bitangent is on the other side of the turned normal and tangent (Bevy's
+// `mesh_tangent_local_to_world`).
+fn Vec3Node outwardNormal() {
+    Vec3Node smooth = varying(value: modelNormalMatrix() * normalLocal());
+    Vec3Node face = normalFlat() * faceDirection();
+    return Vec3Node.of(e: withArgs(e: exprOf(kind: ExprKind::SurfaceNormal, text: "outwardNormal", wgslType: "vec3f"), a: smooth.expr(),
+                                   b: Optional::Some(value: face.expr()), c: Optional::None));
+}
+fn Vec4Node turnedTangent() {
+    Vec4Node held = tangentGeometry();
+    Vec4Node turned = modelWorldMatrix() * vec4(xyz: held.xyz(), w: constant(value: 0.0));
+    FloatNode mirrored = FloatNode.of(e: exprOf(kind: ExprKind::VertexName, text: "select(1.0, -1.0, (objects[object].flags & 1u) != 0u)",
+                                                wgslType: "f32"));
+    return varying(value: vec4(xyz: turned.xyz(), w: held.w() * mirrored));
+}
+
+// Which way the surface goes across the screen as the texture coordinates `at` grow, u's `tangent` and v's `bitangent`,
+// each at a right angle to `normal`, in world space and of one scale, the longer of the two of length 1: three.js r187's
+// estimate (`TangentUtils.js`), Christian Schüler's "Normal Mapping Without Precomputed Tangents"
+// (www.thetenthplanet.de/archives/1180). Both are zeros where the coordinates do not change.
+type resource EstimatedFrame {
+    Vec3Node u;
+    Vec3Node v;
+    public const fn Vec3Node tangent() { return copy this.u; }
+    public const fn Vec3Node bitangent() { return copy this.v; }
+    public ctor along(Vec2Node at, Vec3Node normal) {
+        Vec3Node p = positionWorld();
+        Vec3Node q0 = dFdx(v: p);
+        Vec3Node q1 = dFdy(v: p);
+        Vec2Node st0 = dFdx(v: at);
+        Vec2Node st1 = dFdy(v: at);
+        Vec3Node q1perp = cross(a: q1, b: normal);
+        Vec3Node q0perp = cross(a: normal, b: q0);
+        Vec3Node t = q1perp * st0.x() + q0perp * st1.x();
+        Vec3Node b = q1perp * st0.y() + q0perp * st1.y();
+        FloatNode longest = max(a: dot(a: t, b: t), b: dot(a: b, b: b));
+        FloatNode scale = 1.0 / sqrt(x: max(a: longest, b: constant(value: 1.0e-30)));
+        this.u = t * scale;
+        this.v = b * scale;
+    }
+}
+
+// A surface's normal in world space, of length 1, from `byTangent` and `byEstimate`, one normal in tangent space: x
+// along the tangent, y along the bitangent and z along the surface's normal.
+//
+// - Where the geometry has tangents (`byTangents`), `byTangent`, in MikkTSpace's frame, as glTF
+//   says and its bakers write: the interpolated normal and tangent as they are, the bitangent their cross product at
+//   the pixel, and only the sum made of length 1. three.js r187 makes each of length 1 first, which skews a baked map
+//   where the vertices' normals diverge.
+// - Else `byEstimate`, in the frame the texture coordinates `coordinates` give across the screen, `EstimatedFrame`.
+//
+// On a back face either is the front's, negated, as three.js r187's and Khronos' renderer negate the whole frame.
+fn Vec3Node tangentSpaceNormal(Vec3Node byTangent, Vec3Node byEstimate, Vec2Node coordinates) {
+    Vec3Node n = outwardNormal();
+    Vec4Node held = turnedTangent();
+    Vec3Node t = held.xyz();
+    Vec3Node b = cross(a: n, b: t) * held.w();
+    Vec3Node exact = negateOnBackSide(v: normalize(v: t * byTangent.x() + b * byTangent.y() + n * byTangent.z()));
+    // the estimate's normal faces the camera and its tangents do not turn, so on a back face they alone are negated
+    Vec3Node facing = normalWorld();
+    EstimatedFrame frame = EstimatedFrame.along(at: coordinates, normal: facing);
+    Vec3Node across = frame.tangent() * byEstimate.x() + frame.bitangent() * byEstimate.y();
+    Vec3Node estimated = normalize(v: across * faceDirection() + facing * byEstimate.z());
+    return byTangents(with: exact, without: estimated);
+}
+// The normal a tangent-space normal map gives a surface, in world space and of length 1, as TSL's `normalMap( texture(
+// map ), scale )`, for a `normalNode`: `map` its texel as sampled, 0 to 1 for -1 to 1, its x and y times `scale`, and
+// `coordinates` where it was sampled, which the estimate reads where the geometry has no tangents. r187 reads the
+// geometry's first set there whatever the map is sampled at; and its normal is in view space.
+fn Vec3Node normalMap(Vec3Node map, Vec2Node scale, Vec2Node coordinates) {
+    Vec3Node held = map * 2.0 - 1.0;
+    Vec3Node scaled = vec3(x: held.x() * scale.x(), y: held.y() * scale.y(), z: held.z());
+    return tangentSpaceNormal(byTangent: scaled, byEstimate: scaled, coordinates: coordinates);
 }
 // 1 on a front face and -1 on a back face, by the material's side, as TSL's `faceDirection`: -1 throughout under
 // `Side::Back`, whose faces drawn are back faces; in the vertex stage, 1.

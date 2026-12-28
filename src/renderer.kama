@@ -93,10 +93,10 @@ fn void putFloat(ref DynamicArray<uint8> into, float32 value) {
 
 // The vertex stage of every pipeline a material's WGSL makes: its `vs`, the geometry's positions at location 0, and
 // what the stage `reads` beside them, its normals at location 1, its colours, four floats a vertex, at 2, and each
-// texture coordinate set, two floats a vertex, at the next location from 3, in the order of their numbers, as the node
-// builder writes its inputs. Each is a buffer of its own, in that order, so a draw binds the positions at slot 0 and
-// each of the others it reads at the next (`drawEach`). The shaded pass and the depth prepass run the same one, so the
-// clip position is computed alike.
+// texture coordinate set, two floats a vertex, at the next location from 3, in the order of their numbers, then its
+// tangents, four floats a vertex, at the next, as the node builder writes its inputs. Each is a buffer of its own, in
+// that order, so a draw binds the positions at slot 0 and each of the others it reads at the next (`drawEach`). The
+// shaded pass and the depth prepass run the same one, so the clip position is computed alike.
 fn VertexState meshVertex(ShaderModule shader, const ref VertexLayout reads) {
     VertexBufferLayout positions = VertexBufferLayout.make(arrayStride: 12);
     positions.attribute(format: VertexFormat::Float32x3, offset: 0, shaderLocation: 0);
@@ -116,6 +116,11 @@ fn VertexState meshVertex(ShaderModule shader, const ref VertexLayout reads) {
         VertexBufferLayout uvs = VertexBufferLayout.make(arrayStride: 8);
         uvs.attribute(format: VertexFormat::Float32x2, offset: 0, shaderLocation: cast<uint32>(3 + i));
         vertex.buffer(layout: give uvs);
+    }
+    if (reads.tangent()) {
+        VertexBufferLayout tangents = VertexBufferLayout.make(arrayStride: 16);
+        tangents.attribute(format: VertexFormat::Float32x4, offset: 0, shaderLocation: cast<uint32>(3 + reads.uvSets().length()));
+        vertex.buffer(layout: give tangents);
     }
     return vertex;
 }
@@ -191,12 +196,13 @@ fn RenderPipelineDescriptor generalDepthDescriptor(PipelineLayout layout, Shader
 // One pass's draws, the depth prepass's or the shaded pass's: each mesh `render` gathered, with its pipeline, which
 // `chosen` names so a run of draws with one pipeline binds it once (a general form's named below -1), its material's
 // group, its geometry's buffers, and its record by its instance index. Its positions are bound at slot 0, then its
-// normals and its colours where its pipeline reads them, then each texture coordinate set it reads, each at the next
-// slot, as `meshVertex` lays them out: `uvs` holds every draw's sets in turn, draw i's ending before `uvsEnd[i]`.
+// normals and its colours where its pipeline reads them, then each texture coordinate set it reads and its tangents
+// where it reads them, each at the next slot, as `meshVertex` lays them out: `rest` holds every draw's sets and
+// tangents in turn, draw i's ending before `restEnd[i]`.
 unsafe fn void drawEach(ref RenderPass pass, const ref DynamicArray<RenderPipeline> pipelines, const ref DynamicArray<isize> chosen,
                         const ref DynamicArray<BindGroup> looks, const ref DynamicArray<Buffer> positions,
                         const ref DynamicArray<Optional<Buffer>> normals, const ref DynamicArray<Optional<Buffer>> colors,
-                        const ref DynamicArray<Buffer> uvs, const ref DynamicArray<isize> uvsEnd, const ref DynamicArray<Buffer> indices,
+                        const ref DynamicArray<Buffer> rest, const ref DynamicArray<isize> restEnd, const ref DynamicArray<Buffer> indices,
                         const ref DynamicArray<IndexFormat> formats, const ref DynamicArray<uint32> counts,
                         const ref DynamicArray<uint32> slots) {
     isize bound = -1;
@@ -213,9 +219,9 @@ unsafe fn void drawEach(ref RenderPass pass, const ref DynamicArray<RenderPipeli
             case Some(value: b): { pass.setVertexBuffer(slot: next, binding: BufferBinding.whole(buffer: copy b)); next = next + 1; }
             case None: { }
         };
-        isize from = i == 0 ? 0 : uvsEnd[i - 1];
-        for (isize u = from; u < uvsEnd[i]; u = u + 1) {
-            pass.setVertexBuffer(slot: next, binding: BufferBinding.whole(buffer: copy uvs[u]));
+        isize from = i == 0 ? 0 : restEnd[i - 1];
+        for (isize u = from; u < restEnd[i]; u = u + 1) {
+            pass.setVertexBuffer(slot: next, binding: BufferBinding.whole(buffer: copy rest[u]));
             next = next + 1;
         }
         pass.setIndexBuffer(binding: BufferBinding.whole(buffer: copy indices[i]), format: formats[i]);
@@ -626,8 +632,8 @@ type resource FlatDrawn {
     DynamicArray<Buffer> positionsOf;
     DynamicArray<Optional<Buffer>> normalsOf;   // each draw's normals, where its pipeline reads them...
     DynamicArray<Optional<Buffer>> colorsOf;    // ...and its colours
-    DynamicArray<Buffer> uvsOf;                 // ...and every draw's texture coordinate sets its pipeline reads, in turn...
-    DynamicArray<isize> uvsEnd;                 // ...draw i's ending before uvsEnd[i]
+    DynamicArray<Buffer> restOf;                 // ...and every draw's texture coordinate sets its pipeline reads, then its tangents, in turn...
+    DynamicArray<isize> restEnd;                 // ...draw i's ending before restEnd[i]
     DynamicArray<Buffer> indicesOf;
     DynamicArray<IndexFormat> formats;
     DynamicArray<uint32> counts;
@@ -638,7 +644,7 @@ type resource FlatDrawn {
     int32 byStandIn = 0;
 
     friend Renderer[make, records, lights, ambient, directional, uploaded, scattered, lightsUp, backdrop, chosen, shadedWith, depthWith, looks, positionsOf,
-                    normalsOf, colorsOf, uvsOf, uvsEnd, indicesOf, formats, counts, drawn, triangles, skipped, byGeneral, byStandIn];
+                    normalsOf, colorsOf, restOf, restEnd, indicesOf, formats, counts, drawn, triangles, skipped, byGeneral, byStandIn];
 
     ctor make(Buffer records, Buffer lights, F32Vec3 ambient, uint32 directional, int32 uploaded, int32 scattered, int32 lightsUp,
               Background backdrop) {
@@ -657,8 +663,8 @@ type resource FlatDrawn {
         this.positionsOf = DynamicArray.empty();
         this.normalsOf = DynamicArray.empty();
         this.colorsOf = DynamicArray.empty();
-        this.uvsOf = DynamicArray.empty();
-        this.uvsEnd = DynamicArray.empty();
+        this.restOf = DynamicArray.empty();
+        this.restEnd = DynamicArray.empty();
         this.indicesOf = DynamicArray.empty();
         this.formats = DynamicArray.empty();
         this.counts = DynamicArray.empty();
@@ -944,7 +950,8 @@ type resource RendererGpu {
         // the DFG table and its sampler, which only a fragment stage samples (WGSL's textureSample)
         g0.entry(binding: 2, visibility: ShaderStage::Fragment, layout: BindingLayout::Texture(layout: TextureBindingLayout.make()));
         g0.entry(binding: 3, visibility: ShaderStage::Fragment, layout: BindingLayout::Sampler(layout: SamplerBindingLayout.make()));
-        // the scene's directional lights, which a lit stage loops over, the fragment stage's or a program's own vertex stage
+        // the scene's directional lights, which a lit stage loops over, the fragment stage's or a program's own vertex
+        // stage
         BufferBindingLayout lights = BufferBindingLayout.make();
         lights.kind = BufferBindingType::ReadOnlyStorage;
         g0.entry(binding: 4, visibility: ShaderStage::Vertex | ShaderStage::Fragment, layout: BindingLayout::Buffer(layout: lights));
@@ -2750,7 +2757,7 @@ type resource Renderer {
             RenderPass dp = give encoder.beginRenderPass(descriptor: give depthPass);
             dp.setBindGroup(index: 0, group: frameGroup);
             drawEach(pass: ref dp, pipelines: made[m].depthWith, chosen: made[m].chosen, looks: made[m].looks,
-                     positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, uvs: made[m].uvsOf, uvsEnd: made[m].uvsEnd, indices: made[m].indicesOf,
+                     positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, rest: made[m].restOf, restEnd: made[m].restEnd, indices: made[m].indicesOf,
                      formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn);
             encoder = give dp.end();
             // the shaded pass, into the multisampled scene: cleared as the view's clear says, exposed, or under
@@ -2781,13 +2788,13 @@ type resource Renderer {
             RenderPass rp = give encoder.beginRenderPass(descriptor: give pass);
             rp.setBindGroup(index: 0, group: frameGroup);
             drawEach(pass: ref rp, pipelines: made[m].shadedWith, chosen: made[m].chosen, looks: made[m].looks,
-                     positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, uvs: made[m].uvsOf, uvsEnd: made[m].uvsEnd, indices: made[m].indicesOf,
+                     positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, rest: made[m].restOf, restEnd: made[m].restEnd, indices: made[m].indicesOf,
                      formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn);
             encoder = give rp.end();
-            // the tone-mapped resolve (part 4's question 1, the ladder's best rung): one full-screen triangle writing the
-            // scene's 16-bit float texture from the samples the shaded pass kept, each weighed by 1/(1 + its brightest
-            // channel), averaged and the weight undone, so it stays linear (antialiasing.kama). The frame's own pass, as the
-            // output pass is, so `info()` does not count it
+            // the tone-mapped resolve (part 4's question 1, the ladder's best rung): one full-screen triangle writing
+            // the scene's 16-bit float texture from the samples the shaded pass kept, each weighed by 1/(1 + its
+            // brightest channel), averaged and the weight undone, so it stays linear (antialiasing.kama). The frame's
+            // own pass, as the output pass is, so `info()` does not count it
             if (toneMappedResolve) {
                 BindGroupDescriptor samplesRead = BindGroupDescriptor.make(layout: copy gpu.resolveLayout);
                 samplesRead.entry(binding: 0, resource: BindingResource::Texture(view: sampled.createView(descriptor: TextureViewDescriptor.make())));
@@ -2803,11 +2810,12 @@ type resource Renderer {
                 tp.draw(vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0);
                 encoder = give tp.end();
             }
-            // the output pass, into its rectangle of an 8-bit target or the window, through the view's tone mapping, or of
-            // a float target, as it is: one full-screen triangle, its scissor the rectangle, each texel read by its own
-            // place less the rectangle's corner, so no viewport is set. The first this render into what it writes fills it with the clear colour as
-            // `clear(target:)` writes it, so what no view covers is defined; a later one keeps what is there. A view over
-            // the whole of a float target with a clear of its own drew into it already, so it has none.
+            // the output pass, into its rectangle of an 8-bit target or the window, through the view's tone mapping, or
+            // of a float target, as it is: one full-screen triangle, its scissor the rectangle, each texel read by its
+            // own place less the rectangle's corner, so no viewport is set. The first this render into what it writes
+            // fills it with the clear colour as `clear(target:)` writes it, so what no view covers is defined; a later
+            // one keeps what is there. A view over the whole of a float target with a clear of its own drew into it
+            // already, so it has none.
             if (output) {
                 bool opening = false;
                 if (toWindow) {
@@ -2838,7 +2846,8 @@ type resource Renderer {
                 op.draw(vertexCount: 3, instanceCount: 1, firstVertex: 0, firstInstance: 0);
                 encoder = give op.end();
             } else if (floatTarget && own) {
-                // drawn into the float target's own scene, its colour: what it wrote is the target's, so a later view keeps it
+                // drawn into the float target's own scene, its colour: what it wrote is the target's, so a later view
+                // keeps it
                 UnsafeConstPtr targetAt = addr(of: target.deref());
                 bool seen = false;
                 for (isize w = 0; w < written.length(); w = w + 1) { if (written[w] == targetAt) { seen = true; } }
@@ -3087,8 +3096,8 @@ type resource Renderer {
                                    count: perTexel);
             }
             if (e < 0) { continue; }
-            // its group: its settings, and its textures, each uploaded the first time and once it changed; a material one of
-            // whose images is not uploaded draws nothing, as a refused one, nor one whose image is on its way
+            // its group: its settings, and its textures, each uploaded the first time and once it changed; a material
+            // one of whose images is not uploaded draws nothing, as a refused one, nor one whose image is on its way
             GroupFound found = this.materialGroup(gpu: ref gpu, material: copy material, textures: gpu.textureCounts[e]);
             bool awaited = match (found) { case Awaited: true; case _: false; };
             Optional<BindGroup> own = match (give found) { case Ready(group: g): Optional::Some(value: give g); case _: Optional::None; };
@@ -3173,8 +3182,8 @@ type resource Renderer {
             }
             d.looks.add(item: give look);
             d.positionsOf.add(item: geometry.buffersMut().positionsOn(device: ref gpu.device, queue: ref gpu.queue, memory: ref gpu.memory));
-            // its normals, its colours and its texture coordinate sets only where its pipeline reads them: a compiled
-            // form reads none its geometry lacks
+            // its normals, its colours, its texture coordinate sets and its tangents only where its pipeline reads
+            // them: a compiled form reads none its geometry lacks
             bool general = byStandIn >= 0;
             bool readsNormal = general ? gpu.generalReads[byStandIn].normal() : gpu.reads[e].normal();
             bool readsColor = general ? gpu.generalReads[byStandIn].color() : gpu.reads[e].color();
@@ -3188,11 +3197,18 @@ type resource Renderer {
             for (isize u = 0; u < sets; u = u + 1) {
                 uint32 set = general ? gpu.generalReads[byStandIn].uvSets()[u] : gpu.reads[e].uvSets()[u];
                 match (geometry.buffersMut().uvsOn(set: set, device: ref gpu.device, queue: ref gpu.queue, memory: ref gpu.memory)) {
-                    case Some(value: b): { d.uvsOf.add(item: give b); }
+                    case Some(value: b): { d.restOf.add(item: give b); }
                     case None: { }
                 };
             }
-            d.uvsEnd.add(item: d.uvsOf.length());
+            bool readsTangent = general ? gpu.generalReads[byStandIn].tangent() : gpu.reads[e].tangent();
+            if (readsTangent) {
+                match (geometry.buffersMut().tangentsOn(device: ref gpu.device, queue: ref gpu.queue, memory: ref gpu.memory)) {
+                    case Some(value: b): { d.restOf.add(item: give b); }
+                    case None: { }
+                };
+            }
+            d.restEnd.add(item: d.restOf.length());
             d.indicesOf.add(item: geometry.buffersMut().indicesOn(device: ref gpu.device, queue: ref gpu.queue, memory: ref gpu.memory));
             d.formats.add(item: geometry.buffers().indexFormat());
             isize count = geometry.buffers().drawCount();

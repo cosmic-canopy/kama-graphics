@@ -52,16 +52,17 @@ type value GeometryGroup {
 
 // Which of a geometry's attributes the renderer binds beside its positions, the layout a material is compiled for and a
 // pipeline is keyed on (kyoten's rendering.md § Decided, area 3, item 3; 2026-12-14, the owner's entries on vertex
-// colours and flat normals): its `normal`, three values a vertex, its `color`, three or four, and its texture
-// coordinates, two, where a material samples its textures (2026-12-22, the texture path's first four questions): its
-// sets, each a number, `uv` set 0 and `uv<n>` set n, as TSL's `uv( index )` names them, any set (the owner, 2026-12-25:
-// "Any set, as three.js"), held sorted, each once. A geometry's own (`BufferGeometry.vertexLayout()`) says what it has,
-// one for each vertex; a compiled material's says what its vertex stage takes, each set it reads bound at the next
-// location after the colour's, in the order of their numbers. A later attribute the renderer binds is a field added
-// here.
+// colours and flat normals): its `normal`, three values a vertex, its `color`, three or four, its `tangent`, four
+// (2026-12-28, the owner's on tangents), and its texture coordinates, two, where a material samples its textures
+// (2026-12-22, the texture path's first four questions): its sets, each a number, `uv` set 0 and `uv<n>` set n, as
+// TSL's `uv( index )` names them, any set (the owner, 2026-12-25: "Any set, as three.js"), held sorted, each once. A
+// geometry's own (`BufferGeometry.vertexLayout()`) says what it has, one for each vertex; a compiled material's says
+// what its vertex stage takes, each set it reads bound at the next location after the colour's, in the order of their
+// numbers, and the tangent, where it reads it, at the next. A later attribute the renderer binds is a field added here.
 type resource VertexLayout implements Copyable<This>(bare: copy) {
     bool normals;
     bool colors;
+    bool tangents = false;
     DynamicArray<uint32> sets;
 
     // One with a `normal` or none, a `color` or none, and the texture coordinate sets `uvs`, in any order, each once.
@@ -71,9 +72,18 @@ type resource VertexLayout implements Copyable<This>(bare: copy) {
         this.sets = DynamicArray.empty();
         for (isize i = 0; i < uvs.length(); i = i + 1) { this.addSet(set: uvs[i]); }
     }
+    // ...and with a `tangent`.
+    public ctor withTangent(bool normal, bool color, DynamicArray<uint32> uvs) {
+        this.normals = normal;
+        this.colors = color;
+        this.tangents = true;
+        this.sets = DynamicArray.empty();
+        for (isize i = 0; i < uvs.length(); i = i + 1) { this.addSet(set: uvs[i]); }
+    }
     public ctor copy(ref VertexLayout source) {
         this.normals = source.normals;
         this.colors = source.colors;
+        this.tangents = source.tangents;
         this.sets = copy source.sets;
     }
     // Set `set` among its sets, in order, once.
@@ -88,6 +98,7 @@ type resource VertexLayout implements Copyable<This>(bare: copy) {
 
     public const fn bool normal() { return this.normals; }
     public const fn bool color() { return this.colors; }
+    public const fn bool tangent() { return this.tangents; }
     // Whether it has texture coordinate set `set`: `uv` at 0, `uv<n>` at n.
     public const fn bool uv(uint32 set) {
         for (isize i = 0; i < this.sets.length(); i = i + 1) { if (this.sets[i] == set) { return true; } }
@@ -97,7 +108,7 @@ type resource VertexLayout implements Copyable<This>(bare: copy) {
     public const fn const ref DynamicArray<uint32> uvSets() { return this.sets; }
     // Whether it says what `other` says, so a material compiled for one is compiled for the other.
     public const fn bool sameAs(const ref VertexLayout other) {
-        if (this.normals != other.normals || this.colors != other.colors || this.sets.length() != other.sets.length()) { return false; }
+        if (this.normals != other.normals || this.colors != other.colors || this.tangents != other.tangents || this.sets.length() != other.sets.length()) { return false; }
         for (isize i = 0; i < this.sets.length(); i = i + 1) { if (this.sets[i] != other.sets[i]) { return false; } }
         return true;
     }
@@ -245,19 +256,20 @@ fn DynamicArray<T> gathered<T: Copyable<T>>(const ref DynamicArray<T> from, isiz
 }
 
 // A geometry's buffers on each device that drew it, and the version each holds: its positions and its index, and its
-// normals and its colours where its layout has them, and a buffer for each of its layout's texture coordinate sets, in
-// the layout's order.
+// normals, its colours and its tangents where its layout has them, and a buffer for each of its layout's texture
+// coordinate sets, in the layout's order.
 type resource GeometryGpu {
     DynamicArray<UnsafePtr> devices;
     DynamicArray<uint32> written;
     DynamicArray<Buffer> positionBuffers;
     DynamicArray<Optional<Buffer>> normalBuffers;
     DynamicArray<Optional<Buffer>> colorBuffers;
+    DynamicArray<Optional<Buffer>> tangentBuffers;
     DynamicArray<DynamicArray<Buffer>> uvBuffers;
     DynamicArray<Buffer> indexBuffers;
     DynamicArray<MemoryUse> uses;   // the geometry and each of those buffers, counted
 
-    friend BufferGeometry[devices, written, positionBuffers, normalBuffers, colorBuffers, uvBuffers, indexBuffers, uses];
+    friend BufferGeometry[devices, written, positionBuffers, normalBuffers, colorBuffers, tangentBuffers, uvBuffers, indexBuffers, uses];
 
     public unsafe ctor make() {
         this.devices = DynamicArray.empty();
@@ -265,6 +277,7 @@ type resource GeometryGpu {
         this.positionBuffers = DynamicArray.empty();
         this.normalBuffers = DynamicArray.empty();
         this.colorBuffers = DynamicArray.empty();
+        this.tangentBuffers = DynamicArray.empty();
         this.uvBuffers = DynamicArray.empty();
         this.indexBuffers = DynamicArray.empty();
         this.uses = DynamicArray.empty();
@@ -281,7 +294,7 @@ type resource BufferGeometry implements Geometry {
     VertexLayout laidOut = VertexLayout.of(normal: false, color: false, uvs: DynamicArray.empty());
     GeometryGpu gpu;
 
-    friend Renderer::gatherFlat[entryOn, positionsOn, normalsOn, colorsOn, uvsOn, indicesOn, indexFormat, drawCount];
+    friend Renderer::gatherFlat[entryOn, positionsOn, normalsOn, colorsOn, tangentsOn, uvsOn, indicesOn, indexFormat, drawCount];
     friend BoxBuilder[takeIndex];
     friend toTrianglesDrawMode[asTriangles];
 
@@ -332,14 +345,16 @@ type resource BufferGeometry implements Geometry {
     }
 
     // Which of its attributes the renderer binds beside its positions: its `normal` when that is three values for each
-    // vertex, its `color` when that is three or four for each, and each texture coordinate set, `uv` and `uv<n>` as
-    // TSL's `uv( index )` names them, when that is two for each. One of another size, or for another number of vertices
-    // than the positions', is none the renderer can bind, and a material is compiled as for a geometry with none.
+    // vertex, its `color` when that is three or four for each, its `tangent` when that is four for each, and each
+    // texture coordinate set, `uv` and `uv<n>` as TSL's `uv( index )` names them, when that is two for each. One of
+    // another size, or for another number of vertices than the positions', is none the renderer can bind, and a
+    // material is compiled as for a geometry with none.
     public const fn const ref VertexLayout vertexLayout() { return this.laidOut; }
     fn void relayout() {
         isize n = this.vertexCount();
         isize ns = this.slotOf(name: "normal");
         isize cs = this.slotOf(name: "color");
+        isize ts = this.slotOf(name: "tangent");
         bool normal = ns >= 0 && this.attrs[ns].itemSize() == 3 && this.attrs[ns].count() == n;
         bool color = cs >= 0 && (this.attrs[cs].itemSize() == 3 || this.attrs[cs].itemSize() == 4) && this.attrs[cs].count() == n;
         DynamicArray<uint32> uvs = DynamicArray.empty();
@@ -347,7 +362,9 @@ type resource BufferGeometry implements Geometry {
             int64 set = uvSetOf(name: this.names[i]);
             if (set >= 0 && this.attrs[i].itemSize() == 2 && this.attrs[i].count() == n) { uvs.add(item: cast<uint32>(set)); }
         }
-        this.laidOut = VertexLayout.of(normal: normal, color: color, uvs: give uvs);
+        bool tangent = ts >= 0 && this.attrs[ts].itemSize() == 4 && this.attrs[ts].count() == n;
+        if (tangent) { this.laidOut = VertexLayout.withTangent(normal: normal, color: color, uvs: give uvs); }
+        else { this.laidOut = VertexLayout.of(normal: normal, color: color, uvs: give uvs); }
     }
     // Its attributes' names, in the order they were first set.
     public const fn DynamicArray<string> attributeNames() { return copy this.names; }
@@ -544,8 +561,8 @@ type resource BufferGeometry implements Geometry {
     }
 
     // Its buffers on `device`, made the first time and written again once it has changed: the positions, the normals
-    // and the colours where its layout has them, each of its texture coordinate sets, and the index at 16 bits where it
-    // fits; each counted by `memory` as it is made.
+    // the colours and the tangents where its layout has them, each of its texture coordinate sets, and the index at 16
+    // bits where it fits; each counted by `memory` as it is made.
     unsafe fn isize entryOn(ref Device device, ref Queue queue, ref GpuMemory memory) {
         UnsafePtr at = device.raw();
         isize found = -1;
@@ -570,6 +587,13 @@ type resource BufferGeometry implements Geometry {
             held.addBuffer(kind: MemoryKind::Attribute, buffer: made);
             c = Optional::Some(value: give made);
         }
+        Optional<Buffer> t = Optional::None;
+        if (this.laidOut.tangent()) {
+            Buffer made = holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "tangent", size: 4),
+                                  usage: BufferUsage::Vertex, name: "a geometry's tangents");
+            held.addBuffer(kind: MemoryKind::Attribute, buffer: made);
+            t = Optional::Some(value: give made);
+        }
         DynamicArray<Buffer> u = DynamicArray.empty();
         for (isize s = 0; s < this.laidOut.uvSets().length(); s = s + 1) {
             Buffer made = holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: uvName(set: this.laidOut.uvSets()[s]), size: 2),
@@ -584,6 +608,7 @@ type resource BufferGeometry implements Geometry {
             this.gpu.positionBuffers[found] = give p;
             this.gpu.normalBuffers[found] = give n;
             this.gpu.colorBuffers[found] = give c;
+            this.gpu.tangentBuffers[found] = give t;
             this.gpu.uvBuffers[found] = give u;
             this.gpu.indexBuffers[found] = give x;
             this.gpu.uses[found] = give held;
@@ -595,6 +620,7 @@ type resource BufferGeometry implements Geometry {
         this.gpu.positionBuffers.add(item: give p);
         this.gpu.normalBuffers.add(item: give n);
         this.gpu.colorBuffers.add(item: give c);
+        this.gpu.tangentBuffers.add(item: give t);
         this.gpu.uvBuffers.add(item: give u);
         this.gpu.indexBuffers.add(item: give x);
         this.gpu.uses.add(item: give held);
@@ -604,8 +630,8 @@ type resource BufferGeometry implements Geometry {
         isize i = this.entryOn(device: ref device, queue: ref queue, memory: ref memory);
         return copy this.gpu.positionBuffers[i];
     }
-    // Its normals' buffer and its colours', each None where its layout has none, and the buffer of its texture
-    // coordinate set `set`, None where its layout has no such set.
+    // Its normals' buffer, its colours' and its tangents', each None where its layout has none, and the buffer of its
+    // texture coordinate set `set`, None where its layout has no such set.
     unsafe fn Optional<Buffer> normalsOn(ref Device device, ref Queue queue, ref GpuMemory memory) {
         isize i = this.entryOn(device: ref device, queue: ref queue, memory: ref memory);
         return copy this.gpu.normalBuffers[i];
@@ -613,6 +639,10 @@ type resource BufferGeometry implements Geometry {
     unsafe fn Optional<Buffer> colorsOn(ref Device device, ref Queue queue, ref GpuMemory memory) {
         isize i = this.entryOn(device: ref device, queue: ref queue, memory: ref memory);
         return copy this.gpu.colorBuffers[i];
+    }
+    unsafe fn Optional<Buffer> tangentsOn(ref Device device, ref Queue queue, ref GpuMemory memory) {
+        isize i = this.entryOn(device: ref device, queue: ref queue, memory: ref memory);
+        return copy this.gpu.tangentBuffers[i];
     }
     unsafe fn Optional<Buffer> uvsOn(uint32 set, ref Device device, ref Queue queue, ref GpuMemory memory) {
         isize i = this.entryOn(device: ref device, queue: ref queue, memory: ref memory);

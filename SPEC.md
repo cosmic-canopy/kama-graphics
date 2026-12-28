@@ -719,22 +719,24 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
       `setIndex` of an array (`arrayNeedsUint32`).
   - **Every change moves its `version()`,** and a renderer writes its buffers again before the next draw on each device
     that drew it.
-  - **A renderer binds its position, its normal, its colour and its texture coordinate sets for now, each read as floats
-    through `getComponent`;**
+  - **A renderer binds its position, its normal, its colour, its tangent and its texture coordinate sets for now, each
+    read as floats through `getComponent`;**
     every attribute is drawn in its own WebGPU format with GFX-2's next step. `positionAt`, `normalAt` and `uvAt` read
     a vertex.
   - **`vertexLayout()` says which of them it has beside its positions, a `VertexLayout`** (kyoten's rendering.md §
     Decided, area 3, item 3; 2026-12-14, the owner's entry on vertex colours): `normal()`, when its `normal` is three
-    values for each vertex, `color()`, when its `color` is three or four for each, and `uv(set:)` and `uvSets()`, its
-    texture coordinate sets, three.js's `uv` for set 0 and `uv<n>` for set n, each two values for each vertex, any set,
-    in the order of their numbers, where a material samples its textures at their channels (§ Textures; kyoten's
-    rendering.md § Decided, 2026-12-22, the texture path's first four questions, and 2026-12-25, a texture's
-    `channel`). A `uv0`, or a set's number written with a leading zero, is no set, as TSL's `uv( 0 )` reads `uv`. One
-    of another size, or for another number of vertices than the positions', is none the renderer can bind.
-    `VertexLayout.of(normal:, color:, uvs:)` makes one, its sets given in any order and each held once, and
-    `sameAs(other:)` says whether two are one layout. A material is compiled for each layout it draws (§ Materials),
-    and a geometry uploads only what its layout has: its colours as four floats a vertex, a colour of three values
-    taking an alpha of 1, as three.js binds an RGB colour to a `vec4` input, and each set as two, a buffer of its own.
+    values for each vertex, `color()`, when its `color` is three or four for each, `tangent()`, when its `tangent` is
+    four for each (2026-12-28, the owner's on tangents), and `uv(set:)` and `uvSets()`, its texture coordinate sets,
+    three.js's `uv` for set 0 and `uv<n>` for set n, each two values for each vertex, any set, in the order of their
+    numbers, where a material samples its textures at their channels (§ Textures; kyoten's rendering.md § Decided,
+    2026-12-22, the texture path's first four questions, and 2026-12-25, a texture's `channel`). A `uv0`, or a set's
+    number written with a leading zero, is no set, as TSL's `uv( 0 )` reads `uv`. One of another size, or for another
+    number of vertices than the positions', is none the renderer can bind. `VertexLayout.of(normal:, color:, uvs:)`
+    makes one with no tangent, its sets given in any order and each held once, and `VertexLayout.withTangent(normal:,
+    color:, uvs:)` one with; `sameAs(other:)` says whether two are one layout. A material is compiled for each layout it
+    draws (§ Materials), and a geometry uploads only what its layout has: its colours as four floats a vertex, a colour
+    of three values taking an alpha of 1, as three.js binds an RGB colour to a `vec4` input, each set as two and its
+    tangents as four, each a buffer of its own.
 - **`BoxGeometry.make(width:, height:, depth:)` is three.js's box,** centred on the origin, and
   `BoxGeometry.withSegments(…)` cuts each face into a grid, a count below 1 taken as 1. Its faces are +X, -X, +Y, -Y,
   +Z, -Z, a group each with material indices 0 to 5, each vertex's UV 0 to 1 across its face, every triangle wound
@@ -825,10 +827,11 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   - Its five values are property pairs with three.js r187's defaults: `color` white, `roughness` 1, `metalness` 0,
     `emissive` black and `emissiveIntensity` 1.
   - Its settings are those five, in that order, in 48 bytes: `color` at 0, `roughness` at 12, `metalness` at 16,
-    `emissive` at 32 and `emissiveIntensity` at 44, and `aoMapIntensity` after them where its `aoMap` is drawn; then its
-    maps, each where it has one and no slot's node takes its place, in the order three.js r187 builds them, its
-    `NodeMaterial.setup` the colour and then the occlusion, then `MeshStandardNodeMaterial.setupVariants` the metalness
-    before the roughness (`MeshStandardNodeMaterial.js:149-162`): `map`, `aoMap`, `metalnessMap`, `roughnessMap` and
+    `emissive` at 32 and `emissiveIntensity` at 44, and `aoMapIntensity` after them where its `aoMap` is drawn, and
+    `normalScale` and `normalMapTurn` where its `normalMap` is; then its maps, each where it has one and no slot's node
+    takes its place, in the order three.js r187 builds them, its `NodeMaterial.setup` the colour and then the occlusion,
+    then `MeshStandardNodeMaterial.setupVariants` the metalness before the roughness
+    (`MeshStandardNodeMaterial.js:149-162`): `map`, `aoMap`, `metalnessMap`, `roughnessMap`, `normalMap` and
     `emissiveMap`, each map's matrix, `<map>Transform`, just before it.
   - **Its roughness and metalness maps are `roughnessMap()`/`roughnessMapMut()` and
     `metalnessMap()`/`metalnessMapMut()`, three.js's, each an `Optional<Shared<Texture>>`, `None` by default** (kyoten's
@@ -848,15 +851,33 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     added after the lights, as r187's `NodeMaterial.setupLighting` adds it. An emissive map's `colorSpace` is
     `ColorSpace::SRGB`, as three.js's loaders set one. An `emissiveNode` takes the place of the emissive, its intensity
     and its map, the map then not bound. A change moves `version()` and `graphVersion()`, as `map`'s does.
-  - Four slots replace a value with a node of the program's, as three.js's do, each an `Optional`, `None` giving the
+  - **Its normal map is `normalMap()`/`normalMapMut()`, three.js's, an `Optional<Shared<Texture>>`, `None` by default,
+    with `normalScale()`/`normalScaleMut()`, an `F32Vec2`, 1 and 1 by default** (kyoten's rendering.md § Decided,
+    2026-12-28, the owner's on tangents). It is sampled at its texture's channel, through its texture's transform, by
+    its texture's own sampler, as `map` is: its red, green and blue, 0 to 1 for -1 to 1, are the surface's normal there
+    in tangent space, x the way u grows, y the way v does and z out of the surface, its x and y times `normalScale`, and
+    a negative y for a map whose green points down its image. A normal map's `colorSpace` is `ColorSpace::None`, as
+    three.js's loaders set one.
+    - **Over a geometry with normals and tangents it is drawn on them, in MikkTSpace's frame** (`tangentSpaceNormal`, §
+      Typed nodes), as glTF says and its tools bake; else by how its coordinates change across the screen, three.js
+      r187's estimate, which needs no tangents and gives each triangle one frame.
+    - **Its texture's transform turns the normal with the image.** Over tangents, which are the untransformed
+      coordinates', the turn is worked once for the material, from the texture's matrix, and is exact where the
+      coordinates are laid on the surface with no stretch; Khronos' renderer measures it on the surface at each pixel,
+      and r187 does not turn it. The estimate reads the coordinates already transformed.
+    - **Shaded flat** (`flatShading`), it is drawn on the geometry's tangents and the face's normal, as r187's.
+    - A change to the map moves `version()` and `graphVersion()`, and to the scale `version()` alone.
+  - Five slots replace a value with a node of the program's, as three.js's do, each an `Optional`, `None` giving the
     value back, and setting or clearing one moving `graphVersion()`:
     - `colorNode()`/`colorNodeMut()`, a `Vec3Node`, its diffuse colour, linear;
     - `roughnessNode()`/`roughnessNodeMut()` and `metalnessNode()`/`metalnessNodeMut()`, each a `FloatNode`;
-    - `emissiveNode()`/`emissiveNodeMut()`, a `Vec3Node`, in place of emissive × emissiveIntensity × its `emissiveMap`.
-  - **It is lit by three.js r187's physical model,** `PhysicalLightingModel` (§ Typed nodes), at the surface's normal in
-    world space, its occlusion handed to the model's `indirect`, so it darkens the ambient light alone and never a
-    directional light's, plus its emissive, opaque: as r187's `MeshStandardNodeMaterial`. With no light it draws its
-    emissive alone, as three.js's does with none.
+    - `emissiveNode()`/`emissiveNodeMut()`, a `Vec3Node`, in place of emissive × emissiveIntensity × its `emissiveMap`;
+    - `normalNode()`/`normalNodeMut()`, a `Vec3Node`, the normal it is lit by, in place of its `normalMap`, in world
+      space and of length 1, where three.js's is in view space, since this renderer lights in world space.
+  - **It is lit by three.js r187's physical model,** `PhysicalLightingModel` (§ Typed nodes), at its normal map's normal
+    or its `normalNode`, else the surface's, in world space, its occlusion handed to the model's `indirect`, so it
+    darkens the ambient light alone and never a directional light's, plus its emissive, opaque: as r187's
+    `MeshStandardNodeMaterial`. With no light it draws its emissive alone, as three.js's does with none.
 
 ## Textures
 
@@ -1034,6 +1055,26 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
     vertices hold, facing the camera whichever way the triangle is wound and whether or not its mesh is mirrored. TSL
     takes it from the position in view space and turns it to world space, which is the same vector, a rotation keeping
     a cross product;
+  - `tangentGeometry()`, the vertex's tangent, as TSL's: a `Vec4Node`, the way the surface goes as u grows, and w, 1 or
+    -1, the side its bitangent is on, `cross(normal, tangent) * w`; zeros over a geometry without one, which the
+    renderer reports (§ Misuse);
+  - `normalMap(map:, scale:, coordinates:)`, the normal a tangent-space normal map gives the surface, in world space and
+    of length 1, as TSL's `normalMap( texture( map ), scale )`, for a `normalNode`: `map` its texel as sampled, `scale`
+    a `Vec2Node`, and `coordinates` where it was sampled, a `Vec2Node`. TSL's reads the geometry's first set whatever
+    the map is sampled at, which turns a map on another set wrong, and is in view space;
+  - `tangentSpaceNormal(byTangent:, byEstimate:, coordinates:)`, what `normalMap` is made of, a normal in tangent space
+    taken to world space, on a back face the front's negated, as r187's:
+    - over a geometry with normals and tangents (`byTangents(with:, without:)`), `byTangent` in MikkTSpace's frame: the
+      vertices' normal and tangent as they are interpolated, not of length 1, their cross product at the pixel times w,
+      turned about where the object is mirrored, and only the sum made of length 1, as Khronos' renderer, Bevy and
+      Filament do. r187 makes each of length 1 first, which skews a baked map where the vertices' normals diverge.
+      Shaded flat, the face's normal takes the vertices' place;
+    - else `byEstimate` in the frame `coordinates` give across the screen, r187's `TangentUtils.js`: how the position
+      and the coordinates change to the next pixel across and down, u's and v's directions at a right angle to
+      `normalWorld()` and of one scale; the surface's normal where the coordinates do not change. A geometry with
+      tangents and no normals is drawn by it, as glTF says ("the provided tangents (if present) MUST be ignored");
+  - `bySurface(smooth:, flat:)`, a number where the surface is shaded by its vertices' normals and another where each
+    face is by its own, and `negateOnBackSide(v:)`, a vector negated on a back face, as TSL's;
   - `faceDirection()`, 1 on a front face and -1 on a back face, as TSL's `faceDirection`: -1 throughout under
     `Side::Back`, whose faces drawn are back faces, as three.js's `frontFacing` is false there, and 1 in the vertex
     stage, as it is true there. A shader function is handed it, refused otherwise. Where a module's fragment stage reads
@@ -1121,22 +1162,23 @@ the material's nodes: `vertexPosition(node:)` and `fragmentColor(node:)`, as TSL
   A material that samples nothing, or reads no light, declares neither;
 - **the vertex's inputs:** its `position` at location 0, and its `normal` at location 1, its `color`, a vec4f, at
   location 2, and each texture coordinate set, a vec2f named as the geometry's attribute, at the next location from 3 in
-  the order of their numbers, so a material reading `uv1` and `uv5` takes them at 3 and 4, each only where the vertex
-  stage reads it and the geometry compiled for has it (§ Geometry's layout), as r187 takes an attribute where a node
-  uses it. The sets have no bound of the library's: the device's `maxVertexBuffers`, 8 by default, is theirs, a pipeline
-  past it refused by the device and reported (§ Misuse), which no library material reaches, its five maps on five sets
-  and its position, normal and colour taking eight. `reads()` says which, a `VertexLayout`, once `wgsl()` has run: what
-  a pipeline of it binds;
+  the order of their numbers, so a material reading `uv1` and `uv5` takes them at 3 and 4, then its `tangent`, a vec4f,
+  at the next, each only where the vertex stage reads it and the geometry compiled for has it (§ Geometry's layout), as
+  r187 takes an attribute where a node uses it. The sets have no bound of the library's: the device's
+  `maxVertexBuffers`, 8 by default, is theirs, a pipeline past it refused by the device and reported (§ Misuse). A
+  library material passes it only with vertex colours, tangents and its maps on five sets or more: its position, normal,
+  colour and tangent take four. `reads()` says which, a `VertexLayout`, once `wgsl()` has run: what a pipeline of it
+  binds;
 - **the state and the geometry compiled for:** the renderer makes a builder for each layout a material draws,
   `NodeBuilder.drawing(settings:, state:, layout:)`, the material's `MaterialState` and the geometry's `VertexLayout`;
   `NodeBuilder.make(settings:)` is one for three.js's default state over a geometry with a position and a normal, and no
   colour. `isFlatShading()` says whether the surface is shaded flat, as TSL's `builder.isFlatShading()`: the state's
   `flatShading` is on, or the layout has no normal. `hasGeometryAttribute(name:)` answers for the layout, as TSL's, of
-  the attributes the renderer binds: `position` always, `normal`, `color`, `uv` and each `uv<n>` by the layout. An
-  attribute read that the geometry does not have is written as a constant in either stage, as r187's: `vec4f(1.0)` for
-  the colour; `vec3f(0.0, 1.0, 0.0)` for the normal; zeros for a texture coordinate set; and zeros of its type for one
-  the renderer binds of no geometry, which a program's own `Expr` is. All but the colour are said in `warnings()`, each
-  once, where r187 warns, and the WGSL is still the material's;
+  the attributes the renderer binds: `position` always, `normal`, `color`, `tangent`, `uv` and each `uv<n>` by the
+  layout. An attribute read that the geometry does not have is written as a constant in either stage, as r187's:
+  `vec4f(1.0)` for the colour; `vec3f(0.0, 1.0, 0.0)` for the normal; zeros for the tangent and a texture coordinate
+  set; and zeros of its type for one the renderer binds of no geometry, which a program's own `Expr` is. All but the
+  colour are said in `warnings()`, each once, where r187 warns, and the WGSL is still the material's;
 - **group 1, the material's settings and its textures:** one uniform block, `material`, which both stages may read, and
   each texture with its sampler, which a fragment stage samples.
   - `MaterialSettings` declares each setting with its value: `addFloat`, `addVec3`, `addColor` (linear) and `addMat3`.
@@ -2920,13 +2962,27 @@ Firefox's WebGPU does.
 - **What a renderer holds on the GPU, `memory:`** (`tests/src/memory.kama`; kyoten's rendering.md § Decided,
   2026-12-28), each case every field of `memory()` to the byte, but a program's text: a renderer that has drawn nothing;
   a box's first render, and the same a hundred renders later; a mesh moved, whose scatter's write is made once; a 65th
-  record and a fifth light, each its buffer made again and the old one let go; a material's colour changed at each of
-  20 renders, a map set after a render and taken away; an image of 4 x 4 and one of 5 x 3, each level at its own size,
-  and one source sampled with mip levels and without; an attribute added and taken away; a mesh with a geometry and a
-  material of its own let go; a second target, a 16-bit float one, no anti-aliasing and Blender's AgX table; a view's
-  own textures, let go at the third render without it; two reads; a second renderer on the device; and a material the
-  device refuses, its programs let go as it is refused. In `ktx2:`, each format's five levels at their blocks' bytes;
-  and in the window, the frame at a new size holding as many textures at the new size's bytes.
+  record and a fifth light, each its buffer made again and the old one let go; a material's colour changed at each of 20
+  renders, a map set after a render and taken away; an image of 4 x 4 and one of 5 x 3, each level at its own size, and
+  one source sampled with mip levels and without; an attribute added and taken away, and tangents added; a mesh with a
+  geometry and a material of its own let go; a second target, a 16-bit float one, no anti-aliasing and Blender's AgX
+  table; a view's own textures, let go at the third render without it; two reads; a second renderer on the device; and a
+  material the device refuses, its programs let go as it is refused. In `ktx2:`, each format's five levels at their
+  blocks' bytes; and in the window, the frame at a new size holding as many textures at the new size's bytes.
+- **Normal maps, `normal-maps:`** (`tests/src/normal_maps.kama`; kyoten's rendering.md § Decided, 2026-12-28, the
+  owner's on tangents). With no GPU: a geometry's `tangent` in its layout, and one of three values or for fewer vertices
+  not; a standard material with no normal map written byte for byte alike whether its geometry has tangents or not; one
+  with a map taking them after the coordinate sets, over none taking none, and with no normals neither;
+  `tangentGeometry()` over a geometry with none, and a function named `tangent`; and the material's defaults, versions
+  and settings. Then, on each leg's GPU, a square whose vertices' normals and tangents turn across it and are of no one
+  length, each centre texel within a step of the normal worked in float64 at the exact point its ray meets:
+  - `normalMap`'s normal on tangents of either w, on a mirrored mesh, on a back face under each side, scaled, shaded
+    flat on either face, and set again after a render; by the estimate at either coordinate set, on a mirrored mesh, on
+    a back face under each side, shaded flat, with tangents and no normals, scaled, and where the coordinates do not
+    change;
+  - `MeshStandardMaterial` lit by a sun, held to r187's formulas at that normal: its map on tangents and on none,
+    scaled, on another set, its texture turned, mirrored and stretched, its rows flipped and not, glTF's way; its
+    `normalNode`; and both cleared, over tangents it then does not take. The frames raise no WebGPU error.
 - **GFX-21's third part, lights in a flat scene** (`tests/src/flatlights.kama`): with no GPU, a `LightInstance`'s
   defaults and what its writers hand back; on each leg's GPU, drawn through `renderViews(views:)`:
   - four boxes lit only by a flat scene's `LightInstance`s, each a program's own model showing what it reads (the lights'

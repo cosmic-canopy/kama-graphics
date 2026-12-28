@@ -1,0 +1,658 @@
+// GFX-2, a normal map drawn (kyoten's rendering.md § Decided, 2026-12-28, the owner's on tangents): `normalMap` and
+// `MeshStandardMaterial`'s `normalMap`, `normalScale` and `normalNode`, on a geometry's `tangent`s where it has them, in
+// MikkTSpace's frame, and else in the frame its texture coordinates give across the screen, three.js r187's estimate.
+//
+// With no GPU: a geometry's `tangent` in its layout; what a builder writes for a normal map over a geometry with tangents,
+// with none, and shaded flat; that one that draws no normal map is written the same whether its geometry has tangents or
+// not; and the material's slots, their settings and their versions.
+//
+// Then, on the device the check opened, two ticks a case, a square at z = 0.5 seen from (0.3, 0.2, 4), its vertices'
+// normals and tangents turning across it and of no one length, so a frame made of length 1 too soon shows:
+// - a program's own material showing `normalMap`'s normal, its centre texel held to the frame worked here in float64 at
+//   the exact point the ray through that texel meets: with tangents of either handedness, on a mirrored mesh, on a back
+// face under each side, and scaled; with none, by either coordinate set, mirrored, on a back face, shaded flat either
+// way, with no
+//   normals, and where the coordinates do not change;
+// - `MeshStandardMaterial` lit by a sun, its normal map one texel, held to r187's formulas at that normal (physical.kama's
+//   `Lighting`): scaled, on another set, and its texture turned, mirrored and stretched, with its rows flipped, three.js's
+//   way, and not, glTF's; and its `normalNode`.
+
+import {
+    std::collections::DynamicArray, std::collections::FixedArray,
+    std::math::F32Vec2, std::math::F32Vec3, std::math::F32Mat3, std::math::radians, std::math::sqrt as squareRoot, std::math::tan,
+    std::math::sin, std::math::cos,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue, gpu::DeviceErrors, gpu::GpuError,
+    image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace as ImageColorSpace,
+    graphics::Color, graphics::Renderer, graphics::RenderTarget, graphics::Scene, graphics::Mesh, graphics::Material,
+    graphics::MaterialGpu, graphics::MaterialState, graphics::MaterialSettings, graphics::NodeBuilder, graphics::Side,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::MeshStandardMaterial, graphics::DirectionalLight,
+    graphics::Geometry, graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError, graphics::VertexLayout,
+    graphics::PixelRead, graphics::PixelStatus, graphics::Texture, graphics::Vec2Node, graphics::Vec3Node,
+    graphics::vec2, graphics::vec3, graphics::vec4, graphics::constant, graphics::uv, graphics::normalMap, graphics::dfgTable,
+    graphics::tangentGeometry, graphics::ShaderFunction, graphics::param, graphics::called,
+    gpuResolved, Verdicts, Lighting, storedAs, nearTo,
+};
+export { normalMapCases, NormalMapRun };
+
+comptime int64 SETTLE_MS = 10000;
+comptime uint32 WIDE = 64;
+comptime uint32 HIGH = 48;
+
+// ---- the reference, in float64 ----
+
+type value V3 {
+    public float64 x;
+    public float64 y;
+    public float64 z;
+    public ctor of(float64 x, float64 y, float64 z) { this.x = x; this.y = y; this.z = z; }
+}
+fn V3 crossed(V3 a, V3 b) { return V3.of(x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x); }
+fn float64 dotted(V3 a, V3 b) { return a.x * b.x + a.y * b.y + a.z * b.z; }
+fn V3 times(V3 a, float64 k) { return V3.of(x: a.x * k, y: a.y * k, z: a.z * k); }
+fn V3 plus(V3 a, V3 b) { return V3.of(x: a.x + b.x, y: a.y + b.y, z: a.z + b.z); }
+fn V3 unit(V3 a) { return times(a: a, k: 1.0 / squareRoot(x: dotted(a: a, b: a))); }
+fn V3 framed(V3 t, V3 b, V3 n, V3 by) { return unit(a: plus(a: plus(a: times(a: t, k: by.x), b: times(a: b, k: by.y)), b: times(a: n, k: by.z))); }
+
+// How the square stands: as it is, mirrored in x, or turned half round about y, its back to the camera. Each takes x, y
+// and z to themselves or their negatives, so its normal matrix is its own.
+type enum Stand { Upright, Mirrored, Turned }
+fn V3 stood(Stand stand, V3 v) {
+    return match (stand) {
+        case Upright: v;
+        case Mirrored: V3.of(x: -v.x, y: v.y, z: v.z);
+        case Turned: V3.of(x: -v.x, y: v.y, z: -v.z);
+    };
+}
+
+// The square's attributes at (x, y): its normals and tangents turning, of no one length, or `plain`, +z and +x; its first
+// texture coordinates growing along x and y, its second turned and stretched.
+fn V3 normalAt(bool plain, float64 x, float64 y) { return plain ? V3.of(x: 0.0, y: 0.0, z: 1.0) : V3.of(x: 0.5 * (x + y), y: 0.3 * y - 0.2, z: 1.0 - 0.4 * x); }
+fn V3 tangentAt(bool plain, float64 x, float64 y) { return plain ? V3.of(x: 1.0, y: 0.0, z: 0.0) : V3.of(x: 1.4 + 0.3 * y, y: 0.5, z: -0.6 * x - 0.3); }
+fn V3 coordinatesAt(uint32 set, float64 x, float64 y) {
+    if (set == 0) { return V3.of(x: x + 0.5, y: y + 0.5, z: 0.0); }
+    return V3.of(x: 2.0 * (0.8 * x + 0.6 * y) + 0.1, y: 0.7 * (0.7 * y - 0.5 * x) - 0.2, z: 0.0);
+}
+
+// Where the ray through texel (`tx`, `ty`)'s centre meets the plane z = 0.5, from (0.3, 0.2, 4) down -Z.
+fn V3 seenAt(uint32 tx, uint32 ty) {
+    float64 half = tan(x: 25.0 * 3.141592653589793 / 180.0);
+    return V3.of(x: 0.3 + 3.5 * ((cast<float64>(tx) + 0.5) / cast<float64>(WIDE) * 2.0 - 1.0) * half * cast<float64>(WIDE) / cast<float64>(HIGH),
+                 y: 0.2 + 3.5 * (1.0 - (cast<float64>(ty) + 0.5) / cast<float64>(HIGH) * 2.0) * half, z: 0.5);
+}
+
+// What one case draws: the square's attributes, its stand, its material's side and shading, the coordinate set its map is
+// sampled at, and its map's scale.
+type value Drawn {
+    public bool tangents = true;
+    public bool normals = true;
+    public bool plain = false;
+    public float32 w = 1.0;
+    public Stand stand = Stand::Upright;
+    public Side side = Side::Front;
+    public bool flat = false;
+    public uint32 set = 0;
+    public bool still = false;     // its coordinates one point, wherever it is seen
+    public float32 scaleX = 1.0;
+    public float32 scaleY = 1.0;
+    public ctor make() { }
+}
+
+// The map's normal, in tangent space, which every case of `ShowNormal` draws.
+fn V3 mapped() { return V3.of(x: 0.35, y: -0.45, z: 0.8); }
+
+// The normal `by`, in tangent space, gives the square `d` at the target's centre texel, in world space. `moved` takes its
+// coordinates to where its map is sampled, as (u, v) to (m.x u + m.y v, n.x u + n.y v).
+fn V3 wanted(Drawn d, V3 by, V3 movedU, V3 movedV) {
+    V3 at = seenAt(tx: WIDE / 2, ty: HIGH / 2);
+    float64 face = d.stand == Stand::Turned ? -1.0 : 1.0;
+    // the point of the square itself that the texel shows: each stand undoes itself
+    V3 own = stood(stand: d.stand, v: V3.of(x: at.x, y: at.y, z: 0.0));
+    V3 n = stood(stand: d.stand, v: normalAt(plain: d.plain, x: own.x, y: own.y));
+    bool flat = d.flat || !d.normals;
+    if (d.tangents && d.normals) {
+        if (d.flat) { n = stood(stand: d.stand, v: V3.of(x: 0.0, y: 0.0, z: 1.0)); }
+        V3 t = stood(stand: d.stand, v: tangentAt(plain: d.plain, x: own.x, y: own.y));
+        float64 side = cast<float64>(d.w) * (d.stand == Stand::Mirrored ? -1.0 : 1.0);
+        return times(a: framed(t: t, b: times(a: crossed(a: n, b: t), k: side), n: n, by: by), k: face);
+    }
+    V3 facing = flat ? V3.of(x: 0.0, y: 0.0, z: 1.0) : times(a: unit(a: n), k: face);
+    V3 across = seenAt(tx: WIDE / 2 + 1, ty: HIGH / 2);
+    V3 above = seenAt(tx: WIDE / 2, ty: HIGH / 2 - 1);
+    V3 q0 = V3.of(x: across.x - at.x, y: 0.0, z: 0.0);
+    V3 q1 = V3.of(x: 0.0, y: above.y - at.y, z: 0.0);
+    V3 ownAcross = stood(stand: d.stand, v: V3.of(x: across.x, y: across.y, z: 0.0));
+    V3 ownAbove = stood(stand: d.stand, v: V3.of(x: above.x, y: above.y, z: 0.0));
+    V3 c = coordinatesAt(set: d.set, x: own.x, y: own.y);
+    V3 c0 = coordinatesAt(set: d.set, x: ownAcross.x, y: ownAcross.y);
+    V3 c1 = coordinatesAt(set: d.set, x: ownAbove.x, y: ownAbove.y);
+    float64 u0 = movedU.x * (c0.x - c.x) + movedU.y * (c0.y - c.y);
+    float64 v0 = movedV.x * (c0.x - c.x) + movedV.y * (c0.y - c.y);
+    float64 u1 = movedU.x * (c1.x - c.x) + movedU.y * (c1.y - c.y);
+    float64 v1 = movedV.x * (c1.x - c.x) + movedV.y * (c1.y - c.y);
+    V3 q1perp = crossed(a: q1, b: facing);
+    V3 q0perp = crossed(a: facing, b: q0);
+    V3 t = plus(a: times(a: q1perp, k: u0), b: times(a: q0perp, k: u1));
+    V3 b = plus(a: times(a: q1perp, k: v0), b: times(a: q0perp, k: v1));
+    float64 tt = dotted(a: t, b: t);
+    float64 bb = dotted(a: b, b: b);
+    float64 longest = tt > bb ? tt : bb;
+    float64 k = d.still ? 0.0 : face / squareRoot(x: longest);
+    return framed(t: times(a: t, k: k), b: times(a: b, k: k), n: facing, by: by);
+}
+
+// ---- what is drawn ----
+
+fn BufferAttribute floats(DynamicArray<float32> values, isize size) {
+    Result<BufferAttribute, GeometryError> made = BufferAttribute.ofFloat32(array: give values, itemSize: size);
+    return match (give made) { case Ok(value: a): give a; case Err(error: e): { panic(msg: "the square's attribute was refused: " + e.message()); } };
+}
+// The square's corners, x and y, two triangles of them.
+fn float64 corner(isize i) {
+    InlineArray<float64>#(12) corners = [-0.6, -0.6,  0.6, -0.6,  0.6, 0.6,  -0.6, -0.6,  0.6, 0.6,  -0.6, 0.6];
+    return corners[i];
+}
+fn BufferAttribute tangentsOf(Drawn d) {
+    DynamicArray<float32> t = DynamicArray.empty();
+    for (isize i = 0; i < 6; i = i + 1) {
+        V3 tangent = tangentAt(plain: d.plain, x: corner(i: i * 2), y: corner(i: i * 2 + 1));
+        t.add(item: cast<float32>(tangent.x)); t.add(item: cast<float32>(tangent.y)); t.add(item: cast<float32>(tangent.z)); t.add(item: d.w);
+    }
+    return floats(values: give t, size: 4);
+}
+unsafe fn Shared<BufferGeometry> squareOf(Drawn d) {
+    DynamicArray<float32> p = DynamicArray.empty();
+    DynamicArray<float32> n = DynamicArray.empty();
+    DynamicArray<float32> first = DynamicArray.empty();
+    DynamicArray<float32> second = DynamicArray.empty();
+    for (isize i = 0; i < 6; i = i + 1) {
+        float64 x = corner(i: i * 2);
+        float64 y = corner(i: i * 2 + 1);
+        p.add(item: cast<float32>(x)); p.add(item: cast<float32>(y)); p.add(item: 0.0);
+        V3 normal = normalAt(plain: d.plain, x: x, y: y);
+        n.add(item: cast<float32>(normal.x)); n.add(item: cast<float32>(normal.y)); n.add(item: cast<float32>(normal.z));
+        V3 a = coordinatesAt(set: 0, x: x, y: y);
+        first.add(item: cast<float32>(a.x)); first.add(item: cast<float32>(a.y));
+        V3 b = coordinatesAt(set: 1, x: x, y: y);
+        second.add(item: cast<float32>(b.x)); second.add(item: cast<float32>(b.y));
+    }
+    Shared<BufferGeometry> made = new BufferGeometry.make();
+    made.setAttribute(name: "position", attribute: floats(values: give p, size: 3));
+    made.setAttribute(name: "normal", attribute: floats(values: give n, size: 3));
+    made.setAttribute(name: "tangent", attribute: tangentsOf(d: d));
+    if (!d.normals) { made.deleteAttribute(name: "normal"); }
+    if (!d.tangents) { made.deleteAttribute(name: "tangent"); }
+    made.setAttribute(name: "uv", attribute: floats(values: give first, size: 2));
+    made.setAttribute(name: "uv1", attribute: floats(values: give second, size: 2));
+    return made;
+}
+
+// Shows the normal `normalMap` gives a map of one value, `mapped()`, halved and moved into the target's range.
+type resource ShowNormal implements Material {
+    Drawn d;
+    MaterialGpu cache;
+    public ctor make(Drawn d) { this.d = d; this.cache = MaterialGpu.make(); }
+    public const fn MaterialState state() {
+        MaterialState s = MaterialState.defaults();
+        s.side = this.d.side;
+        s.flatShading = this.d.flat;
+        return s;
+    }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return 0; }
+    public const fn uint32 graphVersion() { return 0; }
+    public fn void settings(ref MaterialSettings into) { }
+    public fn void shade(ref NodeBuilder builder) {
+        V3 by = mapped();
+        Vec3Node held = vec3(x: constant(value: cast<float32>(by.x * 0.5 + 0.5)), y: constant(value: cast<float32>(by.y * 0.5 + 0.5)),
+                             z: constant(value: cast<float32>(by.z * 0.5 + 0.5)));
+        Vec2Node scale = vec2(x: constant(value: this.d.scaleX), y: constant(value: this.d.scaleY));
+        Vec2Node at = this.d.still ? vec2(x: constant(value: 0.25), y: constant(value: 0.75)) : uv(index: this.d.set);
+        Vec3Node n = normalMap(map: held, scale: scale, coordinates: at);
+        builder.fragmentColor(node: vec4(xyz: n * 0.5 + 0.5, w: constant(value: 1.0)));
+    }
+}
+
+fn Image texel(uint8 r, uint8 g, uint8 b) {
+    FixedArray<uint8> held = FixedArray.make(size: 4);
+    held[0] = r; held[1] = g; held[2] = b; held[3] = 255;
+    Result<Image, ImageError> made = Image.fromSamples8(width: 1, height: 1, format: PixelFormat::Rgba8Unorm, alpha: AlphaMode::Straight,
+                                                        colorSpace: ImageColorSpace.srgb(), samples: give held);
+    return match (give made) { case Ok(value: i): give i; case Err(error: _): { panic(msg: "a normal map's texel was refused"); } };
+}
+// The lit cases' map, one texel, and the normal it holds.
+unsafe fn Shared<Texture> bumps() {
+    Shared<Texture> t = new Texture.make(image: texel(r: 190, g: 60, b: 220));
+    return t;
+}
+fn V3 bumped() { return V3.of(x: 190.0 / 255.0 * 2.0 - 1.0, y: 60.0 / 255.0 * 2.0 - 1.0, z: 220.0 / 255.0 * 2.0 - 1.0); }
+
+// ---- with no GPU ----
+
+// Reads the geometry's tangent, or, `hiding`, calls a shader function named as the vertex stage's input.
+type resource ReadTangent implements Material {
+    bool hiding;
+    MaterialGpu cache;
+    public ctor make(bool hiding) { this.hiding = hiding; this.cache = MaterialGpu.make(); }
+    public const fn MaterialState state() { return MaterialState.defaults(); }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return 0; }
+    public const fn uint32 graphVersion() { return 0; }
+    public fn void settings(ref MaterialSettings into) { }
+    public fn void shade(ref NodeBuilder builder) {
+        Vec3Node shown = tangentGeometry().xyz();
+        if (this.hiding) {
+            Shared<ShaderFunction> f = new ShaderFunction.make(name: "tangent");
+            Vec3Node given = param(function: f, name: "given", value: constant(value: 0.5)) * vec3(x: constant(value: 1.0), y: constant(value: 1.0), z: constant(value: 1.0));
+            shown = called(function: f, body: given);
+        }
+        builder.fragmentColor(node: vec4(xyz: shown, w: constant(value: 1.0)));
+    }
+}
+// What reading it over a geometry laid out as `layout` says: whether the builder has the attribute, then its text, its
+// problems and its warnings.
+fn string readingTangent(bool hiding, const ref VertexLayout layout) {
+    ReadTangent m = ReadTangent.make(hiding: hiding);
+    NodeBuilder b = NodeBuilder.drawing(settings: MaterialSettings.make(), state: m.state(), layout: copy layout);
+    string said = b.hasGeometryAttribute(name: "tangent") ? "it has it" : "it has none";
+    m.shade(builder: ref b);
+    string all = b.wgsl();
+    if (all.contains(substring: "tangent: vec4f")) { said = said + "; taken"; }
+    if (all.contains(substring: "vec4f().xyz")) { said = said + "; zeros"; }
+    for (isize i = 0; i < b.problems().length(); i = i + 1) { said = said + "; " + b.problems()[i]; }
+    for (isize i = 0; i < b.warnings().length(); i = i + 1) { said = said + "; " + b.warnings()[i]; }
+    return said;
+}
+
+type resource Written {
+    string text;
+    VertexLayout read;
+    isize problems;
+    isize warnings;
+    public ctor of(string text, VertexLayout read, isize problems, isize warnings) {
+        this.text = give text; this.read = give read; this.problems = problems; this.warnings = warnings;
+    }
+    public const fn const ref string wgsl() { return this.text; }
+    public const fn isize countOf(const ref string part) {
+        isize n = 0;
+        for (isize i = 0; i + part.length() <= this.text.length(); i = i + 1) {
+            string here = this.text.substring(start: i, end: i + part.length());
+            if (here == part) { n = n + 1; }
+        }
+        return n;
+    }
+    public const fn bool has(const ref string part) { return this.text.contains(substring: part); }
+    public const fn const ref VertexLayout reads() { return this.read; }
+    public const fn bool clean() { return this.problems == 0 && this.warnings == 0; }
+}
+fn Written writtenFor(ref MeshStandardMaterial m, const ref VertexLayout layout) {
+    MaterialSettings declared = MaterialSettings.make();
+    m.settings(into: ref declared);
+    NodeBuilder b = NodeBuilder.drawing(settings: give declared, state: m.state(), layout: copy layout);
+    m.shade(builder: ref b);
+    string all = b.wgsl();
+    return Written.of(text: give all, read: b.reads(), problems: b.problems().length(), warnings: b.warnings().length());
+}
+fn DynamicArray<uint32> setsUpTo(uint32 count) {
+    DynamicArray<uint32> sets = DynamicArray.empty();
+    for (uint32 i = 0; i < count; i = i + 1) { sets.add(item: i); }
+    return sets;
+}
+
+unsafe fn void normalMapCases(ref Verdicts found) {
+    {
+        Shared<BufferGeometry> g = squareOf(d: Drawn.make());
+        VertexLayout has = copy g.vertexLayout();
+        uint32 before = g.version();
+        g.deleteAttribute(name: "tangent");
+        VertexLayout without = copy g.vertexLayout();
+        DynamicArray<float32> three = DynamicArray.empty();
+        for (isize i = 0; i < 18; i = i + 1) { three.add(item: 1.0); }
+        g.setAttribute(name: "tangent", attribute: floats(values: give three, size: 3));
+        VertexLayout ofThree = copy g.vertexLayout();
+        DynamicArray<float32> five = DynamicArray.empty();
+        for (isize i = 0; i < 20; i = i + 1) { five.add(item: 1.0); }
+        g.setAttribute(name: "tangent", attribute: floats(values: give five, size: 4));
+        VertexLayout ofFive = copy g.vertexLayout();
+        bool four = has.tangent();
+        bool none = without.tangent();
+        bool of3 = ofThree.tangent();
+        bool of5 = ofFive.tangent();
+        found.add(name: "geometry-buffer: a geometry's layout says it has a `tangent` where that is four values for each vertex, and not once it is taken away, is of three, or is for fewer",
+                  why: four && !none && !of3 && !of5 && g.version() != before ? "" : "with it ${four}, without ${none}, of three ${of3}, for five ${of5}");
+        VertexLayout alike = VertexLayout.withTangent(normal: true, color: false, uvs: setsUpTo(count: 2));
+        found.add(name: "geometry-buffer: two layouts, one with a tangent and one without, are not the same, and a copy of either is",
+                  why: has.sameAs(other: alike) && !has.sameAs(other: without) && !without.sameAs(other: has) ? "" : "they are said otherwise");
+    }
+    {
+        VertexLayout bare = VertexLayout.of(normal: true, color: false, uvs: setsUpTo(count: 2));
+        VertexLayout full = VertexLayout.withTangent(normal: true, color: false, uvs: setsUpTo(count: 2));
+        VertexLayout noNormals = VertexLayout.withTangent(normal: false, color: false, uvs: setsUpTo(count: 2));
+        MeshStandardMaterial plain = MeshStandardMaterial.make();
+        Written plainBare = writtenFor(m: ref plain, layout: bare);
+        Written plainFull = writtenFor(m: ref plain, layout: full);
+        found.add(name: "NodeBuilder: a standard material with no normal map is written the same, byte for byte, over a geometry with tangents and one with none, and takes none",
+                  why: plainBare.wgsl() == plainFull.wgsl() && !plainFull.reads().tangent() && !plainFull.has(part: "tangent") ? "" : "they differ");
+        MeshStandardMaterial bumpy = MeshStandardMaterial.make();
+        bumpy.normalMapMut() = Optional::Some(value: bumps());
+        Written onTangents = writtenFor(m: ref bumpy, layout: full);
+        found.add(name: "NodeBuilder: a normal map over a geometry with tangents takes them after its texture coordinate sets, four values a vertex, and takes no derivative but the normal's, for its roughness",
+                  why: onTangents.reads().tangent() && onTangents.has(part: "@location(3) uv: vec2f, @location(4) tangent: vec4f)")
+                      && onTangents.countOf(part: "dpdx(") == 1 && onTangents.clean() ? "" : "its WGSL is " + onTangents.wgsl());
+        Written estimated = writtenFor(m: ref bumpy, layout: bare);
+        found.add(name: "NodeBuilder: a normal map over a geometry with none takes no tangent, and warns of nothing",
+                  why: !estimated.reads().tangent() && !estimated.has(part: "tangent") && estimated.has(part: "dpdx(") && estimated.clean() ? "" : "its WGSL is " + estimated.wgsl());
+        Written faceless = writtenFor(m: ref bumpy, layout: noNormals);
+        bumpy.flatShadingMut() = true;
+        Written flat = writtenFor(m: ref bumpy, layout: full);
+        found.add(name: "NodeBuilder: a normal map on a surface its material shades flat takes its geometry's tangents and not its normals, and over a geometry with no normals neither, as glTF says",
+                  why: flat.reads().tangent() && !flat.reads().normal() && !faceless.reads().tangent() && flat.clean() && faceless.clean() ? ""
+                      : "flat, " + flat.wgsl() + "; with no normals, " + faceless.wgsl());
+    }
+    {
+        string with = readingTangent(hiding: false, layout: VertexLayout.withTangent(normal: true, color: false, uvs: DynamicArray.empty()));
+        string without = readingTangent(hiding: false, layout: VertexLayout.of(normal: true, color: false, uvs: DynamicArray.empty()));
+        found.add(name: "NodeBuilder: tangentGeometry() takes the geometry's tangent; over one with none it is written as zeros, and warns once",
+                  why: with == "it has it; taken"
+                      && without == "it has none; zeros; a material reads the vertex attribute `tangent`, which a geometry it draws does not have: it reads zeros in its place"
+                      ? "" : "with one, " + with + "; with none, " + without);
+        string hidden = readingTangent(hiding: true, layout: VertexLayout.withTangent(normal: true, color: false, uvs: DynamicArray.empty()));
+        found.add(name: "NodeBuilder: a shader function named `tangent` is refused, since the vertex stage's tangent input would hide it",
+                  why: hidden == "it has it; the shader function `tangent` is a name the compiler writes" ? "" : copy hidden);
+    }
+    {
+        MeshStandardMaterial m = MeshStandardMaterial.make();
+        F32Vec2 one = m.normalScale();
+        found.add(name: "MeshStandardMaterial: no normalMap, no normalNode and a normalScale of 1 and 1 by default, as three.js's",
+                  why: m.normalMap().isNone() && m.normalNode().isNone() && one.x == 1.0 && one.y == 1.0 ? "" : "one is not");
+        MaterialSettings bare = MaterialSettings.make();
+        m.settings(into: ref bare);
+        isize settings = bare.count();
+        uint32 v0 = m.version();
+        uint32 g0 = m.graphVersion();
+        m.normalScaleMut() = F32Vec2.of(x: 2.0, y: -1.0);
+        uint32 v1 = m.version();
+        uint32 g1 = m.graphVersion();
+        m.normalMapMut() = Optional::Some(value: bumps());
+        uint32 v2 = m.version();
+        uint32 g2 = m.graphVersion();
+        MaterialSettings bumpy = MaterialSettings.make();
+        m.settings(into: ref bumpy);
+        string names = "";
+        for (isize i = settings; i < bumpy.count(); i = i + 1) { names = names + bumpy.nameAt(i: i) + " "; }
+        isize textures = bumpy.textureCount();
+        Vec3Node lifted = vec3(x: constant(value: 0.0), y: constant(value: 1.0), z: constant(value: 0.0));
+        m.normalNodeMut() = Optional::Some(value: give lifted);
+        uint32 v3 = m.version();
+        uint32 g3 = m.graphVersion();
+        MaterialSettings replaced = MaterialSettings.make();
+        m.settings(into: ref replaced);
+        isize left = replaced.count();
+        found.add(name: "MeshStandardMaterial: a change of normalScale moves version() alone, of normalMap both, and of normalNode graphVersion() alone",
+                  why: v1 != v0 && g1 == g0 && v2 != v1 && g2 != g1 && v3 == v2 && g3 != g2 ? "" : "versions ${v0} ${v1} ${v2} ${v3}, graphs ${g0} ${g1} ${g2} ${g3}");
+        found.add(name: "MeshStandardMaterial: its normal map declares its scale, its turn, its matrix and its texture, and a normalNode in its place none of them",
+                  why: names == "normalScale normalMapTurn normalMapTransform " && textures == 1 && left == settings && replaced.textureCount() == 0
+                      ? "" : "it declares ${names}and ${textures} texture(s); replaced, ${left} setting(s)");
+    }
+}
+
+// ---- on the GPU ----
+
+comptime isize SHOWN = 18;
+comptime isize LIT = 12;
+
+fn string shownName(isize k) {
+    string s = "with no tangents, scaled";
+    if (k == 0) { s = "on tangents, MikkTSpace's frame: the interpolated normal and tangent as they are, and their cross product"; }
+    if (k == 1) { s = "on tangents whose w is -1, the bitangent on the other side"; }
+    if (k == 2) { s = "on a mirrored mesh's tangents, the mesh's own normal mirrored"; }
+    if (k == 3) { s = "on tangents, on a back face under Side::Double, the front's negated"; }
+    if (k == 4) { s = "on tangents, on a back face under Side::Back, the front's negated"; }
+    if (k == 5) { s = "on tangents, its x halved and its y turned about by its scale"; }
+    if (k == 6) { s = "with no tangents, on normals of +z and coordinates along x and y, the map's own normal"; }
+    if (k == 7) { s = "with no tangents, by the second coordinate set, turned and stretched, over turning normals"; }
+    if (k == 8) { s = "with no tangents, on a mirrored mesh"; }
+    if (k == 9) { s = "with no tangents, on a back face under Side::Double"; }
+    if (k == 10) { s = "with no tangents, on a back face under Side::Back"; }
+    if (k == 11) { s = "on tangents with flatShading on, about the face's normal"; }
+    if (k == 12) { s = "with tangents and no normals, by the coordinates over the face's normal"; }
+    if (k == 13) { s = "with no tangents and flatShading on, on a back face, by the coordinates over the face's normal"; }
+    if (k == 16) { s = "on tangents with flatShading on, on a back face, the front's negated"; }
+    if (k == 17) { s = "on tangents set again after a render of the geometry, w then -1"; }
+    if (k == 14) { s = "with no tangents, where the coordinates do not change, the surface's normal"; }
+    return "normal-maps: " + s;
+}
+fn Drawn shownCase(isize k) {
+    Drawn d = Drawn.make();
+    if (k == 1 || k == 17) { d.w = -1.0; }
+    if (k == 2 || k == 8) { d.stand = Stand::Mirrored; }
+    if (k == 3 || k == 9 || k == 13 || k == 16) { d.stand = Stand::Turned; d.side = Side::Double; }
+    if (k == 4 || k == 10) { d.stand = Stand::Turned; d.side = Side::Back; }
+    if (k == 5 || k == 15) { d.scaleX = 0.5; d.scaleY = -1.5; }
+    if ((k >= 6 && k <= 10) || (k >= 13 && k <= 15)) { d.tangents = false; }
+    if (k == 6) { d.plain = true; }
+    if (k >= 7 && k <= 16) { d.set = 1; }
+    if (k == 11 || k == 13 || k == 16) { d.flat = true; }
+    if (k == 12) { d.normals = false; }
+    if (k == 14) { d.still = true; }
+    return d;
+}
+fn V3 shownWant(isize k) {
+    if (k == 6) { return unit(a: mapped()); }
+    Drawn d = shownCase(k: k);
+    V3 by = mapped();
+    by.x = by.x * cast<float64>(d.scaleX);
+    by.y = by.y * cast<float64>(d.scaleY);
+    return wanted(d: d, by: by, movedU: V3.of(x: 1.0, y: 0.0, z: 0.0), movedV: V3.of(x: 0.0, y: 1.0, z: 0.0));
+}
+
+fn string litName(isize k) {
+    string s = "its normalMap and its normalNode cleared, the surface's own normal";
+    if (k == 0) { s = "a standard material on a geometry with tangents is lit by its normalMap's normal"; }
+    if (k == 1) { s = "...its x and y times normalScale"; }
+    if (k == 2) { s = "...on a geometry with none, by its coordinates"; }
+    if (k == 3) { s = "...by the coordinate set its texture's channel names"; }
+    if (k == 4) { s = "its texture turned, with tangents, the normal turned with the image"; }
+    if (k == 5) { s = "...and with none, the same"; }
+    if (k == 6) { s = "its texture turned and mirrored, with tangents"; }
+    if (k == 7) { s = "...and with none, the same"; }
+    if (k == 8) { s = "its texture turned, its rows not flipped, on glTF's tangents, whose bitangent is up the image"; }
+    if (k == 9) { s = "its texture stretched and turned, with tangents, x along the way the image's u grows and y at a right angle"; }
+    if (k == 10) { s = "its normalNode, in world space, in place of its normalMap"; }
+    return "normal-maps: " + s;
+}
+comptime float64 SPUN = 0.5;
+fn Drawn litCase(isize k) {
+    Drawn d = Drawn.make();
+    d.plain = k >= 4;
+    if (k == 2 || k == 3 || k == 5 || k == 7) { d.tangents = false; }
+    if (k == 3) { d.set = 1; }
+    if (k == 1) { d.scaleX = 0.5; d.scaleY = -1.5; }
+    if (k == 8) { d.w = -1.0; }
+    return d;
+}
+fn V3 litWant(isize k) {
+    Drawn d = litCase(k: k);
+    V3 by = bumped();
+    by.x = by.x * cast<float64>(d.scaleX);
+    by.y = by.y * cast<float64>(d.scaleY);
+    V3 along = V3.of(x: 1.0, y: 0.0, z: 0.0);
+    V3 up = V3.of(x: 0.0, y: 1.0, z: 0.0);
+    float64 c = cos(x: SPUN);
+    float64 s = sin(x: SPUN);
+    if (k <= 3) { return wanted(d: d, by: by, movedU: along, movedV: up); }
+    // the square's u and v are its x and y, so its image lies turned by the matrix's inverse: three.js's rotation takes
+    // (u, v) to (c u + s v, -s u + c v), so the image's u grows along (c, s) and its v along (-s, c)
+    V3 outward = V3.of(x: 0.0, y: 0.0, z: 1.0);
+    if (k == 4 || k == 5) { return framed(t: V3.of(x: c, y: s, z: 0.0), b: V3.of(x: -s, y: c, z: 0.0), n: outward, by: by); }
+    // ...its u then negated
+    if (k == 6 || k == 7) { return framed(t: V3.of(x: -c, y: -s, z: 0.0), b: V3.of(x: -s, y: c, z: 0.0), n: outward, by: by); }
+    // ...and with its rows not flipped, the image's top the way v falls
+    if (k == 8) { return framed(t: V3.of(x: c, y: s, z: 0.0), b: V3.of(x: s, y: -c, z: 0.0), n: outward, by: by); }
+    if (k == 9) {
+        // (u, v) to (c u + 3 s v, -s u + 3 c v): the image's v stands still along (3 c, s)
+        V3 grows = unit(a: V3.of(x: 3.0 * c, y: s, z: 0.0));
+        return framed(t: grows, b: V3.of(x: -grows.y, y: grows.x, z: 0.0), n: outward, by: by);
+    }
+    if (k == 10) { return unit(a: V3.of(x: 0.3, y: -0.2, z: 0.9)); }
+    return outward;
+}
+
+type resource NormalMapRun {
+    isize at = -1;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Shared<RenderTarget>> target = Optional::None;
+    Optional<Shared<PerspectiveCamera>> camera = Optional::None;
+    Optional<PixelRead> reading = Optional::None;
+    DynamicArray<uint16> table;
+
+    public ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        this.table = dfgTable();
+    }
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    // Case `k`'s square, standing as it says, drawn with `material`.
+    unsafe fn Shared<Mesh> placed(Drawn d, Shared<Material> material) {
+        Shared<Mesh> square = new Mesh.make(geometry: squareOf(d: d), material: give material);
+        square.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 0.5);
+        if (d.stand == Stand::Mirrored) { square.scaleMut() = F32Vec3.of(x: -1.0, y: 1.0, z: 1.0); }
+        if (d.stand == Stand::Turned) { square.rotateY(rad: radians(deg: 180.0)); }
+        return square;
+    }
+    // `square`, which stands as `d` says, rendered in `scene` on other tangents, its own then set again.
+    unsafe fn void drawnBefore(Drawn d, Shared<Mesh> square, Shared<Scene> scene) {
+        Drawn other = d;
+        other.plain = true;
+        other.w = -d.w;
+        Shared<Geometry> g = square.geometry();
+        g.buffersMut().setAttribute(name: "tangent", attribute: tangentsOf(d: other));
+        match (this.renderer) {
+            case Some(value: r): { match (this.camera) { case Some(value: c): { r.render(scene: copy scene, camera: copy c); } case None: { } }; }
+            case None: { }
+        };
+        g.buffersMut().setAttribute(name: "tangent", attribute: tangentsOf(d: d));
+    }
+    unsafe fn Shared<Scene> sceneOf(isize k) {
+        Shared<Scene> s = new Scene.make();
+        if (k < SHOWN) {
+            Drawn d = shownCase(k: k);
+            Shared<ShowNormal> shown = new ShowNormal.make(d: d);
+            Shared<Mesh> square = this.placed(d: d, material: give shown);
+            s.add(object: copy square);
+            if (k == 17) { this.drawnBefore(d: d, square: copy square, scene: copy s); }
+            return s;
+        }
+        isize l = k - SHOWN;
+        Drawn d = litCase(k: l);
+        Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
+        if (l < LIT - 1) {
+            Shared<Texture> t = bumps();
+            t.channelMut() = d.set;
+            if (l >= 4 && l <= 9) { t.rotationMut() = cast<float32>(SPUN); }
+            if (l == 6 || l == 7) { t.repeatMut() = F32Vec2.of(x: -1.0, y: 1.0); }
+            if (l == 8) { t.flipYMut() = false; }
+            if (l == 9) {
+                // stretched, then turned, as a glTF transform may be: (u, v) to (c u + 3 s v, -s u + 3 c v)
+                float32 kc = cast<float32>(cos(x: SPUN));
+                float32 ks = cast<float32>(sin(x: SPUN));
+                t.matrixAutoUpdateMut() = false;
+                t.matrixMut() = F32Mat3.fromCols(c0: F32Vec3.of(x: kc, y: -ks, z: 0.0), c1: F32Vec3.of(x: 3.0 * ks, y: 3.0 * kc, z: 0.0),
+                                                 c2: F32Vec3.of(x: 0.0, y: 0.0, z: 1.0));
+            }
+            m.normalMapMut() = Optional::Some(value: give t);
+            m.normalScaleMut() = F32Vec2.of(x: d.scaleX, y: d.scaleY);
+        }
+        if (l == 10) {
+            V3 n = litWant(k: l);
+            Vec3Node own = vec3(x: constant(value: cast<float32>(n.x)), y: constant(value: cast<float32>(n.y)), z: constant(value: cast<float32>(n.z)));
+            m.normalNodeMut() = Optional::Some(value: give own);
+        }
+        s.add(object: this.placed(d: d, material: m));
+        Shared<DirectionalLight> sun = new DirectionalLight.make();
+        sun.positionMut() = F32Vec3.of(x: 1.0, y: 2.0, z: 3.0);
+        sun.intensityMut() = 2.0;
+        s.add(object: sun);
+        return s;
+    }
+    const fn uint32 want(isize k) {
+        if (k < SHOWN) {
+            V3 n = shownWant(k: k);
+            return storedAs(r: n.x * 0.5 + 0.5, g: n.y * 0.5 + 0.5, b: n.z * 0.5 + 0.5);
+        }
+        V3 n = litWant(k: k - SHOWN);
+        Lighting lights = Lighting.make();
+        lights.sun(x: 1.0, y: 2.0, z: 3.0, hex: 0xffffff, intensity: 2.0);
+        V3 hit = seenAt(tx: WIDE / 2, ty: HIGH / 2);
+        float64 c = lights.seen(table: this.table, c: 0, nx: n.x, ny: n.y, nz: n.z, px: hit.x, py: hit.y, pz: 0.5, ex: 0.3, ey: 0.2, ez: 4.0);
+        return storedAs(r: c, g: c, b: c);
+    }
+
+    unsafe fn void draw() {
+        this.began = monotonicNow();
+        Shared<Scene> s = this.sceneOf(k: this.at);
+        match (this.renderer) {
+            case Some(value: r): {
+                match (this.camera) { case Some(value: c): { r.render(scene: s, camera: copy c); } case None: { } };
+                match (this.target) { case Some(value: t): { this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy t)); } case None: { } };
+            }
+            case None: { }
+        };
+    }
+
+    public unsafe fn bool step() {
+        if (this.at < 0) {
+            Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+            r.clearColorMut() = Color.fromHex(hex: 0x000000);
+            Shared<RenderTarget> t = new RenderTarget.make(width: WIDE, height: HIGH);
+            Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+            cam.toneMappingMut() = ToneMapping::None;
+            cam.positionMut() = F32Vec3.of(x: 0.3, y: 0.2, z: 4.0);
+            cam.targetMut() = Optional::Some(value: copy t);
+            this.renderer = Optional::Some(value: give r);
+            this.target = Optional::Some(value: give t);
+            this.camera = Optional::Some(value: give cam);
+            this.at = 0;
+            this.draw();
+            return false;
+        }
+        PixelStatus s = match (this.reading) {
+            case Some(value: r): r.poll();
+            case None: PixelStatus::Failed(error: GpuError::Refused(words: "no read was started"));
+        };
+        string why = "";
+        match (give s) {
+            case Ready(image: img): {
+                uint32 got = 0;
+                borrow img.samples8() as px {
+                    isize i = (cast<isize>(HIGH / 2) * cast<isize>(WIDE) + cast<isize>(WIDE / 2)) * 4;
+                    got = (cast<uint32>(px[i]) << 16) | (cast<uint32>(px[i + 1]) << 8) | cast<uint32>(px[i + 2]);
+                }
+                why = nearTo(got: got, want: this.want(k: this.at));
+            }
+            case Failed(error: e): { why = "the read failed: " + e.message(); }
+            case Pending: {
+                if (this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+                why = "the read was still pending after ${SETTLE_MS} ms";
+            }
+        };
+        this.reading = Optional::None;
+        string name = this.at < SHOWN ? shownName(k: this.at) : litName(k: this.at - SHOWN);
+        this.found.add(name: give name, why: give why);
+        this.at = this.at + 1;
+        if (this.at < SHOWN + LIT) { this.draw(); return false; }
+        DeviceErrors errs = this.device.takeErrors();
+        isize nerr = errs.reports().length();
+        string firstError = nerr > 0 ? errs.reports()[0].message() : "";
+        this.found.add(name: "normal-maps: the run's frames raise no WebGPU error",
+                       why: errs.isEmpty() ? "" : "the channel holds ${nerr} error(s), the first: " + firstError);
+        this.renderer = Optional::None;
+        return true;
+    }
+}

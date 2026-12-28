@@ -14,6 +14,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   surface's normals turn within a pixel to its roughness, r187's `getGeometryRoughness`, so a highlight narrower than a
   pixel is spread to one, where it would flicker as it moved. A flat face is drawn as before.
 - **Added: `cameraViewMatrix()`,** TSL's, world space to the camera's view space, read by a material's nodes.
+- **Added: normal maps** (GFX-2; kyoten's rendering.md § Decided, 2026-12-28). `MeshStandardMaterial` has three.js's
+  `normalMap`, `normalScale` and `normalNode`, its node in world space, where three.js's is in view space. Over a
+  geometry with a `tangent` it is drawn in MikkTSpace's frame, as glTF says and tools bake; over one with none, by
+  three.js r187's estimate from the map's own coordinates. Two things differ from r187 where it draws a baked map wrong:
+  the frame is not made of length 1 before the map is read, and a texture's transform turns the normal with its image.
+  A material's nodes have `normalMap(map:, scale:, coordinates:)`, `tangentGeometry()` and `negateOnBackSide(v:)`.
+- **Added: a geometry's `tangent` is drawn,** four values a vertex, and `VertexLayout` says so: `tangent()`, and
+  `VertexLayout.withTangent(normal:, color:, uvs:)`.
 
 ## [0.2.0] — 2026-12-28
 

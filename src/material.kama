@@ -7,11 +7,11 @@
 // its settings are declared apart from its nodes, so writing them after a change builds no node.
 
 import {
-    std::collections::DynamicArray,
+    std::collections::DynamicArray, std::math::F32Vec2, std::math::F32Mat3, std::math::sqrt as squareRoot,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::BufferBinding,
     gpu::BindGroup, gpu::BindGroupDescriptor, gpu::BindGroupLayout, gpu::BindingResource, gpu::TextureView, gpu::Sampler,
     Color, Renderer, MaterialSettings, NodeBuilder, Vec2Node, Vec3Node, Vec4Node, Mat3Node, FloatNode, vec3, vec4, constant, normalWorld,
-    lit, IndirectInputs, vertexColor, VertexLayout, PhysicalLightingModel, Texture, texture, uv,
+    lit, IndirectInputs, vertexColor, VertexLayout, PhysicalLightingModel, Texture, texture, uv, tangentSpaceNormal,
     MemoryKind, MemoryUse, GpuMemory,
 };
 export { Material, MaterialGpu, MaterialState, MeshBasicMaterial, MeshStandardMaterial, Side };
@@ -403,8 +403,9 @@ fn Vec3Node tinted(ref NodeBuilder builder, Vec3Node colour, MaterialState state
 }
 
 // A material's occlusion, how much of the indirect light reaches the surface: the program's `own` node when it set one,
-// else its occlusion map's red less 1, times `aoMapIntensity` read from its settings, plus 1, at `mapUv`, as three.js r187's `materialAO` (`MaterialNode.js:420-424`) and `NodeMaterial.setupAmbientOcclusion`
-// (:1056-1078); None where it has neither, which leaves it at 1.
+// else its occlusion map's red less 1, times `aoMapIntensity` read from its settings, plus 1, at `mapUv`, as three.js
+// r187's `materialAO` (`MaterialNode.js:420-424`) and `NodeMaterial.setupAmbientOcclusion` (:1056-1078); None where it
+// has neither, which leaves it at 1.
 fn Optional<FloatNode> occluded(ref NodeBuilder builder, Optional<FloatNode> own,
                                const ref Optional<Shared<Texture>> map) {
     match (own) { case Some(value: node): { return Optional::Some(value: copy node); } case None: { } };
@@ -413,6 +414,45 @@ fn Optional<FloatNode> occluded(ref NodeBuilder builder, Optional<FloatNode> own
     Vec3Node rgb = texel.xyz();
     FloatNode intensity = builder.uniformFloat(name: "aoMapIntensity");
     return Optional::Some(value: (rgb.x() - 1.0) * intensity + 1.0);
+}
+
+// The settings a normal map drawn with its `scale` takes beside its texture's: `normalScale`, its x and y with z 1, and
+// `normalMapTurn`, how its image lies on the vertices' tangents once its texture's matrix has moved the coordinates
+// they were made for: the cosine and the sine of the turn from the vertices' tangent to the way u grows on the image, and
+// 1, or -1 where the matrix mirrors it. A tangent is the coordinates' own, so an image turned on them would light as if
+// it had not been. Khronos' renderer measures the turn on the surface at each pixel (`material_info.glsl`,
+// `getTangentFrame`); here it is worked once, from the matrix, exact where the coordinates are laid with no stretch, as
+// the bitangent, at a right angle to the tangent, takes them to be. three.js r187 does not turn them.
+fn void declareNormalScale(ref MaterialSettings into, const ref F32Vec2 scale, const ref Texture map) {
+    into.addVec3(name: "normalScale", x: scale.x, y: scale.y, z: 1.0);
+    F32Mat3 m = map.drawnMatrix();
+    // the image's v as the coordinates' u grows, and as their v does
+    float32 byU = m.get(c: 0, r: 1);
+    float32 byV = m.get(c: 1, r: 1);
+    float32 det = m.get(c: 0, r: 0) * byV - m.get(c: 1, r: 0) * byU;
+    float32 length = squareRoot(x: byU * byU + byV * byV);
+    // the image's top is towards v = 1 where its rows are flipped, three.js's way, and towards v = 0 where not, glTF's
+    float32 up = map.flipY() ? 1.0 : -1.0;
+    float32 side = det < 0.0 ? -1.0 : 1.0;
+    if (length > 0.0) { into.addVec3(name: "normalMapTurn", x: side * byV / length, y: -side * byU * up / length, z: side); }
+    else { into.addVec3(name: "normalMapTurn", x: 1.0, y: 0.0, z: 1.0); }
+}
+
+// The normal a surface is lit by, in world space: the program's `own` node when it set one, else its normal map's, in
+// tangent space, its x and y times `normalScale` read from its settings, at `mapUv`, as three.js r187's `materialNormal`
+// (`MaterialNode.js`: `normalMap( this.getTexture( 'normal' ), this.getCache( 'normalScale', 'vec2' ) )`); else the
+// surface's.
+fn Vec3Node shadedNormal(ref NodeBuilder builder, Optional<Vec3Node> own, const ref Optional<Shared<Texture>> map) {
+    match (own) { case Some(value: node): { return copy node; } case None: { } };
+    if (map.isNone()) { return normalWorld(); }
+    Vec2Node at = mapUv(builder: ref builder, name: "normalMap", map: map);
+    Vec4Node texel = texture(name: "normalMap", at: copy at);
+    Vec3Node held = (texel.xyz() * 2.0 - 1.0) * builder.uniformVec3(name: "normalScale");
+    // on the vertices' tangents, turned as its texture's matrix turns the image; the estimate reads the coordinates moved
+    Vec3Node turn = builder.uniformVec3(name: "normalMapTurn");
+    FloatNode y = held.y() * turn.z();
+    Vec3Node turned = vec3(x: held.x() * turn.x() - y * turn.y(), y: held.x() * turn.y() + y * turn.x(), z: held.z());
+    return tangentSpaceNormal(byTangent: turned, byEstimate: held, coordinates: at);
 }
 
 // The light a standard material gives off: the program's `own` node when it set one, else emissive × emissiveIntensity
@@ -452,6 +492,9 @@ type resource MeshStandardMaterial implements Material {
     Optional<Vec3Node> tintNode = Optional::None;
     Optional<FloatNode> roughNode = Optional::None;
     Optional<FloatNode> metalNode = Optional::None;
+    Optional<Shared<Texture>> bumps = Optional::None;
+    F32Vec2 bumpScale = F32Vec2.one();
+    Optional<Vec3Node> bumpNode = Optional::None;
     MaterialState drawn = MaterialState.defaults();
     uint32 changes = 0;
     uint32 graphs = 0;
@@ -530,6 +573,26 @@ type resource MeshStandardMaterial implements Material {
     // `aoNode`.
     public const fn Optional<FloatNode> aoNode() { return copy this.occlusionNode; }
     public fn ref Optional<FloatNode> aoNodeMut() { this.graphs = this.graphs + 1; return this.occlusionNode; }
+    // Its normal map, as three.js's `normalMap`: sampled at the geometry's `uv`, its red, green and blue the normal it
+    // gives the surface there, 0 to 1 for -1 to 1, x along the way u grows, y along the way v does and z out of the
+    // surface; None by default, and a `normalNode` takes the place of it. It is laid on the vertices' `tangent`s where the
+    // geometry has them, as MikkTSpace says, and else by how its coordinates change across the screen (`normalMap`,
+    // nodes.kama). A normal map's `colorSpace` is `ColorSpace::None`, as three.js's loaders set it. A change compiles it
+    // again, as `map`'s does.
+    public const fn Optional<Shared<Texture>> normalMap() { return copy this.bumps; }
+    public fn ref Optional<Shared<Texture>> normalMapMut() {
+        this.changes = this.changes + 1;
+        this.graphs = this.graphs + 1;
+        return this.bumps;
+    }
+    // How strongly its normal map tilts the surface along x and along y, as three.js's `normalScale`: 1 and 1 by
+    // default, and a negative y for a map whose green points down its image.
+    public const fn F32Vec2 normalScale() { return this.bumpScale; }
+    public fn ref F32Vec2 normalScaleMut() { this.changes = this.changes + 1; return this.bumpScale; }
+    // A node of the program's giving the normal it is lit by, in place of its `normalMap`, as three.js's `normalNode`: in
+    // world space, as this renderer lights, where three.js's is in view space, and of length 1.
+    public const fn Optional<Vec3Node> normalNode() { return copy this.bumpNode; }
+    public fn ref Optional<Vec3Node> normalNodeMut() { this.graphs = this.graphs + 1; return this.bumpNode; }
     // A node of the program's giving the light it gives off, in place of emissive × emissiveIntensity, as three.js's
     // `emissiveNode`; `None` gives the values back.
     public const fn Optional<Vec3Node> emissiveNode() { return copy this.glowNode; }
@@ -564,7 +627,7 @@ type resource MeshStandardMaterial implements Material {
     // Its five values, linear, in three.js's order: 48 bytes by WGSL's uniform rules, and its `aoMapIntensity` after
     // them where its `aoMap` is drawn; then its maps where it has them and no slot's node takes their place, in the
     // order three.js r187 builds them (`NodeMaterial.js:527-529`, `MeshStandardNodeMaterial.js:149-162`): `map`,
-    // `aoMap`, `metalnessMap`, `roughnessMap` and `emissiveMap`.
+    // `aoMap`, `metalnessMap`, `roughnessMap`, `normalMap` and `emissiveMap`; the normal map's scale and turn before them.
     public fn void settings(ref MaterialSettings into) {
         into.addColor(name: "color", value: this.tint);
         into.addFloat(name: "roughness", value: this.rough);
@@ -574,18 +637,23 @@ type resource MeshStandardMaterial implements Material {
         if (this.occlusionNode.isNone() && this.occlusionMap.isSome()) {
             into.addFloat(name: "aoMapIntensity", value: this.occlusionIntensity);
         }
+        if (this.bumpNode.isNone()) {
+            match (this.bumps) { case Some(value: t): { declareNormalScale(into: ref into, scale: this.bumpScale, map: t.deref()); } case None: { } };
+        }
         if (this.tintNode.isNone()) { declareMap(into: ref into, map: ref this.colorMap); }
         if (this.occlusionNode.isNone()) { declared(into: ref into, name: "aoMap", map: ref this.occlusionMap); }
         if (this.metalNode.isNone()) { declared(into: ref into, name: "metalnessMap", map: ref this.metalMap); }
         if (this.roughNode.isNone()) { declared(into: ref into, name: "roughnessMap", map: ref this.roughMap); }
+        if (this.bumpNode.isNone()) { declared(into: ref into, name: "normalMap", map: ref this.bumps); }
         if (this.glowNode.isNone()) { declared(into: ref into, name: "emissiveMap", map: ref this.glowMap); }
     }
     // As three.js r187's `MeshStandardNodeMaterial`: its colour, roughness and metalness, each its slot's node or its
     // setting, the colour times its map's, the two of them a `colorNode`'s place, times the vertex's where it takes
     // vertex colours; the roughness times its map's green and the metalness times its map's blue, as r187's
-    // `MaterialNode`, each slot's node in the place of its value and its map; lit by the physical model at the
-    // surface's normal in world space, its indirect light occluded by its `aoMap` or `aoNode`, plus its emissive times
-    // its emissive map's colour, an `emissiveNode` in the place of the three, opaque.
+    // `MaterialNode`, each slot's node in the place of its value and its map; lit by the physical model at its normal
+    // map's normal or its `normalNode`, else the surface's, in world space, its indirect light occluded by its `aoMap`
+    // or `aoNode`, plus its emissive times its emissive map's colour, an `emissiveNode` in the place of the three,
+    // opaque.
     public fn void shade(ref NodeBuilder builder) {
         Vec3Node own = match (this.tintNode) {
             case Some(value: n): copy n;
@@ -603,7 +671,7 @@ type resource MeshStandardMaterial implements Material {
                               component: 2);
         };
         PhysicalLightingModel model = PhysicalLightingModel.make(diffuseColor: colour, roughness: roughness, metalness: metalness,
-                                                                 normal: normalWorld());
+                                                                 normal: shadedNormal(builder: ref builder, own: copy this.bumpNode, map: this.bumps));
         IndirectInputs inputs = IndirectInputs.make();
         Optional<FloatNode> ao = occluded(builder: ref builder, own: copy this.occlusionNode, map: this.occlusionMap);
         match (give ao) { case Some(value: o): { inputs.occlusionMut() = give o; } case None: { } };

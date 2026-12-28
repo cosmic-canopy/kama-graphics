@@ -7,6 +7,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [0.2.0] — 2026-12-28
 
+**What a program written on 0.1.0 changes:**
+
+- `light.targetMut() = p` is `light.aimMut() = LightAim::AtPoint(target: p)`, and `target()` is `aim()`;
+- `renderViews(views:)` and `compileViews(views:)` take their views by `ref`;
+- a lighting model's `indirect(irradiance:)` is `indirect(inputs:)`, and `lit(model:)` is `lit(model:, inputs:)`, each
+  taking an `IndirectInputs`;
+- a material of its own writes `settings(into:)` as `fn`, not `const fn`.
+
 - **Added: `GLTFDocument.nodes()`, `scenes()` and `defaultScene()`, a model's nodes read with no GPU** (GFX-25; kyoten's
   components.md § Decided, 2026-12-28, questions 53 and 54). A `GLTFNode` gives its name as the file writes it, its
   parent and children, the mesh, camera, light and skin it names, and where it is, as `parse` places the object it

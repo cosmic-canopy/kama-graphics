@@ -11,7 +11,7 @@ import {
     std::math::F32Vec2, std::math::F32Vec3, std::math::sqrt,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::IndexFormat,
     graphics::attributes::uvSetOf, graphics::attributes::uvName,
-    Renderer,
+    Renderer, MemoryKind, MemoryUse, GpuMemory,
 };
 export {
     Geometry, BufferGeometry, BufferAttribute, AttributeArray, GeometryError, BoxGeometry, GeometryGroup, VertexLayout,
@@ -255,8 +255,9 @@ type resource GeometryGpu {
     DynamicArray<Optional<Buffer>> colorBuffers;
     DynamicArray<DynamicArray<Buffer>> uvBuffers;
     DynamicArray<Buffer> indexBuffers;
+    DynamicArray<MemoryUse> uses;   // the geometry and each of those buffers, counted
 
-    friend BufferGeometry[devices, written, positionBuffers, normalBuffers, colorBuffers, uvBuffers, indexBuffers];
+    friend BufferGeometry[devices, written, positionBuffers, normalBuffers, colorBuffers, uvBuffers, indexBuffers, uses];
 
     public unsafe ctor make() {
         this.devices = DynamicArray.empty();
@@ -266,6 +267,7 @@ type resource GeometryGpu {
         this.colorBuffers = DynamicArray.empty();
         this.uvBuffers = DynamicArray.empty();
         this.indexBuffers = DynamicArray.empty();
+        this.uses = DynamicArray.empty();
     }
 }
 
@@ -543,37 +545,48 @@ type resource BufferGeometry implements Geometry {
 
     // Its buffers on `device`, made the first time and written again once it has changed: the positions, the normals
     // and the colours where its layout has them, each of its texture coordinate sets, and the index at 16 bits where it
-    // fits.
-    unsafe fn isize entryOn(ref Device device, ref Queue queue) {
+    // fits; each counted by `memory` as it is made.
+    unsafe fn isize entryOn(ref Device device, ref Queue queue, ref GpuMemory memory) {
         UnsafePtr at = device.raw();
         isize found = -1;
         for (isize i = 0; i < this.gpu.devices.length(); i = i + 1) { if (this.gpu.devices[i] == at) { found = i; } }
         if (found >= 0 && this.gpu.written[found] == this.changes) { return found; }
+        MemoryUse held = memory.nothing();
+        held.add(kind: MemoryKind::Geometry, bytes: 0);
         Buffer p = holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "position", size: 3),
                            usage: BufferUsage::Vertex, name: "a geometry's positions");
+        held.addBuffer(kind: MemoryKind::Attribute, buffer: p);
         Optional<Buffer> n = Optional::None;
         if (this.laidOut.normal()) {
-            n = Optional::Some(value: holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "normal", size: 3),
-                                              usage: BufferUsage::Vertex, name: "a geometry's normals"));
+            Buffer made = holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: "normal", size: 3),
+                                  usage: BufferUsage::Vertex, name: "a geometry's normals");
+            held.addBuffer(kind: MemoryKind::Attribute, buffer: made);
+            n = Optional::Some(value: give made);
         }
         Optional<Buffer> c = Optional::None;
         if (this.laidOut.color()) {
-            c = Optional::Some(value: holding(device: ref device, queue: ref queue, bytes: this.colorBytes(),
-                                              usage: BufferUsage::Vertex, name: "a geometry's colours"));
+            Buffer made = holding(device: ref device, queue: ref queue, bytes: this.colorBytes(),
+                                  usage: BufferUsage::Vertex, name: "a geometry's colours");
+            held.addBuffer(kind: MemoryKind::Attribute, buffer: made);
+            c = Optional::Some(value: give made);
         }
         DynamicArray<Buffer> u = DynamicArray.empty();
         for (isize s = 0; s < this.laidOut.uvSets().length(); s = s + 1) {
-            u.add(item: holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: uvName(set: this.laidOut.uvSets()[s]), size: 2),
-                                usage: BufferUsage::Vertex, name: "a geometry's uvs"));
+            Buffer made = holding(device: ref device, queue: ref queue, bytes: this.vertexBytes(name: uvName(set: this.laidOut.uvSets()[s]), size: 2),
+                                  usage: BufferUsage::Vertex, name: "a geometry's uvs");
+            held.addBuffer(kind: MemoryKind::Attribute, buffer: made);
+            u.add(item: give made);
         }
         Buffer x = holding(device: ref device, queue: ref queue, bytes: this.indexBytes(), usage: BufferUsage::Index,
                            name: "a geometry's index");
+        held.addBuffer(kind: MemoryKind::Index, buffer: x);
         if (found >= 0) {
             this.gpu.positionBuffers[found] = give p;
             this.gpu.normalBuffers[found] = give n;
             this.gpu.colorBuffers[found] = give c;
             this.gpu.uvBuffers[found] = give u;
             this.gpu.indexBuffers[found] = give x;
+            this.gpu.uses[found] = give held;
             this.gpu.written[found] = this.changes;
             return found;
         }
@@ -584,31 +597,32 @@ type resource BufferGeometry implements Geometry {
         this.gpu.colorBuffers.add(item: give c);
         this.gpu.uvBuffers.add(item: give u);
         this.gpu.indexBuffers.add(item: give x);
+        this.gpu.uses.add(item: give held);
         return this.gpu.devices.length() - 1;
     }
-    unsafe fn Buffer positionsOn(ref Device device, ref Queue queue) {
-        isize i = this.entryOn(device: ref device, queue: ref queue);
+    unsafe fn Buffer positionsOn(ref Device device, ref Queue queue, ref GpuMemory memory) {
+        isize i = this.entryOn(device: ref device, queue: ref queue, memory: ref memory);
         return copy this.gpu.positionBuffers[i];
     }
     // Its normals' buffer and its colours', each None where its layout has none, and the buffer of its texture
     // coordinate set `set`, None where its layout has no such set.
-    unsafe fn Optional<Buffer> normalsOn(ref Device device, ref Queue queue) {
-        isize i = this.entryOn(device: ref device, queue: ref queue);
+    unsafe fn Optional<Buffer> normalsOn(ref Device device, ref Queue queue, ref GpuMemory memory) {
+        isize i = this.entryOn(device: ref device, queue: ref queue, memory: ref memory);
         return copy this.gpu.normalBuffers[i];
     }
-    unsafe fn Optional<Buffer> colorsOn(ref Device device, ref Queue queue) {
-        isize i = this.entryOn(device: ref device, queue: ref queue);
+    unsafe fn Optional<Buffer> colorsOn(ref Device device, ref Queue queue, ref GpuMemory memory) {
+        isize i = this.entryOn(device: ref device, queue: ref queue, memory: ref memory);
         return copy this.gpu.colorBuffers[i];
     }
-    unsafe fn Optional<Buffer> uvsOn(uint32 set, ref Device device, ref Queue queue) {
-        isize i = this.entryOn(device: ref device, queue: ref queue);
+    unsafe fn Optional<Buffer> uvsOn(uint32 set, ref Device device, ref Queue queue, ref GpuMemory memory) {
+        isize i = this.entryOn(device: ref device, queue: ref queue, memory: ref memory);
         for (isize s = 0; s < this.laidOut.uvSets().length(); s = s + 1) {
             if (this.laidOut.uvSets()[s] == set) { return Optional::Some(value: copy this.gpu.uvBuffers[i][s]); }
         }
         return Optional::None;
     }
-    unsafe fn Buffer indicesOn(ref Device device, ref Queue queue) {
-        isize i = this.entryOn(device: ref device, queue: ref queue);
+    unsafe fn Buffer indicesOn(ref Device device, ref Queue queue, ref GpuMemory memory) {
+        isize i = this.entryOn(device: ref device, queue: ref queue, memory: ref memory);
         return copy this.gpu.indexBuffers[i];
     }
     const fn IndexFormat indexFormat() { return this.shortIndex() ? IndexFormat::Uint16 : IndexFormat::Uint32; }

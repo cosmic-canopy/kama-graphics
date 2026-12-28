@@ -1,0 +1,516 @@
+// What a renderer holds on the GPU, `Renderer.memory()` (kyoten's rendering.md § Decided, 2026-12-28), as three.js r187's
+// `info.memory`. On the device the check opened, every pipeline made during its render (`WhileCompiling::Wait`), so each
+// count is exact at once and none waits on the leg's compiler but the scatter's:
+// - before a render, the DFG table alone; after the first, each kind, to the byte; and after a hundred more, the same;
+// - a mesh moved: the scatter's one write, once, and nothing more however long it moves;
+// - a material's settings grown by a map set after a render, and shrunk again; its values changed; a geometry's
+//   attributes changed, added and taken away; an image given, a larger one, one of three levels, one no power of two;
+// - a mesh, its geometry and its material let go; a target let go; its samples a texel changed; the textures of a view
+//   over part of a target, let go three renders after its last;
+// - a read, until it is dropped; a refused material, whose program is not held; and a second renderer on the device,
+//   which counts what it uploaded itself.
+
+import {
+    std::collections::DynamicArray, std::collections::FixedArray, std::memory::Shared,
+    std::math::F32Vec2, std::math::F32Vec3, std::math::radians, std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue,
+    image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace as ImageColorSpace,
+    graphics::Renderer, graphics::MemoryInfo, graphics::RenderTarget, graphics::Scene, graphics::Mesh, graphics::View,
+    graphics::ViewRect, graphics::Color, graphics::PerspectiveCamera, graphics::ToneMapping, graphics::MeshBasicMaterial,
+    graphics::BoxGeometry, graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError, graphics::Geometry,
+    graphics::Texture, graphics::TextureSource, graphics::MinificationTextureFilter, graphics::Antialiasing, graphics::WhileCompiling,
+    graphics::PixelRead, graphics::DirectionalLight, graphics::TargetFormat, graphics::CompileRequest,
+    graphics::CompileStatus,
+    gpuResolved, Verdicts, Overflowing,
+};
+export { memoryCases, MemoryRun, memoryDiffers };
+
+comptime int64 PATIENCE_MS = 20000;
+comptime uint32 EDGE = 32;
+
+fn void part(ref string into, string name, int64 got, int64 want) {
+    if (got != want) { into = into + name + " ${got}, not ${want}; "; }
+}
+
+// "" when `got` is `want`; else each field that is not.
+fn string memoryDiffers(MemoryInfo got, MemoryInfo want) {
+    string s = "";
+    part(into: ref s, name: "attributes", got: cast<int64>(got.attributes), want: cast<int64>(want.attributes));
+    part(into: ref s, name: "attributesSize", got: got.attributesSize, want: want.attributesSize);
+    part(into: ref s, name: "indexAttributes", got: cast<int64>(got.indexAttributes), want: cast<int64>(want.indexAttributes));
+    part(into: ref s, name: "indexAttributesSize", got: got.indexAttributesSize, want: want.indexAttributesSize);
+    part(into: ref s, name: "storageAttributes", got: cast<int64>(got.storageAttributes), want: cast<int64>(want.storageAttributes));
+    part(into: ref s, name: "storageAttributesSize", got: got.storageAttributesSize, want: want.storageAttributesSize);
+    part(into: ref s, name: "uniformBuffers", got: cast<int64>(got.uniformBuffers), want: cast<int64>(want.uniformBuffers));
+    part(into: ref s, name: "uniformBuffersSize", got: got.uniformBuffersSize, want: want.uniformBuffersSize);
+    part(into: ref s, name: "textures", got: cast<int64>(got.textures), want: cast<int64>(want.textures));
+    part(into: ref s, name: "texturesSize", got: got.texturesSize, want: want.texturesSize);
+    part(into: ref s, name: "readbackBuffers", got: cast<int64>(got.readbackBuffers), want: cast<int64>(want.readbackBuffers));
+    part(into: ref s, name: "readbackBuffersSize", got: got.readbackBuffersSize, want: want.readbackBuffersSize);
+    part(into: ref s, name: "programs", got: cast<int64>(got.programs), want: cast<int64>(want.programs));
+    part(into: ref s, name: "programsSize", got: got.programsSize, want: want.programsSize);
+    part(into: ref s, name: "geometries", got: cast<int64>(got.geometries), want: cast<int64>(want.geometries));
+    part(into: ref s, name: "renderTargets", got: cast<int64>(got.renderTargets), want: cast<int64>(want.renderTargets));
+    part(into: ref s, name: "total", got: got.total, want: want.total);
+    // the fields are compared one by one above, so equals() is held to them
+    if ((got == want) != s.isEmpty()) { s = s + "equals() says otherwise; "; }
+    return s;
+}
+
+// `m` with its total the sum of its sizes.
+fn MemoryInfo summed(MemoryInfo m) {
+    m.total = m.attributesSize + m.indexAttributesSize + m.storageAttributesSize + m.uniformBuffersSize + m.texturesSize
+        + m.readbackBuffersSize + m.programsSize;
+    return m;
+}
+
+unsafe fn void memoryCases(ref Verdicts found) {
+    MemoryInfo none = MemoryInfo.none();
+    MemoryInfo one = none;
+    one.textures = 1;
+    MemoryInfo again = none;
+    again.total = 1;
+    found.add(name: "MemoryInfo: none() holds nothing, equals itself, and differs from one of a texture and one of a byte",
+              why: none == MemoryInfo.none() && none.textures == 0 && none.total == 0 && !(none == one) && !(none == again) ? "" : "it does not");
+}
+
+fn Image blank(isize width, isize height) {
+    FixedArray<uint8> held = FixedArray.make(size: width * height * 4);
+    for (isize i = 0; i < width * height * 4; i = i + 1) { held[i] = 255; }
+    Result<Image, ImageError> made = Image.fromSamples8(width: width, height: height, format: PixelFormat::Rgba8Unorm,
+                                                        alpha: AlphaMode::Straight, colorSpace: ImageColorSpace.srgb(), samples: give held);
+    return match (give made) { case Ok(value: i): give i; case Err(error: _): { panic(msg: "a blank test image was refused"); } };
+}
+
+// An attribute of `count` items of `size` zeros.
+fn BufferAttribute zeros(isize count, isize size) {
+    DynamicArray<float32> v = DynamicArray.empty();
+    for (isize i = 0; i < count * size; i = i + 1) { v.add(item: 0.0); }
+    Result<BufferAttribute, GeometryError> made = BufferAttribute.ofFloat32(array: give v, itemSize: size);
+    return match (give made) { case Ok(value: a): give a; case Err(error: _): { panic(msg: "a test attribute was refused"); } };
+}
+
+type resource MemoryRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Shared<RenderTarget>> target = Optional::None;
+    Optional<Shared<PerspectiveCamera>> camera = Optional::None;
+    Optional<Shared<Scene>> scene = Optional::None;
+    Optional<Shared<Mesh>> cube = Optional::None;
+    Optional<Shared<MeshBasicMaterial>> look = Optional::None;
+    MemoryInfo settled = MemoryInfo.none();   // what the renderer held at the last case
+    Optional<CompileRequest> request = Optional::None;
+    MemoryInfo asked = MemoryInfo.none();     // ...and as the refused material's pipelines were asked for
+
+    public ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+    }
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    unsafe fn Renderer freshRenderer() {
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.whileCompilingMut() = WhileCompiling::Wait;
+        r.antialiasingMut() = Antialiasing::Msaa4;
+        return r;
+    }
+    unsafe fn void draw() {
+        Shared<Scene> s = match (this.scene) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        Shared<PerspectiveCamera> c = match (this.camera) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        match (this.renderer) { case Some(value: r): { r.render(scene: s, camera: c); } case None: { panic(msg: "staged first"); } };
+    }
+    unsafe fn MemoryInfo held() {
+        return match (this.renderer) { case Some(value: r): r.memory(); case None: { panic(msg: "staged first"); } };
+    }
+    unsafe fn Shared<Mesh> theCube() { return match (this.cube) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } }; }
+    unsafe fn Shared<Scene> theScene() { return match (this.scene) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } }; }
+    unsafe fn Shared<MeshBasicMaterial> theLook() { return match (this.look) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } }; }
+
+    // Holds what the renderer holds to `want`, its total the sum of its sizes; and keeps what it holds.
+    unsafe fn void hold(string name, MemoryInfo want) {
+        MemoryInfo got = this.held();
+        this.found.add(name: "memory: " + name, why: memoryDiffers(got: got, want: summed(m: want)));
+        this.settled = got;
+    }
+    // ...to `want`, its programs aside, which a compile added: at least `more` of them, and some text for each.
+    unsafe fn void holdCompiled(string name, MemoryInfo want, int32 more) {
+        MemoryInfo got = this.held();
+        string why = "";
+        int32 added = got.programs - want.programs;
+        int64 text = got.programsSize - want.programsSize;
+        if (added != more) { why = why + "${added} programs more, not ${more}; "; }
+        if (text < cast<int64>(more) * 100) { why = why + "the programs' text is ${text} B more; "; }
+        want.programs = got.programs;
+        want.programsSize = got.programsSize;
+        this.found.add(name: "memory: " + name, why: why + memoryDiffers(got: got, want: summed(m: want)));
+        this.settled = got;
+    }
+
+    unsafe fn void open() {
+        this.renderer = Optional::Some(value: this.freshRenderer());
+        // the DFG table: 16 x 16 texels of two half floats
+        MemoryInfo first = MemoryInfo.none();
+        first.textures = 1;
+        first.texturesSize = 1024;
+        this.hold(name: "a renderer that has drawn nothing holds its DFG table alone, 1,024 B", want: first);
+
+        Shared<RenderTarget> into = new RenderTarget.make(width: EDGE, height: EDGE);
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 4.0);
+        cam.targetMut() = Optional::Some(value: copy into);
+        Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+        Shared<MeshBasicMaterial> plain = new MeshBasicMaterial.make();
+        Shared<Mesh> m = new Mesh.make(geometry: box, material: copy plain);
+        Shared<Scene> s = new Scene.make();
+        s.add(object: copy m);
+        this.target = Optional::Some(value: give into);
+        this.camera = Optional::Some(value: give cam);
+        this.cube = Optional::Some(value: give m);
+        this.look = Optional::Some(value: give plain);
+        this.scene = Optional::Some(value: give s);
+        this.draw();
+
+        // a box's 24 vertices: 3, 3 and 2 floats; its 36 indices of 16 bits
+        first.geometries = 1;
+        first.attributes = 3;
+        first.attributesSize = 24 * (12 + 12 + 8);
+        first.indexAttributes = 1;
+        first.indexAttributesSize = 72;
+        // 64 records of 192 B, and room for 4 lights of 32 B
+        first.storageAttributes = 2;
+        first.storageAttributesSize = 64 * 192 + 4 * 32;
+        // the view's frame, 112 B, and its place in its target, 16; the material's colour, 16
+        first.uniformBuffers = 3;
+        first.uniformBuffersSize = 112 + 16 + 16;
+        // the target's colour, 4 B a texel; its scene, 8; and at 4 samples a texel its samples, 32, and its depth, 16
+        first.renderTargets = 1;
+        first.textures = 5;
+        first.texturesSize = 1024 + 32 * 32 * (4 + 8 + 32 + 16);
+        // the material's, the output pass's and the scatter's
+        this.holdCompiled(name: "a box's first render: its geometry, its scene's records and lights, its material, its target, and three programs, to the byte",
+                          want: first, more: 3);
+        for (isize i = 0; i < 100; i = i + 1) { this.draw(); }
+        this.hold(name: "a hundred more renders hold the same", want: this.settled);
+    }
+
+    // The largest share of the records a render scatters: 1, so one box's move does; 0, so the whole buffer goes up.
+    unsafe fn void scattersUpTo(float32 share) {
+        match (this.renderer) { case Some(value: r): { r.scatterShareMut() = share; } case None: { panic(msg: "staged first"); } };
+    }
+
+    // The box moved each render until the scatter's pipeline is made and places it: true then.
+    unsafe fn bool scattered() {
+        this.scattersUpTo(share: 1.0);
+        Shared<Mesh> m = this.theCube();
+        m.positionMut().x = m.position().x == 0.0 ? 0.1 : 0.0;
+        this.draw();
+        int32 placed = match (this.renderer) { case Some(value: r): r.info().scattered; case None: 0; };
+        if (placed == 0 && this.began.elapsed().asMillis() < PATIENCE_MS) { return false; }
+        MemoryInfo want = this.settled;
+        want.storageAttributes = want.storageAttributes + 1;
+        want.storageAttributesSize = want.storageAttributesSize + 4096;
+        this.hold(name: "a mesh moved adds the scatter's one write, 4 KiB", want: want);
+        for (isize i = 0; i < 20; i = i + 1) { m.positionMut().x = m.position().x == 0.0 ? 0.1 : 0.0; this.draw(); }
+        this.hold(name: "...once, however many renders it moves in", want: this.settled);
+        this.scattersUpTo(share: 0.0);
+        return true;
+    }
+
+    unsafe fn void changed() {
+        // more records than there is room for: the buffer made again at twice its size, and the old one let go
+        DynamicArray<Shared<Mesh>> many = DynamicArray.empty();
+        Shared<Scene> s = this.theScene();
+        Shared<Mesh> m = this.theCube();
+        for (isize i = 0; i < 64; i = i + 1) {
+            Shared<Mesh> another = new Mesh.make(geometry: m.geometry(), material: this.theLook());
+            s.add(object: copy another);
+            many.add(item: give another);
+        }
+        MemoryInfo want = this.settled;
+        this.draw();
+        // the scatter's write is the buffer's own, let go with it and made again when a render next scatters
+        want.storageAttributes = want.storageAttributes - 1;
+        want.storageAttributesSize = want.storageAttributesSize - 4096 + 64 * 192;
+        this.hold(name: "a 65th record makes the records' buffer again at 128, in place of the one of 64", want: want);
+        for (isize i = 0; i < many.length(); i = i + 1) { s.remove(object: copy many[i]); }
+        many.clear();
+        this.draw();
+        want = this.settled;
+        this.hold(name: "...which keeps its room once they are gone", want: want);
+
+        // five lights where there is room for four
+        DynamicArray<Shared<DirectionalLight>> suns = DynamicArray.empty();
+        for (isize i = 0; i < 5; i = i + 1) {
+            Shared<DirectionalLight> sun = new DirectionalLight.make();
+            s.add(object: copy sun);
+            suns.add(item: give sun);
+        }
+        this.draw();
+        want.storageAttributesSize = want.storageAttributesSize + 4 * 32;
+        this.hold(name: "a fifth light makes the lights' buffer again at eight", want: want);
+        for (isize i = 0; i < suns.length(); i = i + 1) { s.remove(object: copy suns[i]); }
+        suns.clear();
+        this.draw();
+    }
+
+    unsafe fn void material() {
+        Shared<MeshBasicMaterial> shown = this.theLook();
+        MemoryInfo before = this.settled;
+        for (isize i = 0; i < 20; i = i + 1) {
+            shown.colorMut() = Color.fromHex(hex: i % 2 == 0 ? 0x336699ui32 : 0xffffffui32);
+            this.draw();
+        }
+        this.hold(name: "a material's colour changed at each of 20 renders holds the same", want: before);
+
+        // a map: its image 4 x 4, its three levels 16, 4 and 1 texels of 4 B
+        Shared<Texture> t = new Texture.make(image: blank(width: 4, height: 4));
+        shown.mapMut() = Optional::Some(value: copy t);
+        this.draw();
+        MemoryInfo want = before;
+        want.textures = want.textures + 1;
+        want.texturesSize = want.texturesSize + 84;
+        // its colour, and its map's matrix, three vec3 of 16 B
+        want.uniformBuffersSize = want.uniformBuffersSize + 48;
+        this.holdCompiled(name: "a map set after a render: its texture and each of its levels, 84 B, its settings' buffer made again 48 B longer, its program and the mip levels'",
+                          want: want, more: 2);
+        MemoryInfo mapped = this.settled;
+
+        // an image in the old one's place, no power of two: 5 x 3, 2 x 1 and 1 x 1
+        Shared<TextureSource> source = t.source();
+        source.imageMut() = Optional::Some(value: blank(width: 5, height: 3));
+        this.draw();
+        want = mapped;
+        want.texturesSize = want.texturesSize - 84 + 72;
+        this.hold(name: "an image of 5 by 3 in its place: 15, 2 and 1 texels, 72 B, and the old one let go", want: want);
+        // read with no mip levels: a texture of its own, beside the one with them
+        t.minFilterMut() = MinificationTextureFilter::Linear;
+        this.draw();
+        want = this.settled;
+        want.textures = want.textures + 1;
+        want.texturesSize = want.texturesSize + 60;
+        this.hold(name: "a source sampled with no mip levels after it was sampled with them is held both ways, 60 B more", want: want);
+
+        // the map taken away: its settings' buffer as long as at first, and the source, held here, still uploaded
+        shown.mapMut() = Optional::None;
+        this.draw();
+        want = this.settled;
+        want.uniformBuffersSize = before.uniformBuffersSize;
+        this.hold(name: "the map taken away: the settings' buffer made again as long as at first, and its source, still held, held", want: want);
+    }
+
+    // The map's texture, dropped as `material` returned, is let go with its source, once no material holds it.
+    unsafe fn void mapDropped() {
+        MemoryInfo want = this.settled;
+        this.draw();
+        want.textures = want.textures - 2;
+        want.texturesSize = want.texturesSize - 72 - 60;
+        this.hold(name: "the texture dropped: its source's two textures let go", want: want);
+    }
+
+    unsafe fn void geometry() {
+        MemoryInfo before = this.settled;
+        Shared<Mesh> m = this.theCube();
+        Shared<Geometry> box = m.geometry();
+        box.buffersMut().setAttribute(name: "uv2", attribute: zeros(count: 24, size: 2));
+        this.draw();
+        MemoryInfo want = before;
+        want.attributes = want.attributes + 1;
+        want.attributesSize = want.attributesSize + 24 * 8;
+        this.hold(name: "an attribute added to a geometry after a render: one buffer more", want: want);
+        box.buffersMut().deleteAttribute(name: "uv2");
+        this.draw();
+        this.hold(name: "...and taken away, one fewer", want: before);
+
+        // one more, of its own: three vertices of positions alone, and an index of three, 6 B in a buffer of 8
+        {
+            Shared<BufferGeometry> triangle = new BufferGeometry.make();
+            triangle.setAttribute(name: "position", attribute: zeros(count: 3, size: 3));
+            Shared<MeshBasicMaterial> own = new MeshBasicMaterial.make();
+            Shared<Mesh> another = new Mesh.make(geometry: triangle, material: own);
+            Shared<Scene> s = this.theScene();
+            s.add(object: copy another);
+            this.draw();
+            want = before;
+            want.geometries = want.geometries + 1;
+            want.attributes = want.attributes + 1;
+            want.attributesSize = want.attributesSize + 36;
+            want.indexAttributes = want.indexAttributes + 1;
+            want.indexAttributesSize = want.indexAttributesSize + 8;
+            want.uniformBuffers = want.uniformBuffers + 1;
+            want.uniformBuffersSize = want.uniformBuffersSize + 16;
+            this.hold(name: "a mesh of a geometry and a material of its own: its positions, its index, 6 B in a buffer of 8, and its settings", want: want);
+            s.remove(object: copy another);
+        }
+        this.draw();
+        this.hold(name: "...let go once the mesh is out of its scene and dropped", want: before);
+    }
+
+    unsafe fn void targets() {
+        MemoryInfo before = this.settled;
+        Shared<PerspectiveCamera> cam = match (this.camera) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        Optional<Shared<RenderTarget>> first = copy this.target;
+        {
+            Shared<RenderTarget> wide = new RenderTarget.make(width: 64, height: 16);
+            cam.targetMut() = Optional::Some(value: copy wide);
+            this.draw();
+            MemoryInfo want = before;
+            want.renderTargets = want.renderTargets + 1;
+            want.textures = want.textures + 4;
+            want.texturesSize = want.texturesSize + 64 * 16 * (4 + 8 + 32 + 16);
+            this.hold(name: "a second target drawn into: its colour, its scene, its samples and its depth", want: want);
+            cam.targetMut() = give first;
+        }
+        this.draw();
+        this.hold(name: "...let go once it is dropped", want: before);
+        {
+            Shared<RenderTarget> linear = new RenderTarget.withFormat(width: 8, height: 8, format: TargetFormat::Rgba16Float);
+            Optional<Shared<RenderTarget>> back = cam.target();
+            cam.targetMut() = Optional::Some(value: copy linear);
+            this.draw();
+            MemoryInfo want = before;
+            want.renderTargets = want.renderTargets + 1;
+            want.textures = want.textures + 3;
+            want.texturesSize = want.texturesSize + 8 * 8 * (8 + 32 + 16);
+            this.hold(name: "a 16-bit float target: its colour, which is its scene, its samples and its depth", want: want);
+            cam.targetMut() = give back;
+        }
+        this.draw();
+
+        this.method(method: Antialiasing::None);
+        MemoryInfo single = before;
+        // the scene is drawn into itself, and its depth is one sample a texel
+        single.textures = single.textures - 1;
+        single.texturesSize = single.texturesSize - 32 * 32 * (32 + 12);
+        this.holdCompiled(name: "anti-aliasing turned off: no samples, and a depth of one sample a texel, in place of the four", want: single, more: 1);
+        MemoryInfo compiled = this.settled;
+        this.method(method: Antialiasing::Msaa4);
+        before.programs = compiled.programs;
+        before.programsSize = compiled.programsSize;
+        this.hold(name: "...and turned on again, as before, nothing compiled", want: before);
+
+        // Blender's AgX table, 57 texels a side of 8 B, and the output pass that reads it
+        cam.toneMappingMut() = ToneMapping::BlenderAgX;
+        this.draw();
+        MemoryInfo toned = before;
+        toned.textures = toned.textures + 1;
+        toned.texturesSize = toned.texturesSize + 57 * 57 * 57 * 8;
+        this.holdCompiled(name: "a camera toned by Blender's AgX: its table, 1,481,544 B, and its output pass", want: toned, more: 1);
+        cam.toneMappingMut() = ToneMapping::None;
+        this.draw();
+        this.hold(name: "...kept for the renderer's life", want: this.settled);
+    }
+    unsafe fn void method(Antialiasing method) {
+        match (this.renderer) { case Some(value: r): { r.antialiasingMut() = method; } case None: { panic(msg: "staged first"); } };
+        this.draw();
+    }
+
+    unsafe fn void views() {
+        MemoryInfo before = this.settled;
+        Shared<Scene> s = this.theScene();
+        Shared<View> quarter = new View.make(scene: s.flat(), fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        quarter.toneMappingMut() = ToneMapping::None;
+        quarter.targetMut() = copy this.target;
+        quarter.rectangleMut() = ViewRect.of(at: F32Vec2.of(x: 0.0, y: 0.0), span: F32Vec2.of(x: 0.5, y: 0.5));
+        DynamicArray<Shared<View>> list = DynamicArray.empty();
+        list.add(item: quarter);
+        match (this.renderer) { case Some(value: r): { r.renderViews(views: ref list); } case None: { panic(msg: "staged first"); } };
+        MemoryInfo want = before;
+        want.textures = want.textures + 3;
+        want.texturesSize = want.texturesSize + 16 * 16 * (8 + 32 + 16);
+        this.hold(name: "a view over a quarter of its target: a scene, samples and a depth of its own, 16 by 16", want: want);
+        this.draw();
+        this.draw();
+        this.hold(name: "...kept through two renders without it", want: want);
+        this.draw();
+        this.hold(name: "...and let go at the third", want: before);
+    }
+
+    unsafe fn void readsAndRenderers() {
+        MemoryInfo before = this.settled;
+        Shared<RenderTarget> into = match (this.target) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        {
+            PixelRead first = match (this.renderer) { case Some(value: r): r.readRenderTargetPixels(target: copy into); case None: { panic(msg: "staged first"); } };
+            PixelRead second = match (this.renderer) { case Some(value: r): r.readRenderTargetPixels(target: copy into); case None: { panic(msg: "staged first"); } };
+            MemoryInfo want = before;
+            want.readbackBuffers = 2;
+            // a row of 32 texels, 128 B, takes the 256 a copy's rows are laid out by
+            want.readbackBuffersSize = 2 * 256 * 32;
+            this.hold(name: "two reads of a target: a buffer each, 256 B a row", want: want);
+        }
+        this.hold(name: "...let go as each read is dropped", want: before);
+
+        Renderer other = this.freshRenderer();
+        Shared<PerspectiveCamera> cam = match (this.camera) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        other.render(scene: this.theScene(), camera: cam);
+        MemoryInfo got = other.memory();
+        MemoryInfo want = MemoryInfo.none();
+        want.textures = 1;
+        want.texturesSize = 1024;
+        want.uniformBuffers = 2;
+        want.uniformBuffersSize = 128;
+        want.programs = 3;
+        want.programsSize = got.programsSize;
+        this.found.add(name: "memory: a second renderer on the device counts its own table, frame and programs, and none of what the first uploaded",
+                       why: (got.programsSize > 300 ? "" : "its programs' text is ${got.programsSize} B; ") + memoryDiffers(got: got, want: summed(m: want)));
+        this.hold(name: "...and the first's are as they were", want: before);
+    }
+
+    // A material the device refuses, asked for off the frame by a renderer of its own: its programs are counted while they
+    // are asked for, and no more once each is refused.
+    unsafe fn void askRefused() {
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.printErrorsMut() = false;
+        r.whileCompilingMut() = WhileCompiling::General;
+        Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+        Shared<Overflowing> refused = new Overflowing.make();
+        Shared<Mesh> m = new Mesh.make(geometry: box, material: refused);
+        Shared<Scene> s = new Scene.make();
+        s.add(object: m);
+        Shared<PerspectiveCamera> cam = match (this.camera) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        this.request = Optional::Some(value: r.compile(scene: s, camera: cam));
+        this.asked = r.memory();
+        this.renderer = Optional::Some(value: give r);
+        this.began = monotonicNow();
+    }
+    unsafe fn bool refused() {
+        CompileStatus c = match (this.request) { case Some(value: q): q.poll(); case None: CompileStatus::Ready; };
+        if (c == CompileStatus::Pending && this.began.elapsed().asMillis() < PATIENCE_MS) { return false; }
+        MemoryInfo got = this.held();
+        // its own and its general form, refused; the output pass's and the scatter's, made
+        this.found.add(name: "memory: a material the device refuses: its two programs are held while they are asked for, and let go as each is refused",
+                       why: this.asked.programs == 4 && got.programs == 2 && got.programsSize < this.asked.programsSize && got.programsSize > 0 ? ""
+                            : "${this.asked.programs} asked for, ${this.asked.programsSize} B, and ${got.programs} held, ${got.programsSize} B");
+        return true;
+    }
+
+    public unsafe fn bool step() {
+        if (this.stage == 0) { this.open(); this.stage = 1; this.began = monotonicNow(); return false; }
+        if (this.stage == 1) {
+            if (this.scattered()) { this.stage = 2; }
+            return false;
+        }
+        if (this.stage == 2) {
+            this.changed();
+            this.material();
+            this.mapDropped();
+            this.geometry();
+            this.stage = 3;
+            return false;
+        }
+        if (this.stage == 3) {
+            this.targets();
+            this.views();
+            this.readsAndRenderers();
+            this.askRefused();
+            this.stage = 4;
+            return false;
+        }
+        return this.refused();
+    }
+}

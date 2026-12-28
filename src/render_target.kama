@@ -18,7 +18,7 @@
 import {
     std::collections::DynamicArray,
     gpu::Device, gpu::Texture, gpu::TextureDescriptor, gpu::TextureFormat, gpu::TextureUsage,
-    Renderer,
+    Renderer, MemoryKind, MemoryUse, GpuMemory, textureBytes,
 };
 export { RenderTarget, TargetFormat, depthTexture };
 
@@ -38,6 +38,8 @@ type resource RenderTarget {
     DynamicArray<Texture> samples;     // the multisampled 16-bit float scene a render draws: the scene's texture itself
                                        // at one sample a texel
     DynamicArray<Texture> depths;      // ...and the depth it draws against, at the same samples
+    DynamicArray<MemoryUse> uses;          // the target, its colour and its scene, counted...
+    DynamicArray<MemoryUse> sampledUses;   // ...and the two made at its samples a texel
     bool windowed = false;             // the window's: no colour of its own, the window's frame taking its place
 
     friend Renderer::clearOn[textureOn, entryOn];
@@ -56,6 +58,8 @@ type resource RenderTarget {
         this.sampleCounts = DynamicArray.empty();
         this.samples = DynamicArray.empty();
         this.depths = DynamicArray.empty();
+        this.uses = DynamicArray.empty();
+        this.sampledUses = DynamicArray.empty();
     }
 
     // A target `width` by `height` texels of `format`: `TargetFormat::Rgba16Float` holds the linear scene.
@@ -69,6 +73,8 @@ type resource RenderTarget {
         this.sampleCounts = DynamicArray.empty();
         this.samples = DynamicArray.empty();
         this.depths = DynamicArray.empty();
+        this.uses = DynamicArray.empty();
+        this.sampledUses = DynamicArray.empty();
     }
 
     // The window's textures, `width` by `height` (kyoten's rendering.md § Decided, GFX-1's part 6, step 1): an 8-bit
@@ -84,6 +90,8 @@ type resource RenderTarget {
         this.sampleCounts = DynamicArray.empty();
         this.samples = DynamicArray.empty();
         this.depths = DynamicArray.empty();
+        this.uses = DynamicArray.empty();
+        this.sampledUses = DynamicArray.empty();
     }
 
     public const fn uint32 width() { return this.w; }
@@ -106,9 +114,21 @@ type resource RenderTarget {
         return depthTexture(device: device, width: this.w, height: this.h, count: count, label: "a render target's depth");
     }
 
+    // One of its textures added to `held`, a texel of `format` at `count` samples.
+    const fn void counted(ref MemoryUse held, TextureFormat format, uint32 count) {
+        held.add(kind: MemoryKind::Texture, bytes: textureBytes(format: format, width: this.w, height: this.h, layers: 1, levels: 1, samples: count));
+    }
+    // The two made at `count` samples a texel, counted: its depth, and its samples where they are not its scene.
+    const fn MemoryUse sampledCounted(ref GpuMemory memory, uint32 count) {
+        MemoryUse held = memory.nothing();
+        if (count > 1) { this.counted(held: ref held, format: TextureFormat::RGBA16Float, count: count); }
+        this.counted(held: ref held, format: TextureFormat::Depth32Float, count: count);
+        return held;
+    }
+
     // Which entry `device` has, made the first time, its multisampled textures at `count` samples a texel, the
     // renderer's then: a texture holds its device, so a device's handle is never reused while its textures are kept here.
-    unsafe fn isize entryOn(ref Device device, uint32 count) {
+    unsafe fn isize entryOn(ref Device device, uint32 count, ref GpuMemory memory) {
         UnsafePtr at = device.raw();
         for (isize i = 0; i < this.devices.length(); i = i + 1) {
             if (this.devices[i] == at) { return i; }
@@ -123,6 +143,10 @@ type resource RenderTarget {
         // the window's has none: a one-texel stand-in keeps the entry's lists in step, never drawn into or read
         if (this.windowed) { c = TextureDescriptor.make(width: 1, height: 1, format: format, usage: TextureUsage::RenderAttachment); }
         Texture colour = device.createTexture(descriptor: give c);
+        MemoryUse held = memory.nothing();
+        held.add(kind: MemoryKind::RenderTarget, bytes: 0);
+        if (this.windowed) { held.add(kind: MemoryKind::Texture, bytes: 4); }
+        else { this.counted(held: ref held, format: format, count: 1); }
         if (this.holdsScene()) {
             this.scenes.add(item: copy colour);
         } else {
@@ -130,6 +154,7 @@ type resource RenderTarget {
                                                          usage: TextureUsage::RenderAttachment | TextureUsage::TextureBinding);
             s.label(text: "a render target's scene");
             this.scenes.add(item: device.createTexture(descriptor: give s));
+            this.counted(held: ref held, format: TextureFormat::RGBA16Float, count: 1);
         }
         isize made = this.scenes.length() - 1;
         if (count == 1) {
@@ -141,13 +166,15 @@ type resource RenderTarget {
         this.depths.add(item: this.depthAt(device: ref device, count: count));
         this.devices.add(item: at);
         this.colours.add(item: give colour);
+        this.uses.add(item: give held);
+        this.sampledUses.add(item: this.sampledCounted(memory: ref memory, count: count));
         return this.devices.length() - 1;
     }
 
     // `device`'s entry with its multisampled scene and depth at `count` samples a texel, made again when they were made
     // at another count.
-    unsafe fn isize sampledOn(ref Device device, uint32 count) {
-        isize i = this.entryOn(device: ref device, count: count);
+    unsafe fn isize sampledOn(ref Device device, uint32 count, ref GpuMemory memory) {
+        isize i = this.entryOn(device: ref device, count: count, memory: ref memory);
         if (this.sampleCounts[i] != count) {
             if (count == 1) {
                 this.samples[i] = copy this.scenes[i];
@@ -156,26 +183,27 @@ type resource RenderTarget {
             }
             this.depths[i] = this.depthAt(device: ref device, count: count);
             this.sampleCounts[i] = count;
+            this.sampledUses[i] = this.sampledCounted(memory: ref memory, count: count);
         }
         return i;
     }
 
     // The target's textures on `device`, each a handle of its own to the one texture: its colour; the scene's 16-bit
     // float texture; and, at `count` samples a texel, the multisampled scene a render draws and its depth.
-    unsafe fn Texture textureOn(ref Device device, uint32 count) {
-        isize i = this.entryOn(device: ref device, count: count);
+    unsafe fn Texture textureOn(ref Device device, uint32 count, ref GpuMemory memory) {
+        isize i = this.entryOn(device: ref device, count: count, memory: ref memory);
         return copy this.colours[i];
     }
-    unsafe fn Texture sceneOn(ref Device device, uint32 count) {
-        isize i = this.entryOn(device: ref device, count: count);
+    unsafe fn Texture sceneOn(ref Device device, uint32 count, ref GpuMemory memory) {
+        isize i = this.entryOn(device: ref device, count: count, memory: ref memory);
         return copy this.scenes[i];
     }
-    unsafe fn Texture samplesOn(ref Device device, uint32 count) {
-        isize i = this.sampledOn(device: ref device, count: count);
+    unsafe fn Texture samplesOn(ref Device device, uint32 count, ref GpuMemory memory) {
+        isize i = this.sampledOn(device: ref device, count: count, memory: ref memory);
         return copy this.samples[i];
     }
-    unsafe fn Texture depthOn(ref Device device, uint32 count) {
-        isize i = this.sampledOn(device: ref device, count: count);
+    unsafe fn Texture depthOn(ref Device device, uint32 count, ref GpuMemory memory) {
+        isize i = this.sampledOn(device: ref device, count: count, memory: ref memory);
         return copy this.depths[i];
     }
 }

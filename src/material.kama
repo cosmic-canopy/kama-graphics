@@ -12,6 +12,7 @@ import {
     gpu::BindGroup, gpu::BindGroupDescriptor, gpu::BindGroupLayout, gpu::BindingResource, gpu::TextureView, gpu::Sampler,
     Color, Renderer, MaterialSettings, NodeBuilder, Vec2Node, Vec3Node, Vec4Node, Mat3Node, FloatNode, vec3, vec4, constant, normalWorld,
     lit, IndirectInputs, vertexColor, VertexLayout, PhysicalLightingModel, Texture, texture, uv,
+    MemoryKind, MemoryUse, GpuMemory,
 };
 export { Material, MaterialGpu, MaterialState, MeshBasicMaterial, MeshStandardMaterial, Side };
 
@@ -92,6 +93,7 @@ type resource CompiledForm {
 type resource MaterialGpu {
     DynamicArray<UnsafePtr> devices;
     DynamicArray<Buffer> uniforms;
+    DynamicArray<MemoryUse> uses;                // ...each counted
     DynamicArray<BindGroup> groups;
     DynamicArray<uint32> versions;
     DynamicArray<DynamicArray<uint64>> stamps;   // each device's group's textures, as they were when it was made
@@ -115,6 +117,7 @@ type resource MaterialGpu {
     public unsafe ctor make() {
         this.devices = DynamicArray.empty();
         this.uniforms = DynamicArray.empty();
+        this.uses = DynamicArray.empty();
         this.groups = DynamicArray.empty();
         this.versions = DynamicArray.empty();
         this.stamps = DynamicArray.empty();
@@ -203,13 +206,14 @@ type resource MaterialGpu {
     // textures as they are now.
     unsafe fn BindGroup groupOn(ref Device device, ref Queue queue, const ref BindGroupLayout layout,
                                 const ref DynamicArray<uint8> settings, uint32 version, const ref DynamicArray<TextureView> views,
-                                const ref DynamicArray<Sampler> samplers, DynamicArray<uint64> stamps) {
+                                const ref DynamicArray<Sampler> samplers, DynamicArray<uint64> stamps, ref GpuMemory memory) {
         UnsafePtr at = device.raw();
         for (isize i = 0; i < this.devices.length(); i = i + 1) {
             if (this.devices[i] == at) {
                 bool remade = false;
                 if (this.uniforms[i].size() != cast<uint64>(settings.length())) {
                     this.uniforms[i] = settingsBuffer(device: ref device, queue: ref queue, settings: settings);
+                    this.uses[i] = memory.buffer(kind: MemoryKind::Uniform, buffer: this.uniforms[i]);
                     remade = true;
                 } else {
                     queue.writeBuffer(buffer: this.uniforms[i], offset: 0, data: settings.view());
@@ -225,6 +229,7 @@ type resource MaterialGpu {
         Buffer uniform = settingsBuffer(device: ref device, queue: ref queue, settings: settings);
         BindGroup group = bound(device: ref device, layout: layout, uniform: uniform, views: views, samplers: samplers);
         this.devices.add(item: at);
+        this.uses.add(item: memory.buffer(kind: MemoryKind::Uniform, buffer: uniform));
         this.uniforms.add(item: give uniform);
         this.groups.add(item: copy group);
         this.versions.add(item: version);

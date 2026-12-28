@@ -264,6 +264,23 @@ a resource the program owns.
   general form; `standIn`, the meshes drawn by the stand-in; and `waited`, the pipelines it compiled itself under
   `Wait`, each a hitch. A refused material is no miss, since it
   never draws, so a program waiting for none is never held by one.
+- **`memory()` says what the renderer holds on the GPU now,** a `MemoryInfo` (`src/memory.kama`), as three.js r187's
+  `info.memory`: a count of each kind and its bytes under r187's names, `attributes` and `attributesSize`,
+  `indexAttributes`, `storageAttributes`, `uniformBuffers`, `textures`, `readbackBuffers` and `programs`; `geometries`
+  and `renderTargets`, a count each, their bytes in the kinds above, the window's textures a render target; and `total`,
+  every size's sum. It is the same after a hundred renders of an unchanged scene, so a count that grows is a leak, and
+  the difference of two is what a load took: sizes are signed, `int64`.
+  - It is counted by the library from what it asks the GPU for, so it is the same on the web, where a browser says
+    nothing of its memory, and natively. A size is what was asked for: each mip level at its own size, each sample of a
+    multisampled texture, each compressed block, where r187 takes 1.333 of the first level for mip levels and one byte
+    for a compressed texture. What a driver adds is not in it, nor are the window's own frames.
+  - Each buffer and texture is counted from when it is made to when its holder lets it go: a geometry's with the
+    geometry, a material's settings with the material, a texture's with its source, a target's with the target, a read's
+    with the `PixelRead`. The driver may keep one a little longer, while a frame in flight or a bind group uses it. A
+    program is a shader module's WGSL, in UTF-8 bytes, held while a pipeline made from it is; one the device refuses is
+    let go as its refusal is found.
+  - What two renderers of one device both draw is uploaded once, and counted by the one that uploaded it.
+  - r187's `indirectStorageAttributes` joins when the library makes one.
 - **A renderer makes three.js r187's DFG table once** (part 3's third part, question 2): `dfgTable()`, 16 x 16 texels of
   two half floats, a surface's specular scale and bias, written as they are into an RG16Float texture and read through a
   linear sampler that clamps to the edge, as r187's. Each frame binds them in group 0 (§ The compiler). The table is
@@ -2892,6 +2909,16 @@ Firefox's WebGPU does.
     error once the samples a texel change;
   - `compileViews(views:)` for a view under `None` and a float target's quarter comes to `Ready`, and the first render
     after it misses nothing.
+- **What a renderer holds on the GPU, `memory:`** (`tests/src/memory.kama`; kyoten's rendering.md § Decided,
+  2026-12-28), each case every field of `memory()` to the byte, but a program's text: a renderer that has drawn nothing;
+  a box's first render, and the same a hundred renders later; a mesh moved, whose scatter's write is made once; a 65th
+  record and a fifth light, each its buffer made again and the old one let go; a material's colour changed at each of
+  20 renders, a map set after a render and taken away; an image of 4 x 4 and one of 5 x 3, each level at its own size,
+  and one source sampled with mip levels and without; an attribute added and taken away; a mesh with a geometry and a
+  material of its own let go; a second target, a 16-bit float one, no anti-aliasing and Blender's AgX table; a view's
+  own textures, let go at the third render without it; two reads; a second renderer on the device; and a material the
+  device refuses, its programs let go as it is refused. In `ktx2:`, each format's five levels at their blocks' bytes;
+  and in the window, the frame at a new size holding as many textures at the new size's bytes.
 - **GFX-21's third part, lights in a flat scene** (`tests/src/flatlights.kama`): with no GPU, a `LightInstance`'s
   defaults and what its writers hand back; on each leg's GPU, drawn through `renderViews(views:)`:
   - four boxes lit only by a flat scene's `LightInstance`s, each a program's own model showing what it reads (the lights'

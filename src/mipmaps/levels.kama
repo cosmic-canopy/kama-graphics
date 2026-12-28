@@ -15,6 +15,7 @@ import {
     gpu::RenderPipelineDescriptor, gpu::Layout, gpu::VertexState, gpu::FragmentState, gpu::ColorTargetState,
     gpu::CommandEncoder, gpu::CommandBuffer, gpu::RenderPass, gpu::RenderPassDescriptor, gpu::ColorAttachment,
     gpu::Color as GpuColor,
+    graphics::MemoryKind, graphics::MemoryUse, graphics::GpuMemory,
 };
 export { MipMaker, mipLevels };
 
@@ -53,10 +54,11 @@ type resource MipSetup {
     PipelineLayout groups;
     Sampler linearly;
     ShaderModule shader;
+    MemoryUse counted;   // the shader's program, counted
 
     friend MipMaker[make, layout, groups, linearly, shader];
 
-    unsafe ctor make(ref Device device) {
+    unsafe ctor make(ref Device device, ref GpuMemory memory) {
         BindGroupLayoutDescriptor read = BindGroupLayoutDescriptor.make();
         read.entry(binding: 0, visibility: ShaderStage::Fragment, layout: BindingLayout::Texture(layout: TextureBindingLayout.make()));
         read.entry(binding: 1, visibility: ShaderStage::Fragment, layout: BindingLayout::Sampler(layout: SamplerBindingLayout.make()));
@@ -71,7 +73,10 @@ type resource MipSetup {
         sampling.filters(mag: FilterMode::Linear, min: FilterMode::Linear, mipmap: MipmapFilterMode::Nearest);
         sampling.label(text: "a mip level's sampler");
         this.linearly = device.createSampler(descriptor: give sampling);
-        ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: levelWgsl());
+        string wgsl = levelWgsl();
+        this.counted = memory.nothing();
+        this.counted.add(kind: MemoryKind::Program, bytes: cast<int64>(wgsl.length()));
+        ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: give wgsl);
         described.label(text: "a mip level's pass");
         this.shader = device.createShaderModule(descriptor: give described);
     }
@@ -91,10 +96,11 @@ type resource MipMaker {
 
     // `texture`'s levels after its first, `levels` in all, each made from the one above it through `format`, the
     // texture's own; nothing for a texture of one level.
-    public unsafe fn void levelsOf(ref Device device, ref Queue queue, ref Texture texture, TextureFormat format, uint32 levels) {
+    public unsafe fn void levelsOf(ref Device device, ref Queue queue, ref Texture texture, TextureFormat format, uint32 levels,
+                                   ref GpuMemory memory) {
         if (levels < 2) { return; }
         bool made = match (this.setup) { case Some(value: _): true; case None: false; };
-        if (!made) { this.setup = Optional::Some(value: MipSetup.make(device: ref device)); }
+        if (!made) { this.setup = Optional::Some(value: MipSetup.make(device: ref device, memory: ref memory)); }
         RenderPipeline pipeline = this.pipelineFor(device: ref device, format: format);
         BindGroupLayout layout = match (this.setup) { case Some(value: s): copy s.layout; case None: { return; } };
         Sampler linearly = match (this.setup) { case Some(value: s): copy s.linearly; case None: { return; } };

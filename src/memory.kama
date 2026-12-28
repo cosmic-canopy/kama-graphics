@@ -1,0 +1,173 @@
+// What a renderer holds on the GPU, counted by the library from what it asked the GPU for (kyoten's rendering.md §
+// Decided, 2026-12-28, the owner: "Per kind (Recommended)"), as three.js r187's `info.memory` (`Info.js:113-137`): a
+// browser tells no page what its GPU holds, so the counts are the same on the web and natively. A size is what was asked
+// for: each mip level at its own size, each sample of a multisampled texture, each compressed block. What a driver adds
+// is not in it, and neither is the window's frame, which is the browser's or the window's.
+//
+// A buffer or a texture is held in many places, a geometry's by the geometry, a material's by the material, and each is
+// let go by its last holder with no word to a renderer. So whatever holds one keeps a `MemoryUse` beside it: what it
+// adds is added to its renderer's counts, and dropped with what it counts, it takes the same away. A geometry, a material
+// or a texture drawn by two renderers on one device is uploaded once, and counted by the renderer that uploaded it.
+
+import {
+    std::memory::Shared, std::memory::Owned,
+    gpu::Buffer, gpu::TextureFormat,
+};
+export { MemoryInfo, MemoryKind, Tally, MemoryCounts, MemoryUse, GpuMemory, textureBytes };
+
+// What is held now, by kind, under r187's names: how many, and their bytes. `attributes`, the buffers of geometries'
+// attributes; `indexAttributes`, their indices'; `storageAttributes`, the scenes' object records, their changes and
+// their lights; `uniformBuffers`, the materials' settings and the views' frames; `textures`, the materials' textures,
+// the render targets', the window's and the library's own tables; `readbackBuffers`, the reads not yet dropped; and
+// `programs`, the WGSL its pipelines were made from, its size its text's. `geometries` and `renderTargets` are counts,
+// their bytes in the kinds above, the window's textures a render target. `total` is every size's sum. Sizes are signed,
+// so the difference of two is one: what a level's load took, or a leak's growth.
+@generate(of)
+type value MemoryInfo implements Equatable<This> {
+    public int32 attributes;
+    public int64 attributesSize;
+    public int32 indexAttributes;
+    public int64 indexAttributesSize;
+    public int32 storageAttributes;
+    public int64 storageAttributesSize;
+    public int32 uniformBuffers;
+    public int64 uniformBuffersSize;
+    public int32 textures;
+    public int64 texturesSize;
+    public int32 readbackBuffers;
+    public int64 readbackBuffersSize;
+    public int32 programs;
+    public int64 programsSize;
+    public int32 geometries;
+    public int32 renderTargets;
+    public int64 total;
+
+    // Nothing held.
+    public default ctor none() {
+        return MemoryInfo.of(attributes: 0, attributesSize: 0, indexAttributes: 0, indexAttributesSize: 0, storageAttributes: 0,
+                             storageAttributesSize: 0, uniformBuffers: 0, uniformBuffersSize: 0, textures: 0, texturesSize: 0,
+                             readbackBuffers: 0, readbackBuffersSize: 0, programs: 0, programsSize: 0, geometries: 0,
+                             renderTargets: 0, total: 0);
+    }
+
+    public const fn bool equals(const ref MemoryInfo other) {
+        return this.attributes == other.attributes && this.attributesSize == other.attributesSize
+            && this.indexAttributes == other.indexAttributes && this.indexAttributesSize == other.indexAttributesSize
+            && this.storageAttributes == other.storageAttributes && this.storageAttributesSize == other.storageAttributesSize
+            && this.uniformBuffers == other.uniformBuffers && this.uniformBuffersSize == other.uniformBuffersSize
+            && this.textures == other.textures && this.texturesSize == other.texturesSize
+            && this.readbackBuffers == other.readbackBuffers && this.readbackBuffersSize == other.readbackBuffersSize
+            && this.programs == other.programs && this.programsSize == other.programsSize
+            && this.geometries == other.geometries && this.renderTargets == other.renderTargets && this.total == other.total;
+    }
+}
+
+// The kinds things are counted under, each its place in a `Tally`.
+type enum MemoryKind { Attribute, Index, Storage, Uniform, Texture, Readback, Program, Geometry, RenderTarget }
+comptime isize KINDS = 9;
+
+// How many of each kind, and their bytes.
+type value Tally {
+    InlineArray<int32>#(KINDS) counts;
+    InlineArray<int64>#(KINDS) sizes;
+
+    public default ctor nothing() {
+        this.counts = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+        this.sizes = [0, 0, 0, 0, 0, 0, 0, 0, 0];
+    }
+    public fn void add(MemoryKind kind, int64 bytes) {
+        isize k = cast<isize>(kind);
+        this.counts[k] = this.counts[k] + 1;
+        this.sizes[k] = this.sizes[k] + bytes;
+    }
+    public fn void takeAway(const ref Tally other) {
+        for (isize k = 0; k < KINDS; k = k + 1) {
+            this.counts[k] = this.counts[k] - other.counts[k];
+            this.sizes[k] = this.sizes[k] - other.sizes[k];
+        }
+    }
+    const fn int32 of(MemoryKind kind) { return this.counts[cast<isize>(kind)]; }
+    const fn int64 bytesOf(MemoryKind kind) { return this.sizes[cast<isize>(kind)]; }
+    public const fn MemoryInfo asInfo() {
+        int64 sum = 0;
+        for (isize k = 0; k < KINDS; k = k + 1) { sum = sum + this.sizes[k]; }
+        return MemoryInfo.of(attributes: this.of(kind: MemoryKind::Attribute), attributesSize: this.bytesOf(kind: MemoryKind::Attribute),
+                             indexAttributes: this.of(kind: MemoryKind::Index), indexAttributesSize: this.bytesOf(kind: MemoryKind::Index),
+                             storageAttributes: this.of(kind: MemoryKind::Storage), storageAttributesSize: this.bytesOf(kind: MemoryKind::Storage),
+                             uniformBuffers: this.of(kind: MemoryKind::Uniform), uniformBuffersSize: this.bytesOf(kind: MemoryKind::Uniform),
+                             textures: this.of(kind: MemoryKind::Texture), texturesSize: this.bytesOf(kind: MemoryKind::Texture),
+                             readbackBuffers: this.of(kind: MemoryKind::Readback), readbackBuffersSize: this.bytesOf(kind: MemoryKind::Readback),
+                             programs: this.of(kind: MemoryKind::Program), programsSize: this.bytesOf(kind: MemoryKind::Program),
+                             geometries: this.of(kind: MemoryKind::Geometry), renderTargets: this.of(kind: MemoryKind::RenderTarget), total: sum);
+    }
+}
+
+// One renderer's counts, shared with every use made for it, so a use dropped after its renderer still has them.
+type resource MemoryCounts {
+    Tally held = Tally.nothing();
+    public ctor make() { }
+    public const fn MemoryInfo now() { return this.held.asInfo(); }
+    public fn void add(MemoryKind kind, int64 bytes) { this.held.add(kind: kind, bytes: bytes); }
+    public fn void takeAway(const ref Tally gone) { this.held.takeAway(other: gone); }
+}
+
+// What one holder holds, counted while it lives.
+type contract Counted for resource { fn void add(MemoryKind kind, int64 bytes); }
+type resource CountedThings implements Counted {
+    Shared<MemoryCounts> counts;
+    Tally mine = Tally.nothing();
+    public ctor make(Shared<MemoryCounts> counts) { this.counts = give counts; }
+    public fn void add(MemoryKind kind, int64 bytes) {
+        this.mine.add(kind: kind, bytes: bytes);
+        this.counts.add(kind: kind, bytes: bytes);
+    }
+    ~CountedThings() { this.counts.takeAway(gone: this.mine); }
+}
+
+// ...as the holder keeps it: made by a `GpuMemory`, and added to as each thing is made. Its counts are behind a contract,
+// so a geometry or a target holds no `Shared` that kama can see, and a `const fn` hands one back as it did before it was
+// counted: kama refuses a copy out of a `const` place of anything holding a writable one.
+type resource MemoryUse {
+    Owned<Counted> held;
+
+    friend GpuMemory[make];
+
+    ctor make(Shared<MemoryCounts> counts) {
+        Owned<CountedThings> none = new CountedThings.make(counts: give counts);
+        this.held = give none;
+    }
+    // One more of `kind`, of `bytes`: 0 for a geometry or a render target, whose buffers and textures are kinds of their own.
+    public fn void add(MemoryKind kind, int64 bytes) { this.held.add(kind: kind, bytes: bytes); }
+    // `buffer`, at the size it was made.
+    public unsafe fn void addBuffer(MemoryKind kind, const ref Buffer buffer) { this.held.add(kind: kind, bytes: cast<int64>(buffer.size())); }
+}
+
+// What makes a renderer's uses, handed by `ref` to whatever makes a buffer or a texture for it.
+type resource GpuMemory {
+    Shared<MemoryCounts> counts;
+    public ctor make(Shared<MemoryCounts> counts) { this.counts = give counts; }
+    // A use with nothing in it yet.
+    public fn MemoryUse nothing() { return MemoryUse.make(counts: copy this.counts); }
+    // One of `buffer` alone.
+    public unsafe fn MemoryUse buffer(MemoryKind kind, const ref Buffer buffer) {
+        MemoryUse one = this.nothing();
+        one.addBuffer(kind: kind, buffer: buffer);
+        return one;
+    }
+}
+
+// The bytes of a texture of `format`, none of blocks, `width` by `height` by `layers`, the layers a 3D texture's depth:
+// each of its `levels`, every one half the one before and no less than a texel, at `samples` samples a texel.
+fn int64 textureBytes(TextureFormat format, uint32 width, uint32 height, uint32 layers, uint32 levels, uint32 samples) {
+    // every other format the library makes a texture of is 4 bytes a texel; one that is not is named here
+    int64 texel = format == TextureFormat::RGBA16Float ? 8 : 4;
+    int64 w = cast<int64>(width);
+    int64 h = cast<int64>(height);
+    int64 sum = 0;
+    for (uint32 level = 0; level < levels; level = level + 1) {
+        sum = sum + w * h;
+        w = w > 1 ? w / 2 : 1;
+        h = h > 1 ? h / 2 : 1;
+    }
+    return sum * texel * cast<int64>(layers) * cast<int64>(samples);
+}

@@ -36,6 +36,7 @@ import {
     std::math::pow, std::math::log2, std::memory::sameObject, std::memory::replace,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage,
     Euler, EulerOrder, Geometry, Material, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
+    MemoryKind, MemoryUse, GpuMemory,
 };
 export { Object3D, NodePart, Walk, Scene, Group, Mesh, PerspectiveCamera, DirectionalLight, LightAim, AmbientLight,
          ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Background, Instance, LightKind,
@@ -217,8 +218,11 @@ type resource TableGpu {
     isize capacity;
     Optional<Buffer> outgoing = Optional::None;   // the scatter's one write, kept and grown as the records' buffer is
     isize outgoingRoom = 0;                       // ...its bytes
-    public unsafe ctor make(UnsafePtr device, Buffer buffer, isize capacity) {
+    MemoryUse counted;                            // the records' buffer, counted...
+    Optional<MemoryUse> outgoingCounted = Optional::None;   // ...and the scatter's write
+    public unsafe ctor make(UnsafePtr device, Buffer buffer, isize capacity, ref GpuMemory memory) {
         this.device = device;
+        this.counted = memory.buffer(kind: MemoryKind::Storage, buffer: buffer);
         this.buffer = give buffer;
         this.capacity = capacity;
     }
@@ -231,13 +235,15 @@ type resource TableGpu {
     }
     // The scatter's one write on its device, holding `bytes` at the least: made, or grown to twice its size until it
     // does, the first 4 KiB.
-    public unsafe fn Buffer outgoingFor(ref Device device, isize bytes) {
+    public unsafe fn Buffer outgoingFor(ref Device device, isize bytes, ref GpuMemory memory) {
         if (this.outgoing.isNone() || this.outgoingRoom < bytes) {
             isize room = this.outgoingRoom < 4096 ? 4096 : this.outgoingRoom;
             while (room < bytes) { room = room * 2; }
             BufferDescriptor described = BufferDescriptor.make(size: cast<uint64>(room), usage: BufferUsage::Storage | BufferUsage::CopyDst);
             described.label(text: "a scene's changed records and their slots, scattered");
-            this.outgoing = Optional::Some(value: device.createBuffer(descriptor: give described));
+            Buffer made = device.createBuffer(descriptor: give described);
+            this.outgoingCounted = Optional::Some(value: memory.buffer(kind: MemoryKind::Storage, buffer: made));
+            this.outgoing = Optional::Some(value: give made);
             this.outgoingRoom = room;
         }
         return match (this.outgoing) { case Some(value: b): copy b; case None: { panic(msg: "the scatter's write was just made"); } };
@@ -486,7 +492,9 @@ type resource FlatRenderScene {
     // Its lights' table, which a `Scene`'s walk writes its lights into.
     unsafe fn Shared<LightTable> lights() { return copy this.lighting; }
     // Its directional lights on `device`, how many there are, and its ambient lights' sum.
-    unsafe fn Buffer lightsOn(ref Device device, ref Queue queue) { return this.lighting.lightsOn(device: ref device, queue: ref queue); }
+    unsafe fn Buffer lightsOn(ref Device device, ref Queue queue, ref GpuMemory memory) {
+        return this.lighting.lightsOn(device: ref device, queue: ref queue, memory: ref memory);
+    }
     // How many directional lights the last upload of its lights wrote: 0 when none changed.
     const fn int32 lightsWritten() { return this.lighting.lightsWritten(); }
     // The misuses its lights' writes found since the renderer last asked, which it reports.
@@ -502,7 +510,7 @@ type resource FlatRenderScene {
     // `scatters` says its pipeline is ready; else the whole buffer, from the CPU's copy, as Bevy's sparse buffer does
     // above its share. Whole too when the buffer is new, grown or another device's. The frame's moves are settled first:
     // a record that moved in an earlier frame and not since has its previous matrix made its world, and goes up once more.
-    unsafe fn Buffer recordsOn(ref Device device, ref Queue queue, float32 share, bool scatters) {
+    unsafe fn Buffer recordsOn(ref Device device, ref Queue queue, float32 share, bool scatters, ref GpuMemory memory) {
         isize kept = 0;
         for (isize i = 0; i < this.moving.length(); i = i + 1) {
             isize s = this.moving[i];
@@ -532,7 +540,7 @@ type resource FlatRenderScene {
                                                                usage: BufferUsage::Storage | BufferUsage::CopyDst);
             described.label(text: "a scene's object records");
             Buffer made = device.createBuffer(descriptor: give described);
-            this.gpu = Optional::Some(value: TableGpu.make(device: device.raw(), buffer: give made, capacity: capacity));
+            this.gpu = Optional::Some(value: TableGpu.make(device: device.raw(), buffer: give made, capacity: capacity, memory: ref memory));
             this.rewrite = true;
         }
         Buffer target = match (this.gpu) { case Some(value: g): g.records(); case None: { panic(msg: "the records were just made"); } };
@@ -565,7 +573,7 @@ type resource FlatRenderScene {
                 this.outgoing.addAll(items: this.packed.slice(from: this.dirty[i] * RECORD_BYTES, count: RECORD_BYTES));
             }
             Buffer write = match (this.gpu) {
-                case Some(value: g): g.outgoingFor(device: ref device, bytes: this.outgoing.length());
+                case Some(value: g): g.outgoingFor(device: ref device, bytes: this.outgoing.length(), memory: ref memory);
                 case None: { panic(msg: "the records were just made"); }
             };
             queue.writeBuffer(buffer: write, offset: 0, data: this.outgoing.view());
@@ -646,8 +654,10 @@ type resource LightsGpu {
     UnsafePtr device;
     Buffer buffer;
     isize capacity;
-    public unsafe ctor make(UnsafePtr device, Buffer buffer, isize capacity) {
+    MemoryUse counted;   // the buffer, counted
+    public unsafe ctor make(UnsafePtr device, Buffer buffer, isize capacity, ref GpuMemory memory) {
         this.device = device;
+        this.counted = memory.buffer(kind: MemoryKind::Storage, buffer: buffer);
         this.buffer = give buffer;
         this.capacity = capacity;
     }
@@ -727,7 +737,7 @@ type resource LightTable {
 
     // The directional lights on `device`, one after another, written again whenever a light changed, and whole when the
     // buffer is new, grown or another device's.
-    public unsafe fn Buffer lightsOn(ref Device device, ref Queue queue) {
+    public unsafe fn Buffer lightsOn(ref Device device, ref Queue queue, ref GpuMemory memory) {
         isize count = this.directionalCount();
         isize need = count < LIGHTS_AT_FIRST ? LIGHTS_AT_FIRST : count;
         bool fresh = match (this.gpu) {
@@ -741,7 +751,7 @@ type resource LightTable {
                                                                usage: BufferUsage::Storage | BufferUsage::CopyDst);
             described.label(text: "a scene's directional lights");
             Buffer made = device.createBuffer(descriptor: give described);
-            this.gpu = Optional::Some(value: LightsGpu.make(device: device.raw(), buffer: give made, capacity: capacity));
+            this.gpu = Optional::Some(value: LightsGpu.make(device: device.raw(), buffer: give made, capacity: capacity, memory: ref memory));
             this.changed = true;
         }
         Buffer target = match (this.gpu) { case Some(value: g): g.lights(); case None: { panic(msg: "the lights were just made"); } };

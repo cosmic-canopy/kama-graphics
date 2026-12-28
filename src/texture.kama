@@ -17,7 +17,7 @@ import {
     image::Workers, image::ktx2::request as ktx2Request, image::ktx2::requestOn as ktx2RequestOn,
     graphics::mipmaps::MipMaker, graphics::mipmaps::mipLevels,
     graphics::encoding::srgbToLinear, graphics::encoding::halfOf, graphics::encoding::valueOfHalf,
-    Renderer, MaterialGpu,
+    Renderer, MaterialGpu, MemoryKind, MemoryUse, GpuMemory, textureBytes,
 };
 export { Texture, TextureSource, ImageRequest, TextureDataRequest, compressionOf, compressedIn, ColorSpace, Wrapping, MagnificationTextureFilter, MinificationTextureFilter };
 
@@ -65,8 +65,9 @@ type resource TextureSourceGpu {
     DynamicArray<uint32> versions;
     DynamicArray<Optional<GpuTexture>> textures;
     DynamicArray<Optional<TextureView>> views;
+    DynamicArray<MemoryUse> uses;   // each texture, counted
 
-    friend TextureSource[devices, keys, versions, textures, views];
+    friend TextureSource[devices, keys, versions, textures, views, uses];
 
     public unsafe ctor make() {
         this.devices = DynamicArray.empty();
@@ -74,6 +75,7 @@ type resource TextureSourceGpu {
         this.versions = DynamicArray.empty();
         this.textures = DynamicArray.empty();
         this.views = DynamicArray.empty();
+        this.uses = DynamicArray.empty();
     }
 }
 
@@ -350,7 +352,8 @@ type resource TextureSource {
     // image is in a format this renderer does not upload yet, one of 32-bit floats, or was let go, which `refused` then
     // says the first time. Its image is let go once it is uploaded, where it keeps none. Texture data is laid out one
     // way but for bit 1, its levels its own, and refused with bit 0.
-    unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, ref MipMaker mips, uint32 key, ref string refused) {
+    unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, ref MipMaker mips, uint32 key, ref string refused,
+                                           ref GpuMemory memory) {
         if (this.ofData) {
             if ((key & 1) != 0) {
                 refused = "a texture's rows are to be flipped, which a texture of texture data's cannot be, a KTX2's, so nothing draws with it: turn it off with flipYMut() = false, and its v = 0 is its top row";
@@ -373,11 +376,13 @@ type resource TextureSource {
         bool mipmapped = (key & 4) != 0;
         Optional<GpuTexture> made = Optional::None;
         Optional<TextureView> view = Optional::None;
+        MemoryUse held = memory.nothing();
         match (this.data) {
             case Some(value: d): {
                 refused = whyNotUploaded(device: device, data: d);
                 if (refused.isEmpty()) {
                     Uploaded up = uploadedData(device: ref device, queue: ref queue, from: d, srgb: srgb);
+                    held.add(kind: MemoryKind::Texture, bytes: up.size());
                     made = Optional::Some(value: up.texture());
                     view = Optional::Some(value: up.view());
                 }
@@ -386,9 +391,13 @@ type resource TextureSource {
                 match (this.pixels) {
                     case Some(value: img): {
                         Optional<Uploaded> up = uploaded(device: ref device, queue: ref queue, mips: ref mips, from: img, flipped: flipped,
-                                                         srgb: srgb, mipmapped: mipmapped);
+                                                         srgb: srgb, mipmapped: mipmapped, memory: ref memory);
                         match (give up) {
-                            case Some(value: u): { made = Optional::Some(value: u.texture()); view = Optional::Some(value: u.view()); }
+                            case Some(value: u): {
+                                held.add(kind: MemoryKind::Texture, bytes: u.size());
+                                made = Optional::Some(value: u.texture());
+                                view = Optional::Some(value: u.view());
+                            }
                             case None: { refused = "a texture's image is " + formatWords(format: img.format()) + ", which the renderer does not upload yet, so nothing draws with it"; }
                         };
                     }
@@ -403,6 +412,7 @@ type resource TextureSource {
         if (found >= 0) {
             this.gpu.textures[found] = give made;
             this.gpu.views[found] = copy view;
+            this.gpu.uses[found] = give held;
             this.gpu.versions[found] = this.changes;
             return view;
         }
@@ -411,6 +421,7 @@ type resource TextureSource {
         this.gpu.versions.add(item: this.changes);
         this.gpu.textures.add(item: give made);
         this.gpu.views.add(item: copy view);
+        this.gpu.uses.add(item: give held);
         return view;
     }
 }
@@ -420,21 +431,24 @@ fn string formatWords(PixelFormat format) {
     return format == PixelFormat::Rgba32Float ? "of 32-bit floats" : "of bytes";
 }
 
-// A source's texture on a device and its view.
+// A source's texture on a device, its view and its bytes there.
 type resource Uploaded {
     GpuTexture made;
     TextureView seen;
+    int64 bytes;
 
     friend uploaded[of];
     friend uploadedData[of];
-    friend TextureSource::viewOn[texture, view];
+    friend TextureSource::viewOn[texture, view, size];
 
-    ctor of(GpuTexture texture, TextureView view) {
+    ctor of(GpuTexture texture, TextureView view, int64 bytes) {
+        this.bytes = bytes;
         this.made = give texture;
         this.seen = give view;
     }
     fn GpuTexture texture() { return copy this.made; }
     fn TextureView view() { return copy this.seen; }
+    const fn int64 size() { return this.bytes; }
 }
 
 // Texture data's format as WebGPU has it, read as sRGB with `srgb`.
@@ -482,9 +496,11 @@ unsafe fn Uploaded uploadedData(ref Device device, ref Queue queue, const ref Te
     GpuTexture made = device.createTexture(descriptor: give described);
     isize side = from.format().blockWidth();
     isize block = from.format().blockBytes();
+    int64 sum = 0;
     borrow from.bytes() as bytes {
         for (isize i = 0; i < from.levels(); i = i + 1) {
             isize row = from.rowBytes(level: i);
+            sum = sum + cast<int64>(from.levelBytes(level: i));
             TexelCopyTextureInfo to = TexelCopyTextureInfo.make(texture: copy made);
             to.mipLevel(level: cast<uint32>(i));
             TexelCopyBufferLayout rows = TexelCopyBufferLayout.make();
@@ -494,7 +510,7 @@ unsafe fn Uploaded uploadedData(ref Device device, ref Queue queue, const ref Te
         }
     }
     TextureView view = made.createView(descriptor: TextureViewDescriptor.make());
-    return Uploaded.of(texture: give made, view: give view);
+    return Uploaded.of(texture: give made, view: give view, bytes: sum);
 }
 
 // `from` made a texture on `device`, its rows flipped with `flipped`, read as sRGB with `srgb`, in one pass over its
@@ -506,7 +522,7 @@ unsafe fn Uploaded uploadedData(ref Device device, ref Queue queue, const ref Te
 // since WebGPU has no swizzle on every device to read one channel as grey. None for an image of 32-bit floats, which
 // this renderer does not upload yet.
 unsafe fn Optional<Uploaded> uploaded(ref Device device, ref Queue queue, ref MipMaker mips, const ref Image from, bool flipped,
-                                      bool srgb, bool mipmapped) {
+                                      bool srgb, bool mipmapped, ref GpuMemory memory) {
     if (from.format().sampleBytes() == 4) { return Optional::None; }
     bool bytes8 = from.format().sampleBytes() == 1;
     isize channels = from.format().channels();
@@ -556,9 +572,10 @@ unsafe fn Optional<Uploaded> uploaded(ref Device device, ref Queue queue, ref Mi
             }
         }
     }
-    mips.levelsOf(device: ref device, queue: ref queue, texture: ref made, format: format, levels: levels);
+    mips.levelsOf(device: ref device, queue: ref queue, texture: ref made, format: format, levels: levels, memory: ref memory);
     TextureView view = made.createView(descriptor: TextureViewDescriptor.make());
-    return Optional::Some(value: Uploaded.of(texture: give made, view: give view));
+    return Optional::Some(value: Uploaded.of(texture: give made, view: give view,
+                                             bytes: textureBytes(format: format, width: w, height: h, layers: 1, levels: levels, samples: 1)));
 }
 
 // `from`'s 16-bit samples as four half floats a texel, its rows flipped with `flipped`, and with `srgb` its colour made
@@ -767,9 +784,9 @@ type resource Texture {
     }
     // Its source's texture on `device`, as it lays it out, uploaded the first time and once its image changed, its levels
     // made by `mips`; None where its image is in a format the renderer does not upload yet.
-    unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, ref MipMaker mips, ref string refused) {
+    unsafe fn Optional<TextureView> viewOn(ref Device device, ref Queue queue, ref MipMaker mips, ref string refused, ref GpuMemory memory) {
         uint32 key = this.layoutKey();
-        return this.src.viewOn(device: ref device, queue: ref queue, mips: ref mips, key: key, refused: ref refused);
+        return this.src.viewOn(device: ref device, queue: ref queue, mips: ref mips, key: key, refused: ref refused, memory: ref memory);
     }
     // Its source's image let go where its switch says so, called for a material's group found current, which binds its
     // texture on the renderer's device: a switch turned off after the upload lets it go then, as one turned off before

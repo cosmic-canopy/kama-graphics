@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `Renderer.memory()`, what a renderer holds on the GPU now** (GFX-2; kyoten's rendering.md § Decided,
+  2026-12-28), as three.js r187's `info.memory`: a `MemoryInfo` of how many buffers, textures and programs of each kind,
+  and their bytes, the geometries and the render targets, and the total. It is the same on the web and natively, so a
+  leak shows as a count that grows while nothing is added, and the difference of two is what a load took. A mip level
+  and a compressed block count at their own bytes, where r187 estimates them. `RenderInfo` is as it was.
+
 ## [0.2.0] — 2026-12-28
 
 **What a program written on 0.1.0 changes:**

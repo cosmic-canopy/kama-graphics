@@ -66,6 +66,7 @@ import {
     dfgTable, ToneMapping, outputWgsl, readsTable, blenderAgxTable, blenderAgxSize, Antialiasing, samplesOf, resolveWgsl,
     Quality, scatterWgsl, scatterGroups, ScatterGroups, SCATTER_ROW,
     Texture as MapTexture, Wrapping, MagnificationTextureFilter, compressionOf, compressedIn,
+    MemoryInfo, MemoryKind, MemoryCounts, MemoryUse, GpuMemory, textureBytes,
 };
 export {
     Renderer, RendererOptions, RenderInfo, PixelRead, PixelStatus, GraphicsErrorKind, GraphicsErrorReport, RendererErrors,
@@ -429,8 +430,9 @@ type resource PipelineSlot {
     string why = "";
     string what;             // the words a refusal starts with: what was refused, and what follows from it
     GraphicsErrorKind sort;  // ...and the kind it is reported as
+    Optional<MemoryUse> program = Optional::None;   // the WGSL it was made from, counted until it is refused
 
-    friend Renderer[make, ready, refusedNow, wanted, ask, askCompute, makeNow, settle, untold, silence, kind, pipeline, computePipeline];
+    friend Renderer[make, ready, refusedNow, wanted, ask, askCompute, makeNow, settle, untold, silence, kind, pipeline, computePipeline, compiles];
     friend RendererGpu[make];
     friend CompileRequest[settle];
 
@@ -451,6 +453,14 @@ type resource PipelineSlot {
     }
     const fn ComputePipeline computePipeline() {
         return match (this.computed) { case Some(value: p): copy p; case None: { panic(msg: "a pipeline dispatched with is made first"); } };
+    }
+
+    // A shader module of `wgsl` made for it, counted in place of the one before: a pair's two pipelines share one, which
+    // the shaded one's slot counts.
+    fn void compiles(ref GpuMemory memory, isize wgsl) {
+        MemoryUse held = memory.nothing();
+        held.add(kind: MemoryKind::Program, bytes: cast<int64>(wgsl));
+        this.program = Optional::Some(value: give held);
     }
 
     // Asked for off the frame (`@kama/gpu`'s `createRenderPipelineAsync`): on the web the browser compiles it, natively
@@ -476,7 +486,7 @@ type resource PipelineSlot {
             if (still) { return false; }
             match (give c) {
                 case Ready(pipeline: p): { this.computed = Optional::Some(value: give p); }
-                case Failed(error: e): { this.refused = true; this.why = this.what + refusalWords(error: e); }
+                case Failed(error: e): { this.refused = true; this.program = Optional::None; this.why = this.what + refusalWords(error: e); }
                 case Pending: { }
             };
             this.computing = Optional::None;
@@ -488,7 +498,7 @@ type resource PipelineSlot {
         if (pending) { return false; }
         match (give s) {
             case Ready(pipeline: p): { this.made = Optional::Some(value: give p); }
-            case Failed(error: e): { this.refused = true; this.why = this.what + refusalWords(error: e); }
+            case Failed(error: e): { this.refused = true; this.program = Optional::None; this.why = this.what + refusalWords(error: e); }
             case Pending: { }
         };
         this.asked = Optional::None;
@@ -783,10 +793,12 @@ type resource PooledSet {
     Texture samples;
     Texture depth;
     uint64 lastUsed;
+    MemoryUse use;   // its textures, counted
 
     friend Renderer[make, w, h, samplesAt, scene, samples, depth, lastUsed];
 
-    unsafe ctor make(ref Device device, uint32 width, uint32 height, uint32 count, uint64 now) {
+    unsafe ctor make(ref Device device, uint32 width, uint32 height, uint32 count, uint64 now, ref GpuMemory memory) {
+        this.use = memory.nothing();
         this.w = width;
         this.h = height;
         this.samplesAt = count;
@@ -805,6 +817,14 @@ type resource PooledSet {
             this.samples = device.createTexture(descriptor: give m);
         }
         this.depth = depthTexture(device: device, width: width, height: height, count: count, label: "a view's depth");
+        this.use.add(kind: MemoryKind::Texture, bytes: textureBytes(format: TextureFormat::RGBA16Float, width: width, height: height,
+                                                                    layers: 1, levels: 1, samples: 1));
+        if (count > 1) {
+            this.use.add(kind: MemoryKind::Texture, bytes: textureBytes(format: TextureFormat::RGBA16Float, width: width, height: height,
+                                                                        layers: 1, levels: 1, samples: count));
+        }
+        this.use.add(kind: MemoryKind::Texture, bytes: textureBytes(format: TextureFormat::Depth32Float, width: width, height: height,
+                                                                    layers: 1, levels: 1, samples: count));
     }
 }
 
@@ -846,6 +866,8 @@ fn Area areaOf(ViewRect rect, uint32 width, uint32 height) {
 type resource RendererGpu {
     Device device;
     Queue queue;
+    GpuMemory memory;                 // what counts each thing made below as its renderer's (memory.kama)...
+    MemoryUse use;                    // ...those held as long as this is: its tables and each view's blocks
     BindGroupLayout frameLayout;      // group 0: the frame, the object records, the DFG table and its sampler, the lights
     DynamicArray<BindGroupLayout> materialLayouts;   // group 1: a material's settings, and its textures, by how many
     DynamicArray<PipelineLayout> layouts;            // ...and a mesh's pipeline layout over each
@@ -900,14 +922,16 @@ type resource RendererGpu {
     DynamicArray<VertexLayout> layoutsMet;   // each layout a geometry it drew had, once: its place is the layout's
                                              // number here, which this renderer's caches of draws key on (`layoutId`)
 
-    friend Renderer[make, device, queue, frameLayout, materialLayouts, layouts, layoutsUpTo, mips, samplerFor, frames, dfgView, dfgSampling,
+    friend Renderer[make, device, queue, memory, use, frameLayout, materialLayouts, layouts, layoutsUpTo, mips, samplerFor, frames, dfgView, dfgSampling,
                     sources, flipped, sides, drawnAt, reads, textureCounts, pipelines, prepasses, generalOf, generalSources, generalAt, generalReads, generalTextures, generalShaded, generalDepth,
                     generalStandIn, outputLayout, outputPipelineLayout, tableLayout, tablePipelineLayout, agxTableView,
                     outputCurves, outputFormats, outputBlended, outputs, resolveLayout, resolvePipelineLayout, resolving,
                     windowTarget, blitLayout, blitPipelineLayout, blitFormats, blits, scatterLayout, scatterPipelineLayout,
                     scatter, kept, origins, pool, renders, layoutId, layoutsMet, takes];
 
-    unsafe ctor make(Device device, Queue queue) {
+    unsafe ctor make(Device device, Queue queue, Shared<MemoryCounts> counts) {
+        this.memory = GpuMemory.make(counts: give counts);
+        this.use = this.memory.nothing();
         BindGroupLayoutDescriptor g0 = BindGroupLayoutDescriptor.make();
         // the frame, read by both stages: the camera by the vertex stage, the ambient light, the count and the camera's
         // position by a lit one, or by any stage a material reads them in
@@ -938,6 +962,7 @@ type resource RendererGpu {
                                                          usage: TextureUsage::TextureBinding | TextureUsage::CopyDst);
         table.label(text: "the DFG table");
         Texture dfg = device.createTexture(descriptor: give table);
+        this.use.add(kind: MemoryKind::Texture, bytes: textureBytes(format: TextureFormat::RG16Float, width: 16, height: 16, layers: 1, levels: 1, samples: 1));
         DynamicArray<uint16> halves = dfgTable();
         DynamicArray<uint8> bytes = DynamicArray.empty();
         for (isize i = 0; i < halves.length(); i = i + 1) {
@@ -1142,6 +1167,7 @@ type resource FrameCapture {
 type resource Renderer {
     // What the device makes: at once by `withDevice`, and for a renderer made with a window, once its device answers.
     Optional<RendererGpu> gpu = Optional::None;
+    Shared<MemoryCounts> counts;   // what it holds on the GPU (memory.kama)
     Color clearTo = Color.fromHex(hex: 0x000000);
     float32 alpha = 1.0;
     RenderInfo last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0, standIn: 0,
@@ -1193,7 +1219,9 @@ type resource Renderer {
     // A renderer on a device the program already has, with its queue: each a handle of its own, so the program keeps
     // its own (`copy device`) and several renderers share one device. It has no window: a camera names a target.
     public unsafe ctor withDevice(Device device, Queue queue) {
-        this.gpu = Optional::Some(value: RendererGpu.make(device: give device, queue: give queue));
+        Shared<MemoryCounts> none = new MemoryCounts.make();
+        this.counts = give none;
+        this.gpu = Optional::Some(value: RendererGpu.make(device: give device, queue: give queue, counts: copy this.counts));
         Shared<MeshStandardMaterial> grey = new MeshStandardMaterial.make();
         grey.colorMut() = Color.fromHex(hex: 0x808080);
         this.standing = give grey;
@@ -1205,6 +1233,8 @@ type resource Renderer {
     // answered a render draws nothing and reports nothing, and a request that fails is reported once, at a render. A
     // camera naming no target draws into the window.
     public unsafe ctor make(const ref Window window, RendererOptions options) {
+        Shared<MemoryCounts> none = new MemoryCounts.make();
+        this.counts = give none;
         Shared<MeshStandardMaterial> grey = new MeshStandardMaterial.make();
         grey.colorMut() = Color.fromHex(hex: 0x808080);
         this.standing = give grey;
@@ -1286,7 +1316,7 @@ type resource Renderer {
         this.deviceAsked = Optional::None;
         match (give d) {
             case Ready(device: dev, queue: q): {
-                RendererGpu made = RendererGpu.make(device: give dev, queue: give q);
+                RendererGpu made = RendererGpu.make(device: give dev, queue: give q, counts: copy this.counts);
                 this.askDeferred(gpu: ref made);
                 this.gpu = Optional::Some(value: give made);
             }
@@ -1473,8 +1503,10 @@ type resource Renderer {
         return gpu.blits.length() - 1;
     }
 
-    unsafe fn RenderPipelineDescriptor blitDescriptor(ref RendererGpu gpu, TextureFormat format) {
-        ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: blitWgsl());
+    unsafe fn RenderPipelineDescriptor blitDescriptor(ref RendererGpu gpu, isize b, TextureFormat format) {
+        string wgsl = blitWgsl();
+        gpu.blits[b].compiles(memory: ref gpu.memory, wgsl: wgsl.length());
+        ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: give wgsl);
         described.label(text: "the window read's pass onto the window");
         ShaderModule shader = gpu.device.createShaderModule(descriptor: give described);
         FragmentState fragment = FragmentState.make(module: copy shader, entryPoint: "fs");
@@ -1491,12 +1523,12 @@ type resource Renderer {
         Shared<PipelineSlot> slot = copy gpu.blits[b];
         if (slot.ready() || slot.refusedNow()) { return 0; }
         if (now) {
-            RenderPipelineDescriptor d = this.blitDescriptor(gpu: ref gpu, format: format);
+            RenderPipelineDescriptor d = this.blitDescriptor(gpu: ref gpu, b: b, format: format);
             slot.makeNow(device: ref gpu.device, descriptor: give d);
             return 1;
         }
         if (slot.wanted()) {
-            RenderPipelineDescriptor d = this.blitDescriptor(gpu: ref gpu, format: format);
+            RenderPipelineDescriptor d = this.blitDescriptor(gpu: ref gpu, b: b, format: format);
             slot.ask(device: ref gpu.device, descriptor: give d);
         }
         return 0;
@@ -1914,7 +1946,9 @@ type resource Renderer {
     // buffer, as Bevy's do in a program's first frames, which draws the same frame.
     unsafe fn void askScatter(ref RendererGpu gpu) {
         if (!gpu.scatter.wanted()) { return; }
-        ShaderModuleDescriptor md = ShaderModuleDescriptor.make(wgsl: scatterWgsl());
+        string wgsl = scatterWgsl();
+        gpu.scatter.compiles(memory: ref gpu.memory, wgsl: wgsl.length());
+        ShaderModuleDescriptor md = ShaderModuleDescriptor.make(wgsl: give wgsl);
         md.label(text: "the scatter");
         ShaderModule m = gpu.device.createShaderModule(descriptor: give md);
         ComputePipelineDescriptor d = ComputePipelineDescriptor.make(layout: Layout::Explicit(layout: copy gpu.scatterPipelineLayout),
@@ -1979,6 +2013,10 @@ type resource Renderer {
 
     // What the last render did.
     public const fn RenderInfo info() { return this.last; }
+
+    // What it holds on the GPU now, by kind (memory.kama), as three.js r187's `info.memory`: the same after a hundred
+    // renders of an unchanged scene, so a leak, or a level's load, is seen. Nothing while its GPU has not answered.
+    public const fn MemoryInfo memory() { return this.counts.now(); }
 
     // Which GPU it draws with (kyoten's rendering.md § Decided, GFX-1's part 6, step 2's question): its device's adapter,
     // `@kama/gpu`'s `Device.adapterInfo()`, WebGPU's `GPUDevice.adapterInfo`. None until its GPU has answered, so a
@@ -2059,9 +2097,10 @@ type resource Renderer {
         return gpu.outputs.length() - 1;
     }
 
-    unsafe fn RenderPipelineDescriptor outputDescriptor(ref RendererGpu gpu, ToneMapping curve, TextureFormat format, bool blended) {
-        ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: outputWgsl(curve: curve, blended: blended,
-                                                                                        clamped: format != TextureFormat::RGBA16Float));
+    unsafe fn RenderPipelineDescriptor outputDescriptor(ref RendererGpu gpu, isize o, ToneMapping curve, TextureFormat format, bool blended) {
+        string wgsl = outputWgsl(curve: curve, blended: blended, clamped: format != TextureFormat::RGBA16Float);
+        gpu.outputs[o].compiles(memory: ref gpu.memory, wgsl: wgsl.length());
+        ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: give wgsl);
         described.label(text: "the output pass");
         ShaderModule shader = gpu.device.createShaderModule(descriptor: give described);
         FragmentState fragment = FragmentState.make(module: copy shader, entryPoint: "fs");
@@ -2087,12 +2126,12 @@ type resource Renderer {
         Shared<PipelineSlot> slot = copy gpu.outputs[o];
         if (slot.ready() || slot.refusedNow()) { return 0; }
         if (now) {
-            RenderPipelineDescriptor d = this.outputDescriptor(gpu: ref gpu, curve: curve, format: format, blended: blended);
+            RenderPipelineDescriptor d = this.outputDescriptor(gpu: ref gpu, o: o, curve: curve, format: format, blended: blended);
             slot.makeNow(device: ref gpu.device, descriptor: give d);
             return 1;
         }
         if (slot.wanted()) {
-            RenderPipelineDescriptor d = this.outputDescriptor(gpu: ref gpu, curve: curve, format: format, blended: blended);
+            RenderPipelineDescriptor d = this.outputDescriptor(gpu: ref gpu, o: o, curve: curve, format: format, blended: blended);
             slot.ask(device: ref gpu.device, descriptor: give d);
         }
         return 0;
@@ -2109,6 +2148,7 @@ type resource Renderer {
             made.depthOrArrayLayers(count: side);
             made.label(text: "Blender's AgX table");
             Texture table = gpu.device.createTexture(descriptor: give made);
+            gpu.use.add(kind: MemoryKind::Texture, bytes: textureBytes(format: TextureFormat::RGBA16Float, width: side, height: side, layers: side, levels: 1, samples: 1));
             DynamicArray<uint16> halves = blenderAgxTable();
             DynamicArray<uint8> bytes = DynamicArray.empty();
             for (isize i = 0; i < halves.length(); i = i + 1) {
@@ -2128,7 +2168,9 @@ type resource Renderer {
     // The tone-mapped resolve's pipeline (antialiasing.kama): it writes the scene's 16-bit float texture at one sample a
     // texel.
     unsafe fn RenderPipelineDescriptor resolveDescriptor(ref RendererGpu gpu) {
-        ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: resolveWgsl());
+        string wgsl = resolveWgsl();
+        gpu.resolving.compiles(memory: ref gpu.memory, wgsl: wgsl.length());
+        ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: give wgsl);
         described.label(text: "the tone-mapped resolve");
         ShaderModule shader = gpu.device.createShaderModule(descriptor: give described);
         FragmentState fragment = FragmentState.make(module: copy shader, entryPoint: "fs");
@@ -2164,7 +2206,7 @@ type resource Renderer {
     // Fill the target with the clear colour. On the default 8-bit sRGB target it reads back as written: a target
     // cleared to #336699 reads 0x33 0x66 0x99.
     unsafe fn void clearOn(ref RendererGpu gpu, Shared<RenderTarget> target) {
-        Texture texture = target.textureOn(device: ref gpu.device, count: samplesOf(method: this.method));
+        Texture texture = target.textureOn(device: ref gpu.device, count: samplesOf(method: this.method), memory: ref gpu.memory);
         TextureView view = texture.createView(descriptor: TextureViewDescriptor.make());
         RenderPassDescriptor pass = RenderPassDescriptor.make();
         pass.color(attachment: ColorAttachment.clearing(view: give view, color: this.clearing()));
@@ -2307,6 +2349,7 @@ type resource Renderer {
         if (!shaded.wanted() && !depth.wanted()) { return; }
         ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: copy gpu.generalSources[g]);
         described.label(text: "a material's general form");
+        shaded.compiles(memory: ref gpu.memory, wgsl: gpu.generalSources[g].length());
         ShaderModule shader = gpu.device.createShaderModule(descriptor: give described);
         isize textures = gpu.generalTextures[g];
         gpu.layoutsUpTo(textures: textures);
@@ -2331,6 +2374,7 @@ type resource Renderer {
         if (!shadedNeeded && !depthNeeded) { return 0; }
         ShaderModuleDescriptor described = ShaderModuleDescriptor.make(wgsl: copy gpu.sources[i]);
         described.label(text: "a material's shader");
+        shaded.compiles(memory: ref gpu.memory, wgsl: gpu.sources[i].length());
         ShaderModule shader = gpu.device.createShaderModule(descriptor: give described);
         isize textures = gpu.textureCounts[i];
         gpu.layoutsUpTo(textures: textures);
@@ -2400,7 +2444,9 @@ type resource Renderer {
         while (gpu.frames.length() <= i) {
             BufferDescriptor described = BufferDescriptor.make(size: FRAME_BYTES, usage: BufferUsage::Uniform | BufferUsage::CopyDst);
             described.label(text: "a view's frame");
-            gpu.frames.add(item: gpu.device.createBuffer(descriptor: give described));
+            Buffer made = gpu.device.createBuffer(descriptor: give described);
+            gpu.use.addBuffer(kind: MemoryKind::Uniform, buffer: made);
+            gpu.frames.add(item: give made);
         }
         return copy gpu.frames[i];
     }
@@ -2621,9 +2667,9 @@ type resource Renderer {
                 case Some(value: t): give t;
                 case None: this.windowTargetAt(gpu: ref gpu, width: wide, height: high);
             };
-            Texture depth = target.depthOn(device: ref gpu.device, count: perTexel);
-            Texture sceneTexture = target.sceneOn(device: ref gpu.device, count: perTexel);
-            Texture sampled = target.samplesOn(device: ref gpu.device, count: perTexel);
+            Texture depth = target.depthOn(device: ref gpu.device, count: perTexel, memory: ref gpu.memory);
+            Texture sceneTexture = target.sceneOn(device: ref gpu.device, count: perTexel, memory: ref gpu.memory);
+            Texture sampled = target.samplesOn(device: ref gpu.device, count: perTexel, memory: ref gpu.memory);
             if (!own) {
                 isize p = this.pooled(gpu: ref gpu, width: onTarget.w, height: onTarget.h, count: perTexel);
                 depth = copy gpu.pool[p].depth;
@@ -2631,7 +2677,7 @@ type resource Renderer {
                 sampled = copy gpu.pool[p].samples;
             }
             // what the output pass writes: the target's colour, or for the window the read's texture or its frame
-            Texture colour = target.textureOn(device: ref gpu.device, count: perTexel);
+            Texture colour = target.textureOn(device: ref gpu.device, count: perTexel, memory: ref gpu.memory);
             TextureView drawnInto = colour.createView(descriptor: TextureViewDescriptor.make());
             if (toWindow) {
                 match (readTexture) {
@@ -2879,7 +2925,7 @@ type resource Renderer {
                 BufferRead read = copied.mapRead(offset: 0, size: size);
                 Shared<FrameCapture> capture = copy held[i];
                 capture.derefMut().fill(copied: CopiedFrame.make(device: copy gpu.device, buffer: give copied, read: give read, width: wide,
-                                                                 height: high, row: row, wide: false, bgra: bgra));
+                                                                 height: high, row: row, wide: false, bgra: bgra, memory: ref gpu.memory));
             }
             this.captures.clear();
         }
@@ -2917,7 +2963,8 @@ type resource Renderer {
                 return i;
             }
         }
-        gpu.pool.add(item: PooledSet.make(device: ref gpu.device, width: width, height: height, count: count, now: gpu.renders));
+        gpu.pool.add(item: PooledSet.make(device: ref gpu.device, width: width, height: height, count: count, now: gpu.renders,
+                                          memory: ref gpu.memory));
         return gpu.pool.length() - 1;
     }
 
@@ -2927,7 +2974,9 @@ type resource Renderer {
         while (gpu.origins.length() <= i) {
             BufferDescriptor described = BufferDescriptor.make(size: 16, usage: BufferUsage::Uniform | BufferUsage::CopyDst);
             described.label(text: "a view's place in its target");
-            gpu.origins.add(item: gpu.device.createBuffer(descriptor: give described));
+            Buffer made = gpu.device.createBuffer(descriptor: give described);
+            gpu.use.addBuffer(kind: MemoryKind::Uniform, buffer: made);
+            gpu.origins.add(item: give made);
         }
         return copy gpu.origins[i];
     }
@@ -2976,7 +3025,8 @@ type resource Renderer {
         for (isize k = 0; k < held; k = k + 1) {
             Shared<MapTexture> t = material.gpuMut().heldAt(k: k);
             string refused = "";
-            Optional<TextureView> view = t.viewOn(device: ref gpu.device, queue: ref gpu.queue, mips: ref gpu.mips, refused: ref refused);
+            Optional<TextureView> view = t.viewOn(device: ref gpu.device, queue: ref gpu.queue, mips: ref gpu.mips, refused: ref refused,
+                                                   memory: ref gpu.memory);
             if (!refused.isEmpty()) { this.refuse(kind: GraphicsErrorKind::Material, message: copy refused); }
             match (give view) { case Some(value: v): { views.add(item: give v); } case None: { return GroupFound::Refused; } };
             samplers.add(item: gpu.samplerFor(texture: t.deref()));
@@ -2986,7 +3036,7 @@ type resource Renderer {
         return GroupFound::Ready(group: material.gpuMut().groupOn(device: ref gpu.device, queue: ref gpu.queue,
                                                                   layout: gpu.materialLayouts[textures], settings: settings,
                                                                   version: version, views: views, samplers: samplers,
-                                                                  stamps: give stamps));
+                                                                  stamps: give stamps, memory: ref gpu.memory));
     }
 
     // What this render makes of `flat`, the first time a view drawing it is reached: its records and lights uploaded, where
@@ -2997,7 +3047,7 @@ type resource Renderer {
         // its changed records scattered by a compute pass, the frame's first commands for them, once the scatter's
         // pipeline is made; asked for here the first time, so made at a later render
         this.askScatter(gpu: ref gpu);
-        Buffer records = flat.recordsOn(device: ref gpu.device, queue: ref gpu.queue, share: this.share, scatters: gpu.scatter.ready());
+        Buffer records = flat.recordsOn(device: ref gpu.device, queue: ref gpu.queue, share: this.share, scatters: gpu.scatter.ready(), memory: ref gpu.memory);
         int32 uploaded = flat.recordsWritten();
         int32 scattered = flat.recordsScattered();
         if (scattered > 0) {
@@ -3021,7 +3071,7 @@ type resource Renderer {
             CommandEncoder after = give pass.end();
             pending = Optional::Some(value: give after);
         }
-        Buffer lights = flat.lightsOn(device: ref gpu.device, queue: ref gpu.queue);
+        Buffer lights = flat.lightsOn(device: ref gpu.device, queue: ref gpu.queue, memory: ref gpu.memory);
         DynamicArray<string> refusedLights = flat.lightRefusals();
         for (isize i = 0; i < refusedLights.length(); i = i + 1) { this.refuse(kind: GraphicsErrorKind::Light, message: copy refusedLights[i]); }
         FlatDrawn d = FlatDrawn.make(records: give records, lights: give lights, ambient: flat.ambient(),
@@ -3123,7 +3173,7 @@ type resource Renderer {
                 if (!drawable) { d.skipped = d.skipped + 1; continue; }
             }
             d.looks.add(item: give look);
-            d.positionsOf.add(item: geometry.buffersMut().positionsOn(device: ref gpu.device, queue: ref gpu.queue));
+            d.positionsOf.add(item: geometry.buffersMut().positionsOn(device: ref gpu.device, queue: ref gpu.queue, memory: ref gpu.memory));
             // its normals, its colours and its texture coordinate sets only where its pipeline reads them: a compiled
             // form reads none its geometry lacks
             bool general = byStandIn >= 0;
@@ -3131,20 +3181,20 @@ type resource Renderer {
             bool readsColor = general ? gpu.generalReads[byStandIn].color() : gpu.reads[e].color();
             isize sets = general ? gpu.generalReads[byStandIn].uvSets().length() : gpu.reads[e].uvSets().length();
             Optional<Buffer> normals = Optional::None;
-            if (readsNormal) { normals = geometry.buffersMut().normalsOn(device: ref gpu.device, queue: ref gpu.queue); }
+            if (readsNormal) { normals = geometry.buffersMut().normalsOn(device: ref gpu.device, queue: ref gpu.queue, memory: ref gpu.memory); }
             d.normalsOf.add(item: give normals);
             Optional<Buffer> colors = Optional::None;
-            if (readsColor) { colors = geometry.buffersMut().colorsOn(device: ref gpu.device, queue: ref gpu.queue); }
+            if (readsColor) { colors = geometry.buffersMut().colorsOn(device: ref gpu.device, queue: ref gpu.queue, memory: ref gpu.memory); }
             d.colorsOf.add(item: give colors);
             for (isize u = 0; u < sets; u = u + 1) {
                 uint32 set = general ? gpu.generalReads[byStandIn].uvSets()[u] : gpu.reads[e].uvSets()[u];
-                match (geometry.buffersMut().uvsOn(set: set, device: ref gpu.device, queue: ref gpu.queue)) {
+                match (geometry.buffersMut().uvsOn(set: set, device: ref gpu.device, queue: ref gpu.queue, memory: ref gpu.memory)) {
                     case Some(value: b): { d.uvsOf.add(item: give b); }
                     case None: { }
                 };
             }
             d.uvsEnd.add(item: d.uvsOf.length());
-            d.indicesOf.add(item: geometry.buffersMut().indicesOn(device: ref gpu.device, queue: ref gpu.queue));
+            d.indicesOf.add(item: geometry.buffersMut().indicesOn(device: ref gpu.device, queue: ref gpu.queue, memory: ref gpu.memory));
             d.formats.add(item: geometry.buffers().indexFormat());
             isize count = geometry.buffers().drawCount();
             d.counts.add(item: cast<uint32>(count));
@@ -3157,7 +3207,7 @@ type resource Renderer {
     // Start reading the target back, as three.js's `readRenderTargetPixelsAsync`: poll the read until it hands back its
     // image, the target's size in 8-bit RGBA, sRGB, top row first.
     unsafe fn PixelRead readTargetOn(ref RendererGpu gpu, Shared<RenderTarget> target) {
-        Texture texture = target.textureOn(device: ref gpu.device, count: samplesOf(method: this.method));
+        Texture texture = target.textureOn(device: ref gpu.device, count: samplesOf(method: this.method), memory: ref gpu.memory);
         uint32 width = target.width();
         uint32 height = target.height();
         bool wide = target.holdsScene();       // 16-bit float: 8 bytes a texel
@@ -3172,7 +3222,7 @@ type resource Renderer {
         gpu.queue.submit(commands: give commands);
         BufferRead read = buffer.mapRead(offset: 0, size: size);
         return PixelRead.ofTarget(copied: CopiedFrame.make(device: copy gpu.device, buffer: give buffer, read: give read, width: width,
-                                                           height: height, row: row, wide: wide, bgra: false));
+                                                           height: height, row: row, wide: wide, bgra: false, memory: ref gpu.memory));
     }
 }
 
@@ -3185,6 +3235,7 @@ type enum PixelStatus { Pending, Ready(Image image), Failed(GpuError error) }
 type resource CopiedFrame {
     Device device;
     Buffer buffer;     // kept alive while it is mapped
+    MemoryUse counted;   // ...and counted
     BufferRead read;
     uint32 w;
     uint32 h;
@@ -3197,7 +3248,9 @@ type resource CopiedFrame {
     friend PixelRead[poll];
     friend FrameCapture[poll];
 
-    ctor make(Device device, Buffer buffer, BufferRead read, uint32 width, uint32 height, uint32 row, bool wide, bool bgra) {
+    unsafe ctor make(Device device, Buffer buffer, BufferRead read, uint32 width, uint32 height, uint32 row, bool wide, bool bgra,
+                     ref GpuMemory memory) {
+        this.counted = memory.buffer(kind: MemoryKind::Readback, buffer: buffer);
         this.device = give device;
         this.buffer = give buffer;
         this.read = give read;

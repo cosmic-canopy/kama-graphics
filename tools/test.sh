@@ -332,8 +332,30 @@ gateCase "a line holding the one wanted and more is not it" \
 gateCase "a line the log does not hold is not found" \
     "FAIL crafted: its program never said \"build: debug\", so the leg ran another build"$'\n'"failed=1" \
     "$(failed=0; builtAs tests/out/crafted-cr.log debug crafted; echo "failed=$failed")"
-gateCase "a browser run is given the time its own build just took beside its 300 s" "debug 551, release 300" \
-    "$(webSeconds_debug=251; webSeconds_release=0; echo "debug $(runBound debug), release $(runBound release)")"
+gateCase "a browser run is given twice the time its own page just took to build beside its 300 s, the cube's as the tests'" \
+    "debug 802, release 300, the cube's 360 and 380, a player's 320" \
+    "$(webSeconds_debug=251; webSeconds_release=0; webSeconds_cube_debug=30; webSeconds_cube_release=40; webSeconds_player=10
+       echo "debug $(runBound debug), release $(runBound release), the cube's $(runBound cube_debug) and $(runBound cube_release), a player's $(runBound player)")"
+gateCase "a page's build that fails says so, and one that does not keeps the seconds it took" "failed 1, built 0, 1 s or 2" \
+    "$(webSeconds_crafted=0; no=0; timedBuild crafted false || no=$?; yes=0; timedBuild crafted sleep 1 || yes=$?
+       took="$webSeconds_crafted s"; if [ "$webSeconds_crafted" = 1 ] || [ "$webSeconds_crafted" = 2 ]; then took="1 s or 2"; fi
+       echo "failed $no, built $yes, $took")"
+# The bound where there is no `timeout`, as on macOS (tools/legs.sh): `command` is a crafted function here that finds
+# none, so a run is stopped by the other way, its children with it, and one that ends by itself keeps its status.
+noTimeout() { (command() { [ "$2" = timeout ] && return 1; builtin command "$@"; }; boundedFor "$@"); }
+gateCase "with no timeout on PATH, a run past its bound is stopped, what it started with it, and says 124" "status 124, in time, nothing left" \
+    "$(began="$(date +%s)"; code=0; noTimeout 1 bash -c 'sleep 20 & echo $! > tests/out/bounded-child.pid; wait' || code=$?
+       in="in time"; [ $(( $(date +%s) - began )) -lt 15 ] || in="late"
+       left="nothing left"; ! kill -0 "$(cat tests/out/bounded-child.pid)" 2>/dev/null || left="its child left running"
+       echo "status $code, $in, $left")"
+gateCase "with no timeout on PATH, what a run started that does not stop when asked is killed, so it holds no pipe" "ended in time" \
+    "$(began="$(date +%s)"; noTimeout 1 bash -c '(trap "" TERM; sleep 40; sleep 40) & wait' | cat > /dev/null
+       [ $(( $(date +%s) - began )) -lt 25 ] && echo "ended in time" || echo "late")"
+gateCase "with no timeout on PATH, a run that ends within its bound keeps its output and its status" "said it, status 7" \
+    "$(code=0; said="$(noTimeout 20 bash -c 'echo said it; exit 7')" || code=$?; echo "$said, status $code")"
+# TERM, not ABRT: a bash that aborts is a crash of one of the system's programs, which Ubuntu tells its user of.
+gateCase "with no timeout on PATH, a run a signal ends says so as a shell does" "status 143" \
+    "$(code=0; noTimeout 20 bash -c 'kill -TERM $$' 2>/dev/null || code=$?; echo "status $code")"
 # The golden each browser's leg names, and the one a leg on its own GPU is held to by FLIP (tools/legs.sh), on each
 # system: `uname` is a crafted function here, which runGolden and runFlip call in its place.
 if command -v node >/dev/null 2>&1; then
@@ -964,6 +986,7 @@ else
     buildWeb release || { buildFailed "the tests program for the web, release," tests/out/build-web-release.log; webBuilt=0; }
     buildCubeWeb debug || { buildFailed "examples/cube for the web, debug," tests/out/build-cube-web-debug.log; webBuilt=0; }
     buildCubeWeb release || { buildFailed "examples/cube for the web, release," tests/out/build-cube-web-release.log; webBuilt=0; }
+    echo "info the pages took, in seconds, debug and release: the tests program's $webSeconds_debug and $webSeconds_release, examples/cube's $webSeconds_cube_debug and $webSeconds_cube_release"
 fi
 if [ "$webBuilt" = 1 ] && ! command -v node >/dev/null 2>&1; then
     echo "ok   built the tests and examples/cube for the web, debug and release"
@@ -1037,6 +1060,7 @@ elif [ "$webBuilt" = 1 ]; then
         if [ -z "$bare" ]; then
             echo "skip no browser here offers no fallback adapter: Firefox falls back to WARP on Windows and to lavapipe on Linux, Chrome for Testing to SwiftShader, and neither Edge nor Chrome is installed"
         else
+            echo "-- kama run, $bare, debug, --golden warp: its page built again first, which took $webSeconds_debug s above, and the run stopped after $(runBound debug) s"
             runKama "$bare" warp tests/out/no-device.log debug > /dev/null && code=0 || code=$?
             if [ "$code" != 0 ] \
                     && grep -q '^FAIL an adapter for the GPU cases: refused: ' tests/out/no-device.log \
@@ -1048,6 +1072,8 @@ elif [ "$webBuilt" = 1 ]; then
                 echo "ok   ${bare##*[/\\]} asked for WARP opens no device, and the run fails saying so, with its last lines"
             else
                 grep -E '^FAIL|^goldens:|^graphics tests:|^gpu cases|panic' tests/out/no-device.log | cut -c1-160 | tail -8
+                echo "-- its last lines, of $(wc -l < tests/out/no-device.log | tr -d ' ')"
+                tail -8 tests/out/no-device.log | cut -c1-160
                 echo "FAIL ${bare##*[/\\]} asked for WARP: the run's status is $code, or it did not end saying why with its last lines"
                 failed=1
             fi

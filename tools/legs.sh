@@ -60,10 +60,29 @@ case "$(uname -s)" in
 esac
 mkdir -p tests/out
 
-# A browser run, bounded where `timeout` exists: `kama run` has no time limit, and a browser that never asks for the page
-# waits for ever (kyoten's KY-53).
-bounded() { boundedFor 300 "$@"; }
-boundedFor() { local secs="$1"; shift; if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"; else "$@"; fi; }
+# A run, bounded, `boundedFor <seconds> <command>...`: `kama run` ends one whose browser never asks for the page (kyoten's
+# KY-53, kama 0.9.938), and has no limit on a program that never ends. `timeout` where there is one. macOS has none, so
+# there perl, which macOS has, does as it does: the run in a process group of its own, all of it stopped at the bound,
+# whatever of it is still there 10 s later killed, since a browser left holding the log's pipe holds the gate as well, and
+# status 124.
+boundedFor() {
+    local secs="$1"; shift
+    if command -v timeout >/dev/null 2>&1; then timeout "$secs" "$@"
+    else perl -e '
+        my $secs = shift; my $late = 0;
+        my $pid = fork; defined $pid or die "bounded: no fork: $!\n";
+        if (!$pid) { setpgrp(0, 0); exec { $ARGV[0] } @ARGV or do { print STDERR "bounded: $ARGV[0]: $!\n"; exit 127 } }
+        setpgrp($pid, $pid);
+        $SIG{ALRM} = sub { if ($late++) { kill "KILL", -$pid } else { kill "TERM", -$pid; alarm 10 } };
+        $SIG{$_} = sub { kill "TERM", -$pid; exit 130 } for qw(INT TERM HUP);
+        alarm $secs;
+        1 while waitpid($pid, 0) != $pid;
+        my $status = $?;
+        if ($late) { for (1 .. 20) { last unless kill 0, -$pid; select undef, undef, undef, 0.5 } kill "KILL", -$pid; exit 124 }
+        exit($status & 127 ? 128 + ($status & 127) : $status >> 8);
+    ' "$secs" "$@"
+    fi
+}
 
 # What a browser is (firefox, chrome-for-testing, edge or chrome), and what `kama run` starts it with, one word a line
 # and nothing for most (tools/browsers.mjs).
@@ -142,24 +161,32 @@ buildNative() {
 # The web build, debug unless the first argument says release: a wasm release runs Closure over the page's JS since kama
 # 0.9.966 (KR-289), and the gate runs both (kyoten's rendering.md § Decided, 2026-11-17).
 #
-# It keeps the seconds it took, webSeconds_<mode>, for runKama: `kama run` builds the page again before it opens the
-# browser, and kama hands emcc a debug build's every file at once and keeps none (kyoten's KY-102), 197 of them one after
-# another, 250 s on the Linux box and near all of a run's 300.
+# Each page's build keeps the seconds it took, webSeconds_<page>, for its run: `kama run` builds the page again before it
+# opens the browser, and kama hands emcc a debug build's every file at once and keeps none (kyoten's KY-101 and KY-102),
+# 197 of them one after another, 250 s on the Linux box and near all of a run's 300.
 webSeconds_debug=0
 webSeconds_release=0
-buildWeb() {
-    local mode="${1:-debug}" flag="" began
-    [ "$mode" = release ] && flag="--release"
+webSeconds_cube_debug=0
+webSeconds_cube_release=0
+webSeconds_player=0
+timedBuild() {
+    local page="$1" began; shift
     began="$(date +%s)"
-    if ! "$KAMA" build tests/kama.json $flag --target WASM -o "tests/out/web-$mode/graphicstests.html" \
+    "$@" || return 1
+    eval "webSeconds_$page=$(( $(date +%s) - began ))"
+}
+buildWeb() {
+    local mode="${1:-debug}" flag=""
+    [ "$mode" = release ] && flag="--release"
+    if ! timedBuild "$mode" "$KAMA" build tests/kama.json $flag --target WASM -o "tests/out/web-$mode/graphicstests.html" \
             > "tests/out/build-web-$mode.log" 2>&1; then
         tail -20 "tests/out/build-web-$mode.log"
         return 1
     fi
-    if [ "$mode" = release ]; then webSeconds_release=$(( $(date +%s) - began )); else webSeconds_debug=$(( $(date +%s) - began )); fi
 }
-# How long a run of the tests program's web build may take: 300 s for the browser, and what the same build took above.
-runBound() { if [ "${1:-debug}" = release ]; then echo $((300 + webSeconds_release)); else echo $((300 + webSeconds_debug)); fi; }
+# How long a run of a page may take: 300 s for the browser, and twice what the same build took above, since it is made
+# again on a machine that may be busier by then (the Linux box's took 373 s where it had taken 200, 2026-12-28).
+runBound() { local took="webSeconds_${1:-debug}"; echo $((300 + 2 * ${!took:-0})); }
 
 # Each run prints the program's output and keeps it in a log; its status is the program's.
 runNative() {
@@ -194,7 +221,7 @@ buildCube() {
 buildCubeWeb() {
     local mode="$1" flag=""
     [ "$mode" = release ] && flag="--release"
-    if ! "$KAMA" build examples/cube/kama.json $flag --target WASM -o "tests/out/cube-web-$mode/cube.html" \
+    if ! timedBuild "cube_$mode" "$KAMA" build examples/cube/kama.json $flag --target WASM -o "tests/out/cube-web-$mode/cube.html" \
             > "tests/out/build-cube-web-$mode.log" 2>&1; then
         tail -20 "tests/out/build-cube-web-$mode.log"
         return 1
@@ -228,7 +255,7 @@ runCubeKama() {
     [ -n "$gpu" ] && args+=(--golden "$gpu")
     [ -n "$flip" ] && args+=(--flip-against "$flip")
     [ "$mode" = release ] && build="--release"
-    KAMA_BROWSER="$browser" bounded "$KAMA" run examples/cube/kama.json $build --target WASM --headless \
+    KAMA_BROWSER="$browser" boundedFor "$(runBound "cube_$mode")" "$KAMA" run examples/cube/kama.json $build --target WASM --headless \
         ${flags[@]+"${flags[@]}"} "${args[@]}" < /dev/null 2>&1 | tr -d '\r' | tee "$log"
 }
 
@@ -240,7 +267,7 @@ runCubeKama() {
 CUBE_RECORD=examples/cube/web-size.json
 
 buildCubePlayerWeb() {
-    if ! "$KAMA" build examples/cube/kama.json --release --target WASM --define CUBE_PLAYER \
+    if ! timedBuild player "$KAMA" build examples/cube/kama.json --release --target WASM --define CUBE_PLAYER \
             -o tests/out/cube-player-web/cube.js > tests/out/build-cube-player-web.log 2>&1; then
         tail -20 tests/out/build-cube-player-web.log
         return 1
@@ -262,7 +289,7 @@ measureCubePlayer() { node tools/web-size.mjs measure tests/out/cube-player-web/
 runCubePlayerKama() {
     local browser="$1" log="$2" flags=() f
     while IFS= read -r f; do [ -n "$f" ] && flags+=("$f"); done < <(browserFlags "$browser")
-    KAMA_BROWSER="$browser" bounded "$KAMA" run examples/cube/kama.json --release --target WASM --define CUBE_PLAYER \
+    KAMA_BROWSER="$browser" boundedFor "$(runBound player)" "$KAMA" run examples/cube/kama.json --release --target WASM --define CUBE_PLAYER \
         --headless ${flags[@]+"${flags[@]}"} -- --frames "$CUBE_FRAMES" < /dev/null 2>&1 | tr -d '\r' | tee "$log"
 }
 

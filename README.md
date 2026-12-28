@@ -4,16 +4,23 @@ A lightweight 3D graphics library for [kama](https://kama-lang.org), on `@kama/g
 materials, lights and cameras. It names no engine, so a tool, an editor, a product or a game can use it, and it
 does not need a frame loop, a simulation or real time.
 
-**Status (0.1.0):** a `Renderer` draws a scene through a perspective camera into an `@kama/window` window or a render
-target, and reads either back as an `@kama/image` `Image`. Its meshes are boxes, lit by directional and ambient lights
-through a physically based material or drawn unlit, with reversed depth, a depth prepass, an HDR frame, AgX tone
-mapping by default, 4x MSAA, and pipelines compiled off the frame. A scene is a graph of objects, or flat, as data a
-program writes each frame: instances in cells, views, lights and the environment. A material's shader is typed nodes
-compiled to WGSL at run time. A misuse the types cannot refuse is refused and reported, never ending the program.
-Natively, on wgpu-native, it draws into a window on Windows and into a render target on Linux and macOS, which have no
-surface until `@kama/window` answers their handles; on the web, on a canvas, in Chrome, Edge and Firefox.
-`examples/cube`, a lit cube spun in a window, draws from one source on both. Every frame its tests draw is held to a
-software GPU's golden image. Models and textures come next ([ROADMAP.md](ROADMAP.md)); every feature it will have, with
+**Status (0.2.0):** a `Renderer` draws a scene through a perspective camera into an `@kama/window` window or a render
+target, and reads either back as an `@kama/image` `Image`. A mesh is a box or a `BufferGeometry` of a program's own, lit
+by directional and ambient lights through a physically based material or drawn unlit, with reversed depth, a depth
+prepass, an HDR frame, AgX tone mapping by default, 4x MSAA, and pipelines compiled off the frame. A scene is a graph of
+objects, or flat, as data a program writes each frame: instances in cells, views, lights and the environment. A
+material's shader is typed nodes compiled to WGSL at run time. A material samples textures as three.js r187's does: a
+colour, roughness, metalness, emissive and ambient-occlusion map, each at its own texture coordinate set and through its
+own transform, with mip levels made on the GPU. `GLTFLoader` (`graphics::loaders`) draws a glTF or `.glb` model: its
+meshes and materials, with its cameras and lights placed in its scenes, and its PNG, JPEG and KTX2 textures, a KTX2
+transcoded to a compressed format the GPU takes. Images are decoded off the frame, on threads the program hands in if it
+names them, and a mesh is drawn once its images are in. A file is held to glTF-Validator's rules, and what it holds that
+the library does not draw yet is named. `GLTFDocument` reads a model with no GPU, for a build or a tool. A misuse the
+types cannot refuse is refused and reported, never ending the program. Natively, on wgpu-native, it draws into a window
+on Windows and into a render target on Linux and macOS, which have no surface until `@kama/window` answers their
+handles; on the web, on a canvas, in Chrome, Edge and Firefox. `examples/cube`, a lit cube spun in a window, draws from
+one source on both. Every frame its tests draw is held to a software GPU's golden image. A whole level comes next, with
+automatic instancing, frustum culling and GPU time per pass ([ROADMAP.md](ROADMAP.md)); every feature it will have, with
 its status, is [FEATURES.md](FEATURES.md), and exactly what is built is [SPEC.md](SPEC.md).
 
 ## Using it
@@ -24,7 +31,7 @@ key from the root manifest only):
 
 ```json
 "dependencies": {
-  "@kama/graphics": { "version": "^0.1.0" },
+  "@kama/graphics": { "version": "^0.2.0" },
   "@kama/window": { "version": "^0.1.0" }
 },
 "webgpu": true

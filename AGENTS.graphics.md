@@ -252,7 +252,8 @@ manifest says the version `CHANGELOG.md`'s `[Unreleased]` is published as, and t
 builds on a checkout through kama's overrides until it is. On 2026-12-13 it said 0.1.1, since kyoten's engine calls
 `Renderer::layout`, which 0.1.0 lacks; it says 0.2.0 since `DirectionalLight`'s `target()` gave way to `aim()` the same
 day, a break, which kama's caret range admits only in the next minor before 1.0 (the owner's "0.2.0 now"), and kyoten
-names `^0.2.0`.
+names `^0.2.0`. 0.2.0 is published (2026-12-28, tagged `v0.2.0`), from the Mac, its gate passed there on kama
+0.9.1232 and its tests on 0.9.1331, with CI's Linux and Windows jobs.
 
 **CI runs the gate** (`.github/workflows/ci.yml`) on GitHub's hosted runners, Linux, Windows and macOS, on `main`'s
 newest commit, a newer push cancelling the run before it, and a change to docs alone, but the roadmap and `FEATURES.md`,

@@ -5,6 +5,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.2.0] — 2026-12-28
+
 - **Added: `GLTFDocument.nodes()`, `scenes()` and `defaultScene()`, a model's nodes read with no GPU** (GFX-25; kyoten's
   components.md § Decided, 2026-12-28, questions 53 and 54). A `GLTFNode` gives its name as the file writes it, its
   parent and children, the mesh, camera, light and skin it names, and where it is, as `parse` places the object it

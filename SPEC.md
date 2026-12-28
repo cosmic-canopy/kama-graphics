@@ -5,17 +5,18 @@ tested. What comes next is [ROADMAP.md](ROADMAP.md), every feature it will have 
 decided design and the library's departures from kama's are [AGENTS.graphics.md](AGENTS.graphics.md), and its history
 is the git log and [CHANGELOG.md](CHANGELOG.md).
 
-**Where it stands** (0.1.0, kama 0.9.1126): GFX-1's six parts, and GFX-21's first three, the flat scene, views, and
-lights and the environment as data. A `Renderer` draws a scene of boxes through a perspective camera into a window or a
-render target, with reversed depth, and reads either back as an `@kama/image` `Image`: natively on wgpu-native v29.0.1.1,
-into a window on Windows and into a render target on Linux and macOS, which have no surface until `@kama/window`
-answers their handles; and on the web, in headless Edge, Chrome for Testing and Firefox. `examples/cube`, a lit cube
-spun in a window, draws from one source on both legs, its last frame held to its golden on each software GPU byte for
-byte, and on the GPU natively and in Edge by FLIP. Its web code as a player gets it is held by a ratchet
-(`examples/cube/web-size.json`). A box is lit by directional and ambient lights through three.js r187's physical model
-(`MeshStandardMaterial`), or drawn unlit (`MeshBasicMaterial`). A material's shader is typed nodes compiled to WGSL at
-run time. A misuse the types cannot refuse is refused and reported, never ending the program. Every frame in the tests
-is held to its software GPU's golden.
+**Where it stands** (0.2.0, kama 0.9.1232): GFX-1's six parts, GFX-21's first three, the flat scene, views, and lights
+and the environment as data, GFX-24 and GFX-25, and GFX-2's loader and its textures: a glTF model drawn, its PNG, JPEG
+and KTX2 images decoded off the frame (§ Textures, § Loaders). A `Renderer` draws a scene of boxes, a program's own
+geometry or a glTF model's through a perspective camera into a window or a render target, with reversed depth, and reads
+either back as an `@kama/image` `Image`: natively on wgpu-native v29.0.1.1, into a window on Windows and into a render
+target on Linux and macOS, which have no surface until `@kama/window` answers their handles; and on the web, in headless
+Edge, Chrome for Testing and Firefox. `examples/cube`, a lit cube spun in a window, draws from one source on both legs,
+its last frame held to its golden on each software GPU byte for byte, and on the GPU natively and in Edge by FLIP. Its
+web code as a player gets it is held by a ratchet (`examples/cube/web-size.json`). A box is lit by directional and
+ambient lights through three.js r187's physical model (`MeshStandardMaterial`), or drawn unlit (`MeshBasicMaterial`). A
+material's shader is typed nodes compiled to WGSL at run time. A misuse the types cannot refuse is refused and reported,
+never ending the program. Every frame in the tests is held to its software GPU's golden.
 
 ## Using it
 

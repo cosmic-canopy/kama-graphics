@@ -17,6 +17,13 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `Renderer.textureOptions()` says which compressed formats its GPU takes. A renderer made with a window now asks its
     device for each its adapter has.
 - **Changed: `@kama/image` `^0.1.4`,** whose `image::ktx2` transcodes a KTX2 (its IMG-5).
+- **Fixed: it builds and runs on kama 0.9.1370,** and still on 0.9.1232, its floor.
+  - That kama refused 34 places in it. An operator there only reads its left operand, and a node's handed on the shared
+    expression it holds. The nodes' two-operand operators now take both by value; what a program writes is the same.
+  - A node added to itself ended the program there, where `add` refuses it: a node may not be read through a second handle
+    while a call writes it. Each kind of node now asks first.
+  - A program that sets a texture's image in one line, `t.source().imageMut() = …`, is asked by that kama to name the
+    source first.
 - **Added: a glTF's images decoded on threads the program hands in** (GFX-2; kyoten's frame-phases.md § Decided,
   2026-12-27, question 11): `GLTFLoader.setWorkers(workers:)` takes anything that implements `@kama/image`'s `Workers`,
   and `WorkerThreads` is a set ready made, `make()` a quarter of the cores and `of(threads:)` as many as it is told.

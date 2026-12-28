@@ -193,7 +193,7 @@ corpusHeld() {
 
 # A misuse the library refuses is printed by default (kyoten's rendering.md § Decided, GFX-1's part 2, question 4), which
 # only the run's output can show: the tests' renderer that prints refuses one render, the one told not to print refuses
-# 70 and must print none, the tree refuses five adds (tests/src/boxes.kama and parts.kama), a renderer refuses one
+# 70 and must print none, the tree refuses ten adds (tests/src/boxes.kama and parts.kama), a renderer refuses one
 # material, rendered twice (tests/src/shaders.kama), one directional light at its own target and one along its own -Z
 # scaled to 0 along it, each drawn twice (tests/src/lights.kama), two light instances placed with no direction (tests/src/flatlights.kama), and one material's
 # pipeline the device refuses, found by a render of the renderer that prints
@@ -222,11 +222,11 @@ refusalsPrinted() {
         -e '@kama/graphics: glTF: /meshes/0/primitives/0/attributes/POSITION, its accessor has no min and max, which glTF requires of a POSITION (glTF-Validator: MESH_PRIMITIVE_POSITION_ACCESSOR_WITHOUT_BOUNDS, Error)' \
         "$log" || true)"
     came="$(grep -cxF '@kama/graphics: glTF: /images/1, its JPEG does not decode: image data (glTF-Validator: IMAGE_DATA_INVALID, Error)' "$log" || true)"
-    if [ "$renders" = 1 ] && [ "$adds" = 5 ] && [ "$materials" = 1 ] && [ "$lights" = 1 ] && [ "$scaled" = 1 ] && [ "$placed" = 2 ] && [ "$pipelines" = 1 ] \
+    if [ "$renders" = 1 ] && [ "$adds" = 10 ] && [ "$materials" = 1 ] && [ "$lights" = 1 ] && [ "$scaled" = 1 ] && [ "$placed" = 2 ] && [ "$pipelines" = 1 ] \
             && [ "$notices" = $((5 + late)) ] && [ "$lines" = 5 ] && [ "$came" = "$late" ]; then
         echo "ok   each refused misuse was printed once, and none by the renderer told not to print, and the glTF loader's four notices and one issue once each, and none by a loader told not to ($leg)"
     else
-        echo "FAIL ($leg) the refused misuses printed: ${renders} render line(s), not 1, ${adds} add line(s), not 5, ${materials} material line(s), not 1, ${lights} light line(s) at its target, not 1, ${scaled} light line(s) scaled to 0, not 1, ${placed} placed light line(s), not 2, and ${pipelines} pipeline line(s), not 1; and the glTF loader ${notices} line(s), not $((5 + late)), ${lines} of them the five it prints, not 5, and ${came} of a JPEG that failed late, not ${late}"
+        echo "FAIL ($leg) the refused misuses printed: ${renders} render line(s), not 1, ${adds} add line(s), not 10, ${materials} material line(s), not 1, ${lights} light line(s) at its target, not 1, ${scaled} light line(s) scaled to 0, not 1, ${placed} placed light line(s), not 2, and ${pipelines} pipeline line(s), not 1; and the glTF loader ${notices} line(s), not $((5 + late)), ${lines} of them the five it prints, not 5, and ${came} of a JPEG that failed late, not ${late}"
         failed=1
     fi
 }

@@ -98,6 +98,21 @@ model is held twice on the CPU and once on the GPU. A geometry keeps its arrays 
   first, and one drawn again on a second device draws nothing and says so once; kyoten's platform turns it off for a
   model's meshes.
 
+<a id="nodes-read"></a>
+## GFX-25: a model's nodes and scenes read with no GPU
+
+**What drives it:** kyoten's KYR-10, part 4 (its `docs/design/components.md` § Decided, 2026-12-19 and 2026-12-28,
+questions 53 to 56): a record places a whole model and names its parts, and the build refuses one the file does not hold.
+The build has no GPU, and `GLTFDocument` gives the meshes' names and the files alone.
+
+- **What it builds:** `GLTFDocument.nodes()`, each node's name as the file writes it, its parent and children, its
+  place, and the mesh, camera, light and skin it names; `scenes()`, each with its name and root nodes; and
+  `defaultScene()`, the one `GLTF.scene()` gives. Read from the document `parse` checks, never by a second reader, and
+  made only as a document is read, so a game's `parse` carries none of it.
+- **The peers:** gltf-rs's `Node` and `Scene`, and glTF-Transform's, each read with no GPU.
+- **Done:** each is held against what `parse` builds from the same file, over the whole corpus, natively and on the web,
+  debug and release, red first; and `examples/inspect` prints them, built with no `webgpu`.
+
 <a id="viewer"></a>
 ## GFX-3: a product viewer
 

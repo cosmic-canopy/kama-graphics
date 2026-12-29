@@ -98,6 +98,21 @@ model is held twice on the CPU and once on the GPU. A geometry keeps its arrays 
   first, and one drawn again on a second device draws nothing and says so once; kyoten's platform turns it off for a
   model's meshes.
 
+<a id="lights-cameras-read"></a>
+## GFX-26: a model's lights and cameras read with no GPU
+
+**What drives it:** kyoten's KYR-10, part 4 (its `docs/design/components.md` § Decided, 2026-12-28, question 54): a model
+placed whole brings its directional lights, names its point and spot lights as not drawn, and starts a camera a record
+adds from the file's lens. The build has no GPU, and a `GLTFNode` gives a light and a camera by index alone.
+
+- **What it builds:** `GLTFDocument.lights()`, each light's kind, name, color, intensity, range and cone, with glTF's
+  defaults where the file leaves one out; and `cameras()`, each camera's name and its lens, perspective or orthographic.
+  Read from the document `parse` checks, never by a second reader, and made only as a document is read, so a game's
+  `parse` carries none of it.
+- **The peers:** gltf-rs's `khr_lights_punctual::Light` and `Camera`, and glTF-Transform's, each read with no GPU.
+- **Done:** each is held against what `parse` builds from the same file, over the whole corpus, natively and on the web,
+  debug and release, red first; and `examples/inspect` prints them, built with no `webgpu`.
+
 <a id="viewer"></a>
 ## GFX-3: a product viewer
 

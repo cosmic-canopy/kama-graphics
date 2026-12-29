@@ -1114,7 +1114,8 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
   - `getGeometryRoughness()` (`getGeometryRoughness`): how far the vertices' normal turns within a pixel, the largest change
     of it in view space, on any axis, from the pixel to the next across or down, so a highlight narrower than a pixel is
     spread to it and does not flicker. 0 where each face is shaded by its own normal, its material flat or its geometry
-    with no normals, as r187's is but for rounding;
+    with no normals, as r187's is but for rounding. On a flat face whose vertices have normals it is what rounding
+    leaves, under 0.0000001 on SwiftShader, which can move a texel on the border between two levels by one;
   - `PhysicalLightingModel.make(diffuseColor:, roughness:, metalness:, normal:)`, a `LightingModel`, as r187's
     `PhysicalLightingModel` lights its standard material:
     - the roughness through `getRoughness`, the view direction towards `cameraPosition()`, and the DFG table read at the

@@ -12,7 +12,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and a compressed block count at their own bytes, where r187 estimates them. `RenderInfo` is as it was.
 - **Changed: a curved surface's highlight is as three.js r187 draws it** (GFX-1). `MeshStandardMaterial` adds how far a
   surface's normals turn within a pixel to its roughness, r187's `getGeometryRoughness`, so a highlight narrower than a
-  pixel is spread to one, where it would flicker as it moved. A flat face is drawn as before.
+  pixel is spread to one, where it would flicker as it moved. A flat face is drawn as before but for rounding,
+  which can move a texel by one level of 255.
 - **Added: `cameraViewMatrix()`,** TSL's, world space to the camera's view space, read by a material's nodes.
 - **Added: normal maps** (GFX-2; kyoten's rendering.md § Decided, 2026-12-28). `MeshStandardMaterial` has three.js's
   `normalMap`, `normalScale` and `normalNode`, its node in world space, where three.js's is in view space. Over a

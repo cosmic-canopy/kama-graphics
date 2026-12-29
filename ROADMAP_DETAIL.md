@@ -53,7 +53,9 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
   turned with it; automatic instancing, the draws sorted and a geometry and a material in common drawn as one, with
   `InstancedMesh`; `@kama/gpu`'s GPU-6 and GPU-7; GPU time per pass and the renderer's statistics; `BatchedMesh` and
   render bundles. The first two need this package alone. Culling in compute and by occlusion, the rungs above, come
-  with the GPU-driven draws (GFX-7 and GFX-11).
+  with the GPU-driven draws (GFX-7 and GFX-11). Bounds and culling are built (2026-12-29), on the kept box alone: the
+  mesh's own box turned with it was measured beside it and cost more than it saved, and is measured again with GPU
+  time per pass (kyoten's rendering.md § Decided, 2026-12-28, that entry's built one).
 - **Questions for when it comes up:**
   - meshoptimizer's decoder as vendored C;
   - a flat scene past 699,050 records: they are bound whole, WebGPU's default `maxStorageBufferBindingSize`, 128 MiB,

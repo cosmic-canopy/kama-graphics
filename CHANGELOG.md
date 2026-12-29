@@ -5,6 +5,12 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a geometry's bounds,** `BufferGeometry.boundingBox()` and `boundingSphere()`, three.js's names, a `Box3`
+  and a `Sphere` (GFX-2; kyoten's rendering.md § Decided, 2026-12-28). The library keeps them right: they are made
+  when a geometry's positions are set and again whenever they are set, where three.js's stay as they were until the
+  program calls `computeBoundingBox()` again. `setBoundingBox(box:)` gives a program's own, for a material that moves
+  the vertices in its shader, which stays until `clearBoundingBox()`. A glTF geometry's are its positions' as loaded,
+  whatever its accessor's `min` and `max` say.
 - **Added: `Renderer.memory()`, what a renderer holds on the GPU now** (GFX-2; kyoten's rendering.md § Decided,
   2026-12-28), as three.js r187's `info.memory`: a `MemoryInfo` of how many buffers, textures and programs of each kind,
   and their bytes, the geometries and the render targets, and the total. It is the same on the web and natively, so a

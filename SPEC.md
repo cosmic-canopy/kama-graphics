@@ -702,7 +702,22 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     it, each weighted by its area, normalized. With no index no vertex is shared, so each triangle takes its own face's.
   - **`toNonIndexed()` copies every attribute out in the index's order,** each in its own type with its flag, 0 where
     the index reaches past a shorter attribute's end, its groups kept.
-  - **`clone()` is three.js's:** another geometry of the same attributes, each in its type, index and groups.
+  - **`clone()` is three.js's:** another geometry of the same attributes, each in its type, index and groups, and of a
+    program's own bounding box.
+  - **`boundingBox()` and `boundingSphere()` are what its positions lie within, in its own space,** under three.js's
+    names (kyoten's rendering.md § Decided, 2026-12-28, the owner's entry on a geometry's bounds): a `Box3`, its `min`
+    and `max` corners, with `center()` and `size()`, and a `Sphere`, its `center` and `radius`.
+    - The box is from the least of the positions to the greatest on each axis, each as it is drawn: a normalized one
+      over its type's maximum, one of two values a vertex at z 0, and whether the index reaches it or not, as
+      three.js's. The sphere is centred in the box and out to the farthest position, its radius never rounded below
+      it, so it is smaller than the box's own where no position is at a corner.
+    - **The library keeps them right.** They are made when the positions are set, and again whenever they are set, so
+      nothing is called after an edit, where three.js's stay as they were until `computeBoundingBox()` is called again.
+    - **Neither is there,** `None`, with no positions, with none in them, and where a position is not a finite number.
+    - **`setBoundingBox(box:)` gives a program's own box,** where it knows better than the positions do: a material
+      that moves the vertices in its shader draws outside them. It is the bounding box, and the sphere is that box's,
+      centred in it and out to its corners. It stays, whatever the positions are set to, until `clearBoundingBox()`,
+      after which both are the positions' as they then are.
   - **`computeMikkTSpaceTangents(geometry:, uv:, negateSign:)` gives a geometry its `tangent`, by MikkTSpace,** as
     three.js r187's `BufferGeometryUtils.computeMikkTSpaceTangents`, whose generator the program hands in, where this
     library's is meshoptimizer's, vendored (kyoten's rendering.md § Decided, 2026-12-28, the owner's on which). A normal
@@ -1683,6 +1698,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   `primitiveCache` keyed by `createPrimitiveKey`; a primitive with no `mode` shares with one whose mode is 4, which
   three.js's key tells apart. **Departure:** an accessor two geometries use is copied into each, where three.js shares
   one `BufferAttribute`, until step 2 binds a buffer of the file's own.
+
+  **Its bounds are its positions' as loaded** (§ Geometry; kyoten's rendering.md § Decided, 2026-12-28, the owner's
+  entry on a geometry's bounds), whatever its `POSITION` accessor's `min` and `max` say, which a file may have wrong
+  (`ACCESSOR_MIN_MISMATCH`, `ACCESSOR_MAX_MISMATCH`), where r187's `computeBounds` takes the accessor's.
 
   **A primitive whose normal map is drawn has tangents** (kyoten's rendering.md § Decided, 2026-12-28, the owner's two),
   where it is drawn as triangles: the file's `TANGENT`, or, where it gives none, ones worked as it loads by

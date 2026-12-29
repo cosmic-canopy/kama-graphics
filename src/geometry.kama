@@ -11,7 +11,7 @@ import {
     std::math::F32Vec2, std::math::F32Vec3, std::math::sqrt,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::IndexFormat,
     graphics::attributes::uvSetOf, graphics::attributes::uvName,
-    Renderer, MemoryKind, MemoryUse, GpuMemory,
+    Renderer, MemoryKind, MemoryUse, GpuMemory, Box3, Sphere,
 };
 export {
     Geometry, BufferGeometry, BufferAttribute, AttributeArray, GeometryError, BoxGeometry, GeometryGroup, VertexLayout,
@@ -252,6 +252,26 @@ type resource BufferAttribute {
     public const fn float32 getW(isize index) { return this.size > 3 ? this.getComponent(index: index, component: 3) : 0.0; }
 }
 
+// Whether `x` is a finite number, read from its bits: neither a NaN nor an infinity.
+fn bool finite(float32 x) { return (bitcast<uint32>(x) & 0x7f800000) != 0x7f800000; }
+
+// How far apart `a` and `b` are, squared, worked in float64.
+fn float64 distanceSquared(F32Vec3 a, F32Vec3 b) {
+    float64 dx = cast<float64>(a.x) - cast<float64>(b.x);
+    float64 dy = cast<float64>(a.y) - cast<float64>(b.y);
+    float64 dz = cast<float64>(a.z) - cast<float64>(b.z);
+    return dx * dx + dy * dy + dz * dz;
+}
+
+// A sphere's radius that reaches a point `squared` away, squared: the root, as a float32 never below it, so the sphere
+// holds the point where rounding to the nearest would leave it just outside.
+fn float32 reaching(float64 squared) {
+    float64 exact = sqrt(x: squared);
+    float32 r = cast<float32>(exact);
+    if (cast<float64>(r) < exact) { r = bitcast<float32>(bitcast<uint32>(r) + 1); }
+    return r;
+}
+
 // `from`'s items in `order`'s index order, each `size` values: an attribute taken out as `toNonIndexed` takes it, `zero`
 // where the index is past its items.
 fn DynamicArray<T> gathered<T: Copyable<T>>(const ref DynamicArray<T> from, isize size, const ref BufferGeometry order, T zero) {
@@ -318,6 +338,9 @@ type resource BufferGeometry implements Geometry {
     uint32 changes = 0;
     VertexLayout laidOut = VertexLayout.of(normal: false, color: false, uvs: DynamicArray.empty());
     GeometryGpu gpu;
+    Optional<Box3> madeBox = Optional::None;        // its positions' box, made whenever they are set
+    Optional<Sphere> madeSphere = Optional::None;   // ...and their sphere
+    Optional<Box3> ownBox = Optional::None;         // the program's own box, which stands for both until it is cleared
 
     friend Renderer::gatherFlat[entryOn, positionsOn, normalsOn, colorsOn, tangentsOn, uvsOn, indicesOn, indexFormat, drawCount];
     friend BoxBuilder[takeIndex];
@@ -341,10 +364,12 @@ type resource BufferGeometry implements Geometry {
     // The attribute `name`, taking the place of one so named.
     public fn void setAttribute(string name, BufferAttribute attribute) {
         isize at = this.slotOf(name: name);
+        bool positions = name == "position";
         if (at >= 0) { this.names[at] = give name; this.attrs[at] = give attribute; }
         else { this.names.add(item: give name); this.attrs.add(item: give attribute); }
         this.changes = this.changes + 1;
         this.relayout();
+        if (positions) { this.rebound(); }
     }
     public const fn bool hasAttribute(const ref string name) { return this.slotOf(name: name) >= 0; }
     // The attribute `name`, which must be there (`hasAttribute`).
@@ -368,6 +393,7 @@ type resource BufferGeometry implements Geometry {
         this.attrs = give kept;
         this.changes = this.changes + 1;
         this.relayout();
+        if (name == "position") { this.rebound(); }
     }
 
     // Which of its attributes the renderer binds beside its positions: its `normal` when that is three values for each
@@ -439,6 +465,70 @@ type resource BufferGeometry implements Geometry {
     // What moves whenever it changes.
     public const fn uint32 version() { return this.changes; }
 
+    // The box its positions lie within, in its own space, as three.js's `boundingBox`: from the least of them to the
+    // greatest on each axis, each as it is drawn, a normalized one over its type's greatest and one of two values a
+    // vertex at z 0, whether an index reaches it or not, as three.js's. None with no positions, and where one is not a
+    // finite number. The library keeps it right: it is made when the positions are set and whenever they are set again,
+    // so nothing is to be called after an edit, where three.js's stays as it was until `computeBoundingBox()` (kyoten's
+    // rendering.md § Decided, 2026-12-28). A program's own box (`setBoundingBox`) is given in its place.
+    public const fn Optional<Box3> boundingBox() { return this.ownBox.isSome() ? this.ownBox : this.madeBox; }
+    // The sphere its positions lie within, as three.js's `boundingSphere`: centred in its bounding box and out to the
+    // farthest position, never rounded below it, so smaller than the box's own where no position is at a corner. None
+    // where the box is. With a program's own box, that box's: centred in it and out to its corners.
+    public const fn Optional<Sphere> boundingSphere() {
+        match (this.ownBox) {
+            case Some(value: b): {
+                F32Vec3 middle = b.center();
+                return Optional::Some(value: Sphere.of(center: middle, radius: reaching(squared: distanceSquared(a: middle, b: b.max))));
+            }
+            case None: { return this.madeSphere; }
+        };
+    }
+    // A box of the program's own for its bounds, where it knows better than the positions do: a material that moves the
+    // vertices in its shader draws outside them. It stays, whatever the positions are set to, until
+    // `clearBoundingBox()`, and a `clone()` carries it.
+    public fn void setBoundingBox(Box3 box) { this.ownBox = Optional::Some(value: box); }
+    // Its bounds its positions' again, as they now are.
+    public fn void clearBoundingBox() { this.ownBox = Optional::None; }
+
+    // Attribute `slot`'s item `vertex`, its first three values, 0 past its size.
+    const fn F32Vec3 itemAt(isize slot, isize vertex) {
+        return F32Vec3.of(x: this.attrs[slot].getX(index: vertex), y: this.attrs[slot].getY(index: vertex), z: this.attrs[slot].getZ(index: vertex));
+    }
+
+    // Its positions' box and sphere made again: wherever `position` is set or deleted. Splitting a vertex in two
+    // (`takeTangents`) and taking the triangles out of a strip (`asTriangles`) add no position that was not there, so
+    // they leave both as they are.
+    fn void rebound() {
+        this.madeBox = Optional::None;
+        this.madeSphere = Optional::None;
+        isize at = this.slotOf(name: "position");
+        if (at < 0) { return; }
+        isize n = this.attrs[at].count();
+        if (n == 0) { return; }
+        F32Vec3 least = this.itemAt(slot: at, vertex: 0);
+        F32Vec3 most = least;
+        for (isize v = 0; v < n; v = v + 1) {
+            F32Vec3 p = this.itemAt(slot: at, vertex: v);
+            if (!finite(x: p.x) || !finite(x: p.y) || !finite(x: p.z)) { return; }
+            if (p.x < least.x) { least.x = p.x; }
+            if (p.y < least.y) { least.y = p.y; }
+            if (p.z < least.z) { least.z = p.z; }
+            if (p.x > most.x) { most.x = p.x; }
+            if (p.y > most.y) { most.y = p.y; }
+            if (p.z > most.z) { most.z = p.z; }
+        }
+        Box3 box = Box3.of(min: least, max: most);
+        F32Vec3 middle = box.center();
+        float64 farthest = 0.0;
+        for (isize v = 0; v < n; v = v + 1) {
+            float64 d = distanceSquared(a: middle, b: this.itemAt(slot: at, vertex: v));
+            if (d > farthest) { farthest = d; }
+        }
+        this.madeBox = Optional::Some(value: box);
+        this.madeSphere = Optional::Some(value: Sphere.of(center: middle, radius: reaching(squared: farthest)));
+    }
+
     // The corner `k` (0 to 2) of triangle `t`: through the index, or in vertex order.
     const fn isize corner(isize t, isize k) { return this.indexed ? cast<isize>(this.indexAt(at: t * 3 + k)) : t * 3 + k; }
     const fn isize triangleCount() { return this.indexed ? this.indexCount() / 3 : this.vertexCount() / 3; }
@@ -485,6 +575,7 @@ type resource BufferGeometry implements Geometry {
             GeometryGroup run = this.groupList[g];
             out.addGroup(start: run.start, count: run.count, materialIndex: run.materialIndex);
         }
+        out.ownBox = this.ownBox;
         return out;
     }
 

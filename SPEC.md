@@ -702,6 +702,21 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     it, each weighted by its area, normalized. With no index no vertex is shared, so each triangle takes its own face's.
   - **`toNonIndexed()` copies every attribute out in the index's order,** each in its own type with its flag, 0 where
     the index reaches past a shorter attribute's end, its groups kept.
+  - **`clone()` is three.js's:** another geometry of the same attributes, each in its type, index and groups.
+  - **`computeMikkTSpaceTangents(geometry:, uv:, negateSign:)` gives a geometry its `tangent`, by MikkTSpace,** as
+    three.js r187's `BufferGeometryUtils.computeMikkTSpaceTangents`, whose generator the program hands in, where this
+    library's is meshoptimizer's, vendored (kyoten's rendering.md § Decided, 2026-12-28, the owner's on which). A normal
+    map is baked for these tangents, so it is drawn on them as its tool showed it.
+    - They are worked from its positions, its normals and the texture coordinate set `uv`, the one its normal map is
+      sampled at, where r187's is always the first. One it has not is a `TangentError`, `NoPositions`, `NoNormals` or
+      `NoCoordinates`, and the geometry is left as it was.
+    - `negateSign` negates each w: true where the coordinates' v runs down the image, glTF's way and r187's default, and
+      false where it runs up it, as over a texture whose `flipY` is on.
+    - A vertex is split, every attribute with it, where the triangles that share it need different tangents, as along a
+      mirrored seam, and stays one where they do not. r187's leaves the geometry with no index, each corner a vertex.
+    - Each corner of a triangle with area is within 0.05° of `mikktspace.c`'s, the algorithm's reference, but on
+      slivers. A triangle with two corners at one point draws nothing and is left out, as is one with a corner past the
+      vertices; a vertex no triangle uses takes +x and 1.
   - **`toTrianglesDrawMode(geometry:, drawMode:)` makes a strip or a fan triangles, in place,** as three.js r187's
     `BufferGeometryUtils.toTrianglesDrawMode` ("The conversion only rewrites the index, so the geometry is modified in
     place"; kyoten's rendering.md § Decided, 2026-12-14). `drawMode` is a `TrianglesDrawMode`, three.js's draw modes
@@ -855,9 +870,11 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     with `normalScale()`/`normalScaleMut()`, an `F32Vec2`, 1 and 1 by default** (kyoten's rendering.md § Decided,
     2026-12-28, the owner's on tangents). It is sampled at its texture's channel, through its texture's transform, by
     its texture's own sampler, as `map` is: its red, green and blue, 0 to 1 for -1 to 1, are the surface's normal there
-    in tangent space, x the way u grows, y the way v does and z out of the surface, its x and y times `normalScale`, and
-    a negative y for a map whose green points down its image. A normal map's `colorSpace` is `ColorSpace::None`, as
-    three.js's loaders set one.
+    in tangent space, x the way u grows, y up the image and z out of the surface, its x and y times `normalScale`, and
+    a negative y for a map whose green points down its image. Up the image is the way v grows where the texture's
+    `flipY` is on, and the way it falls where off, as a glTF's is, with tangents or none; r187 draws the latter upside
+    down over a geometry with none, but for a mesh its glTF loader made (`GLTFLoader.js:3642-3646`). A normal map's
+    `colorSpace` is `ColorSpace::None`, as three.js's loaders set one.
     - **Over a geometry with normals and tangents it is drawn on them, in MikkTSpace's frame** (`tangentSpaceNormal`, §
       Typed nodes), as glTF says and its tools bake; else by how its coordinates change across the screen, three.js
       r187's estimate, which needs no tangents and gives each triangle one frame.
@@ -1072,7 +1089,7 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
     - else `byEstimate` in the frame `coordinates` give across the screen, r187's `TangentUtils.js`: how the position
       and the coordinates change to the next pixel across and down, u's and v's directions at a right angle to
       `normalWorld()` and of one scale; the surface's normal where the coordinates do not change. A geometry with
-      tangents and no normals is drawn by it, as glTF says ("the provided tangents (if present) MUST be ignored");
+      tangents and no normals is drawn by it, as glTF says ("The provided tangents are ignored in this case");
   - `bySurface(smooth:, flat:)`, a number where the surface is shaded by its vertices' normals and another where each
     face is by its own, and `negateOnBackSide(v:)`, a vector negated on a back face, as TSL's;
   - `faceDirection()`, 1 on a front face and -1 on a back face, as TSL's `faceDirection`: -1 throughout under
@@ -1590,14 +1607,15 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     is `Basic`, as r187's `GLTFMaterialsUnlitExtension` makes it (`GLTFLoader.js:821-855`): its `color` the
     `baseColorFactor`, linear, its `map` its base color texture as below, its side as `doubleSided` says and its
     `vertexColors` as below; the rest of the material, which the extension's spec makes "only fallbacks", is read for
-    its refusals and issues alone, and its metallic-roughness, occlusion and emissive textures are not decoded, nor its
-    occlusion's `strength` its `aoMapIntensity`, as r187 gives a `MeshBasicMaterial` no `aoMap`. **Every other is
-    `Standard`,** a `MeshStandardMaterial` of its factors as three.js's `loadMaterial` makes it. Each is the one object
-    every primitive naming it draws, so a change to it reaches each. `baseColorFactor` is its `color` and
+    its refusals and issues alone, and its metallic-roughness, normal, occlusion and emissive textures are not decoded,
+    nor its occlusion's `strength` its `aoMapIntensity`, as r187 gives a `MeshBasicMaterial` no `aoMap`. **Every other
+    is `Standard`,** a `MeshStandardMaterial` of its factors as three.js's `loadMaterial` makes it. Each is the one
+    object every primitive naming it draws, so a change to it reaches each. `baseColorFactor` is its `color` and
     `emissiveFactor` its `emissive`, both linear, as `Color.fromLinear` takes them; `metallicFactor` and
     `roughnessFactor` are its `metalness` and `roughness`, 1 each where the file gives none; its occlusion texture's
     `strength` is its `aoMapIntensity`, 1 where it gives none, set whether or not the map is drawn, as r187 sets it
-    beside the map it assigns (`GLTFLoader.js:3788-3796`; kyoten's rendering.md § Decided, 2026-12-25); its
+    beside the map it assigns (`GLTFLoader.js:3788-3796`; kyoten's rendering.md § Decided, 2026-12-25); its normal
+    texture's `scale` is its `normalScale`, along x and y alike, 1 where it gives none, and set the same way; its
     `KHR_materials_emissive_strength`'s `emissiveStrength` is its `emissiveIntensity`, 1 where it gives none, as r187's
     extension reads it (`GLTFLoader.js:877-891`), whether or not `extensionsUsed` lists it, as r187's
     `getMaterialExtension` reads one (kyoten's rendering.md § Decided, 2026-12-23); `doubleSided` makes its side
@@ -1618,12 +1636,13 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `assignTexture` makes both (`GLTFLoader.js:3724-3727`), made as a base color map is but read in no colour space, as
     r187 sets none for it. **Its occlusion texture is its `aoMap`,** made as a base color map is, in no colour space, as
     `assignTexture` makes it (`GLTFLoader.js:3788-3796`), so a packed occlusion-roughness-metallic image of one sampler
-    is one `Texture` for the three maps. **Its emissive texture is its `emissiveMap`,** made as a base color map is, in
-    sRGB, as `assignTexture` makes it (`GLTFLoader.js:3807-3809`). A map's `texCoord` is its texture's `channel`, any
-    set, as `assignTexture` sets it (`:3529-3532`, kyoten's rendering.md § Decided, 2026-12-25). A texture of one image,
-    one sampler, one colour space and one set is one `Texture`, whichever textures and materials name it, so a base
-    color map and an emissive map of one image and sampler share it, and an image of two samplers two `Texture`s sharing
-    its `TextureSource`, as r187's caches give them; an image and sampler named as a colour map and as a
+    is one `Texture` for the three maps. **Its normal texture is its `normalMap`,** made as a base color map is, in no
+    colour space, as `assignTexture` makes it. **Its emissive texture is its `emissiveMap`,** made as a base color map
+    is, in sRGB, as `assignTexture` makes it (`GLTFLoader.js:3807-3809`). A map's `texCoord` is its texture's `channel`,
+    any set, as `assignTexture` sets it (`:3529-3532`, kyoten's rendering.md § Decided, 2026-12-25). A texture of one
+    image, one sampler, one colour space and one set is one `Texture`, whichever textures and materials name it, so a
+    base color map and an emissive map of one image and sampler share it, and an image of two samplers two `Texture`s
+    sharing its `TextureSource`, as r187's caches give them; an image and sampler named as a colour map and as a
     metallic-roughness map is a `Texture` for each colour space, sharing its source, as Filament's caches give them, so
     each map reads its bytes as glTF means them (the owner, kyoten's rendering.md § Decided, 2026-12-23), where r187
     shares one `Texture` in sRGB; and one image and sampler on two sets is two `Texture`s sharing its source, as r187
@@ -1663,6 +1682,20 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   `primitiveCache` keyed by `createPrimitiveKey`; a primitive with no `mode` shares with one whose mode is 4, which
   three.js's key tells apart. **Departure:** an accessor two geometries use is copied into each, where three.js shares
   one `BufferAttribute`, until step 2 binds a buffer of the file's own.
+
+  **A primitive whose normal map is drawn has tangents** (kyoten's rendering.md § Decided, 2026-12-28, the owner's two),
+  where it is drawn as triangles: the file's `TANGENT`, or, where it gives none, ones worked as it loads by
+  `computeMikkTSpaceTangents`, as glTF says ("When tangents are not specified and the material has a normal texture, the
+  tangent vectors are calculated using the default MikkTSpace algorithms"), from the texture coordinate set its normal
+  map reads, `negateSign` on.
+  - One with no `NORMAL` takes its faces' own first, each corner a vertex, and its `TANGENT` is not read, as glTF says
+    ("When normals are not specified, the mesh primitive has implicit flat normals. The provided tangents are ignored in
+    this case").
+  - One whose normal map makes no `Texture`, `loadTextures()` off or an image that does not decode, is as the file gives
+    it, and so is one without the coordinates its map names.
+  - Primitives of one geometry share it still where their maps read one set, or none; one whose map reads another set
+    has a geometry of its own. So its `vertexCount()` may be above the file's.
+  - r187 estimates them in the shader, a frame for each triangle, and makes no tangents as it loads.
 - **A mesh is refused only where it cannot be drawn as the file means it** (kyoten's rendering.md § Decided,
   2026-12-16), each refusal `Invalid` at its pointer:
   - an attribute, a morph target's attribute or `indices` naming an accessor the file does not have, or a `material`
@@ -1766,7 +1799,7 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     `glTF: <pointer>, <what>, is read but not drawn, its image not decoded (GLTFLoader.loadTextures() is off)`;
   - **`reason()`, why it is not drawn, a `GLTFUndrawnReason`:** `NotYet`, its FEATURES row still to come, or
     `NotLoaded`, a texture map the library draws whose image `loadTextures()` off left undecoded. A map the library
-    does not draw, a normal map or a WebP's, is `NotYet` either way.
+    does not draw, such as a WebP's, is `NotYet` either way.
 - **`GLTF.issues()` lists the rules of glTF's the file breaks and the loader reads as three.js r187 reads them,** each
   once, at its JSON pointer, or a .glb's framing at its byte, as glTF-Validator would report it (its `main` at 40a561d;
   kyoten's rendering.md § Decided, 2026-12-16), so an author finds the same issue in the validator's report. So far a
@@ -2981,8 +3014,18 @@ Firefox's WebGPU does.
     mesh, on a back face under each side, shaded flat, with tangents and no normals, scaled, and where the coordinates
     do not change;
   - `MeshStandardMaterial` lit by a sun, held to r187's formulas at that normal: its map on tangents and on none,
-    scaled, on another set, its texture turned, mirrored and stretched, its rows flipped and not, glTF's way; its
-    `normalNode`; and both cleared, over tangents it then does not take. The frames raise no WebGPU error.
+    scaled, on another set, its texture turned, mirrored, stretched and with no scale along v, its rows flipped and not,
+    glTF's way; its `normalNode`; and both cleared, over tangents it then does not take. The frames raise no WebGPU
+    error.
+- **Tangents, `tangents:`** (`tests/src/tangents.kama`; kyoten's rendering.md § Decided, 2026-12-28, the owner's two),
+  with no GPU: a curved grid whose coordinates are mirrored about its middle, each of its triangles' corners within
+  0.001 of what `mikktspace.c` gives it, so a later generator that departs from it fails; the vertices along the seam
+  split and no other, with every attribute; a vertex whose triangles' tangents differ in w alone, and along x, y or z
+  alone; `negateSign`; worked again; with no index; from the third coordinate set; each refusal; a triangle of no area
+  and one past the vertices; and 32,000 triangles of no area over one another in no time, each way two corners or all
+  three are one point. Then a glTF's (`glTF tangents:`): a list and a strip given none, one that gives its own, one with
+  no normals, those whose material makes no normal map, `loadTextures()` off, and one geometry under maps of one set and
+  of another.
 - **GFX-21's third part, lights in a flat scene** (`tests/src/flatlights.kama`): with no GPU, a `LightInstance`'s
   defaults and what its writers hand back; on each leg's GPU, drawn through `renderViews(views:)`:
   - four boxes lit only by a flat scene's `LightInstance`s, each a program's own model showing what it reads (the lights'

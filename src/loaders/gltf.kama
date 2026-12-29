@@ -31,7 +31,7 @@ import {
     graphics::loaders::gltf::meshesRefusal, graphics::loaders::gltf::materialOf,
     graphics::loaders::gltf::defaultMaterialOf,
     graphics::BufferGeometry, graphics::MeshStandardMaterial, graphics::MeshBasicMaterial, graphics::Material, graphics::Mesh,
-    graphics::TrianglesDrawMode, graphics::toTrianglesDrawMode,
+    graphics::TrianglesDrawMode, graphics::toTrianglesDrawMode, graphics::computeMikkTSpaceTangents, graphics::TangentError,
     graphics::BufferAttribute, graphics::AttributeArray, graphics::GeometryError, graphics::Group, graphics::Object3D,
     graphics::loaders::gltf::Refusal, graphics::loaders::gltf::parentsOf, graphics::loaders::gltf::scenesRefusal,
     graphics::loaders::gltf::skinsRefusal, graphics::loaders::gltf::animationsRefusal,
@@ -194,6 +194,7 @@ type resource GLTFPrimitive {
     GLTFMode m;
 
     friend GLTFParser[holding];
+    friend BuiltMeshes[takeGeometry];
 
     unsafe ctor holding(Shared<BufferGeometry> geometry, GLTFMaterial material, GLTFMode mode) {
         this.geo = geometry;
@@ -202,6 +203,7 @@ type resource GLTFPrimitive {
     }
 
     public unsafe const fn Shared<BufferGeometry> geometry() { return copy this.geo; }
+    unsafe fn void takeGeometry(Shared<BufferGeometry> geometry) { this.geo = geometry; }
     public unsafe const fn GLTFMaterial material() { return copy this.look; }
     public const fn GLTFMode mode() { return this.m; }
 }
@@ -2629,7 +2631,7 @@ type resource BuiltMeshes {
     DynamicArray<GLTFMaterial> materials;
     Optional<GLTFMaterial> fallback;
 
-    friend GLTFParser[holding, materialListMut];
+    friend GLTFParser[holding, materialListMut, geometryAt, takeGeometry];
     friend GLTF[meshList, materialList, defaultOne];
     friend scenesOf[meshList, objectOf];
 
@@ -2640,6 +2642,11 @@ type resource BuiltMeshes {
     }
 
     const fn const ref DynamicArray<GLTFMesh> meshList() { return this.meshes; }
+    // Primitive `primitive` of mesh `mesh`'s geometry, to be written, and another in its place.
+    unsafe fn Shared<BufferGeometry> geometryAt(isize mesh, isize primitive) { return this.meshes[mesh].primitivesHeld()[primitive].geometry(); }
+    unsafe fn void takeGeometry(isize mesh, isize primitive, Shared<BufferGeometry> geometry) {
+        this.meshes[mesh].primitivesHeld()[primitive].takeGeometry(geometry: give geometry);
+    }
 
     // Primitive `primitive` of mesh `mesh`'s object, as r187's `loadMesh` makes it: a `Mesh` of its geometry and material
     // where it is drawn as triangles, and a `Group` standing in for three.js's `Points`, `LineSegments`, `LineLoop` or
@@ -2782,7 +2789,7 @@ type resource GLTFParser {
     GltfFile f;                         // the file read as a document, its views and accessors held to what they point into
     DynamicArray<ImageBytes> images;    // each image's bytes from its file or its data uri, kept as the buffers are
 
-    friend built[holding, buildMeshes, document, file, imageIssues, textureMaps, loadableMaps];
+    friend built[holding, buildMeshes, document, file, imageIssues, textureMaps, tangentSpaces, loadableMaps];
     friend GLTF[asset];
 
     ctor holding(GltfFile file, DynamicArray<ImageBytes> images) {
@@ -2879,22 +2886,23 @@ type resource GLTFParser {
     }
 
     // Each material's base color texture made its `map`, its metallic-roughness texture both its `roughnessMap` and its
-    // `metalnessMap`, its occlusion texture its `aoMap` and its emissive texture its `emissiveMap`, where its image is
-    // a PNG, a JPEG or a KTX2, as three.js r187's `assignTexture` makes them (`GLTFLoader.js:3521-3562`, `:3717`,
-    // `:3724-3727`, `:3788-3796`, `:3807-3809`), and which were, material i's at i; an unlit material's occlusion
-    // texture none, as r187 assigns a `MeshBasicMaterial` none. The base color and emissive maps are read in sRGB and
-    // the metallic-roughness and occlusion maps in no colour space, as r187 sets them, so glTF's packed
-    // occlusion-roughness-metallic image is one Texture for its three maps, and one image and sampler as a colour map
-    // and a data map a Texture for each (the owner, kyoten's rendering.md § Decided, 2026-12-23). A texture's image is
-    // `drawnImage`'s; `types` is each image's type as `imageIssues` read it, and an image of another type, or one that
-    // does not decode, makes no map. Nor does a map whose texCoord no texture's channel holds. A map's texCoord is its
-    // texture's channel, any set (kyoten's rendering.md § Decided, 2026-12-25), and a map under a KHR_texture_transform
-    // where the file lists it in extensionsUsed, as r187 reads one, is drawn through it (`MapTransform`), its texCoord
-    // the channel in place of the map's. An image that does not decode is IMAGE_DATA_INVALID at it, once, added to
-    // `out`, and the load goes on, as r187's and Godot's do (the owner, kyoten's rendering.md § Decided, 2026-12-22);
-    // one still on its way, a JPEG on the web, makes its map all the same, and is added to `coming`. It writes the
-    // materials, so it takes the meshes by `ref` and is no `const fn`: since kama 0.9.1156 (KR-531) a handle copied out
-    // of a `const` place is read-only, and a map set through one is refused.
+    // `metalnessMap`, its normal texture its `normalMap`, its occlusion texture its `aoMap` and its emissive texture
+    // its `emissiveMap`, where its image is a PNG, a JPEG or a KTX2, as three.js r187's `assignTexture` makes them
+    // (`GLTFLoader.js:3521-3562`, `:3717`, `:3724-3727`, `:3788-3796`, `:3807-3809`), and which were, material i's at
+    // i; an unlit material's occlusion texture none, as r187 assigns a `MeshBasicMaterial` none. The base color and
+    // emissive maps are read in sRGB and the metallic-roughness and occlusion maps in no colour space, as r187 sets
+    // them, so glTF's packed occlusion-roughness-metallic image is one Texture for its three maps, and one image and
+    // sampler as a colour map and a data map a Texture for each (the owner, kyoten's rendering.md § Decided,
+    // 2026-12-23). A texture's image is `drawnImage`'s; `types` is each image's type as `imageIssues` read it, and an
+    // image of another type, or one that does not decode, makes no map. Nor does a map whose texCoord no texture's
+    // channel holds. A map's texCoord is its texture's channel, any set (kyoten's rendering.md § Decided, 2026-12-25),
+    // and a map under a KHR_texture_transform where the file lists it in extensionsUsed, as r187 reads one, is drawn
+    // through it (`MapTransform`), its texCoord the channel in place of the map's. An image that does not decode is
+    // IMAGE_DATA_INVALID at it, once, added to `out`, and the load goes on, as r187's and Godot's do (the owner,
+    // kyoten's rendering.md § Decided, 2026-12-22); one still on its way, a JPEG on the web, makes its map all the
+    // same, and is added to `coming`. It writes the materials, so it takes the meshes by `ref` and is no `const fn`:
+    // since kama 0.9.1156 (KR-531) a handle copied out of a `const` place is read-only, and a map set through one is
+    // refused.
     unsafe fn DynamicArray<DrawnMaps> textureMaps(const ref DynamicArray<string> types, const ref Optional<TextureOptions> takes,
                                                   ref Optional<Shared<Workers>> workers,
                                                   ref BuiltMeshes meshes,
@@ -2916,6 +2924,7 @@ type resource GLTFParser {
                 case Some(value: pbr): { colour = copy pbr.baseColorMap(); data = copy pbr.metallicRoughnessMap(); }
                 case None: { }
             };
+            Optional<GltfTextureInfoJson> normals = this.f.document().materialAt(at: m).normalMap();
             Optional<GltfTextureInfoJson> occlusion = this.f.document().materialAt(at: m).occlusionMap();
             Optional<GltfTextureInfoJson> emission = copy this.f.document().materialAt(at: m).emissiveMap();
             Optional<Shared<Texture>> map = Optional::None;
@@ -2936,6 +2945,14 @@ type resource GLTFParser {
                                                sources: ref sources,
                                                tried: ref tried, keys: ref keys, made: ref made, out: ref out);
                     }
+                    Optional<Shared<Texture>> bumps = Optional::None;
+                    if (drawable(info: normals, transforms: transforms)) {
+                        isize t = match (normals) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
+                        bumps = this.textureFor(texture: t, space: TextureColorSpace::None, set: setOf(info: normals, transforms: transforms),
+                                      transform: mapTransformOf(info: normals, transforms: transforms), types: types, takes: takes, workers: ref workers,
+                                                sources: ref sources,
+                                                tried: ref tried, keys: ref keys, made: ref made, out: ref out);
+                    }
                     Optional<Shared<Texture>> shade = Optional::None;
                     if (drawable(info: occlusion, transforms: transforms)) {
                         isize t = match (occlusion) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
@@ -2952,7 +2969,7 @@ type resource GLTFParser {
                                                sources: ref sources,
                                                tried: ref tried, keys: ref keys, made: ref made, out: ref out);
                     }
-                    drawn.add(item: DrawnMaps.of(baseColor: madeColour, metallicRoughness: both.isSome(), occlusion: shade.isSome(),
+                    drawn.add(item: DrawnMaps.of(baseColor: madeColour, metallicRoughness: both.isSome(), normal: bumps.isSome(), occlusion: shade.isSome(),
                                                  emissive: glow.isSome()));
                     match (give map) {
                         case Some(value: x): { s.mapMut() = Optional::Some(value: give x); }
@@ -2965,6 +2982,10 @@ type resource GLTFParser {
                         }
                         case None: { }
                     };
+                    match (give bumps) {
+                        case Some(value: x): { s.normalMapMut() = Optional::Some(value: give x); }
+                        case None: { }
+                    };
                     match (give shade) {
                         case Some(value: x): { s.aoMapMut() = Optional::Some(value: give x); }
                         case None: { }
@@ -2975,7 +2996,7 @@ type resource GLTFParser {
                     };
                 }
                 case Basic(material: b): {
-                    drawn.add(item: DrawnMaps.of(baseColor: madeColour, metallicRoughness: false, occlusion: false, emissive: false));
+                    drawn.add(item: DrawnMaps.of(baseColor: madeColour, metallicRoughness: false, normal: false, occlusion: false, emissive: false));
                     match (give map) {
                         case Some(value: x): { b.mapMut() = Optional::Some(value: give x); }
                         case None: { }
@@ -2992,6 +3013,53 @@ type resource GLTFParser {
         return drawn;
     }
 
+    // Each primitive drawn as triangles whose material has a normal map and that the file gives no tangents, or gives
+    // no normals, which leaves its tangents unread ("The provided tangents are ignored in this case"), given them by
+    // MikkTSpace from the set its normal map reads, `drawn` saying which materials have one; and one with no normals
+    // its faces' own first, no vertex shared, as glTF says ("the mesh primitive has implicit flat normals"). The map is
+    // then drawn as its tools baked it, whatever the file left out (the owner, kyoten's rendering.md § Decided,
+    // 2026-12-28). Primitives of one geometry whose maps read one set share it still, and one whose map reads another
+    // set is given its own. One with no such texture coordinates is left as it is, its map reading one texel.
+    unsafe fn void tangentSpaces(const ref DynamicArray<DrawnMaps> drawn, ref BuiltMeshes meshes) {
+        bool transforms = usedListed(json: this.f.document(), name: "KHR_texture_transform");
+        Map<string, uint32> worked = Map.empty();                        // the set each geometry's tangents are of, by its key
+        Map<string, isize> others = Map.empty();                         // and another set's geometry in `copies`, by both
+        DynamicArray<Shared<BufferGeometry>> copies = DynamicArray.empty();
+        for (isize m = 0; m < this.f.document().meshCount(); m = m + 1) {
+            for (isize j = 0; j < this.f.document().meshAt(at: m).primitiveList().length(); j = j + 1) {
+                int64 mode = this.f.document().meshAt(at: m).primitiveList()[j].modeNumber();
+                isize look = match (this.f.document().meshAt(at: m).primitiveList()[j].materialIndex()) { case Some(value: x): cast<isize>(x); case None: -1; };
+                if (mode < 4 || look < 0 || !drawn[look].normal) { continue; }
+                bool normals = this.f.document().meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "NORMAL");
+                bool tangents = this.f.document().meshAt(at: m).primitiveList()[j].attributeMap().contains(key: "TANGENT");
+                if (normals && tangents) { continue; }
+                Optional<GltfTextureInfoJson> info = this.f.document().materialAt(at: look).normalMap();
+                uint32 set = setOf(info: info, transforms: transforms);
+                string key = primitiveKey(p: this.f.document().meshAt(at: m).primitiveList()[j]);
+                Shared<BufferGeometry> geometry = meshes.geometryAt(mesh: m, primitive: j);
+                Optional<uint32> had = worked.get(key: key);
+                if (had.isNone()) {
+                    if (spaced(geometry: ref geometry.derefMut(), normals: normals, uv: set)) { worked.put(key: copy key, value: set); }
+                    continue;
+                }
+                if (match (had) { case Some(value: x): x == set; case None: false; }) { continue; }
+                string other = "${set} " + key;
+                isize slot = match (others.get(key: other)) { case Some(value: k): k; case None: -1; };
+                if (slot < 0) {
+                    BufferGeometry own = geometry.deref().clone();
+                    // its own normals now, and tangents of the other set
+                    if (!spaced(geometry: ref own, normals: true, uv: set)) { continue; }
+                    Shared<BufferGeometry> held = new BufferGeometry.make();
+                    held.derefMut() = give own;
+                    slot = copies.length();
+                    copies.add(item: give held);
+                    others.put(key: copy other, value: slot);
+                }
+                meshes.takeGeometry(mesh: m, primitive: j, geometry: copy copies[slot]);
+            }
+        }
+    }
+
     // Which of each material's texture maps `textureMaps` would make where each image decodes, read with no image
     // decoded, for `GLTFLoader.loadTextures()` off (kyoten's rendering.md § Decided, 2026-12-26): each map it draws
     // whose texture's image is one the loader decodes, as `loadable` holds it. Material i's at i. An unlit material's
@@ -3006,13 +3074,15 @@ type resource GLTFParser {
                 case Some(value: pbr): { colour = copy pbr.baseColorMap(); data = copy pbr.metallicRoughnessMap(); }
                 case None: { }
             };
+            Optional<GltfTextureInfoJson> normals = this.f.document().materialAt(at: m).normalMap();
             Optional<GltfTextureInfoJson> occlusion = this.f.document().materialAt(at: m).occlusionMap();
             Optional<GltfTextureInfoJson> emission = copy this.f.document().materialAt(at: m).emissiveMap();
             bool colourMade = this.loadable(info: colour, transforms: transforms, types: types);
             bool both = this.loadable(info: data, transforms: transforms, types: types);
+            bool bumps = this.loadable(info: normals, transforms: transforms, types: types);
             bool shade = this.loadable(info: occlusion, transforms: transforms, types: types);
             bool glow = this.loadable(info: emission, transforms: transforms, types: types);
-            out.add(item: DrawnMaps.of(baseColor: colourMade, metallicRoughness: both, occlusion: shade, emissive: glow));
+            out.add(item: DrawnMaps.of(baseColor: colourMade, metallicRoughness: both, normal: bumps, occlusion: shade, emissive: glow));
         }
         return out;
     }
@@ -4210,17 +4280,31 @@ type value ImageSpan {
     }
 }
 
-// Which of a material's texture maps the loader made: its base color map, its metallic-roughness map, its occlusion
-// map and its emissive map.
+// `geometry` given the tangents of its texture coordinate set `uv`, glTF's way, its v running down the image, and where
+// the file gives no `normals`, its faces' first; false, and the geometry as it was, where it has no such set.
+fn bool spaced(ref BufferGeometry geometry, bool normals, uint32 uv) {
+    if (!geometry.vertexLayout().uv(set: uv)) { return false; }
+    if (!normals) {
+        geometry = geometry.toNonIndexed();
+        geometry.computeVertexNormals();
+    }
+    Result<Unit, TangentError> made = computeMikkTSpaceTangents(geometry: ref geometry, uv: uv, negateSign: true);
+    return made.isOk();
+}
+
+// Which of a material's texture maps the loader made: its base color map, its metallic-roughness map, its normal map,
+// its occlusion map and its emissive map.
 type value DrawnMaps {
     public bool baseColor = false;
     public bool metallicRoughness = false;
+    public bool normal = false;
     public bool occlusion = false;
     public bool emissive = false;
 
-    public ctor of(bool baseColor, bool metallicRoughness, bool occlusion, bool emissive) {
+    public ctor of(bool baseColor, bool metallicRoughness, bool normal, bool occlusion, bool emissive) {
         this.baseColor = baseColor;
         this.metallicRoughness = metallicRoughness;
+        this.normal = normal;
         this.occlusion = occlusion;
         this.emissive = emissive;
     }
@@ -5718,7 +5802,10 @@ fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, 
             case None: { }
         };
         if (unlit) { continue; }
-        mapNamed(info: json.materialAt(at: i).normalMap(), material: i, slot: GLTFTextureSlot::Normal, unloaded: false, out: ref out);
+        if (!drawn[i].normal) {
+            mapNamed(info: json.materialAt(at: i).normalMap(), material: i, slot: GLTFTextureSlot::Normal, unloaded: unloaded[i].normal,
+                     out: ref out);
+        }
         if (!drawn[i].occlusion) {
             mapNamed(info: json.materialAt(at: i).occlusionMap(), material: i, slot: GLTFTextureSlot::Occlusion,
                      unloaded: unloaded[i].occlusion, out: ref out);
@@ -6325,7 +6412,7 @@ type resource GLTF {
 fn DynamicArray<DrawnMaps> noMaps(isize count) {
     DynamicArray<DrawnMaps> out = DynamicArray.empty();
     for (isize i = 0; i < count; i = i + 1) {
-        out.add(item: DrawnMaps.of(baseColor: false, metallicRoughness: false, occlusion: false, emissive: false));
+        out.add(item: DrawnMaps.of(baseColor: false, metallicRoughness: false, normal: false, occlusion: false, emissive: false));
     }
     return out;
 }
@@ -6401,6 +6488,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfFile file, DynamicArray<ImageBytes> 
     DynamicArray<ComingImage> coming = DynamicArray.empty();
     if (textures) {
         drawn = parser.textureMaps(types: types, takes: takes, workers: ref workers, meshes: ref kept, coming: ref coming, out: ref issues);
+        parser.tangentSpaces(drawn: drawn, meshes: ref kept);
     } else {
         unloaded = parser.loadableMaps(types: types);
     }

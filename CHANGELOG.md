@@ -17,11 +17,19 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Added: normal maps** (GFX-2; kyoten's rendering.md § Decided, 2026-12-28). `MeshStandardMaterial` has three.js's
   `normalMap`, `normalScale` and `normalNode`, its node in world space, where three.js's is in view space. Over a
   geometry with a `tangent` it is drawn in MikkTSpace's frame, as glTF says and tools bake; over one with none, by
-  three.js r187's estimate from the map's own coordinates. Two things differ from r187 where it draws a baked map wrong:
-  the frame is not made of length 1 before the map is read, and a texture's transform turns the normal with its image.
+  three.js r187's estimate from the map's own coordinates. Three things differ from r187 where it draws a baked map
+  wrong: the frame is not made of length 1 before the map is read, a texture's transform turns the normal with its
+  image, and over a geometry with no `tangent` a texture whose rows are not flipped, as glTF's, is still read green up.
   A material's nodes have `normalMap(map:, scale:, coordinates:)`, `tangentGeometry()` and `negateOnBackSide(v:)`.
 - **Added: a geometry's `tangent` is drawn,** four values a vertex, and `VertexLayout` says so: `tangent()`, and
   `VertexLayout.withTangent(normal:, color:, uvs:)`.
+- **Added: glTF's normal textures are drawn,** with their `scale`, and `/normalTexture` leaves `GLTF.notDrawn()`. A
+  mesh that gives no tangents is given them as it loads, by MikkTSpace, as glTF says; one that gives no normals, its
+  faces' own first.
+- **Added: `computeMikkTSpaceTangents(geometry:, uv:, negateSign:)`,** three.js's helper, for a program's own geometry,
+  and `BufferGeometry.clone()`. The generator is meshoptimizer 1.3's, C++ built with the program, which needs nothing
+  installed; a program that uses neither it nor the glTF loader carries none of it. Its MIT notice is in
+  `THIRD-PARTY-NOTICES.md`.
 
 ## [0.2.0] — 2026-12-28
 

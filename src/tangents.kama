@@ -1,0 +1,76 @@
+// A geometry's tangents worked from its positions, its normals and its texture coordinates, by MikkTSpace, as glTF asks
+// of a file that gives none ("the tangent vectors are calculated using the default MikkTSpace algorithms") and as
+// normal maps are baked. Its generator is meshoptimizer's (csrc/tangentseam.cpp; kyoten's rendering.md § Decided,
+// 2026-12-28).
+
+import {
+    std::collections::DynamicArray, std::collections::ConstView,
+    graphics::attributes::uvName, BufferGeometry,
+};
+export { computeMikkTSpaceTangents, TangentError };
+
+extern "tangentseam.h";
+extern fn void tangentseam_generate(UnsafePtr<float32> into, UnsafeConstPtr<uint32> corners, int64 count, UnsafeConstPtr<float32> positions,
+                                    int64 vertices, UnsafeConstPtr<float32> normals, UnsafeConstPtr<float32> coordinates);
+
+// Why a geometry's tangents cannot be worked: each is one three.js r187's helper throws for.
+type enum TangentError implements Error {
+    NoPositions, NoNormals, NoCoordinates;
+
+    public const fn string message() {
+        return match (this) {
+            case NoPositions: "tangents are worked from a `position` of three values a vertex, and the geometry has none";
+            case NoNormals: "tangents are worked from a `normal` of three values for each vertex, and the geometry has none";
+            case NoCoordinates: "tangents are worked from a texture coordinate set of two values for each vertex, and the geometry has not the one named";
+        };
+    }
+}
+
+// `geometry` given a `tangent`, four values a vertex, by MikkTSpace, from its texture coordinate set `uv`, the one its
+// normal map is sampled at, as three.js r187's
+// `BufferGeometryUtils.computeMikkTSpaceTangents( geometry, MikkTSpace, negateSign )`, whose set is always the first.
+// `negateSign` negates each tangent's w, for coordinates whose v runs down the image and a normal map whose green
+// points up it, as glTF's do and r187's default; false for v running up it, as where a `Texture`'s rows are flipped.
+// Where r187's leaves the geometry with no index, a vertex here is split only where the tangents of the triangles that
+// share it differ, as across a mirrored seam, every attribute with it. A triangle two of whose corners are one point
+// draws nothing and is left out, and so is one with a corner past the vertices.
+fn Result<Unit, TangentError> computeMikkTSpaceTangents(ref BufferGeometry geometry, uint32 uv, bool negateSign) {
+    if (!geometry.hasAttribute(name: "position") || geometry.getAttribute(name: "position").itemSize() != 3) { return Result::Err(error: TangentError::NoPositions); }
+    if (!geometry.vertexLayout().normal()) { return Result::Err(error: TangentError::NoNormals); }
+    if (!geometry.vertexLayout().uv(set: uv)) { return Result::Err(error: TangentError::NoCoordinates); }
+    DynamicArray<float32> p = geometry.vertexFloats(name: "position", size: 3);
+    DynamicArray<float32> n = geometry.vertexFloats(name: "normal", size: 3);
+    DynamicArray<float32> t = geometry.vertexFloats(name: uvName(set: uv), size: 2);
+    isize vertices = geometry.vertexCount();
+    DynamicArray<uint32> corners = DynamicArray.empty();
+    DynamicArray<isize> at = DynamicArray.empty();
+    isize triangles = geometry.triangleCount();
+    for (isize i = 0; i < triangles; i = i + 1) {
+        isize a = geometry.corner(t: i, k: 0);
+        isize b = geometry.corner(t: i, k: 1);
+        isize c = geometry.corner(t: i, k: 2);
+        if (a >= vertices || b >= vertices || c >= vertices) { continue; }
+        if (samePoint(p: p, a: a, b: b) || samePoint(p: p, a: b, b: c) || samePoint(p: p, a: c, b: a)) { continue; }
+        corners.add(item: cast<uint32>(a)); corners.add(item: cast<uint32>(b)); corners.add(item: cast<uint32>(c));
+        at.add(item: i * 3); at.add(item: i * 3 + 1); at.add(item: i * 3 + 2);
+    }
+    DynamicArray<float32> out = generated(corners: corners, positions: p, normals: n, coordinates: t, vertices: vertices);
+    if (negateSign) { for (isize i = 3; i < out.length(); i = i + 4) { out[i] = -out[i]; } }
+    geometry.takeTangents(tangents: out, at: at);
+    return Result::Ok(value: Unit::Unit);
+}
+
+fn bool samePoint(const ref DynamicArray<float32> p, isize a, isize b) {
+    return a == b || (p[a * 3] == p[b * 3] && p[a * 3 + 1] == p[b * 3 + 1] && p[a * 3 + 2] == p[b * 3 + 2]);
+}
+
+// Four values for each corner, by the generator; `corners` each below `vertices`, three a triangle.
+unsafe fn DynamicArray<float32> generated(const ref DynamicArray<uint32> corners, const ref DynamicArray<float32> positions,
+                                          const ref DynamicArray<float32> normals, const ref DynamicArray<float32> coordinates, isize vertices) {
+    DynamicArray<float32> out = DynamicArray.empty();
+    if (corners.length() == 0) { return out; }
+    for (isize i = 0; i < corners.length() * 4; i = i + 1) { out.add(item: 0.0); }
+    tangentseam_generate(into: out.dataPtrMut(), corners: corners.dataPtr(), count: cast<int64>(corners.length()), positions: positions.dataPtr(),
+                         vertices: cast<int64>(vertices), normals: normals.dataPtr(), coordinates: coordinates.dataPtr());
+    return out;
+}

@@ -9,6 +9,36 @@ A program that loads a glTF model, or makes a `TextureSource.ktx2`, decodes a KT
 Basis Universal's transcoder and Zstandard's decoder, compiled in, and carries their notices, which are that package's
 `THIRD-PARTY-NOTICES.md`. This library holds no copy of either.
 
+## meshoptimizer
+
+A program that loads a glTF model, or calls `computeMikkTSpaceTangents`, contains meshoptimizer 1.3's tangent generator
+(<https://github.com/zeux/meshoptimizer>), compiled in from `third_party/meshoptimizer/`, unmodified
+(`third_party/VENDORED.md`). The text below is its `LICENSE.md`, verbatim.
+
+```
+MIT License
+
+Copyright (c) 2016-2026 Arseny Kapoulkine
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+```
+
 ## three.js
 
 `src/dfg.kama` holds three.js r187's DFG table, its `src/nodes/functions/BSDF/DFGLUT.js` (16 x 16 texels of two half

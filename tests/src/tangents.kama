@@ -1,0 +1,477 @@
+// GFX-2, a geometry's tangents worked from its texture coordinates (kyoten's rendering.md § Decided, 2026-12-28, the
+// owner's on tangents), with no GPU. `computeMikkTSpaceTangents`: a curved grid whose texture coordinates are mirrored
+// about its middle column, each of its triangles' corners held to what `mikktspace.c`, the algorithm's reference, gives
+// for it; which vertices are split, and every attribute with them; the coordinates it is told to read; and what it
+// refuses or leaves out. Then a glTF file's: a primitive whose material's normal map is made and that gives no
+// `TANGENT` has them, by glTF's convention, and one that needs none is as the file gives it.
+
+import {
+    std::collections::DynamicArray,
+    std::math::abs,
+    std::memory::sameObject,
+    std::time::Instant, std::time::monotonicNow,
+    graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError, graphics::computeMikkTSpaceTangents,
+    graphics::TangentError,
+    graphics::loaders::GLTF, graphics::loaders::GLTFError,
+    Verdicts, Bin, parsedFile, readTextures, fourPng,
+};
+export { tangentCases };
+
+fn string expect(string got, string want) { return got == want ? "" : "got '" + got + "', where '" + want + "'; "; }
+
+fn BufferAttribute floats(DynamicArray<float32> values, isize size) {
+    Result<BufferAttribute, GeometryError> made = BufferAttribute.ofFloat32(array: give values, itemSize: size);
+    match (give made) {
+        case Ok(value: a): { return give a; }
+        case Err(error: e): { panic(msg: e.message()); }
+    };
+}
+fn void indexed(ref BufferGeometry g, DynamicArray<uint32> order) {
+    Result<BufferAttribute, GeometryError> made = BufferAttribute.ofUint32(array: give order, itemSize: 1);
+    match (give made) {
+        case Ok(value: a): { Result<Unit, GeometryError> set = g.setIndex(index: give a); if (set.isErr()) { panic(msg: "the index is refused"); } }
+        case Err(error: e): { panic(msg: e.message()); }
+    };
+}
+
+// The grid: nine vertices, x and y from -1 to 1, its middle column 1, 4 and 7, and eight triangles, two a square.
+comptime isize CORNERS = 24;
+fn uint32 gridCorner(isize i) {
+    InlineArray<uint32>#(24) at = [0, 1, 4, 0, 4, 3, 1, 2, 5, 1, 5, 4, 3, 4, 7, 3, 7, 6, 4, 5, 8, 4, 8, 7];
+    return at[i];
+}
+fn float32 gridNormal(isize i) {
+    InlineArray<float32>#(27) n = [0.0, 0.0, 1.0, 0.6, 0.0, 0.8, 0.0, 0.6, 0.8, -0.6, 0.0, 0.8, 0.0, 0.0, 1.0, 0.36, 0.48, 0.8,
+                                   0.0, -0.6, 0.8, 0.48, 0.36, 0.8, 0.6, 0.0, 0.8];
+    return n[i];
+}
+fn float32 gridHeight(isize i) {
+    InlineArray<float32>#(9) z = [0.1, 0.4, -0.2, 0.3, 0.0, 0.25, -0.1, 0.5, 0.2];
+    return z[i];
+}
+// Its texture coordinates, u growing from the middle column to either side, v down the grid and a little across it.
+fn DynamicArray<float32> gridUvs() {
+    DynamicArray<float32> out = DynamicArray.empty();
+    for (isize i = 0; i < 9; i = i + 1) {
+        float32 x = cast<float32>(i % 3) - 1.0;
+        float32 y = cast<float32>(i / 3) - 1.0;
+        out.add(item: 0.5 * abs(x: x));
+        out.add(item: 0.5 - 0.5 * y + 0.125 * x);
+    }
+    return out;
+}
+// The grid with its positions, its normals, a colour of three bytes that says which vertex it is, and its coordinates
+// as set `set`; indexed.
+fn BufferGeometry grid(const ref string set) {
+    BufferGeometry g = BufferGeometry.make();
+    DynamicArray<float32> p = DynamicArray.empty();
+    DynamicArray<float32> n = DynamicArray.empty();
+    DynamicArray<uint8> c = DynamicArray.empty();
+    DynamicArray<uint32> order = DynamicArray.empty();
+    for (isize i = 0; i < 9; i = i + 1) {
+        p.add(item: cast<float32>(i % 3) - 1.0); p.add(item: cast<float32>(i / 3) - 1.0); p.add(item: gridHeight(i: i));
+        for (isize k = 0; k < 3; k = k + 1) { n.add(item: gridNormal(i: i * 3 + k)); c.add(item: cast<uint8>(i * 10 + k)); }
+    }
+    for (isize i = 0; i < CORNERS; i = i + 1) { order.add(item: gridCorner(i: i)); }
+    g.setAttribute(name: "position", attribute: floats(values: give p, size: 3));
+    g.setAttribute(name: "normal", attribute: floats(values: give n, size: 3));
+    g.setAttribute(name: copy set, attribute: floats(values: gridUvs(), size: 2));
+    Result<BufferAttribute, GeometryError> tint = BufferAttribute.ofUint8(array: give c, itemSize: 3, normalized: true);
+    match (give tint) {
+        case Ok(value: a): { g.setAttribute(name: "color", attribute: give a); }
+        case Err(error: e): { panic(msg: e.message()); }
+    };
+    indexed(g: ref g, order: give order);
+    return g;
+}
+
+// What `mikktspace.c` (its last commit, 3e895b4) gives each corner of the grid, x, y, z and w, `genTangSpaceDefault`
+// run on the values above.
+fn float32 referenceAt(isize corner, isize k) {
+    InlineArray<float32>#(96) t = [
+        -0.97014, -0.24254, 0.0, 1.0,        -0.75086, -0.34507, 0.56315, 1.0,    -0.97014, -0.24254, 0.0, 1.0,
+        -0.97014, -0.24254, 0.0, 1.0,        -0.97014, -0.24254, 0.0, 1.0,        -0.75894, -0.31627, -0.5692, 1.0,
+        0.7717, 0.26362, -0.57878, -1.0,     0.8971, 0.35346, -0.26509, -1.0,     0.90763, 0.01824, -0.41938, -1.0,
+        0.7717, 0.26362, -0.57878, -1.0,     0.90763, 0.01824, -0.41938, -1.0,    0.97014, 0.24254, 0.0, -1.0,
+        -0.75894, -0.31627, -0.5692, 1.0,    -0.97014, -0.24254, 0.0, 1.0,        -0.86485, 0.04132, 0.50032, 1.0,
+        -0.75894, -0.31627, -0.5692, 1.0,    -0.86485, 0.04132, 0.50032, 1.0,     -0.89443, -0.35777, -0.26833, 1.0,
+        0.97014, 0.24254, 0.0, -1.0,         0.90763, 0.01824, -0.41938, -1.0,    0.76331, 0.29939, -0.57248, -1.0,
+        0.97014, 0.24254, 0.0, -1.0,         0.76331, 0.29939, -0.57248, -1.0,    0.83273, 0.09989, -0.54459, -1.0];
+    return t[corner * 4 + k];
+}
+
+// The vertex of corner `i` of `g`'s triangles.
+fn isize vertexOf(const ref BufferGeometry g, isize i) {
+    return g.hasIndex() ? cast<isize>(g.indexAt(at: i)) : i;
+}
+// Where the tangents of `g`, the grid's, are not the reference's, w times `sign`; "" where each is within 0.001.
+fn string unlike(const ref BufferGeometry g, float32 sign) {
+    if (!g.vertexLayout().tangent()) { return "it has no tangent; "; }
+    string out = "";
+    for (isize i = 0; i < CORNERS; i = i + 1) {
+        isize v = vertexOf(g: g, i: i);
+        for (isize k = 0; k < 4; k = k + 1) {
+            float32 got = g.getAttribute(name: "tangent").getComponent(index: v, component: k);
+            float32 want = referenceAt(corner: i, k: k) * (k == 3 ? sign : 1.0);
+            if (abs(x: got - want) > 0.001) { out = out + "corner ${i}'s value ${k} is ${got}, where ${want}; "; }
+        }
+    }
+    return out;
+}
+fn string counted(const ref BufferGeometry g, isize want) {
+    isize n = g.vertexCount();
+    return n == want ? "" : "it has ${n} vertices, where ${want}; ";
+}
+fn string workedWhy(const ref Result<Unit, TangentError> r) {
+    return match (r) { case Ok(value: _): ""; case Err(error: e): "it was refused: " + e.message() + "; "; };
+}
+// `g`'s tangents a vertex, each value in thousandths; "none" with none.
+fn string tangentsOf(const ref BufferGeometry g) {
+    if (!g.hasAttribute(name: "tangent")) { return "none"; }
+    string out = "";
+    for (isize v = 0; v < g.getAttribute(name: "tangent").count(); v = v + 1) {
+        out = out + (v == 0 ? "" : " | ");
+        for (isize k = 0; k < 4; k = k + 1) {
+            float32 x = g.getAttribute(name: "tangent").getComponent(index: v, component: k) * 1000.0;
+            int32 t = cast<int32>(x < 0.0 ? x - 0.5 : x + 0.5);
+            out = out + (k == 0 ? "" : " ") + "${t}";
+        }
+    }
+    return out;
+}
+
+// A square of two triangles about +z, its four corners from the bottom left, anticlockwise, and `uvs`, two a corner.
+fn DynamicArray<float32> squareCorners() {
+    InlineArray<float32>#(12) at = [-1.0, -1.0, 0.0, 1.0, -1.0, 0.0, 1.0, 1.0, 0.0, -1.0, 1.0, 0.0];
+    DynamicArray<float32> out = DynamicArray.empty();
+    for (isize i = 0; i < 12; i = i + 1) { out.add(item: at[i]); }
+    return out;
+}
+fn DynamicArray<float32> squareNormals() {
+    DynamicArray<float32> out = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) { out.add(item: 0.0); out.add(item: 0.0); out.add(item: 1.0); }
+    return out;
+}
+// Its coordinates, u across it and v down it, glTF's way; `turned`, u up it and v across.
+fn DynamicArray<float32> squareUvs(bool turned) {
+    InlineArray<float32>#(8) flat = [0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0];
+    InlineArray<float32>#(8) up = [0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0];
+    DynamicArray<float32> out = DynamicArray.empty();
+    for (isize i = 0; i < 8; i = i + 1) { out.add(item: turned ? up[i] : flat[i]); }
+    return out;
+}
+fn DynamicArray<uint32> orderOf(bool strip) {
+    InlineArray<uint32>#(6) two = [0, 1, 2, 0, 2, 3];
+    InlineArray<uint32>#(4) along = [0, 1, 3, 2];
+    DynamicArray<uint32> out = DynamicArray.empty();
+    for (isize i = 0; i < (strip ? 4 : 6); i = i + 1) { out.add(item: strip ? along[i] : two[i]); }
+    return out;
+}
+
+fn void workedCases(ref Verdicts found) {
+    // the grid's, held to the reference corner by corner
+    BufferGeometry g = grid(set: "uv");
+    g.addGroup(start: 0, count: 12, materialIndex: 0);
+    g.addGroup(start: 12, count: 12, materialIndex: 1);
+    Result<Unit, TangentError> r = computeMikkTSpaceTangents(geometry: ref g, uv: 0, negateSign: false);
+    found.add(name: "tangents: a curved grid's, its coordinates mirrored about its middle, are those mikktspace.c gives each corner of its triangles, within 0.001",
+              why: workedWhy(r: r) + unlike(g: g, sign: 1.0));
+
+    // the three vertices of the seam split, each with all it has, and nothing else
+    string kept = counted(g: g, want: 12);
+    for (isize i = 0; i < CORNERS; i = i + 1) {
+        isize v = vertexOf(g: g, i: i);
+        isize from = cast<isize>(gridCorner(i: i));
+        if (v < 9 && v != from) { kept = kept + "corner ${i} is vertex ${v}, where ${from}; "; }
+        if (v >= g.vertexCount()) { kept = kept + "corner ${i} is vertex ${v}, past the last; "; continue; }
+        for (isize k = 0; k < 3; k = k + 1) {
+            if (g.getAttribute(name: "normal").getComponent(index: v, component: k) != gridNormal(i: from * 3 + k)) { kept = kept + "corner ${i}'s normal moved; "; }
+            float32 tint = g.getAttribute(name: "color").getComponent(index: v, component: k) * 255.0;
+            if (abs(x: tint - cast<float32>(from * 10 + k)) > 0.01) { kept = kept + "corner ${i}'s colour is ${tint}; "; }
+        }
+        if (g.getAttribute(name: "position").getZ(index: v) != gridHeight(i: from)) { kept = kept + "corner ${i}'s position moved; "; }
+        if (g.getAttribute(name: "uv").getX(index: v) != gridUvs()[from * 2]) { kept = kept + "corner ${i}'s uv moved; "; }
+    }
+    if (g.groupCount() != 2 || g.groupAt(at: 1).start != 12) { kept = kept + "its groups are not as they were; "; }
+    if (g.getAttribute(name: "color").itemSize() != 3 || !g.getAttribute(name: "color").normalized()) { kept = kept + "its colours are of another type; "; }
+    found.add(name: "tangents: a vertex is split where the triangles that share it differ, the three along the seam alone, its position, normal, colour and uv with it, and the index and the groups say the same triangles",
+              why: give kept);
+
+    BufferGeometry down = grid(set: "uv");
+    Result<Unit, TangentError> d = computeMikkTSpaceTangents(geometry: ref down, uv: 0, negateSign: true);
+    found.add(name: "tangents: negateSign negates each w alone, as three.js r187's",
+              why: workedWhy(r: d) + unlike(g: down, sign: -1.0));
+
+    // worked again over the ones it has: the same, no vertex split again
+    Result<Unit, TangentError> again = computeMikkTSpaceTangents(geometry: ref down, uv: 0, negateSign: false);
+    found.add(name: "tangents: worked again they take the place of those it had, and no vertex is split again",
+              why: workedWhy(r: again) + unlike(g: down, sign: 1.0) + counted(g: down, want: 12));
+
+    // a geometry with no index: each corner its own vertex, and still no index
+    BufferGeometry loose = grid(set: "uv").toNonIndexed();
+    Result<Unit, TangentError> l = computeMikkTSpaceTangents(geometry: ref loose, uv: 0, negateSign: false);
+    found.add(name: "tangents: a geometry with no index has one for each corner, the reference's, and is given no index",
+              why: workedWhy(r: l) + unlike(g: loose, sign: 1.0) + counted(g: loose, want: 24)
+                 + (loose.hasIndex() ? "it has an index; " : ""));
+
+    // the set it is told, whatever the others hold
+    BufferGeometry other = grid(set: "uv2");
+    other.setAttribute(name: "uv", attribute: floats(values: DynamicArray.empty(), size: 2));
+    Result<Unit, TangentError> o = computeMikkTSpaceTangents(geometry: ref other, uv: 2, negateSign: false);
+    found.add(name: "tangents: they are worked from the texture coordinate set named, the third here",
+              why: workedWhy(r: o) + unlike(g: other, sign: 1.0));
+}
+
+// Two triangles either side of an edge along x, the second the first mirrored in it, their coordinates `u = x, v = |y|`:
+// at both of that edge's vertices one tangent to the bit, and w turned about.
+fn BufferGeometry folded() {
+    InlineArray<float32>#(4) x = [0.0, 1.0, 1.0, 1.0];
+    InlineArray<float32>#(4) y = [0.0, 0.0, 1.0, -1.0];
+    DynamicArray<float32> p = DynamicArray.empty();
+    DynamicArray<float32> n = DynamicArray.empty();
+    DynamicArray<float32> t = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) {
+        p.add(item: x[i]); p.add(item: y[i]); p.add(item: 0.0);
+        n.add(item: 0.0); n.add(item: 0.0); n.add(item: 1.0);
+        t.add(item: x[i]); t.add(item: abs(x: y[i]));
+    }
+    DynamicArray<uint32> order = DynamicArray.empty();
+    order.add(item: 0); order.add(item: 1); order.add(item: 2); order.add(item: 0); order.add(item: 3); order.add(item: 1);
+    BufferGeometry g = BufferGeometry.make();
+    g.setAttribute(name: "position", attribute: floats(values: give p, size: 3));
+    g.setAttribute(name: "normal", attribute: floats(values: give n, size: 3));
+    g.setAttribute(name: "uv", attribute: floats(values: give t, size: 2));
+    indexed(g: ref g, order: give order);
+    return g;
+}
+
+// Two triangles that meet at one vertex alone, the second the first turned half about, their coordinates with them: so
+// at that vertex one's tangent is along `axis`, the other's against it, and nothing else of the two differs.
+fn BufferGeometry bowTie(isize axis) {
+    InlineArray<float32>#(5) along = [0.0, 1.0, 1.0, -1.0, -1.0];
+    InlineArray<float32>#(5) across = [0.0, 0.0, 1.0, 0.0, -1.0];
+    DynamicArray<float32> p = DynamicArray.empty();
+    DynamicArray<float32> n = DynamicArray.empty();
+    DynamicArray<float32> t = DynamicArray.empty();
+    for (isize i = 0; i < 5; i = i + 1) {
+        for (isize c = 0; c < 3; c = c + 1) {
+            p.add(item: c == axis ? along[i] : c == (axis + 1) % 3 ? across[i] : 0.0);
+            n.add(item: c == (axis + 2) % 3 ? 1.0 : 0.0);
+        }
+        t.add(item: abs(x: along[i])); t.add(item: abs(x: across[i]));
+    }
+    DynamicArray<uint32> order = DynamicArray.empty();
+    order.add(item: 0); order.add(item: 1); order.add(item: 2); order.add(item: 0); order.add(item: 3); order.add(item: 4);
+    BufferGeometry g = BufferGeometry.make();
+    g.setAttribute(name: "position", attribute: floats(values: give p, size: 3));
+    g.setAttribute(name: "normal", attribute: floats(values: give n, size: 3));
+    g.setAttribute(name: "uv", attribute: floats(values: give t, size: 2));
+    indexed(g: ref g, order: give order);
+    return g;
+}
+fn void sharedCases(ref Verdicts found) {
+    BufferGeometry fold = folded();
+    Result<Unit, TangentError> a = computeMikkTSpaceTangents(geometry: ref fold, uv: 0, negateSign: false);
+    string above = "1000 0 0 1000";
+    string below = "1000 0 0 -1000";
+    found.add(name: "tangents: a vertex whose triangles' tangents are one and whose w is not is split",
+              why: workedWhy(r: a) + expect(got: tangentsOf(g: fold), want: above + " | " + above + " | " + above + " | " + below + " | " + below + " | " + below));
+    string why = "";
+    for (isize axis = 0; axis < 3; axis = axis + 1) {
+        BufferGeometry tie = bowTie(axis: axis);
+        Result<Unit, TangentError> b = computeMikkTSpaceTangents(geometry: ref tie, uv: 0, negateSign: false);
+        string with = axis == 0 ? "1000 0 0 1000" : axis == 1 ? "0 1000 0 1000" : "0 0 1000 1000";
+        string against = axis == 0 ? "-1000 0 0 1000" : axis == 1 ? "0 -1000 0 1000" : "0 0 -1000 1000";
+        why = why + workedWhy(r: b) + expect(got: tangentsOf(g: tie), want: with + " | " + with + " | " + with + " | " + against + " | " + against + " | " + against);
+    }
+    found.add(name: "tangents: ...and one whose triangles' tangents differ along x, y or z alone", why: give why);
+}
+
+fn string refusalOf(ref BufferGeometry g, uint32 uv) {
+    Result<Unit, TangentError> r = computeMikkTSpaceTangents(geometry: ref g, uv: uv, negateSign: true);
+    string made = g.hasAttribute(name: "tangent") ? " and a tangent" : "";
+    return match (r) {
+        case Ok(value: _): "worked";
+        case Err(error: e): match (e) { case NoPositions: "NoPositions"; case NoNormals: "NoNormals"; case NoCoordinates: "NoCoordinates"; };
+    } + made;
+}
+
+fn void refusedCases(ref Verdicts found) {
+    BufferGeometry none = BufferGeometry.make();
+    BufferGeometry bare = BufferGeometry.make();
+    bare.setAttribute(name: "position", attribute: floats(values: squareCorners(), size: 3));
+    BufferGeometry noUv = BufferGeometry.make();
+    noUv.setAttribute(name: "position", attribute: floats(values: squareCorners(), size: 3));
+    noUv.setAttribute(name: "normal", attribute: floats(values: squareNormals(), size: 3));
+    noUv.setAttribute(name: "uv", attribute: floats(values: squareUvs(turned: false), size: 2));
+    found.add(name: "tangents: a geometry with no positions, no normals or not the texture coordinates named is refused, each by its error, and given none",
+              why: expect(got: refusalOf(g: ref none, uv: 0), want: "NoPositions") + expect(got: refusalOf(g: ref bare, uv: 0), want: "NoNormals")
+                 + expect(got: refusalOf(g: ref noUv, uv: 1), want: "NoCoordinates"));
+
+    // a square with a triangle two of whose corners are one point, its uvs turned from the square's, and one with a
+    // corner past the vertices, over a fifth vertex at the first's place and a sixth no triangle uses
+    BufferGeometry g = BufferGeometry.make();
+    DynamicArray<float32> p = squareCorners();
+    DynamicArray<float32> n = squareNormals();
+    DynamicArray<float32> t = squareUvs(turned: false);
+    for (isize i = 0; i < 2; i = i + 1) {
+        p.add(item: -1.0); p.add(item: -1.0); p.add(item: 0.0);
+        n.add(item: 0.0); n.add(item: 0.0); n.add(item: 1.0);
+        t.add(item: 0.3); t.add(item: -4.0);
+    }
+    DynamicArray<uint32> order = orderOf(strip: false);
+    order.add(item: 0); order.add(item: 2); order.add(item: 4);
+    order.add(item: 1); order.add(item: 2); order.add(item: 9);
+    g.setAttribute(name: "position", attribute: floats(values: give p, size: 3));
+    g.setAttribute(name: "normal", attribute: floats(values: give n, size: 3));
+    g.setAttribute(name: "uv", attribute: floats(values: give t, size: 2));
+    indexed(g: ref g, order: give order);
+    Result<Unit, TangentError> r = computeMikkTSpaceTangents(geometry: ref g, uv: 0, negateSign: true);
+    found.add(name: "tangents: a triangle two of whose corners are one point, and one with a corner past the vertices, change no vertex's and split none, and a vertex no triangle uses takes +x and 1",
+              why: workedWhy(r: r)
+                 + expect(got: tangentsOf(g: g), want: "1000 0 0 1000 | 1000 0 0 1000 | 1000 0 0 1000 | 1000 0 0 1000 | 1000 0 0 1000 | 1000 0 0 1000"));
+}
+
+// `STACKED` triangles over one another, each its own three vertices, two of them alike, the third apart, or, with `apart`
+// 3, alike too.
+comptime isize STACKED = 32000;
+fn BufferGeometry stacked(isize apart) {
+    DynamicArray<float32> p = DynamicArray.empty();
+    DynamicArray<float32> n = DynamicArray.empty();
+    DynamicArray<float32> t = DynamicArray.empty();
+    for (isize i = 0; i < STACKED * 3; i = i + 1) {
+        p.add(item: i % 3 == apart ? 1.0 : 0.0); p.add(item: 0.0); p.add(item: 0.0);
+        n.add(item: 0.0); n.add(item: 0.0); n.add(item: 1.0);
+        t.add(item: i % 3 == apart ? 1.0 : 0.0); t.add(item: 0.0);
+    }
+    BufferGeometry g = BufferGeometry.make();
+    g.setAttribute(name: "position", attribute: floats(values: give p, size: 3));
+    g.setAttribute(name: "normal", attribute: floats(values: give n, size: 3));
+    g.setAttribute(name: "uv", attribute: floats(values: give t, size: 2));
+    return g;
+}
+// Triangles that draw nothing take no time: the generator's grows with the square of how many share a vertex, and these,
+// as a broken export gives, took it 5 s and 13 s where they were handed to it, and take 13 ms left out. Each way two of
+// a triangle's corners are one point, and all three.
+fn void stackedCases(ref Verdicts found) {
+    string slow = "";
+    for (isize apart = 0; apart < 4; apart = apart + 1) {
+        BufferGeometry g = stacked(apart: apart);
+        Instant began = monotonicNow();
+        Result<Unit, TangentError> r = computeMikkTSpaceTangents(geometry: ref g, uv: 0, negateSign: false);
+        int64 took = began.elapsed().asMillis();
+        slow = slow + workedWhy(r: r);
+        if (took > 1500) { slow = slow + "with corner ${apart} apart they took ${took} ms; "; }
+    }
+    found.add(name: "tangents: 32,000 triangles of no area over one another take no time, whichever two of their corners are one point, or all three",
+              why: give slow);
+}
+
+// Primitive `j` of mesh `m`'s tangents, as `tangentsOf`; what went wrong where the file is refused.
+unsafe fn string loadedTangents(ref Result<GLTF, GLTFError> r, isize m, isize j) {
+    return match (r) {
+        case Ok(value: g): {
+            const Shared<BufferGeometry> geo = g.meshes()[m].primitives()[j].geometry();
+            := tangentsOf(g: geo.deref());
+        }
+        case Err(error: e): "it was refused: " + e.message();
+    };
+}
+unsafe fn isize loadedVertices(ref Result<GLTF, GLTFError> r, isize m, isize j) {
+    return match (r) { case Ok(value: g): g.meshes()[m].primitives()[j].geometry().vertexCount(); case Err(error: _): -1; };
+}
+
+unsafe fn void loadedCases(ref Verdicts found) {
+    Bin bin = Bin.make();
+    isize p = bin.floatsBounded(values: squareCorners(), shape: "VEC3", size: 3);
+    isize n = bin.floats(values: squareNormals(), shape: "VEC3", size: 3);
+    isize a = bin.floats(values: squareUvs(turned: false), shape: "VEC2", size: 2);
+    isize b = bin.floats(values: squareUvs(turned: true), shape: "VEC2", size: 2);
+    DynamicArray<float32> given = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) { given.add(item: 0.6); given.add(item: 0.8); given.add(item: 0.0); given.add(item: -1.0); }
+    isize t = bin.floats(values: given, shape: "VEC4", size: 4);
+    isize order = bin.u32s(values: orderOf(strip: false));
+    isize strip = bin.u32s(values: orderOf(strip: true));
+    isize png = bin.rawView(data: fourPng(), members: "");
+    string bumps = "{\"normalTexture\": {\"index\": 0}}";
+    string images = "\"textures\": [{\"source\": 0}, {\"source\": 1}], \"images\": [{\"bufferView\": ${png}, \"mimeType\": \"image/png\"}, {\"uri\": \"data:image/webp;base64,AAAA\"}]";
+    string lit = "\"POSITION\": ${p}, \"NORMAL\": ${n}, \"TEXCOORD_0\": ${a}, \"TEXCOORD_1\": ${b}";
+    // materials: 0 a normal map on set 0, 1 none, 2 one on set 1, 3 one whose image nothing decodes, 4 an unlit one's,
+    // 5 one on set 2, which no primitive has
+    string materials = "\"materials\": [" + bumps + ", {}, {\"normalTexture\": {\"index\": 0, \"texCoord\": 1}}, {\"normalTexture\": {\"index\": 1}}, "
+        + "{\"normalTexture\": {\"index\": 0}, \"extensions\": {\"KHR_materials_unlit\": {}}}, {\"normalTexture\": {\"index\": 0, \"texCoord\": 2}}], "
+        + "\"extensionsUsed\": [\"KHR_materials_unlit\"]";
+    string flat = "1000 0 0 1000 | 1000 0 0 1000 | 1000 0 0 1000 | 1000 0 0 1000";
+    string up = "0 1000 0 1000 | 0 1000 0 1000 | 0 1000 0 1000 | 0 1000 0 1000";
+    string own = "600 800 0 -1000 | 600 800 0 -1000 | 600 800 0 -1000 | 600 800 0 -1000";
+
+    // each primitive a mesh of its own: 0 a list, 1 a strip, 2 with its own tangents, 3 with no normals and tangents of
+    // its own
+    string one = materials + ", " + images + ", \"meshes\": ["
+        + "{\"primitives\": [{\"attributes\": {" + lit + "}, \"indices\": ${order}, \"material\": 0}]}, "
+        + "{\"primitives\": [{\"attributes\": {" + lit + "}, \"indices\": ${strip}, \"mode\": 5, \"material\": 0}]}, "
+        + "{\"primitives\": [{\"attributes\": {" + lit + ", \"TANGENT\": ${t}}, \"indices\": ${order}, \"material\": 0}]}, "
+        + "{\"primitives\": [{\"attributes\": {\"POSITION\": ${p}, \"TANGENT\": ${t}, \"TEXCOORD_0\": ${a}}, \"indices\": ${order}, \"material\": 0}]}]";
+    Result<GLTF, GLTFError> r = parsedFile(file: bin.file(rest: one));
+    found.add(name: "glTF tangents: a primitive whose material has a normal map and that gives none is given them, by glTF's convention, x along u and w 1 where v runs down the image, a triangle list and a strip alike",
+              why: expect(got: loadedTangents(r: ref r, m: 0, j: 0), want: copy flat) + expect(got: loadedTangents(r: ref r, m: 1, j: 0), want: copy flat));
+    found.add(name: "glTF tangents: a primitive that gives its own keeps them",
+              why: expect(got: loadedTangents(r: ref r, m: 2, j: 0), want: give own));
+    string faces = expect(got: loadedTangents(r: ref r, m: 3, j: 0), want: flat + " | 1000 0 0 1000 | 1000 0 0 1000");
+    match (r) {
+        case Ok(value: g): {
+            const Shared<BufferGeometry> geo = g.meshes()[3].primitives()[0].geometry();
+            if (!geo.vertexLayout().normal()) { faces = faces + "it has no normals; "; }
+            else if (geo.getAttribute(name: "normal").getZ(index: 5) != 1.0) { faces = faces + "its normals are not its faces'; "; }
+        }
+        case Err(error: _): { }
+    };
+    found.add(name: "glTF tangents: a primitive that gives tangents and no normals has its faces' normals, no vertex shared, and tangents worked from them, its own not read, as glTF says",
+              why: give faces);
+
+    // no normal map made, none given
+    string few = materials + ", " + images + ", \"meshes\": ["
+        + "{\"primitives\": [{\"attributes\": {" + lit + "}, \"indices\": ${order}, \"material\": 1}, {\"attributes\": {" + lit + "}, \"indices\": ${strip}, \"material\": 3}, "
+        + "{\"attributes\": {" + lit + "}, \"material\": 4}, {\"attributes\": {\"POSITION\": ${p}, \"NORMAL\": ${n}, \"TEXCOORD_0\": ${a}}, \"indices\": ${order}, \"material\": 5}, "
+        + "{\"attributes\": {\"POSITION\": ${p}, \"NORMAL\": ${n}, \"TEXCOORD_0\": ${b}}, \"indices\": ${order}}]}]";
+    Result<GLTF, GLTFError> f = parsedFile(file: bin.file(rest: few));
+    string untouched = "";
+    for (isize j = 0; j < 5; j = j + 1) { untouched = untouched + expect(got: loadedTangents(r: ref f, m: 0, j: j), want: "none"); }
+    found.add(name: "glTF tangents: none is worked for a material with no normal map, one whose image is not decoded, an unlit one, no material, or a map on a set the primitive has not",
+              why: give untouched);
+    DynamicArray<uint8> file = bin.file(rest: one);
+    Result<GLTF, GLTFError> off = readTextures(file: file, textures: false);
+    found.add(name: "glTF tangents: none is worked with loadTextures off, where no normal map is made",
+              why: expect(got: loadedTangents(r: ref off, m: 0, j: 0), want: "none"));
+
+    // one geometry under materials whose maps read one set, and another set; the material with none first, which leaves
+    // it
+    string shared = "{\"attributes\": {" + lit + "}, \"indices\": ${order}, \"material\": ";
+    string sets = materials + ", " + images + ", \"meshes\": [{\"primitives\": [" + shared + "1}, " + shared + "5}, " + shared + "0}, " + shared + "2}, " + shared
+        + "0}]}, {\"primitives\": [" + shared + "2}]}]";
+    Result<GLTF, GLTFError> s = parsedFile(file: bin.file(rest: sets));
+    string sharing = expect(got: loadedTangents(r: ref s, m: 0, j: 2), want: copy flat) + expect(got: loadedTangents(r: ref s, m: 0, j: 3), want: copy up)
+        + expect(got: loadedTangents(r: ref s, m: 1, j: 0), want: copy up) + expect(got: loadedTangents(r: ref s, m: 0, j: 4), want: copy flat);
+    match (s) {
+        case Ok(value: g): {
+            const Shared<BufferGeometry> first = g.meshes()[0].primitives()[2].geometry();
+            const Shared<BufferGeometry> second = g.meshes()[0].primitives()[3].geometry();
+            if (!sameObject(a: copy first, b: g.meshes()[0].primitives()[4].geometry())) { sharing = sharing + "two maps on set 0 have two geometries; "; }
+            if (!sameObject(a: copy first, b: g.meshes()[0].primitives()[0].geometry())) { sharing = sharing + "a material with no normal map has another geometry; "; }
+            if (!sameObject(a: copy second, b: g.meshes()[1].primitives()[0].geometry())) { sharing = sharing + "two maps on set 1 have two geometries; "; }
+        }
+        case Err(error: _): { }
+    };
+    found.add(name: "glTF tangents: primitives of one geometry share it where their normal maps read one texture coordinate set, and one whose map reads another set has its own, worked from that set",
+              why: give sharing);
+    isize four = loadedVertices(r: ref s, m: 0, j: 3);
+    found.add(name: "glTF tangents: a square's four vertices stay four", why: expect(got: "${four}", want: "4"));
+}
+
+unsafe fn void tangentCases(ref Verdicts found) {
+    workedCases(found: ref found);
+    refusedCases(found: ref found);
+    sharedCases(found: ref found);
+    stackedCases(found: ref found);
+    loadedCases(found: ref found);
+}

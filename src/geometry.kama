@@ -169,7 +169,7 @@ type resource BufferAttribute {
     isize size;
     bool norm;
 
-    friend BufferGeometry[holding, data];
+    friend BufferGeometry[holding, data, copied];
     friend BoxBuilder[holding];
     friend noIndex[holding];
 
@@ -221,6 +221,17 @@ type resource BufferAttribute {
     public const fn isize count() { return lengthOf(a: this.data) / this.size; }
     // Its values, in their own type.
     public const fn const ref AttributeArray array() { return this.data; }
+    const fn BufferAttribute copied() {
+        AttributeArray values = match (this.data) {
+            case Int8(values: v): AttributeArray::Int8(values: copy v);
+            case Uint8(values: v): AttributeArray::Uint8(values: copy v);
+            case Int16(values: v): AttributeArray::Int16(values: copy v);
+            case Uint16(values: v): AttributeArray::Uint16(values: copy v);
+            case Uint32(values: v): AttributeArray::Uint32(values: copy v);
+            case Float32(values: v): AttributeArray::Float32(values: copy v);
+        };
+        return BufferAttribute.holding(data: give values, size: this.size, normalized: this.norm);
+    }
     // Item `index`'s value `component` as a float, as three.js's `getComponent`: a normalized one over its type's
     // maximum, a signed one never below -1; a 32-bit integer past 2^24 rounded to the nearest float.
     public const fn float32 getComponent(isize index, isize component) {
@@ -248,6 +259,20 @@ fn DynamicArray<T> gathered<T: Copyable<T>>(const ref DynamicArray<T> from, isiz
     isize items = from.length() / size;
     for (isize i = 0; i < order.indexCount(); i = i + 1) {
         isize v = cast<isize>(order.indexAt(at: i));
+        for (isize k = 0; k < size; k = k + 1) {
+            if (v < items) { out.add(item: copy from[v * size + k]); } else { out.add(item: copy zero); }
+        }
+    }
+    return out;
+}
+
+// `from`'s first `n` items, each `size` values, then the item of each vertex `after` names: an attribute of a geometry
+// whose vertices are split. `zero` where an item is past its own.
+fn DynamicArray<T> split<T: Copyable<T>>(const ref DynamicArray<T> from, isize size, isize n, const ref DynamicArray<uint32> after, T zero) {
+    DynamicArray<T> out = DynamicArray.empty();
+    isize items = from.length() / size;
+    for (isize i = 0; i < n + after.length(); i = i + 1) {
+        isize v = i < n ? i : cast<isize>(after[i - n]);
         for (isize k = 0; k < size; k = k + 1) {
             if (v < items) { out.add(item: copy from[v * size + k]); } else { out.add(item: copy zero); }
         }
@@ -297,6 +322,7 @@ type resource BufferGeometry implements Geometry {
     friend Renderer::gatherFlat[entryOn, positionsOn, normalsOn, colorsOn, tangentsOn, uvsOn, indicesOn, indexFormat, drawCount];
     friend BoxBuilder[takeIndex];
     friend toTrianglesDrawMode[asTriangles];
+    friend computeMikkTSpaceTangents[vertexFloats, corner, triangleCount, takeTangents];
 
     // An empty geometry, as three.js's `new BufferGeometry()`.
     public ctor make() {
@@ -450,6 +476,18 @@ type resource BufferGeometry implements Geometry {
         this.setAttribute(name: "normal", attribute: BufferAttribute.holding(data: AttributeArray::Float32(values: give sums), size: 3, normalized: false));
     }
 
+    // Another geometry of its attributes, its index and its groups, each copied, as three.js's `clone`.
+    public const fn BufferGeometry clone() {
+        BufferGeometry out = BufferGeometry.make();
+        for (isize a = 0; a < this.attrs.length(); a = a + 1) { out.setAttribute(name: copy this.names[a], attribute: this.attrs[a].copied()); }
+        if (this.indexed) { out.takeIndex(index: this.order.copied()); }
+        for (isize g = 0; g < this.groupList.length(); g = g + 1) {
+            GeometryGroup run = this.groupList[g];
+            out.addGroup(start: run.start, count: run.count, materialIndex: run.materialIndex);
+        }
+        return out;
+    }
+
     // A geometry with no index whose attributes are this one's taken out in the index's order, each in its own type,
     // its groups kept, as three.js's `toNonIndexed`. With no index, a copy.
     public const fn BufferGeometry toNonIndexed() {
@@ -472,6 +510,71 @@ type resource BufferGeometry implements Geometry {
             out.addGroup(start: run.start, count: run.count, materialIndex: run.materialIndex);
         }
         return out;
+    }
+
+    // Its `tangent` from tangents given for its triangles' corners, four values each: `tangents`' item i is corner
+    // `at[i]`'s, corners counted through the triangles in order, and a corner `at` does not name takes its vertex's. A
+    // vertex keeps the first of its corners' tangents, and is split, every attribute with it, for each other one, so
+    // vertices the triangles share stay shared where their tangents are one. One no corner uses takes +x, its w 1.
+    fn void takeTangents(const ref DynamicArray<float32> tangents, const ref DynamicArray<isize> at) {
+        isize n = this.vertexCount();
+        DynamicArray<float32> held = DynamicArray.empty();
+        DynamicArray<bool> given = DynamicArray.empty();
+        DynamicArray<int64> next = DynamicArray.empty();     // the next vertex split from the same one, -1 where none
+        for (isize v = 0; v < n; v = v + 1) {
+            held.add(item: 1.0); held.add(item: 0.0); held.add(item: 0.0); held.add(item: 1.0);
+            given.add(item: false);
+            next.add(item: -1);
+        }
+        DynamicArray<uint32> after = DynamicArray.empty();   // the vertex each new one is split from
+        DynamicArray<uint32> corners = DynamicArray.empty();
+        if (this.indexed) { for (isize i = 0; i < this.indexCount(); i = i + 1) { corners.add(item: this.indexAt(at: i)); } }
+        for (isize i = 0; i < at.length(); i = i + 1) {
+            isize v = this.indexed ? cast<isize>(corners[at[i]]) : at[i];
+            float32 x = tangents[i * 4];
+            float32 y = tangents[i * 4 + 1];
+            float32 z = tangents[i * 4 + 2];
+            float32 w = tangents[i * 4 + 3];
+            bool placed = false;
+            while (!placed) {
+                if (!given[v]) {
+                    held[v * 4] = x; held[v * 4 + 1] = y; held[v * 4 + 2] = z; held[v * 4 + 3] = w;
+                    given[v] = true;
+                    placed = true;
+                } else if (held[v * 4] == x && held[v * 4 + 1] == y && held[v * 4 + 2] == z && held[v * 4 + 3] == w) {
+                    placed = true;
+                } else if (next[v] >= 0) {
+                    v = cast<isize>(next[v]);
+                } else {
+                    isize made = given.length();
+                    held.add(item: x); held.add(item: y); held.add(item: z); held.add(item: w);
+                    given.add(item: true);
+                    next.add(item: -1);
+                    after.add(item: corners[at[i]]);
+                    next[v] = cast<int64>(made);
+                    v = made;
+                    placed = true;
+                }
+            }
+            if (this.indexed) { corners[at[i]] = cast<uint32>(v); }
+        }
+        if (after.length() > 0) {
+            this.takeIndex(index: BufferAttribute.holding(data: AttributeArray::Uint32(values: copy corners), size: 1, normalized: false));
+            for (isize a = 0; a < this.attrs.length(); a = a + 1) {
+                isize size = this.attrs[a].itemSize();
+                bool norm = this.attrs[a].normalized();
+                AttributeArray values = match (this.attrs[a].data) {
+                    case Int8(values: v): AttributeArray::Int8(values: split::<int8>(from: v, size: size, n: n, after: after, zero: 0));
+                    case Uint8(values: v): AttributeArray::Uint8(values: split::<uint8>(from: v, size: size, n: n, after: after, zero: 0));
+                    case Int16(values: v): AttributeArray::Int16(values: split::<int16>(from: v, size: size, n: n, after: after, zero: 0));
+                    case Uint16(values: v): AttributeArray::Uint16(values: split::<uint16>(from: v, size: size, n: n, after: after, zero: 0));
+                    case Uint32(values: v): AttributeArray::Uint32(values: split::<uint32>(from: v, size: size, n: n, after: after, zero: 0));
+                    case Float32(values: v): AttributeArray::Float32(values: split::<float32>(from: v, size: size, n: n, after: after, zero: 0.0));
+                };
+                this.attrs[a] = BufferAttribute.holding(data: give values, size: size, normalized: norm);
+            }
+        }
+        this.setAttribute(name: "tangent", attribute: BufferAttribute.holding(data: AttributeArray::Float32(values: give held), size: 4, normalized: false));
     }
 
     // Its index rewritten from a strip's, or with `fan` a fan's, to triangles', its groups cleared: the half of
@@ -507,6 +610,17 @@ type resource BufferGeometry implements Geometry {
     public const fn const ref BufferGeometry buffers() { return this; }
     public fn ref BufferGeometry buffersMut() { return this; }
 
+    // Its attribute `name` as floats, `size` a vertex: zeros where it has none, or one of another size.
+    const fn DynamicArray<float32> vertexFloats(const ref string name, isize size) {
+        DynamicArray<float32> out = DynamicArray.empty();
+        isize at = this.slotOf(name: name);
+        isize n = this.vertexCount();
+        bool has = at >= 0 && this.attrs[at].itemSize() == size && this.attrs[at].count() == n;
+        for (isize v = 0; v < n; v = v + 1) {
+            for (isize k = 0; k < size; k = k + 1) { out.add(item: has ? this.attrs[at].getComponent(index: v, component: k) : 0.0); }
+        }
+        return out;
+    }
     // Its attribute `name` as bytes for a vertex buffer, `size` floats a vertex: zeros where it has none, or one of
     // another size, as positions of two values a vertex are.
     const fn DynamicArray<uint8> vertexBytes(const ref string name, isize size) {

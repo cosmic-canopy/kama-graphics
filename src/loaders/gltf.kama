@@ -54,7 +54,8 @@ import {
     graphics::loaders::gltf::readU32, graphics::loaders::gltf::readGlb,
     graphics::loaders::gltf::GltfCameraJson, graphics::loaders::gltf::GltfPerspectiveJson,
     graphics::loaders::gltf::GltfLightJson, graphics::loaders::gltf::camerasRefusal, graphics::loaders::gltf::lightsRefusal,
-    graphics::loaders::gltf::SPOT_OUTER, graphics::loaders::gltf::PI, graphics::report::printLine,
+    graphics::loaders::gltf::orthographicLens, graphics::loaders::gltf::punctualOf, graphics::loaders::gltf::spotOf,
+    graphics::loaders::gltf::PI, graphics::report::printLine,
     graphics::PerspectiveCamera, graphics::DirectionalLight, graphics::LightAim, graphics::Color,
     std::math::F32Vec3, std::math::sqrt, std::math::abs, std::math::F32Vec2, std::math::F32Mat3, std::math::cos, std::math::sin,
     graphics::loaders::gltf::validAttributeName, graphics::loaders::gltf::formatFamily, graphics::loaders::gltf::hasFormats,
@@ -80,12 +81,12 @@ import {
     graphics::loaders::gltf::dataUriFault, graphics::loaders::gltf::fileUriOf,
     graphics::loaders::gltf::ExtensionPlace, graphics::loaders::gltf::describedAt, graphics::loaders::gltf::validatorReads,
     graphics::loaders::gltf::validatorLoads, graphics::loaders::gltf::keepsExtension, graphics::loaders::gltf::usedListed,
-    GLTFError, GLTFErrorKind, GLTFAsset,
+    GLTFError, GLTFErrorKind, GLTFAsset, GLTFOrthographic, GLTFPunctual, GLTFLightKind,
     Resolver, AssetFiles, std::asset::read as readAsset,
 };
 export {
     GLTFLoader, GLTF, GLTFParser, GLTFMesh, GLTFPrimitive, GLTFMaterial, GLTFMode, GLTFNotDrawn,
-    GLTFUndrawn, GLTFUndrawnReason, GLTFOrthographic, GLTFPunctual, GLTFRule, GLTFIssue, GLTFSeverity, GLTFTextureSlot,
+    GLTFUndrawn, GLTFUndrawnReason, GLTFRule, GLTFIssue, GLTFSeverity, GLTFTextureSlot,
     GLTFMaterialExtension,
 };
 
@@ -3735,25 +3736,6 @@ type resource GLTFParser {
 
 }
 
-// An orthographic camera's projection, as glTF's `cameras[i].orthographic` gives it: half its width and half its
-// height, and its near and far planes.
-@generate(of)
-type value GLTFOrthographic {
-    public float32 xmag;
-    public float32 ymag;
-    public float32 znear;
-    public float32 zfar;
-}
-
-// A point or spot light as `KHR_lights_punctual` gives it: its colour, linear, its intensity in candela, and its range,
-// None where it reaches to infinity; white at 1 where the file gives neither.
-@generate(of)
-type value GLTFPunctual {
-    public Color color;
-    public float32 intensity;
-    public Optional<float32> range;
-}
-
 // Which of a glTF material's texture maps one is, in glTF's order: `pbrMetallicRoughness`' base color and
 // metallic-roughness textures, then its normal, occlusion and emissive textures.
 type enum GLTFTextureSlot { BaseColor, MetallicRoughness, Normal, Occlusion, Emissive }
@@ -3856,21 +3838,6 @@ fn string modeWord(int64 mode) {
     if (mode == 1) { return "LINES"; }
     if (mode == 2) { return "LINE_LOOP"; }
     return "LINE_STRIP";
-}
-
-// Light `light`'s colour, intensity and range, with the extension's defaults where the file gives none.
-fn GLTFPunctual punctualOf(const ref GltfLightJson light) {
-    Color color = Color.fromLinear(r: 1.0, g: 1.0, b: 1.0);
-    match (light.colorOf()) {
-        case Some(value: c): { color = Color.fromLinear(r: cast<float32>(c[0]), g: cast<float32>(c[1]), b: cast<float32>(c[2])); }
-        case None: { }
-    };
-    float32 intensity = match (light.intensityOf()) { case Some(value: v): cast<float32>(v); case None: 1.0; };
-    Optional<float32> range = match (light.rangeOf()) {
-        case Some(value: v): Optional::Some(value: cast<float32>(v));
-        case None: Optional::None;
-    };
-    return GLTFPunctual.of(color: color, intensity: intensity, range: range);
 }
 
 // What the file's cameras break of glTF's rules where `cameras` says they are built, each camera's in glTF-Validator's
@@ -5741,9 +5708,7 @@ fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, 
             if (json.cameraAt(at: i).typeName() == "orthographic") {
                 match (json.cameraAt(at: i).orthographicOf()) {
                     case Some(value: o): {
-                        GLTFOrthographic projection = GLTFOrthographic.of(xmag: cast<float32>(o.xmagOf()), ymag: cast<float32>(o.ymagOf()),
-                                                                          znear: cast<float32>(o.znearOf()), zfar: cast<float32>(o.zfarOf()));
-                        out.add(item: GLTFNotDrawn.holding(item: GLTFUndrawn::OrthographicCamera(camera: i, projection: projection),
+                        out.add(item: GLTFNotDrawn.holding(item: GLTFUndrawn::OrthographicCamera(camera: i, projection: orthographicLens(o: o)),
                                                            pointer: "/cameras/${i}", feature: "camera-ortho",
                                                            what: "an orthographic camera"));
                     }
@@ -5825,13 +5790,10 @@ fn DynamicArray<GLTFNotDrawn> notDrawnOf(const ref GltfJson json, bool cameras, 
                                                    feature: "light-point", what: "a point light"));
             } else if (kind == "spot") {
                 float32 inner = 0.0;
-                float32 outer = cast<float32>(SPOT_OUTER);
-                match (json.lightAt(at: i).spotOf()) {
-                    case Some(value: s): {
-                        match (s.innerAngle()) { case Some(value: v): { inner = cast<float32>(v); } case None: { } };
-                        match (s.outerAngle()) { case Some(value: v): { outer = cast<float32>(v); } case None: { } };
-                    }
-                    case None: { }
+                float32 outer = 0.0;
+                match (spotOf(light: json.lightAt(at: i))) {
+                    case Spot(innerConeAngle: from, outerConeAngle: to): { inner = from; outer = to; }
+                    case _: { }
                 };
                 out.add(item: GLTFNotDrawn.holding(item: GLTFUndrawn::SpotLight(light: i, punctual: punctualOf(light: json.lightAt(at: i)),
                                                                                  innerConeAngle: inner, outerConeAngle: outer),

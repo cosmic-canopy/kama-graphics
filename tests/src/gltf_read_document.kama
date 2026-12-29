@@ -1,6 +1,6 @@
 // The glTF document read alone, with no GPU (kyoten's content-delivery-tool.md § Decided, 2026-12-23, question 43):
 // `GLTFDocument.read(bytes:, resolver:)` reads a file as `parse` reads it up to building anything, its images aside, and
-// gives each mesh's name and the files it names (GFX-24), so a program that only needs to know what a model holds, such as a build tool checking the mesh a record
+// gives each mesh's name, the files it names (GFX-24), its nodes and scenes (GFX-25) and its lights and cameras (GFX-26), so a program that only needs to know what a model holds, such as a build tool checking the mesh a record
 // names, reads it with no GPU, as gltf-rs's `Gltf::from_slice`, glTF-Transform's `NodeIO.read` and three.js's
 // `GLTFParser` before its `parse()` read a document with no renderer. `parse` is the read and then the build, so the two
 // refuse a file in the same words. examples/inspect holds the read to linking no GPU, built with no `"webgpu"`.
@@ -9,8 +9,11 @@ import {
     std::collections::DynamicArray,
     std::memory::sameObject,
     std::math::F32Vec3, std::math::F32Quat,
-    graphics::Object3D, graphics::Group,
+    std::memory::Shared, graphics::Object3D, graphics::Group, graphics::PerspectiveCamera, graphics::DirectionalLight, graphics::Color,
     graphics::loaders::GLTFLoader, graphics::loaders::GLTF, graphics::loaders::GLTFDocument, graphics::loaders::GLTFNode,
+    graphics::loaders::GLTFLight, graphics::loaders::GLTFLightKind, graphics::loaders::GLTFPunctual, graphics::loaders::GLTFCamera,
+    graphics::loaders::GLTFProjection, graphics::loaders::GLTFPerspective, graphics::loaders::GLTFOrthographic,
+    graphics::loaders::GLTFUndrawn,
     graphics::loaders::GLTFError, graphics::loaders::NoFiles,
     Verdicts, Bin, positions, glb, textBytes, kindName, FakeFiles,
 };
@@ -107,9 +110,107 @@ unsafe fn string nodesAlike(const ref GLTFDocument doc, const ref GLTF g) {
     return "";
 }
 
+fn bool sameColor(Color a, Color b) {
+    return a.linearR() == b.linearR() && a.linearG() == b.linearG() && a.linearB() == b.linearB();
+}
+fn bool sameOf(Optional<float32> a, Optional<float32> b) {
+    return match (a) {
+        case Some(value: x): match (b) { case Some(value: y): x == y; case None: false; };
+        case None: b.isNone();
+    };
+}
+
+// Whether `l` gives the light `g` names as not drawn: a point, or a spot with the cone it gives, colour, intensity and
+// range alike.
+fn bool punctualAlike(const ref GLTFLight l, GLTFPunctual g) {
+    return sameColor(a: l.color(), b: g.color) && l.intensity() == g.intensity && sameOf(a: l.range(), b: g.range);
+}
+
+// Whether a node of the file names camera `camera`, and whether one names light `light`.
+fn bool cameraNamed(const ref GLTFDocument doc, isize camera) {
+    for (isize n = 0; n < doc.nodes().length(); n = n + 1) {
+        bool names = match (doc.nodes()[n].camera()) { case Some(value: c): c == camera; case None: false; };
+        if (names) { return true; }
+    }
+    return false;
+}
+fn bool lightNamed(const ref GLTFDocument doc, isize light) {
+    for (isize n = 0; n < doc.nodes().length(); n = n + 1) {
+        bool names = match (doc.nodes()[n].light()) { case Some(value: l): l == light; case None: false; };
+        if (names) { return true; }
+    }
+    return false;
+}
+
+// "" when `doc` gives each camera and each light as `g`, parsed from the same file, does: a perspective camera with the
+// lens of the camera parse builds of it, a directional light with that light's colour and intensity, and an orthographic
+// camera, a point and a spot as parse names each as not drawn, none left out; else how the first differs.
+unsafe fn string viewsAlike(const ref GLTFDocument doc, const ref GLTF g) {
+    DynamicArray<bool> seen = DynamicArray.empty();
+    for (isize i = 0; i < doc.cameras().length(); i = i + 1) { seen.add(item: false); }
+    DynamicArray<bool> lit = DynamicArray.empty();
+    for (isize i = 0; i < doc.lights().length(); i = i + 1) { lit.add(item: false); }
+    const DynamicArray<Shared<PerspectiveCamera>> cams = g.cameras();
+    for (isize c = 0; c < cams.length(); c = c + 1) {
+        isize i = match (g.cameraIndexOf(object: copy cams[c])) { case Some(value: v): v; case None: -1; };
+        if (i < 0 || i >= seen.length()) { return "parse builds a camera of index ${i}, which the document does not give; "; }
+        seen[i] = true;
+        bool same = match (doc.cameras()[i].projection()) {
+            case Perspective(lens: p): p.yfov == cams[c].fovRad() && p.znear == cams[c].near() && sameOf(a: p.aspectRatio, b: cams[c].aspect())
+                && match (p.zfar) { case Some(value: f): f == cams[c].far(); case None: cams[c].far() > 3.4e38; };
+            case Orthographic(lens: _): false;
+        };
+        if (!same) { return "the document gives camera ${i} another lens than parse builds it with; "; }
+    }
+    const DynamicArray<Shared<DirectionalLight>> suns = g.directionalLights();
+    for (isize s = 0; s < suns.length(); s = s + 1) {
+        isize i = match (g.lightIndexOf(object: copy suns[s])) { case Some(value: v): v; case None: -1; };
+        if (i < 0 || i >= lit.length()) { return "parse builds a light of index ${i}, which the document does not give; "; }
+        lit[i] = true;
+        bool directional = match (doc.lights()[i].kind()) { case Directional: true; case _: false; };
+        if (!directional || !sameColor(a: doc.lights()[i].color(), b: suns[s].color()) || doc.lights()[i].intensity() != suns[s].intensity()
+            || doc.lights()[i].range().isSome()) {
+            return "the document gives light ${i} as another than parse builds; ";
+        }
+    }
+    for (isize n = 0; n < g.notDrawn().length(); n = n + 1) {
+        match (g.notDrawn()[n].item()) {
+            case OrthographicCamera(camera: i, projection: o): {
+                bool same = match (doc.cameras()[i].projection()) {
+                    case Orthographic(lens: p): p.xmag == o.xmag && p.ymag == o.ymag && p.znear == o.znear && p.zfar == o.zfar;
+                    case Perspective(lens: _): false;
+                };
+                if (!same) { return "the document gives camera ${i} another projection than parse names it with; "; }
+                seen[i] = true;
+            }
+            case PointLight(light: i, punctual: p): {
+                bool point = match (doc.lights()[i].kind()) { case Point: true; case _: false; };
+                if (!point || !punctualAlike(l: doc.lights()[i], g: p)) { return "the document gives light ${i} as another than the point parse names; "; }
+                lit[i] = true;
+            }
+            case SpotLight(light: i, punctual: p, innerConeAngle: a, outerConeAngle: b): {
+                bool spot = match (doc.lights()[i].kind()) { case Spot(innerConeAngle: x, outerConeAngle: y): x == a && y == b; case _: false; };
+                if (!spot || !punctualAlike(l: doc.lights()[i], g: p)) { return "the document gives light ${i} as another than the spot parse names; "; }
+                lit[i] = true;
+            }
+            case _: { }
+        };
+    }
+    // A perspective camera and a directional light no node names are built nowhere.
+    for (isize i = 0; i < seen.length(); i = i + 1) {
+        bool drawn = match (doc.cameras()[i].projection()) { case Perspective(lens: _): true; case Orthographic(lens: _): false; };
+        if (!seen[i] && (!drawn || cameraNamed(doc: doc, camera: i))) { return "the document gives a camera ${i} parse neither builds nor names; "; }
+    }
+    for (isize i = 0; i < lit.length(); i = i + 1) {
+        bool drawn = match (doc.lights()[i].kind()) { case Directional: true; case _: false; };
+        if (!lit[i] && (!drawn || lightNamed(doc: doc, light: i))) { return "the document gives a light ${i} parse neither builds nor names; "; }
+    }
+    return "";
+}
+
 // "" when the document `d` read and the GLTF `p` parsed from one file agree: both refused, as the same kind at the same
-// pointer in the same words, or both read, with the same asset, each mesh named alike and each scene and node placed
-// alike; else how they differ.
+// pointer in the same words, or both read, with the same asset, each mesh named alike, each scene and node placed alike
+// and each camera and light alike; else how they differ.
 unsafe fn string documentAlike(const ref Result<GLTFDocument, GLTFError> d, const ref Result<GLTF, GLTFError> p) {
     match (d) {
         case Ok(value: doc): {
@@ -126,7 +227,7 @@ unsafe fn string documentAlike(const ref Result<GLTFDocument, GLTFError> d, cons
                     if (dv != pv || dg != pg) {
                         why = why + "the document's asset is '${dv}' by '${dg}', where parse's is '${pv}' by '${pg}'; ";
                     }
-                    return why + nodesAlike(doc: doc, g: g);
+                    return why + nodesAlike(doc: doc, g: g) + viewsAlike(doc: doc, g: g);
                 }
                 case Err(error: e): {
                     string said = e.message();
@@ -188,6 +289,7 @@ unsafe fn void gltfReadDocumentCases(ref Verdicts found) {
     gltfDocumentRefusalCases(found: ref found);
     gltfDocumentBuildCases(found: ref found);
     gltfDocumentNodesCases(found: ref found);
+    gltfDocumentViewsCases(found: ref found);
 }
 
 // Four bytes, a buffer's whole file in the cases below.
@@ -565,6 +667,105 @@ unsafe fn void gltfDocumentNodesCases(ref Verdicts found) {
         found.add(name: "glTF document read: each node gives its place, glTF's defaults where it gives none, and a matrix's position, turn and scale",
                   why: give why);
     }
+}
+
+// An optional number as text, "-" for none.
+fn string num(Optional<float32> v) { return match (v) { case Some(value: x): "${x}"; case None: "-"; }; }
+
+// Each light and then each camera of `doc`, a line each.
+fn string viewsSaid(const ref GLTFDocument doc) {
+    string all = "";
+    foreach (const ref GLTFLight l in doc.lights().iterConst()) {
+        string name = l.name();
+        string kind = match (l.kind()) {
+            case Directional: "directional";
+            case Point: "point";
+            case Spot(innerConeAngle: a, outerConeAngle: b): "spot ${a} ${b}";
+        };
+        float32 r = l.color().linearR();
+        float32 g = l.color().linearG();
+        float32 b = l.color().linearB();
+        float32 strong = l.intensity();
+        string range = num(v: l.range());
+        all = all + "light '${name}' ${kind} (${r}, ${g}, ${b}) ${strong} ${range}; ";
+    }
+    foreach (const ref GLTFCamera c in doc.cameras().iterConst()) {
+        string name = c.name();
+        string sees = "";
+        match (c.projection()) {
+            case Perspective(lens: p): {
+                float32 fov = p.yfov;
+                float32 near = p.znear;
+                string aspect = num(v: p.aspectRatio);
+                string far = num(v: p.zfar);
+                sees = "perspective ${fov} ${aspect} ${near} ${far}";
+            }
+            case Orthographic(lens: o): {
+                float32 x = o.xmag;
+                float32 y = o.ymag;
+                float32 near = o.znear;
+                float32 far = o.zfar;
+                sees = "orthographic ${x} ${y} ${near} ${far}";
+            }
+        };
+        all = all + "camera '${name}' ${sees}; ";
+    }
+    return all;
+}
+
+// The file whose JSON holds `rest` beside its asset read as a document, said as `viewsSaid` says it, held to `want` and to
+// what `parse` makes of the file.
+unsafe fn string viewsAre(const ref string rest, const ref string want) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    NoFiles none = NoFiles.make();
+    DynamicArray<uint8> file = textBytes(s: "{\"asset\": {\"version\": \"2.0\"}, " + rest + "}");
+    Result<GLTFDocument, GLTFError> d = GLTFDocument.read(bytes: file.view(), resolver: none);
+    Result<GLTF, GLTFError> r = loader.parse(bytes: file.view(), resolver: none);
+    string why = documentAlike(d: d, p: r);
+    match (d) {
+        case Ok(value: doc): {
+            string said = viewsSaid(doc: doc);
+            if (said != want) { why = "it gives " + said + ", not " + want + "; " + why; }
+        }
+        case Err(error: e): { why = "it was refused: " + e.message(); }
+    };
+    return why;
+}
+
+// `list` as the file's lights.
+fn string lightsOf(const ref string list) {
+    return "\"extensionsUsed\": [\"KHR_lights_punctual\"], \"extensions\": {\"KHR_lights_punctual\": {\"lights\": [" + list + "]}}";
+}
+
+// A file's lights and cameras (GFX-26; kyoten's components.md § Decided, 2026-12-28, question 54): each as the file gives
+// it, with glTF's defaults where it leaves one out, for a build that lights a scene from a model with no GPU.
+unsafe fn void gltfDocumentViewsCases(ref Verdicts found) {
+    string sunNode = ", \"nodes\": [{\"extensions\": {\"KHR_lights_punctual\": {\"light\": 0}}}], \"scenes\": [{\"nodes\": [0]}]";
+    found.add(name: "glTF document read: each light gives its name, its kind, its color, its intensity, its range and a spot's cone",
+              why: viewsAre(rest: lightsOf(list: "{\"type\": \"directional\", \"name\": \"sun\", \"color\": [1, 0.5, 0.25], \"intensity\": 3},"
+                                + " {\"type\": \"point\", \"name\": \"lamp\", \"color\": [0, 1, 0], \"intensity\": 40, \"range\": 12.5},"
+                                + " {\"type\": \"spot\", \"name\": \"sun\", \"intensity\": 8, \"range\": 2, \"spot\": {\"innerConeAngle\": 0.25, \"outerConeAngle\": 0.5}}")
+                                + sunNode,
+                            want: "light 'sun' directional (1, 0.5, 0.25) 3 -; light 'lamp' point (0, 1, 0) 40 12.5; light 'sun' spot 0.25 0.5 (1, 1, 1) 8 2; "));
+    found.add(name: "glTF document read: a light that gives its type alone is white at 1, reaching to infinity, a spot's cone from 0 to a quarter of pi",
+              why: viewsAre(rest: lightsOf(list: "{\"type\": \"directional\"}, {\"type\": \"point\"}, {\"type\": \"spot\"}, {\"type\": \"spot\", \"spot\": {}}") + sunNode,
+                            want: "light '' directional (1, 1, 1) 1 -; light '' point (1, 1, 1) 1 -; light '' spot 0 0.7853982 (1, 1, 1) 1 -;"
+                                + " light '' spot 0 0.7853982 (1, 1, 1) 1 -; "));
+    found.add(name: "glTF document read: a directional light's range, which the extension gives it none of, is none, though no float32 holds the number",
+              why: viewsAre(rest: lightsOf(list: "{\"type\": \"directional\", \"range\": 5}, {\"type\": \"directional\", \"range\": 1e300}") + sunNode,
+                            want: "light '' directional (1, 1, 1) 1 -; light '' directional (1, 1, 1) 1 -; "));
+    found.add(name: "glTF document read: each camera gives its name and its lens, a perspective one's width over height and far plane none where it gives none",
+              why: viewsAre(rest: "\"cameras\": [{\"type\": \"perspective\", \"name\": \"wide\", \"perspective\": {\"yfov\": 1.25, \"znear\": 0.5}},"
+                                + " {\"type\": \"perspective\", \"perspective\": {\"yfov\": 0.5, \"aspectRatio\": 1.5, \"znear\": 0.25, \"zfar\": 100}},"
+                                + " {\"type\": \"orthographic\", \"name\": \"plan\", \"orthographic\": {\"xmag\": 4, \"ymag\": 3, \"znear\": 0, \"zfar\": 50}}],"
+                                + " \"nodes\": [{\"camera\": 1}, {\"camera\": 0}, {\"camera\": 2}], \"scenes\": [{\"nodes\": [0, 1, 2]}]",
+                            want: "camera 'wide' perspective 1.25 - 0.5 -; camera '' perspective 0.5 1.5 0.25 100; camera 'plan' orthographic 4 3 0 50; "));
+    found.add(name: "glTF document read: a camera and a light no node names are given all the same",
+              why: viewsAre(rest: "\"cameras\": [{\"type\": \"perspective\", \"perspective\": {\"yfov\": 1, \"znear\": 1}}], "
+                                + lightsOf(list: "{\"type\": \"directional\"}"),
+                            want: "light '' directional (1, 1, 1) 1 -; camera '' perspective 1 - 1 -; "));
+    found.add(name: "glTF document read: a file of neither gives neither", why: viewsAre(rest: "\"nodes\": [{}]", want: ""));
 }
 
 // What only building a file finds: the document reads it, and parse refuses it.

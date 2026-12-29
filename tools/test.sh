@@ -791,7 +791,9 @@ fi
 # none of @kama/gpu's or @kama/window's files, its C kept and read: kama reaches a package's files by what each imports,
 # so a document file that came to import a GPU type would bring the GPU's in, which a machine whose compiler finds
 # webgpu.h anyway would build. It names NegativeScaleTest's eight meshes from its .glb and its .gltf as the loader builds
-# them, and each scene's nodes under one another as the file's own JSON gives them, refuses the Draco Box in the loader's words, and says how it is run when given no model.
+# them, and each scene's nodes under one another as the file's own JSON gives them, PointLightIntensityTest's eight lights
+# and Cameras' two lenses as theirs does, refuses the Draco Box in the loader's words, and says how it is run when given no
+# model.
 step "examples/inspect natively, debug and release: a model read as a document alone, built with no webgpu"
 if grep -q '"webgpu"' examples/inspect/kama.json; then
     echo "FAIL examples/inspect's manifest names webgpu, which a document's read needs none of"; failed=1
@@ -808,6 +810,8 @@ mesh 4: 'NegativeScaleFrontMesh'
 mesh 5: 'Icosphere'
 mesh 6: 'Icosphere'
 mesh 7: 'Icosphere'
+lights: 0
+cameras: 0
 nodes: 14
 scene 0: 'Scene', the default
   node 0: 'NegativeScaleBack', mesh 0
@@ -824,6 +828,34 @@ scene 0: 'Scene', the default
   node 13: 'Dark Parent'
     node 11: 'Dark1', mesh 7
     node 12: 'DarkMinus1', mesh 7
+exit 0"
+lamps="lights: 8
+light 0: 'Light White', point, (1, 1, 1) at 1, to 1.125
+light 1: 'Light Red', point, (1, 0, 0) at 1, to 1.125
+light 2: 'Light Blue', point, (0, 0, 1) at 1, to 1.125
+light 3: 'Light Green', point, (0, 1, 0) at 1, to 1.125
+light 4: 'Light Gray', point, (0.5, 0.5, 0.5) at 1, to 1.125
+light 5: 'Light RGB - B', point, (0, 0, 1) at 1, to 1.125
+light 6: 'Light RGB - G', point, (0, 1, 0) at 1, to 1.125
+light 7: 'Light RGB - R', point, (1, 0, 0) at 1, to 1.125
+cameras: 0
+nodes: 15
+scene 0: 'Scene', the default
+  node 1: 'Test 4 - White', mesh 0
+    node 0: 'Light 4 - White', light 0
+exit 0"
+lenses="asset: glTF 2.0, generator ''
+meshes: 1
+mesh 0: ''
+lights: 0
+cameras: 2
+camera 0: '', perspective 0.7 rad, 1 to 1, from 0.01 to 100
+camera 1: '', orthographic 1 by 1, from 0.01 to 100
+nodes: 3
+scene 0: '', the default
+  node 0: '', mesh 0
+  node 1: '', camera 0
+  node 2: '', camera 1
 exit 0"
 dracoBox="inspect: tests/assets/gltf/Box/glTF-Draco/Box.gltf is refused: glTF, at /extensionsRequired/0: the file requires KHR_draco_mesh_compression, which this loader does not read
 exit 1"
@@ -858,6 +890,18 @@ for mode in debug release; do
             echo "FAIL examples/inspect, $mode, on $model said: $(echo "$said" | tr '\n' '|' | cut -c1-300)"; failed=1
         fi
     done
+    said="$("$exe" tests/assets/gltf/PointLightIntensityTest/glTF/PointLightIntensityTest.gltf < /dev/null 2>&1 | tr -d '\r'; echo "exit ${PIPESTATUS[0]}")"
+    if [ "$(echo "$said" | sed -n '5,18p;$p')" = "$lamps" ]; then
+        echo "ok   examples/inspect, $mode, gives PointLightIntensityTest's eight lights, and each at the node that names it"
+    else
+        echo "FAIL examples/inspect, $mode, on PointLightIntensityTest said: $(echo "$said" | tr '\n' '|' | cut -c1-900)"; failed=1
+    fi
+    said="$("$exe" tests/assets/gltf/Cameras/glTF/Cameras.gltf < /dev/null 2>&1 | tr -d '\r'; echo "exit ${PIPESTATUS[0]}")"
+    if [ "$said" = "$lenses" ]; then
+        echo "ok   examples/inspect, $mode, gives Cameras' two lenses, a perspective and an orthographic one"
+    else
+        echo "FAIL examples/inspect, $mode, on Cameras said: $(echo "$said" | tr '\n' '|' | cut -c1-600)"; failed=1
+    fi
     said="$("$exe" tests/assets/gltf/Box/glTF-Draco/Box.gltf < /dev/null 2>&1 | tr -d '\r'; echo "exit ${PIPESTATUS[0]}")"
     if [ "$said" = "$dracoBox" ]; then
         echo "ok   examples/inspect, $mode, refuses the Draco Box in the loader's words, exiting 1"

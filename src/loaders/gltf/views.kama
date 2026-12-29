@@ -8,13 +8,20 @@
 // `lib/src/ext/KHR_lights_punctual/khr_lights_punctual.dart`) is read as three.js r187 reads it: a yfov of π or more, a
 // negative xmag or ymag, both projections, a colour past 0 to 1, a negative intensity, a directional light's range, and
 // a spot light with no `spot`, its cone's defaults.
+//
+// And what each gives, with glTF's defaults where the file leaves one out, for one the refusals have held: a camera's
+// lens, a light's colour, intensity and range, and a spot's cone.
 
 import {
     std::collections::DynamicArray,
     GltfJson, GltfCameraJson, GltfPerspectiveJson, GltfOrthographicJson, GltfLightJson, GltfSpotJson,
     Refusal, refused, fitsFloat32,
+    graphics::Color, graphics::loaders::GLTFPerspective, graphics::loaders::GLTFOrthographic,
+    graphics::loaders::GLTFProjection, graphics::loaders::GLTFPunctual, graphics::loaders::GLTFLightKind,
 };
-export { camerasRefusal, lightsRefusal, SPOT_OUTER, HALF_PI, PI };
+export {
+    camerasRefusal, lightsRefusal, projectionOf, orthographicLens, punctualOf, spotOf, SPOT_OUTER, HALF_PI, PI,
+};
 
 comptime float64 SPOT_OUTER = 0.7853981633974483;   // π/4, a spot's outerConeAngle where the file gives none
 comptime float64 HALF_PI = 1.5707963267948966;      // the widest a spot's cone may be, from its axis
@@ -201,4 +208,64 @@ fn Optional<Refusal> lightsRefusal(const ref GltfJson json) {
         };
     }
     return Optional::None;
+}
+
+// An optional number as the loader keeps one, a float32.
+fn Optional<float32> narrowed(Optional<float64> v) {
+    return match (v) { case Some(value: x): Optional::Some(value: cast<float32>(x)); case None: Optional::None; };
+}
+
+// The lens of a perspective camera, and an orthographic one's.
+fn GLTFPerspective perspectiveLens(const ref GltfPerspectiveJson p) {
+    return GLTFPerspective.of(yfov: cast<float32>(p.yfovOf()), aspectRatio: narrowed(v: p.aspectRatioOf()),
+                              znear: cast<float32>(p.znearOf()), zfar: narrowed(v: p.zfarOf()));
+}
+fn GLTFOrthographic orthographicLens(const ref GltfOrthographicJson o) {
+    return GLTFOrthographic.of(xmag: cast<float32>(o.xmagOf()), ymag: cast<float32>(o.ymagOf()),
+                               znear: cast<float32>(o.znearOf()), zfar: cast<float32>(o.zfarOf()));
+}
+
+// How camera `camera` sees, for one `camerasRefusal` has held to glTF's rules, so it has the projection its type names. Here
+// and not beside `GLTFCamera`: a file of `loaders` that calls the schema's `perspectiveOf` brings in `gltf.kama`, which has
+// a free function of that name, and the GPU with it (kyoten's KY-105).
+fn GLTFProjection projectionOf(const ref GltfCameraJson camera) {
+    if (camera.typeName() == "orthographic") {
+        match (camera.orthographicOf()) {
+            case Some(value: o): { return GLTFProjection::Orthographic(lens: orthographicLens(o: o)); }
+            case None: { }
+        };
+    }
+    match (camera.perspectiveOf()) {
+        case Some(value: p): { return GLTFProjection::Perspective(lens: perspectiveLens(p: p)); }
+        case None: { }
+    };
+    return GLTFProjection::Perspective(lens: GLTFPerspective.of(yfov: 0.0, aspectRatio: Optional::None, znear: 0.0, zfar: Optional::None));
+}
+
+// Light `light`'s colour, intensity and range, with the extension's defaults where the file gives none. The extension
+// gives a directional light no range, so one the file writes is held to nothing and read as none.
+fn GLTFPunctual punctualOf(const ref GltfLightJson light) {
+    Color color = Color.fromLinear(r: 1.0, g: 1.0, b: 1.0);
+    match (light.colorOf()) {
+        case Some(value: c): { color = Color.fromLinear(r: cast<float32>(c[0]), g: cast<float32>(c[1]), b: cast<float32>(c[2])); }
+        case None: { }
+    };
+    float32 intensity = match (light.intensityOf()) { case Some(value: v): cast<float32>(v); case None: 1.0; };
+    Optional<float32> range = Optional::None;
+    if (light.typeName() != "directional") { range = narrowed(v: light.rangeOf()); }
+    return GLTFPunctual.of(color: color, intensity: intensity, range: range);
+}
+
+// Light `light` as a spot, its cone with the extension's defaults where the file gives no angle.
+fn GLTFLightKind spotOf(const ref GltfLightJson light) {
+    float32 inner = 0.0;
+    float32 outer = cast<float32>(SPOT_OUTER);
+    match (light.spotOf()) {
+        case Some(value: s): {
+            match (s.innerAngle()) { case Some(value: v): { inner = cast<float32>(v); } case None: { } };
+            match (s.outerAngle()) { case Some(value: v): { outer = cast<float32>(v); } case None: { } };
+        }
+        case None: { }
+    };
+    return GLTFLightKind::Spot(innerConeAngle: inner, outerConeAngle: outer);
 }

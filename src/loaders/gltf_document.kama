@@ -1,5 +1,6 @@
 // A glTF file read as a document, with no GPU, for a program that only needs to know what a model holds: its asset, its
-// meshes' names, and its nodes and scenes, as gltf-rs's `Gltf::from_slice` and glTF-Transform's `NodeIO.read` read one.
+// meshes' names, its nodes and scenes, and its lights and cameras, as gltf-rs's `Gltf::from_slice` and glTF-Transform's
+// `NodeIO.read` read one.
 // What was wrong with a file and the asset `GLTF` gives are here too, since a document's read gives them. Nothing here
 // names the GPU, nor imports a file that does (`gltf/file.kama`).
 
@@ -8,10 +9,15 @@ import {
     graphics::loaders::gltf::GltfAssetJson, graphics::loaders::gltf::GltfNodeJson,
     graphics::loaders::gltf::GltfSceneJson, graphics::loaders::gltf::NodeTransform,
     graphics::loaders::gltf::transformOf, graphics::loaders::gltf::GltfFile, graphics::loaders::gltf::readFile,
-    graphics::loaders::gltf::failed,
+    graphics::loaders::gltf::failed, graphics::loaders::gltf::GltfLightJson, graphics::loaders::gltf::GltfCameraJson,
+    graphics::loaders::gltf::projectionOf,
+    graphics::loaders::gltf::punctualOf, graphics::loaders::gltf::spotOf, graphics::Color,
     Resolver,
 };
-export { GLTFDocument, GLTFNode, GLTFScene, GLTFAsset, GLTFError, GLTFErrorKind };
+export {
+    GLTFDocument, GLTFNode, GLTFScene, GLTFLight, GLTFLightKind, GLTFPunctual, GLTFCamera, GLTFProjection, GLTFPerspective,
+    GLTFOrthographic, GLTFAsset, GLTFError, GLTFErrorKind,
+};
 
 // What was wrong with a file.
 type enum GLTFErrorKind {
@@ -141,6 +147,89 @@ type resource GLTFScene {
     public const fn const ref DynamicArray<isize> nodes() { return this.roots; }
 }
 
+// A perspective camera's lens, as glTF's `cameras[i].perspective` gives it: its vertical field of view in radians, its
+// width over height, None where it follows what it draws into, and its near and far planes, the far None where it sees to
+// infinity.
+@generate(of)
+type value GLTFPerspective {
+    public float32 yfov;
+    public Optional<float32> aspectRatio;
+    public float32 znear;
+    public Optional<float32> zfar;
+}
+
+// An orthographic camera's projection, as glTF's `cameras[i].orthographic` gives it: half its width and half its
+// height, and its near and far planes.
+@generate(of)
+type value GLTFOrthographic {
+    public float32 xmag;
+    public float32 ymag;
+    public float32 znear;
+    public float32 zfar;
+}
+
+// How a camera sees, one of glTF's two.
+type enum GLTFProjection { Perspective(GLTFPerspective lens), Orthographic(GLTFOrthographic lens) }
+
+// A camera of a glTF file as the file gives it, as gltf-rs's `Camera` and glTF-Transform's.
+type resource GLTFCamera {
+    string text;
+    GLTFProjection sees;
+
+    friend GLTFDocument[from];
+
+    // For a camera held to glTF's rules as the file was read.
+    ctor from(const ref GltfCameraJson json) {
+        this.text = match (json.nameText()) { case Some(value: t): give t; case None: ""; };
+        this.sees = projectionOf(camera: json);
+    }
+
+    // Its name as the file writes it, "" where it gives none.
+    public const fn string name() { return copy this.text; }
+    public const fn GLTFProjection projection() { return this.sees; }
+}
+
+// What a `KHR_lights_punctual` light is; a spot, with its cone in radians from its axis, whole inside the inner angle and
+// none past the outer, 0 and π/4 where the file gives neither.
+type enum GLTFLightKind { Directional, Point, Spot(float32 innerConeAngle, float32 outerConeAngle) }
+
+// A point or spot light as `KHR_lights_punctual` gives it: its colour, linear, its intensity in candela, and its range,
+// None where it reaches to infinity; white at 1 where the file gives neither.
+@generate(of)
+type value GLTFPunctual {
+    public Color color;
+    public float32 intensity;
+    public Optional<float32> range;
+}
+
+// A `KHR_lights_punctual` light of a glTF file as the file gives it, as gltf-rs's `khr_lights_punctual::Light` and
+// glTF-Transform's, with the extension's defaults where the file leaves one out.
+type resource GLTFLight {
+    string text;
+    GLTFLightKind it;
+    GLTFPunctual gives;
+
+    friend GLTFDocument[from];
+
+    // For a light held to the extension's rules as the file was read.
+    ctor from(const ref GltfLightJson json) {
+        this.text = match (json.nameText()) { case Some(value: t): give t; case None: ""; };
+        this.gives = punctualOf(light: json);
+        string kind = json.typeName();
+        this.it = kind == "directional" ? GLTFLightKind::Directional : kind == "point" ? GLTFLightKind::Point : spotOf(light: json);
+    }
+
+    // Its name as the file writes it, "" where it gives none.
+    public const fn string name() { return copy this.text; }
+    public const fn GLTFLightKind kind() { return this.it; }
+    // Its colour, linear, white where the file gives none.
+    public const fn Color color() { return this.gives.color; }
+    // Its intensity, 1 where the file gives none: lux for a directional light, candela for a point or a spot.
+    public const fn float32 intensity() { return this.gives.intensity; }
+    // How far a point or a spot reaches, in metres, None where it reaches to infinity, as a directional light does.
+    public const fn Optional<float32> range() { return this.gives.range; }
+}
+
 // A glTF file read as a document alone, with no GPU (kyoten's content-delivery-tool.md § Decided, 2026-12-23): the
 // `.gltf` JSON or `.glb` read as `GLTFLoader.parse` reads it before building anything, so a file this refuses `parse`
 // refuses in the same words, `parse` being this read and then the build. It prints nothing and lists no issue, since
@@ -151,10 +240,12 @@ type resource GLTFDocument {
     GltfFile f;
     DynamicArray<GLTFNode> nodeList;
     DynamicArray<GLTFScene> sceneList;
+    DynamicArray<GLTFLight> lightList;
+    DynamicArray<GLTFCamera> cameraList;
     Optional<isize> first;
 
-    // The nodes and scenes are made here and not as the file is read, so `parse`, which makes objects of them, carries
-    // none of this.
+    // The nodes, scenes, lights and cameras are made here and not as the file is read, so `parse`, which makes objects of
+    // them, carries none of this.
     ctor holding(GltfFile file) {
         this.nodeList = DynamicArray.empty();
         for (isize i = 0; i < file.document().nodeCount(); i = i + 1) {
@@ -163,6 +254,14 @@ type resource GLTFDocument {
         this.sceneList = DynamicArray.empty();
         for (isize i = 0; i < file.document().sceneCount(); i = i + 1) {
             this.sceneList.add(item: GLTFScene.from(json: file.document().sceneAt(at: i)));
+        }
+        this.lightList = DynamicArray.empty();
+        for (isize i = 0; i < file.document().lightCount(); i = i + 1) {
+            this.lightList.add(item: GLTFLight.from(json: file.document().lightAt(at: i)));
+        }
+        this.cameraList = DynamicArray.empty();
+        for (isize i = 0; i < file.document().cameraCount(); i = i + 1) {
+            this.cameraList.add(item: GLTFCamera.from(json: file.document().cameraAt(at: i)));
         }
         this.first = indexOf(v: file.document().sceneIndex());
         if (this.first.isNone() && this.sceneList.length() > 0) { this.first = Optional::Some(value: 0); }
@@ -193,6 +292,10 @@ type resource GLTFDocument {
     // The scene `GLTF.scene()` gives: the one the file's `scene` names, or with none its first; None for a file with no
     // scenes.
     public const fn Optional<isize> defaultScene() { return this.first; }
+    // Each `KHR_lights_punctual` light of the file, light i at i, as a node's `light()` names it, and each camera, camera i
+    // at i, as its `camera()` does, whether a node names it or none does.
+    public const fn const ref DynamicArray<GLTFLight> lights() { return this.lightList; }
+    public const fn const ref DynamicArray<GLTFCamera> cameras() { return this.cameraList; }
     // Each file the document names, once, in the order it first names it, for a program to resolve beside the model as
     // `resolveBeside` does: each buffer's and each image's path as `parse` asks its resolver for it, its uri
     // percent-decoded, its buffers' first. A data URI, an image held in a buffer view and a .glb's BIN chunk name none,

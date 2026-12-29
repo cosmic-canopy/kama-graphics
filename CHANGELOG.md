@@ -5,6 +5,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `GLTFDocument.lights()` and `cameras()`** (GFX-26; kyoten's components.md § Decided, 2026-12-28, question 54):
+  each light's name, kind, colour, intensity, range and cone, and each camera's name and lens, with glTF's defaults, read
+  with no GPU, as gltf-rs and glTF-Transform give them. `examples/inspect` prints them.
 - **Added: a view draws what is in its view, frustum culling on the CPU** (GFX-2; kyoten's rendering.md § Decided,
   2026-12-28). Each view leaves out, of both its passes, each instance whose geometry's bounding box, as the instance
   is placed, is wholly outside one of its own camera's planes. No texel changes: a frame is byte for byte the frame

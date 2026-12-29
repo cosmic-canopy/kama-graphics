@@ -6,7 +6,7 @@ decided design and the library's departures from kama's are [AGENTS.graphics.md]
 is the git log and [CHANGELOG.md](CHANGELOG.md).
 
 **Where it stands** (0.2.0, kama 0.9.1232): GFX-1's six parts, GFX-21's first three, the flat scene, views, and lights
-and the environment as data, GFX-24 and GFX-25, and GFX-2's loader and its textures: a glTF model drawn, its PNG, JPEG
+and the environment as data, GFX-24 to GFX-26, and GFX-2's loader and its textures: a glTF model drawn, its PNG, JPEG
 and KTX2 images decoded off the frame (§ Textures, § Loaders). A `Renderer` draws a scene of boxes, a program's own
 geometry or a glTF model's through a perspective camera into a window or a render target, with reversed depth, and reads
 either back as an `@kama/image` `Image`: natively on wgpu-native v29.0.1.1, into a window on Windows and into a render
@@ -1508,14 +1508,21 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   `position()`, `quaternion()` and `scale()` as `parse` places the object it builds, a matrix taken apart alike.
   **`scenes()` gives each scene,** a `GLTFScene`'s `name()` and its root `nodes()`, and `defaultScene()` the one
   `GLTF.scene()` gives, `None` for a file with none. So a tool names a model's parts, places them and refuses one the
-  file does not hold, with no GPU. **`files()` lists each file the document names** (GFX-24; kyoten's
-  content-delivery-tool.md § Decided, 2026-12-25, question 49): each buffer's and each image's path as `parse` asks its
-  resolver for it, its uri percent-decoded, its buffers' first, each path once, where it is first named, for a program
-  to resolve beside the model as `resolveBeside` does, such as a build that lists and hashes a model's files with no
-  GPU. A data URI, an image held in a buffer view and a `.glb`'s BIN chunk name none, nor an image `parse` never reads
-  from a file: one whose uri does not parse or decode, or that keeps an extension glTF-Validator keeps; an image the
-  resolver cannot give is listed, since `parse` asks for it. A program that reads documents alone builds with no `webgpu`: the read and every
-  file it imports name no GPU type, since kama reaches a package's files by what each imports (`examples/inspect`).
+  file does not hold, with no GPU. **`lights()` gives each `KHR_lights_punctual` light, light i at i, and `cameras()`
+  each camera,** whether a node names it or none does (GFX-26; kyoten's components.md § Decided, 2026-12-28, question
+  54), with glTF's defaults where the file leaves one out: a `GLTFLight`'s `name()` as the file writes it, its `kind()`,
+  `Directional`, `Point` or `Spot` with its cone, its `color()`, linear, its `intensity()`, and its `range()`, `None`
+  where it reaches to infinity and for a directional light, whatever the file writes; and a `GLTFCamera`'s `name()` and
+  its `projection()`, a `GLTFPerspective`, its aspect ratio and its far plane `None` where the file gives none, or a
+  `GLTFOrthographic`. Each is what `parse` builds, or names in `notDrawn()`. **`files()` lists each file the document
+  names** (GFX-24; kyoten's content-delivery-tool.md § Decided, 2026-12-25, question 49): each buffer's and each image's
+  path as `parse` asks its resolver for it, its uri percent-decoded, its buffers' first, each path once, where it is
+  first named, for a program to resolve beside the model as `resolveBeside` does, such as a build that lists and hashes
+  a model's files with no GPU. A data URI, an image held in a buffer view and a `.glb`'s BIN chunk name none, nor an
+  image `parse` never reads from a file: one whose uri does not parse or decode, or that keeps an extension
+  glTF-Validator keeps; an image the resolver cannot give is listed, since `parse` asks for it. A program that reads
+  documents alone builds with no `webgpu`: the read and every file it imports name no GPU type, since kama reaches a
+  package's files by what each imports (`examples/inspect`).
 - **`GLTF` is what `parse` gives:** `asset()`, the asset's `version()`, `generator()`, `copyright()` and `minVersion()`
   as three.js's `gltf.asset`, "" where the file gives none; and `parser()`, the `GLTFParser` that read it.
   `loadBuffer(bufferIndex:)` gives a copy of a buffer's `byteLength` bytes, as three.js's gives its buffer.
@@ -2350,19 +2357,22 @@ tick; Escape or the close button quits. It reaches the GPU only through the libr
 ## The example, `examples/inspect`
 
 What a glTF model holds, said as a build tool or an asset pipeline reads a model, where no GPU is: its asset, each
-mesh's name and each scene's nodes, read as a document alone (`GLTFDocument.read`), a package of its own naming `@kama/graphics` by path. Its
-manifest names no `webgpu`, and it is built natively. The files a model names are read beside it, through a resolver of
-its own on `std::fs`.
+mesh's name, its lights, its cameras and each scene's nodes, read as a document alone (`GLTFDocument.read`), a package
+of its own naming `@kama/graphics` by path. Its manifest names no `webgpu`, and it is built natively. The files a model
+names are read beside it, through a resolver of its own on `std::fs`.
 
 - **`inspect <model>`** reads the `.gltf` or `.glb` at the path `model` and prints `asset: glTF <version>, generator
-  '<generator>'`, `meshes: <n>`, then `mesh <i>: '<name>'` for each mesh in the file's order; then `nodes: <n>`, and
-  `scene <i>: '<name>'` for each scene, `, the default` after the one drawn by default, its nodes under it, each `node
-  <i>: '<name>'` two spaces in for each node above it, with `, mesh <i>` where it names one. A model it cannot read is
+  '<generator>'`, `meshes: <n>`, then `mesh <i>: '<name>'` for each mesh in the file's order; `lights: <n>`, then
+  `light <i>: '<name>', <kind>, (<r>, <g>, <b>) at <intensity>` for each, `, to <range>` where it has one; `cameras:
+  <n>`, then `camera <i>: '<name>', ` and its lens for each; then `nodes: <n>`, and `scene <i>: '<name>'` for each
+  scene, `, the default` after the one drawn by default, its nodes under it, each `node <i>: '<name>'` two spaces in for
+  each node above it, with `, mesh <i>`, `, light <i>` and `, camera <i>` where it names one. A model it cannot read is
   `inspect: <model> cannot be read: <why>`, and one the loader refuses `inspect: <model> is refused: <the GLTFError's
   message>`, each exiting 1. Given anything but one path it prints its usage and exits 2.
 - **The gate** builds it natively, debug and release, and holds its manifest to naming no `webgpu` and the C it compiles
   to naming none of `@kama/gpu`'s or `@kama/window`'s code, then runs it on `NegativeScaleTest`'s `.glb` and `.gltf`,
-  eight meshes each, on the Draco `Box`, refused, and with no model.
+  eight meshes each, on `PointLightIntensityTest`, eight lights, on `Cameras`, two lenses, on the Draco `Box`, refused,
+  and with no model.
 
 ## Tests
 

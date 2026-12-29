@@ -5,6 +5,15 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: a view draws what is in its view, frustum culling on the CPU** (GFX-2; kyoten's rendering.md § Decided,
+  2026-12-28). Each view leaves out, of both its passes, each instance whose geometry's bounding box, as the instance
+  is placed, is wholly outside one of its own camera's planes. No texel changes: a frame is byte for byte the frame
+  drawn without it. `Instance.setFrustumCulled(on:)` and a mesh's `frustumCulled()`/`frustumCulledMut()`, three.js's
+  `frustumCulled`, on by default, keep an instance drawn wherever it is, for one whose vertex stage moves it outside
+  its geometry's bounds; a geometry's own box (`setBoundingBox(box:)`) widens what is tested. An instance out of view
+  is still uploaded and compiled, so turning the camera hitches on neither.
+- **Changed: `RenderInfo` gains `culled`,** the instances the render's views left out, and its `calls` and `triangles`
+  count what was drawn, no longer every instance. A program that makes one with `RenderInfo.of(…)` names the new field.
 - **Added: a geometry's bounds,** `BufferGeometry.boundingBox()` and `boundingSphere()`, three.js's names, a `Box3`
   and a `Sphere` (GFX-2; kyoten's rendering.md § Decided, 2026-12-28). The library keeps them right: they are made
   when a geometry's positions are set and again whenever they are set, where three.js's stay as they were until the

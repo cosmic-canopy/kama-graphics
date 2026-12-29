@@ -198,15 +198,17 @@ fn RenderPipelineDescriptor generalDepthDescriptor(PipelineLayout layout, Shader
 // group, its geometry's buffers, and its record by its instance index. Its positions are bound at slot 0, then its
 // normals and its colours where its pipeline reads them, then each texture coordinate set it reads and its tangents
 // where it reads them, each at the next slot, as `meshVertex` lays them out: `rest` holds every draw's sets and
-// tangents in turn, draw i's ending before `restEnd[i]`.
-unsafe fn void drawEach(ref RenderPass pass, const ref DynamicArray<RenderPipeline> pipelines, const ref DynamicArray<isize> chosen,
+// tangents in turn, draw i's ending before `restEnd[i]`. It draws `visible`'s alone, each a draw's index, and says how
+// many draws it made.
+unsafe fn int32 drawEach(ref RenderPass pass, const ref DynamicArray<RenderPipeline> pipelines, const ref DynamicArray<isize> chosen,
                         const ref DynamicArray<BindGroup> looks, const ref DynamicArray<Buffer> positions,
                         const ref DynamicArray<Optional<Buffer>> normals, const ref DynamicArray<Optional<Buffer>> colors,
                         const ref DynamicArray<Buffer> rest, const ref DynamicArray<isize> restEnd, const ref DynamicArray<Buffer> indices,
                         const ref DynamicArray<IndexFormat> formats, const ref DynamicArray<uint32> counts,
-                        const ref DynamicArray<uint32> slots) {
+                        const ref DynamicArray<uint32> slots, const ref DynamicArray<isize> visible) {
     isize bound = -1;
-    for (isize i = 0; i < chosen.length(); i = i + 1) {
+    for (isize k = 0; k < visible.length(); k = k + 1) {
+        isize i = visible[k];
         if (chosen[i] != bound) { pass.setPipeline(pipeline: pipelines[i]); bound = chosen[i]; }
         pass.setBindGroup(index: 1, group: looks[i]);
         pass.setVertexBuffer(slot: 0, binding: BufferBinding.whole(buffer: copy positions[i]));
@@ -227,6 +229,7 @@ unsafe fn void drawEach(ref RenderPass pass, const ref DynamicArray<RenderPipeli
         pass.setIndexBuffer(binding: BufferBinding.whole(buffer: copy indices[i]), format: formats[i]);
         pass.drawIndexed(indexCount: counts[i], instanceCount: 1, firstIndex: 0, baseVertex: 0, firstInstance: slots[i]);
     }
+    return cast<int32>(visible.length());
 }
 
 // The most misuses a renderer keeps until `takeErrors()` drains them, as @kama/gpu's channel keeps 64.
@@ -299,7 +302,8 @@ type resource RendererErrors {
 // meshes skipped; `general`, the meshes drawn by their
 // material's general form; `standIn`, the meshes drawn by the stand-in; and `waited`, the pipelines it compiled itself,
 // each a hitch, under `WhileCompiling::Wait`. A refused material is no miss, since it never draws. `lights`, the
-// directional lights its flat scenes' uploads wrote: none when no light changed.
+// directional lights its flat scenes' uploads wrote: none when no light changed. `culled`, the instances its views left
+// out as out of view, each view's counted: one it would have skipped or drawn another way is counted there, never here.
 @generate(of)
 type value RenderInfo {
     public int32 calls;
@@ -314,6 +318,7 @@ type value RenderInfo {
     public int32 general;
     public int32 standIn;
     public int32 waited;
+    public int32 culled;
 }
 
 // What a renderer kept of one flat scene's draws (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's draw path, each
@@ -638,13 +643,12 @@ type resource FlatDrawn {
     DynamicArray<IndexFormat> formats;
     DynamicArray<uint32> counts;
     DynamicArray<uint32> drawn;
-    int32 triangles = 0;
     int32 skipped = 0;
     int32 byGeneral = 0;
     int32 byStandIn = 0;
 
     friend Renderer[make, records, lights, ambient, directional, uploaded, scattered, lightsUp, backdrop, chosen, shadedWith, depthWith, looks, positionsOf,
-                    normalsOf, colorsOf, restOf, restEnd, indicesOf, formats, counts, drawn, triangles, skipped, byGeneral, byStandIn];
+                    normalsOf, colorsOf, restOf, restEnd, indicesOf, formats, counts, drawn, skipped, byGeneral, byStandIn];
 
     ctor make(Buffer records, Buffer lights, F32Vec3 ambient, uint32 directional, int32 uploaded, int32 scattered, int32 lightsUp,
               Background backdrop) {
@@ -1179,7 +1183,7 @@ type resource Renderer {
     Color clearTo = Color.fromHex(hex: 0x000000);
     float32 alpha = 1.0;
     RenderInfo last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0, standIn: 0,
-                                    waited: 0);
+                                    waited: 0, culled: 0);
     // How a render anti-aliases (antialiasing.kama; kyoten's rendering.md § Decided, part 4's question 1 and the owner's
     // (A) of 2026-11-18): 4x MSAA by default, the one count above 1 WebGPU guarantees on every device, resolved by the
     // tone-mapped resolve, the ladder's best rung. Its samples a texel are what the pipelines and a target's
@@ -1665,7 +1669,7 @@ type resource Renderer {
                 Shared<Scene> unused = give scene;
                 Shared<PerspectiveCamera> unseen = give camera;
                 this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0,
-                                          standIn: 0, waited: 0);
+                                          standIn: 0, waited: 0, culled: 0);
             }
         };
     }
@@ -1707,7 +1711,7 @@ type resource Renderer {
                     v.wasDrawn(what: ViewDrawn.nothing());
                 }
                 this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0,
-                                          standIn: 0, waited: 0);
+                                          standIn: 0, waited: 0, culled: 0);
             }
         };
     }
@@ -2501,6 +2505,7 @@ type resource Renderer {
         int32 misses = 0;
         int32 calls = 0;
         int32 triangles = 0;
+        int32 culled = 0;
         int32 skipped = 0;
         int32 byGeneral = 0;
         int32 byStandIn = 0;
@@ -2756,9 +2761,12 @@ type resource Renderer {
             depthPass.label(text: "a scene's depth");
             RenderPass dp = give encoder.beginRenderPass(descriptor: give depthPass);
             dp.setBindGroup(index: 0, group: frameGroup);
-            drawEach(pass: ref dp, pipelines: made[m].depthWith, chosen: made[m].chosen, looks: made[m].looks,
+            // what of its scene this view shows: each instance not wholly outside one of its planes (kyoten's
+            // rendering.md § Decided, 2026-12-28), found once and drawn by both passes
+            int32 leftOut = viewed.inView(viewProjection: v.viewProjection(), cell: cameraCell, drawn: made[m].drawn);
+            int32 depthDraws = drawEach(pass: ref dp, pipelines: made[m].depthWith, chosen: made[m].chosen, looks: made[m].looks,
                      positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, rest: made[m].restOf, restEnd: made[m].restEnd, indices: made[m].indicesOf,
-                     formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn);
+                     formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn, visible: viewed.inSight());
             encoder = give dp.end();
             // the shaded pass, into the multisampled scene: cleared as the view's clear says, exposed, or under
             // `ViewClear::None` to nothing at all, so its output pass blends only what it draws; then each instance shaded
@@ -2787,9 +2795,14 @@ type resource Renderer {
             pass.label(text: "a scene");
             RenderPass rp = give encoder.beginRenderPass(descriptor: give pass);
             rp.setBindGroup(index: 0, group: frameGroup);
-            drawEach(pass: ref rp, pipelines: made[m].shadedWith, chosen: made[m].chosen, looks: made[m].looks,
+            int32 shadedDraws = drawEach(pass: ref rp, pipelines: made[m].shadedWith, chosen: made[m].chosen, looks: made[m].looks,
                      positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, rest: made[m].restOf, restEnd: made[m].restEnd, indices: made[m].indicesOf,
-                     formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn);
+                     formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn, visible: viewed.inSight());
+            // what it drew, for `info()`: the triangles of the instances it showed
+            int32 shownTriangles = 0;
+            borrow viewed.inSight() as shownNow {
+                for (isize q = 0; q < shownNow.length(); q = q + 1) { shownTriangles = shownTriangles + cast<int32>(made[m].counts[shownNow[q]] / 3); }
+            }
             encoder = give rp.end();
             // the tone-mapped resolve (part 4's question 1, the ladder's best rung): one full-screen triangle writing
             // the scene's 16-bit float texture from the samples the shaded pass kept, each weighed by 1/(1 + its
@@ -2856,8 +2869,9 @@ type resource Renderer {
             pending = Optional::Some(value: give encoder);
             // every draw of the view's instances the GPU was asked for, both passes', as three.js's `renderer.info` counts
             // a shadow pass's; the frame's own passes are not the scene's
-            calls = calls + cast<int32>(made[m].chosen.length()) * 2;
-            triangles = triangles + made[m].triangles * 2;
+            calls = calls + depthDraws + shadedDraws;
+            triangles = triangles + shownTriangles * 2;
+            culled = culled + leftOut;
             skipped = skipped + made[m].skipped;
             byGeneral = byGeneral + made[m].byGeneral;
             byStandIn = byStandIn + made[m].byStandIn;
@@ -2958,7 +2972,7 @@ type resource Renderer {
         }
         this.last = RenderInfo.of(calls: calls, triangles: triangles, objects: objects, matrices: matrices, records: uploaded, scattered: placed, lights: lightsUp,
                                   misses: misses + skipped + byGeneral + byStandIn, skipped: skipped, general: byGeneral,
-                                  standIn: byStandIn, waited: waited);
+                                  standIn: byStandIn, waited: waited, culled: culled);
         this.reportRefusals(gpu: ref gpu);
     }
 
@@ -3094,6 +3108,8 @@ type resource Renderer {
                 e = this.drawEntry(gpu: ref gpu, k: k, slot: slot, version: flat.drawVersionAt(slot: slot),
                                    mirrored: flat.mirroredAt(slot: slot), material: copy material, layout: built.vertexLayout(),
                                    count: perTexel);
+                // its bounds as they are now, for each view's test
+                flat.boundsFrom(slot: slot, version: built.boundsVersion(), box: built.boundingBox());
             }
             if (e < 0) { continue; }
             // its group: its settings, and its textures, each uploaded the first time and once it changed; a material
@@ -3214,7 +3230,6 @@ type resource Renderer {
             isize count = geometry.buffers().drawCount();
             d.counts.add(item: cast<uint32>(count));
             d.drawn.add(item: cast<uint32>(slot));
-            d.triangles = d.triangles + cast<int32>(count / 3);
         }
         return d;
     }

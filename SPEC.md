@@ -257,7 +257,9 @@ a resource the program owns.
   `objects` (the meshes and instances the scene holds a record for), `matrices` (the world matrices its walk made: 0
   when nothing in the scene changed), `records` (the records it uploaded: 0 when nothing moved, every record when the
   buffer was written whole, § The flat scene), `scattered` (of those, the records its compute pass placed: 0 when the
-  buffer was written whole) and `lights` (the directional lights it wrote: 0 when none changed). The output pass is the frame's, not the scene's, so it is not counted. Then what its pipelines
+  buffer was written whole), `lights` (the directional lights it wrote: 0 when none changed) and `culled` (the
+  instances its views left out as out of view, § Views, each view's counted; an instance that is skipped is counted
+  as skipped, never as culled). The output pass is the frame's, not the scene's, so it is not counted. Then what its pipelines
   compiling cost it: `misses`, what it drew other than as asked, each mesh skipped, drawn by its material's general
   form or drawn by the stand-in, each skipped while an image its material samples is on its way (§ Textures), and each
   frame pass not run as asked, 0 when the render is the one asked for, which a loading screen or a test waits for; `skipped`, the meshes skipped; `general`, the meshes drawn by their material's
@@ -436,6 +438,9 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   the renderer's. A hero beside the camera may wait while fifty of its material in the distance skip, which a way on
   the material could not say. A write marks the mesh changed, as a transform's does, so the next render writes its
   record again, and takes effect there. A later drawable kind, such as an instanced mesh, carries the same pair.
+- **A mesh has three.js's `frustumCulled`,** `frustumCulled()` and `frustumCulledMut()`, a `bool`, `true` by default
+  (kyoten's rendering.md § Decided, 2026-12-28): whether a view may leave it out when it is out of view (§ Views). A
+  write marks the mesh changed and takes effect at the next render. A later drawable kind carries the same pair.
 - **The flat core:** a scene holds a `FlatRenderScene` (§ The flat scene), `flat()`, and each mesh in it owns an
   instance there, placed in the cell at the origin through the calls an engine's `Instance` makes, so the scene graph is
   a client of the same surface. A mesh's record is written when it moved, and given up when the mesh leaves the scene. A
@@ -490,7 +495,10 @@ beside the tree's meshes, and its lights; a view draws any flat scene (§ Views)
     for a move that is a cut (a teleport, a respawn), called after the `place` that moved it;
   - `setGeometry(geometry:)`, `setMaterial(material:)` and `setWhileCompiling(way:)`, its own way while its pipelines
     compile (§ The renderer), `None` the renderer's;
-  - read back with `world()`, `cell()`, `previousWorld()`, `geometry()`, `material()` and `whileCompiling()`.
+  - `setFrustumCulled(on:)`, whether a view may leave it out when it is out of view (§ Views), on by default, as
+    three.js's `Object3D.frustumCulled`: off for an instance whose vertex stage moves it outside its geometry's bounds;
+  - read back with `world()`, `cell()`, `previousWorld()`, `geometry()`, `material()`, `whileCompiling()` and
+    `frustumCulled()`.
 - **A write that changes nothing marks nothing** (question 4, (A)): `place` compares the matrix and the cell it is handed
   with those it holds, bit for bit, and marks the record only when either differs, as Godot's `instance_set_transform`
   returns when they are equal.
@@ -620,6 +628,30 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   are gathered once.
 - **A frame block for each view,** in a buffer of its own: its view-projection, its scene's lights, its camera's position
   within its cell, its exposure, its cell and its scene's cell size.
+- **A view draws what is in its view** (kyoten's rendering.md § Decided, 2026-12-28, frustum culling on the CPU): each
+  view leaves out, of both its passes, each instance whose box is wholly outside one of its own camera's planes: left,
+  right, bottom, top, near and, where the view has one, far, its rectangle's aspect or its own. Each view tests by its
+  own camera, whatever the others drew.
+  - **An instance's box** is the box lined up with its cell's axes around its geometry's bounding box (§ Geometry) as
+    its matrix places it, its scale and a mirror with it, as Godot, Filament and Unity test a world box. The scene
+    keeps it for each instance, made again when the instance is placed or its geometry's bounds change, so a view's
+    test reads one array. Which shape is kept is the library's own, named by no API.
+  - **It never removes a pixel:** the test is made in float64, relative to the view's cell as a shader's world space
+    is, on a box rounded outward, and a box that touches a plane is drawn. A frame is, byte for byte, the frame drawn
+    with every instance's `frustumCulled` off. It may draw an instance that is out of view, since a box is tested and
+    not the triangles: a long shape turned off the axes is drawn while the box around it reaches into view.
+  - **The bounds are the geometry's as of the render:** after its positions change, a box of the program's own is set
+    or cleared (§ Geometry), or the instance is given another geometry, the next render tests the new ones. An
+    instance made in a record a dropped one had is tested as itself.
+  - **Never left out:** an instance whose `frustumCulled` is off; one whose geometry has no bounds, having no
+    positions or one that is not finite; one whose geometry's own box is not finite, or holds nothing, its `min` past
+    its `max` on an axis; and one whose matrix is not finite.
+  - **An instance out of view is still loaded:** its geometry is uploaded and its pipelines are compiled, as Godot
+    and Bevy upload what a scene holds, so turning the camera hitches on neither, and one still compiling is counted
+    in `info()`'s `skipped` and `misses`, in view or not.
+  - **`info()`'s `culled`** counts the instances the render's views left out, an instance two views left out twice.
+  - Frustum culling in a compute pass and occlusion culling are FEATURES' next rungs (GFX-7, GFX-11); this is the one
+    every device runs.
 - **The window** is configured and acquired once for every view that draws into it, and presented once; a window read is
   the frame after the last view.
 - **Where a view draws** (question 4, (A), as Filament, Godot and Unity URP do): over the whole of its target, into the
@@ -640,7 +672,7 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
 - **What no view of a render covers is the renderer's clear colour, as `clear(target:)` writes it:** the first pass into
   a target or the window's frame in a render fills it, as Bevy's first camera clears its output; a later one keeps what is
   there. A window frame acquired for views that draw no pixel is filled too.
-- **`info()` sums the render's views:** `calls`, `triangles` and what compiling cost, over every view; `objects`, each
+- **`info()` sums the render's views:** `calls`, `triangles`, `culled` and what compiling cost, over every view; `objects`, each
   flat scene's instances once; `records` and `scattered`, each flat scene's upload.
 - **A flat scene's lights are its own:** its `LightInstance`s and, for a `Scene`'s, its tree's lights, so a view of a
   `Scene`'s flat scene is lit by the scene's lights.

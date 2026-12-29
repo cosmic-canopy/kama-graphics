@@ -1,0 +1,820 @@
+// GFX-2's third part on the GPU: a view leaves out what is not in its view (FEATURES' culling row, its CPU rung; kyoten's
+// rendering.md § Decided, 2026-12-28, the owner's entry on what a view tests). A step a tick on the device the check
+// opened.
+//
+// - **An instance wholly outside one of a view's planes is not drawn,** and one that crosses a plane is: each of the
+//   four sides, the near plane, and the far plane where the view has one. `info().culled` counts the instances a view
+//   left out, summed over the views, and `calls` and `triangles` what was drawn.
+// - **What is tested is the instance's box as it is placed:** the box lined up with its cell's axes around its
+//   geometry's bounding box under its world matrix, its scale and a mirror with it, in its own cell against the
+//   camera's. A long box turned alongside a plane is drawn while that box reaches into view, and left out once it is
+//   outside.
+// - **Held to an oracle:** 400 placements, the camera's and the instance's, each compared with every corner of that box
+//   worked through the view's field of view in float64, with no matrix of the library's.
+// - **A box that only touches a plane is drawn, and the box kept is rounded outward:** 200 boxes that cross the near
+//   plane by 2^-30, less than a float32 holds of where they are, are each drawn.
+// - **Each view tests by its own camera,** its own rectangle and its own aspect.
+// - **The bounds are the geometry's as they are now:** a program's own box, positions set again, and another geometry
+//   each take effect at the next render with no call. A geometry with no bounds is never left out, nor one whose own
+//   box is inside out or not finite. An instance made in a dropped one's record is tested as itself.
+// - **`frustumCulled`,** an instance's and a mesh's, on by default: off, it is always drawn.
+// - **An instance out of view is uploaded and compiled all the same,** so it draws with no wait when it comes into view.
+// - **Culling never removes a texel:** a frame drawn with it is the frame drawn without it, byte for byte.
+
+import {
+    std::collections::DynamicArray,
+    std::math::F32Vec2, std::math::F32Vec3, std::math::F32Mat4, std::math::radians, std::math::tan,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue,
+    graphics::Color, graphics::Renderer, graphics::RenderInfo, graphics::RenderTarget, graphics::Scene, graphics::Mesh,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::BoxGeometry, graphics::BufferGeometry, graphics::BufferAttribute,
+    graphics::GeometryError, graphics::Material, graphics::MeshBasicMaterial, graphics::PixelRead, graphics::PixelStatus,
+    graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::View, graphics::ViewRect, graphics::Box3,
+    gpuResolved, Verdicts, sameFrame,
+};
+export { CullingRun };
+
+comptime int64 SETTLE_MS = 10000;
+comptime uint32 WIDE = 64;
+comptime uint32 HIGH = 48;
+comptime uint32 RED = 0xcc3333;
+comptime uint32 BLUE = 0x3355cc;
+// A cell's edge in these scenes.
+comptime float32 EDGE = 64.0;
+// How many placements the oracle is asked about.
+comptime isize SWEEP = 400;
+// How many boxes graze the near plane, and by how much each crosses it: 2^-30.
+comptime isize GRAZES = 200;
+comptime float64 GRAZE = 0.000000000931322574615478515625;
+
+fn F32Mat4 moveTo(float32 x, float32 y, float32 z) { return F32Mat4.translation(t: F32Vec3.of(x: x, y: y, z: z)); }
+fn F32Mat4 sized(float32 x, float32 y, float32 z) { return F32Mat4.scale(s: F32Vec3.of(x: x, y: y, z: z)); }
+fn F32Vec3 v3(float32 x, float32 y, float32 z) { return F32Vec3.of(x: x, y: y, z: z); }
+
+unsafe fn Shared<Material> painted(uint32 colour) {
+    Shared<MeshBasicMaterial> look = new MeshBasicMaterial.make();
+    look.colorMut() = Color.fromHex(hex: colour);
+    return look;
+}
+
+unsafe fn Shared<RenderTarget> newTarget() {
+    Shared<RenderTarget> t = new RenderTarget.make(width: WIDE, height: HIGH);
+    return t;
+}
+
+// A view of `scene` at 50 degrees, from 0.1 to `far`, into a target of its own, its camera at `world` in `cell`.
+unsafe fn Shared<View> viewOf(Shared<FlatRenderScene> scene, float32 far, F32Mat4 world, Cell cell) {
+    Shared<View> v = new View.make(scene: give scene, fovRad: radians(deg: 50.0), near: 0.1, far: far);
+    v.toneMappingMut() = ToneMapping::None;
+    v.targetMut() = Optional::Some(value: newTarget());
+    v.place(world: world, cell: cell);
+    return v;
+}
+
+fn BufferAttribute floats(DynamicArray<float32> values) {
+    Result<BufferAttribute, GeometryError> made = BufferAttribute.ofFloat32(array: give values, itemSize: 3);
+    match (give made) {
+        case Ok(value: a): { return give a; }
+        case Err(error: e): { panic(msg: e.message()); }
+    };
+}
+
+// One triangle's positions, `half` either side of the origin in x and y, and `bad` for its last y where it is given.
+fn BufferAttribute triangle(float32 half, Optional<float32> bad) {
+    DynamicArray<float32> p = DynamicArray.empty();
+    p.add(item: -half); p.add(item: -half); p.add(item: 0.0);
+    p.add(item: half); p.add(item: -half); p.add(item: 0.0);
+    float32 last = match (bad) { case Some(value: b): b; case None: half; };
+    p.add(item: 0.0); p.add(item: last); p.add(item: 0.0);
+    return floats(values: give p);
+}
+
+// A stream of numbers from 0 up to 1, the same on every run: a linear congruential generator's, worked in 64 bits.
+@generate(of)
+type value Dice {
+    public uint64 state;
+    public fn float32 next() {
+        this.state = (this.state * 1664525 + 1013904223) & 0xffffffff;
+        return cast<float32>(this.state >> 8) / 16777216.0;
+    }
+    // From `low` up to `high`.
+    public fn float32 between(float32 low, float32 high) { return low + (high - low) * this.next(); }
+    // -1, 0 or 1.
+    public fn int32 step() { float32 f = this.next(); return f < 0.333 ? -1 : f < 0.667 ? 0 : 1; }
+}
+
+// How far inside the view an instance's box reaches: the box lined up with its cell's axes around the box from `min` to
+// `max` as `world` places it in `cell`, which is what a view tests, for a camera at `camera` in `cameraCell` whose half
+// field of view has the tangents `tx` and `ty`. On each plane, the corner farthest inside; the least of those over the
+// planes. Below 0 the box is wholly outside a plane. Every corner is worked in float64 through the camera's own axes,
+// with no projection matrix. `far` at or below 0 is no far plane.
+fn float64 reach(F32Mat4 world, Cell cell, F32Vec3 min, F32Vec3 max, F32Mat4 camera, Cell cameraCell, float64 tx, float64 ty,
+                 float64 near, float64 far) {
+    float64 ox = cast<float64>(cast<int64>(cell.x) - cast<int64>(cameraCell.x)) * cast<float64>(EDGE);
+    float64 oy = cast<float64>(cast<int64>(cell.y) - cast<int64>(cameraCell.y)) * cast<float64>(EDGE);
+    float64 oz = cast<float64>(cast<int64>(cell.z) - cast<int64>(cameraCell.z)) * cast<float64>(EDGE);
+    // the box around its eight corners, in the camera's cell
+    float64 lowX = 1.0e300;
+    float64 lowY = 1.0e300;
+    float64 lowZ = 1.0e300;
+    float64 highX = -1.0e300;
+    float64 highY = -1.0e300;
+    float64 highZ = -1.0e300;
+    for (isize k = 0; k < 8; k = k + 1) {
+        float64 lx = cast<float64>(k % 2 == 0 ? min.x : max.x);
+        float64 ly = cast<float64>((k / 2) % 2 == 0 ? min.y : max.y);
+        float64 lz = cast<float64>((k / 4) % 2 == 0 ? min.z : max.z);
+        float64 wx = cast<float64>(world.get(c: 0, r: 0)) * lx + cast<float64>(world.get(c: 1, r: 0)) * ly + cast<float64>(world.get(c: 2, r: 0)) * lz + cast<float64>(world.get(c: 3, r: 0)) + ox;
+        float64 wy = cast<float64>(world.get(c: 0, r: 1)) * lx + cast<float64>(world.get(c: 1, r: 1)) * ly + cast<float64>(world.get(c: 2, r: 1)) * lz + cast<float64>(world.get(c: 3, r: 1)) + oy;
+        float64 wz = cast<float64>(world.get(c: 0, r: 2)) * lx + cast<float64>(world.get(c: 1, r: 2)) * ly + cast<float64>(world.get(c: 2, r: 2)) * lz + cast<float64>(world.get(c: 3, r: 2)) + oz;
+        if (wx < lowX) { lowX = wx; }
+        if (wx > highX) { highX = wx; }
+        if (wy < lowY) { lowY = wy; }
+        if (wy > highY) { highY = wy; }
+        if (wz < lowZ) { lowZ = wz; }
+        if (wz > highZ) { highZ = wz; }
+    }
+    float64 left = -1.0e300;
+    float64 right = -1.0e300;
+    float64 bottom = -1.0e300;
+    float64 top = -1.0e300;
+    float64 front = -1.0e300;
+    float64 back = -1.0e300;
+    for (isize k = 0; k < 8; k = k + 1) {
+        // that box's corner, from the camera
+        float64 wx = (k % 2 == 0 ? lowX : highX) - cast<float64>(camera.get(c: 3, r: 0));
+        float64 wy = ((k / 2) % 2 == 0 ? lowY : highY) - cast<float64>(camera.get(c: 3, r: 1));
+        float64 wz = ((k / 4) % 2 == 0 ? lowZ : highZ) - cast<float64>(camera.get(c: 3, r: 2));
+        float64 x = cast<float64>(camera.get(c: 0, r: 0)) * wx + cast<float64>(camera.get(c: 0, r: 1)) * wy + cast<float64>(camera.get(c: 0, r: 2)) * wz;
+        float64 y = cast<float64>(camera.get(c: 1, r: 0)) * wx + cast<float64>(camera.get(c: 1, r: 1)) * wy + cast<float64>(camera.get(c: 1, r: 2)) * wz;
+        float64 depth = 0.0 - (cast<float64>(camera.get(c: 2, r: 0)) * wx + cast<float64>(camera.get(c: 2, r: 1)) * wy + cast<float64>(camera.get(c: 2, r: 2)) * wz);
+        if (x + depth * tx > left) { left = x + depth * tx; }
+        if (depth * tx - x > right) { right = depth * tx - x; }
+        if (y + depth * ty > bottom) { bottom = y + depth * ty; }
+        if (depth * ty - y > top) { top = depth * ty - y; }
+        if (depth - near > front) { front = depth - near; }
+        if (far - depth > back) { back = far - depth; }
+    }
+    float64 least = left;
+    if (right < least) { least = right; }
+    if (bottom < least) { least = bottom; }
+    if (top < least) { least = top; }
+    if (front < least) { least = front; }
+    if (far > 0.0 && back < least) { least = back; }
+    return least;
+}
+
+type resource CullingRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Shared<FlatRenderScene>> scene = Optional::None;
+    Optional<Instance> one = Optional::None;            // the instance the placements move
+    DynamicArray<Instance> ring;                        // the frame's instances, around its edges
+    DynamicArray<Shared<View>> eye;                     // the view the placements are drawn by
+    DynamicArray<Shared<View>> framed;                  // the view the frame is read from
+    Optional<PixelRead> reading = Optional::None;
+    DynamicArray<uint8> culledFrame;
+    RenderInfo culledSaid = RenderInfo.of(calls: -1, triangles: -1, objects: -1, matrices: -1, records: -1, scattered: -1, lights: -1, misses: -1, skipped: -1,
+                                         general: -1, standIn: -1, waited: -1, culled: -1);
+
+    public ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        this.ring = DynamicArray.empty();
+        this.eye = DynamicArray.empty();
+        this.framed = DynamicArray.empty();
+        this.culledFrame = DynamicArray.empty();
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    unsafe fn Shared<FlatRenderScene> flat() {
+        return match (this.scene) { case Some(value: s): copy s; case None: { panic(msg: "made at the first stage"); } };
+    }
+
+    // `views` drawn: what the render said.
+    unsafe fn RenderInfo draw(DynamicArray<Shared<View>> views) {
+        RenderInfo said = RenderInfo.of(calls: -1, triangles: -1, objects: -1, matrices: -1, records: -1, scattered: -1, lights: -1, misses: -1, skipped: -1,
+                                        general: -1, standIn: -1, waited: -1, culled: -1);
+        match (this.renderer) {
+            case Some(value: r): { r.renderViews(views: ref views); said = r.info(); }
+            case None: { }
+        };
+        return said;
+    }
+
+    // The instance placed at `world` in `cell` and drawn by `views`: what the render said.
+    unsafe fn RenderInfo placed(F32Mat4 world, Cell cell, DynamicArray<Shared<View>> views) {
+        match (this.one) { case Some(value: i): { i.place(world: world, cell: cell); } case None: { } };
+        return this.draw(views: give views);
+    }
+
+    // "" when the instance at `world` in the origin's cell, drawn by `views`, is left out (`gone`) or drawn (not `gone`),
+    // and the calls and triangles say the same: a box is 12 triangles, drawn in two passes.
+    unsafe fn string heldAt(F32Mat4 world, DynamicArray<Shared<View>> views, bool gone, string what) {
+        RenderInfo said = this.placed(world: world, cell: Cell.origin(), views: give views);
+        int32 calls = gone ? 0 : 2;
+        int32 triangles = gone ? 0 : 24;
+        int32 culled = gone ? 1 : 0;
+        if (said.culled == culled && said.calls == calls && said.triangles == triangles) { return ""; }
+        return what + ": culled ${said.culled}, calls ${said.calls}, triangles ${said.triangles}, where ${culled}, ${calls} and ${triangles}; ";
+    }
+
+    // The frame's target read: its texels once it answers, "" in `why` unless it failed. False while it is pending.
+    unsafe fn bool polled(ref DynamicArray<uint8> frame, ref string why) {
+        PixelStatus s = match (this.reading) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
+        match (give s) {
+            case Ready(image: img): {
+                borrow img.samples8() as px { for (isize j = 0; j < px.length(); j = j + 1) { frame.add(item: px[j]); } }
+                return true;
+            }
+            case Failed(error: e): { why = "the read failed: " + e.message(); return true; }
+            case Pending: { }
+        };
+        if (this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+        why = "the read was still pending after ${SETTLE_MS} ms";
+        return true;
+    }
+
+    // The frame's view drawn, and its target's read started: what the render said.
+    unsafe fn RenderInfo drawFrame() {
+        RenderInfo said = this.draw(views: copy this.framed);
+        Shared<View> v = copy this.framed[0];
+        Optional<Shared<RenderTarget>> named = v.target();
+        match (give named) {
+            case Some(value: t): {
+                match (this.renderer) {
+                    case Some(value: r): { this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy t)); }
+                    case None: { }
+                };
+            }
+            case None: { }
+        };
+        this.began = monotonicNow();
+        return said;
+    }
+
+    // Each side, the near plane and the far plane: an instance wholly outside it is left out, and one that crosses it
+    // is drawn. At a depth of 10 the view is 6.218 wide either side and 4.663 high, and a unit box reaches 0.5 further,
+    // and with its depth 0.311 and 0.233 more: so out past 7.029 and 5.396.
+    unsafe fn void planeCases() {
+        DynamicArray<Shared<View>> lens = copy this.eye;
+        {
+            string held = this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: -10.0), views: copy lens, gone: false, what: "in the middle");
+            this.found.add(name: "culling: an instance in view is drawn, and none is left out", why: give held);
+        }
+        {
+            string held = this.heldAt(world: moveTo(x: -7.2, y: 0.0, z: -10.0), views: copy lens, gone: true, what: "outside")
+                            + this.heldAt(world: moveTo(x: -6.9, y: 0.0, z: -10.0), views: copy lens, gone: false, what: "across");
+            this.found.add(name: "culling: an instance wholly outside a view's left plane is left out, and one that crosses it is drawn", why: give held);
+        }
+        {
+            string held = this.heldAt(world: moveTo(x: 7.2, y: 0.0, z: -10.0), views: copy lens, gone: true, what: "outside")
+                            + this.heldAt(world: moveTo(x: 6.9, y: 0.0, z: -10.0), views: copy lens, gone: false, what: "across");
+            this.found.add(name: "culling: an instance wholly outside a view's right plane is left out, and one that crosses it is drawn", why: give held);
+        }
+        {
+            string held = this.heldAt(world: moveTo(x: 0.0, y: 5.55, z: -10.0), views: copy lens, gone: true, what: "outside")
+                            + this.heldAt(world: moveTo(x: 0.0, y: 5.25, z: -10.0), views: copy lens, gone: false, what: "across");
+            this.found.add(name: "culling: an instance wholly outside a view's top plane is left out, and one that crosses it is drawn", why: give held);
+        }
+        {
+            string held = this.heldAt(world: moveTo(x: 0.0, y: -5.55, z: -10.0), views: copy lens, gone: true, what: "outside")
+                            + this.heldAt(world: moveTo(x: 0.0, y: -5.25, z: -10.0), views: copy lens, gone: false, what: "across");
+            this.found.add(name: "culling: an instance wholly outside a view's bottom plane is left out, and one that crosses it is drawn", why: give held);
+        }
+        // nearer than the near plane, 0.1: the box's far face at 0.05, then at 0.15
+        {
+            string held = this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: 0.45), views: copy lens, gone: true, what: "nearer")
+                            + this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: 10.0), views: copy lens, gone: true, what: "behind")
+                            + this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: 0.35), views: copy lens, gone: false, what: "across");
+            this.found.add(name: "culling: an instance wholly nearer than a view's near plane is left out, one behind the camera with it, and one that crosses the plane is drawn", why: give held);
+        }
+        // farther than the far plane, 100: the box's near face at 100.1, then at 99.9
+        {
+            string held = this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: -100.6), views: copy lens, gone: true, what: "farther")
+                            + this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: -100.4), views: copy lens, gone: false, what: "across");
+            this.found.add(name: "culling: an instance wholly farther than a view's far plane is left out, and one that crosses it is drawn", why: give held);
+        }
+
+        // a view with no far plane leaves nothing out for being far, and still tests its other planes
+        Shared<View> endless = new View.withInfiniteFar(scene: this.flat(), fovRad: radians(deg: 50.0), near: 0.1);
+        endless.toneMappingMut() = ToneMapping::None;
+        endless.targetMut() = Optional::Some(value: newTarget());
+        DynamicArray<Shared<View>> open = DynamicArray.empty();
+        open.add(item: give endless);
+        {
+            string held = this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: -100.6), views: copy open, gone: false, what: "past 100")
+                            + this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: -1000000.0), views: copy open, gone: false, what: "a million away")
+                            + this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: 0.45), views: copy open, gone: true, what: "nearer than near")
+                            + this.heldAt(world: moveTo(x: -7.2, y: 0.0, z: -10.0), views: copy open, gone: true, what: "to the left");
+            this.found.add(name: "culling: a view with an infinite far plane leaves nothing out for being far, and tests its other planes still", why: give held);
+        }
+
+        // a box that only touches a plane: the unit box about the camera, its far face on a near plane a half away, each
+        // number one a float32 holds; then the least a float32 can say nearer, which is outside it
+        Shared<View> close = new View.withInfiniteFar(scene: this.flat(), fovRad: radians(deg: 50.0), near: 0.5);
+        close.toneMappingMut() = ToneMapping::None;
+        close.targetMut() = Optional::Some(value: newTarget());
+        DynamicArray<Shared<View>> touching = DynamicArray.empty();
+        touching.add(item: give close);
+        {
+            string held = this.heldAt(world: F32Mat4.identity(), views: copy touching, gone: false, what: "touching")
+                            + this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: 0.00000006), views: copy touching, gone: true, what: "a hair nearer");
+            this.found.add(name: "culling: an instance whose box only touches a plane is drawn, and one the least a float32 can say outside it is left out", why: give held);
+        }
+    }
+
+    // The box tested is the geometry's bounding box as the instance's matrix places it.
+    unsafe fn void placedCases(Shared<BoxGeometry> unit) {
+        DynamicArray<Shared<View>> lens = copy this.eye;
+        // four times the size at 8.5 to the left: it reaches in from 9.46, where the unit box there does not
+        {
+            string held = this.heldAt(world: moveTo(x: -8.5, y: 0.0, z: -10.0), views: copy lens, gone: true, what: "its own size")
+                            + this.heldAt(world: moveTo(x: -8.5, y: 0.0, z: -10.0) * sized(x: 4.0, y: 4.0, z: 4.0), views: copy lens, gone: false, what: "four times");
+            this.found.add(name: "culling: an instance's scale is in what is tested: one four times the size reaches into view from where its own size is left out", why: give held);
+        }
+        // thirty deep: it reaches back to where the view is wider than it is far left
+        {
+            string held = this.heldAt(world: moveTo(x: -7.2, y: 0.0, z: -10.0) * sized(x: 1.0, y: 1.0, z: 30.0), views: copy lens, gone: false, what: "thirty deep")
+                            + this.heldAt(world: moveTo(x: -7.2, y: 0.0, z: -10.0) * sized(x: 30.0, y: 1.0, z: 1.0), views: copy lens, gone: false, what: "thirty wide")
+                            + this.heldAt(world: moveTo(x: -7.2, y: 0.0, z: -10.0) * sized(x: 1.0, y: 30.0, z: 1.0), views: copy lens, gone: true, what: "thirty high");
+            this.found.add(name: "culling: a scale on one axis alone is in what is tested", why: give held);
+        }
+        {
+            string held = this.heldAt(world: moveTo(x: -7.2, y: 0.0, z: -10.0) * sized(x: -1.0, y: 1.0, z: 1.0), views: copy lens, gone: true, what: "outside")
+                            + this.heldAt(world: moveTo(x: -6.9, y: 0.0, z: -10.0) * sized(x: -1.0, y: 1.0, z: 1.0), views: copy lens, gone: false, what: "across")
+                            + this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: -10.0) * sized(x: 1.0, y: -1.0, z: 1.0), views: copy lens, gone: false, what: "in view");
+            this.found.add(name: "culling: a mirrored instance is tested as any other, left out outside a plane and drawn across it and in view", why: give held);
+        }
+
+        // a box 8 long and 0.2 thick turned alongside the left plane, which runs 31.87 degrees off the camera's line, its
+        // middle 10 along the plane. The box lined up with the axes around it reaches 3.69 toward the view: with its
+        // middle on the plane, and half a unit outside it, where its own box is 0.4 outside, it is drawn; 4 outside, that
+        // box is outside too, and it is left out
+        Shared<BoxGeometry> beam = new BoxGeometry.make(width: 8.0, height: 0.2, depth: 0.2);
+        match (this.one) { case Some(value: i): { i.setGeometry(geometry: copy beam); } case None: { } };
+        F32Mat4 along = F32Mat4.rotationY(rad: -1.014485);
+        string turned = "";
+        RenderInfo across = this.placed(world: moveTo(x: -5.2801, y: 0.0, z: -8.4923) * along, cell: Cell.origin(), views: copy lens);
+        if (across.culled != 0 || across.calls != 2) { turned = turned + "on the plane: culled ${across.culled}, calls ${across.calls}; "; }
+        RenderInfo outside = this.placed(world: moveTo(x: -5.7047, y: 0.0, z: -8.2283) * along, cell: Cell.origin(), views: copy lens);
+        if (outside.culled != 0 || outside.calls != 2) { turned = turned + "half a unit outside the plane: culled ${outside.culled}, calls ${outside.calls}; "; }
+        RenderInfo beyond = this.placed(world: moveTo(x: -8.6769, y: 0.0, z: -6.3803) * along, cell: Cell.origin(), views: copy lens);
+        if (beyond.culled != 1 || beyond.calls != 0) { turned = turned + "4 outside the plane: culled ${beyond.culled}, calls ${beyond.calls}; "; }
+        this.found.add(name: "culling: a long box turned alongside a plane is tested as the box lined up with the axes around it: drawn while that box reaches into view, and left out once it is outside",
+                       why: give turned);
+        match (this.one) { case Some(value: i): { i.setGeometry(geometry: copy unit); } case None: { } };
+    }
+
+    // An instance is tested in its own cell against the camera's.
+    unsafe fn void cellCases() {
+        DynamicArray<Shared<View>> lens = copy this.eye;
+        string apart = "";
+        RenderInfo same = this.placed(world: moveTo(x: -64.0, y: 0.0, z: -10.0), cell: Cell.of(x: 1, y: 0, z: 0), views: copy lens);
+        if (same.culled != 0 || same.calls != 2) { apart = apart + "a cell over and 64 back: culled ${same.culled}, calls ${same.calls}; "; }
+        RenderInfo over = this.placed(world: moveTo(x: 0.0, y: 0.0, z: -10.0), cell: Cell.of(x: 1, y: 0, z: 0), views: copy lens);
+        if (over.culled != 1 || over.calls != 0) { apart = apart + "a cell over: culled ${over.culled}, calls ${over.calls}; "; }
+        this.found.add(name: "culling: an instance in another cell is tested where that cell puts it: drawn where it lies before the camera, left out a cell to the side",
+                       why: give apart);
+
+        // the camera a cell over, then both far from the origin
+        DynamicArray<Shared<View>> moved = DynamicArray.empty();
+        moved.add(item: viewOf(scene: this.flat(), far: 100.0, world: F32Mat4.identity(), cell: Cell.of(x: 1, y: 0, z: 0)));
+        string cameras = "";
+        RenderInfo before = this.placed(world: moveTo(x: 0.0, y: 0.0, z: -10.0), cell: Cell.of(x: 1, y: 0, z: 0), views: copy moved);
+        if (before.culled != 0 || before.calls != 2) { cameras = cameras + "both a cell over: culled ${before.culled}, calls ${before.calls}; "; }
+        RenderInfo behind = this.placed(world: moveTo(x: 0.0, y: 0.0, z: -10.0), cell: Cell.origin(), views: copy moved);
+        if (behind.culled != 1 || behind.calls != 0) { cameras = cameras + "the camera alone a cell over: culled ${behind.culled}, calls ${behind.calls}; "; }
+        DynamicArray<Shared<View>> distant = DynamicArray.empty();
+        distant.add(item: viewOf(scene: this.flat(), far: 100.0, world: F32Mat4.identity(), cell: Cell.of(x: 100000, y: -3, z: 7)));
+        RenderInfo there = this.placed(world: moveTo(x: 0.0, y: 0.0, z: -10.0), cell: Cell.of(x: 100000, y: -3, z: 7), views: copy distant);
+        if (there.culled != 0 || there.calls != 2) { cameras = cameras + "both 100,000 cells away: culled ${there.culled}, calls ${there.calls}; "; }
+        RenderInfo next = this.placed(world: moveTo(x: -64.0, y: 0.0, z: -10.0), cell: Cell.of(x: 100001, y: -3, z: 7), views: copy distant);
+        if (next.culled != 0 || next.calls != 2) { cameras = cameras + "the cell after, 64 back: culled ${next.culled}, calls ${next.calls}; "; }
+        RenderInfo nextOut = this.placed(world: moveTo(x: 0.0, y: 0.0, z: -10.0), cell: Cell.of(x: 100001, y: -3, z: 7), views: copy distant);
+        if (nextOut.culled != 1 || nextOut.calls != 0) { cameras = cameras + "the cell after: culled ${nextOut.culled}, calls ${nextOut.calls}; "; }
+        this.found.add(name: "culling: a camera in another cell tests each instance from its own cell, near the origin and 100,000 cells from it",
+                       why: give cameras);
+    }
+
+    // Each view tests by its own camera, its own rectangle and its own aspect.
+    unsafe fn void viewCases() {
+        // two views of one scene, back to back, and an instance before each: each leaves the other's out
+        Shared<BoxGeometry> second = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+        Instance other = Instance.make(scene: this.flat(), geometry: give second, material: painted(colour: BLUE));
+        other.place(world: moveTo(x: 0.0, y: 0.0, z: 10.0), cell: Cell.origin());
+        DynamicArray<Shared<View>> pair = copy this.eye;
+        pair.add(item: viewOf(scene: this.flat(), far: 100.0, world: F32Mat4.rotationY(rad: radians(deg: 180.0)), cell: Cell.origin()));
+        RenderInfo both = this.placed(world: moveTo(x: 0.0, y: 0.0, z: -10.0), cell: Cell.origin(), views: copy pair);
+        this.found.add(name: "culling: two views of one scene each test by their own camera: back to back, each draws the instance before it and leaves the other's out",
+                       why: both.culled == 2 && both.calls == 4 && both.triangles == 48 && both.objects == 2
+                            ? "" : "culled ${both.culled}, calls ${both.calls}, triangles ${both.triangles}, objects ${both.objects}");
+        other.place(world: moveTo(x: 0.0, y: 0.0, z: -12.0), cell: Cell.origin());
+        RenderInfo oneWay = this.placed(world: moveTo(x: 0.0, y: 0.0, z: -10.0), cell: Cell.origin(), views: copy pair);
+        this.found.add(name: "culling: info().culled is every instance a view left out, summed over the views, and calls and triangles what was drawn",
+                       why: oneWay.culled == 2 && oneWay.calls == 4 && oneWay.triangles == 48
+                            ? "" : "culled ${oneWay.culled}, calls ${oneWay.calls}, triangles ${oneWay.triangles}");
+    }
+
+    unsafe fn void shapeCases() {
+        // a view over the left half of its target is half as wide: 3.109 either side at a depth of 10, so a box at 5 is
+        // out of it and in a view over the whole target
+        Shared<View> half = viewOf(scene: this.flat(), far: 100.0, world: F32Mat4.identity(), cell: Cell.origin());
+        half.rectangleMut() = ViewRect.of(at: F32Vec2.of(x: 0.0, y: 0.0), span: F32Vec2.of(x: 0.5, y: 1.0));
+        DynamicArray<Shared<View>> narrow = DynamicArray.empty();
+        narrow.add(item: give half);
+        {
+            string held = this.heldAt(world: moveTo(x: 5.0, y: 0.0, z: -10.0), views: copy narrow, gone: true, what: "over the left half")
+                            + this.heldAt(world: moveTo(x: 5.0, y: 0.0, z: -10.0), views: copy this.eye, gone: false, what: "over the whole");
+            this.found.add(name: "culling: a view over part of its target tests by the aspect of its rectangle", why: give held);
+        }
+        // an aspect of the program's own, 3: 13.99 either side, so a box at 9 is in it and out of the target's 4 to 3
+        Shared<View> wide = viewOf(scene: this.flat(), far: 100.0, world: F32Mat4.identity(), cell: Cell.origin());
+        wide.aspectMut() = Optional::Some(value: 3.0);
+        DynamicArray<Shared<View>> stretched = DynamicArray.empty();
+        stretched.add(item: give wide);
+        {
+            string held = this.heldAt(world: moveTo(x: 9.0, y: 0.0, z: -10.0), views: copy stretched, gone: false, what: "at 3 to 1")
+                            + this.heldAt(world: moveTo(x: 9.0, y: 0.0, z: -10.0), views: copy this.eye, gone: true, what: "at 4 to 3");
+            this.found.add(name: "culling: a view with an aspect of its own tests by it", why: give held);
+        }
+    }
+
+    // frustumCulled, an instance's: on by default, and off it is always drawn.
+    unsafe fn void switchCases() {
+        DynamicArray<Shared<View>> lens = copy this.eye;
+        bool first = match (this.one) { case Some(value: i): i.frustumCulled(); case None: false; };
+        string off = first ? "" : "it is off at first; ";
+        off = off + this.heldAt(world: moveTo(x: -20.0, y: 0.0, z: -10.0), views: copy lens, gone: true, what: "on");
+        match (this.one) { case Some(value: i): { i.setFrustumCulled(on: false); } case None: { } };
+        bool read = match (this.one) { case Some(value: i): i.frustumCulled(); case None: true; };
+        if (read) { off = off + "it reads on once turned off; "; }
+        // the same place, so nothing but the switch changed
+        RenderInfo still = this.draw(views: copy lens);
+        if (still.culled != 0 || still.calls != 2) { off = off + "off: culled ${still.culled}, calls ${still.calls}; "; }
+        match (this.one) { case Some(value: i): { i.setFrustumCulled(on: true); } case None: { } };
+        RenderInfo again = this.draw(views: copy lens);
+        if (again.culled != 1 || again.calls != 0) { off = off + "on again: culled ${again.culled}, calls ${again.calls}; "; }
+        this.found.add(name: "culling: an instance's frustumCulled is on by default, off it is drawn wherever it is, and on again it is left out, each at the next render",
+                       why: give off);
+    }
+
+    // The bounds tested are the geometry's as they are at the render.
+    unsafe fn void boundsCases(Shared<BoxGeometry> unit) {
+        DynamicArray<Shared<View>> lens = copy this.eye;
+        // a box of the program's own, 2 either side: at 8.5 to the left it reaches in, where the positions' does not
+        string own = this.heldAt(world: moveTo(x: -8.5, y: 0.0, z: -10.0), views: copy lens, gone: true, what: "the positions'");
+        unit.buffersMut().setBoundingBox(box: Box3.of(min: v3(x: -2.0, y: -2.0, z: -2.0), max: v3(x: 2.0, y: 2.0, z: 2.0)));
+        RenderInfo larger = this.draw(views: copy lens);
+        if (larger.culled != 0 || larger.calls != 2) { own = own + "a larger box of its own: culled ${larger.culled}, calls ${larger.calls}; "; }
+        // ...and one smaller than the positions is taken at its word: across the plane by its positions, out by its box
+        unit.buffersMut().setBoundingBox(box: Box3.of(min: v3(x: -0.05, y: -0.05, z: -0.05), max: v3(x: 0.05, y: 0.05, z: 0.05)));
+        own = own + this.heldAt(world: moveTo(x: -6.9, y: 0.0, z: -10.0), views: copy lens, gone: true, what: "a smaller box of its own");
+        unit.buffersMut().clearBoundingBox();
+        RenderInfo cleared = this.draw(views: copy lens);
+        if (cleared.culled != 0 || cleared.calls != 2) { own = own + "cleared: culled ${cleared.culled}, calls ${cleared.calls}; "; }
+        this.found.add(name: "culling: a geometry's own bounding box is what is tested while it is set, larger or smaller than its positions, and its positions' once it is cleared, each at the next render",
+                       why: give own);
+
+        // positions set again, with no other call
+        Shared<BufferGeometry> own3 = new BufferGeometry.make();
+        own3.setAttribute(name: "position", attribute: triangle(half: 0.5, bad: Optional::None));
+        match (this.one) { case Some(value: i): { i.setGeometry(geometry: copy own3); } case None: { } };
+        string edited = "";
+        RenderInfo small = this.placed(world: moveTo(x: -8.5, y: 0.0, z: -10.0), cell: Cell.origin(), views: copy lens);
+        if (small.culled != 1 || small.calls != 0) { edited = edited + "half a unit either side: culled ${small.culled}, calls ${small.calls}; "; }
+        own3.setAttribute(name: "position", attribute: triangle(half: 3.0, bad: Optional::None));
+        RenderInfo grown = this.draw(views: copy lens);
+        if (grown.culled != 0 || grown.calls != 2) { edited = edited + "set again, 3 either side: culled ${grown.culled}, calls ${grown.calls}; "; }
+        own3.setAttribute(name: "position", attribute: triangle(half: 0.5, bad: Optional::None));
+        RenderInfo shrunk = this.draw(views: copy lens);
+        if (shrunk.culled != 1 || shrunk.calls != 0) { edited = edited + "set back: culled ${shrunk.culled}, calls ${shrunk.calls}; "; }
+        this.found.add(name: "culling: a geometry whose positions are set again is tested by its new bounds at the next render, with no call by the program",
+                       why: give edited);
+
+        // another geometry in its place
+        string swapped = "";
+        Shared<BoxGeometry> large = new BoxGeometry.make(width: 6.0, height: 6.0, depth: 6.0);
+        match (this.one) { case Some(value: i): { i.setGeometry(geometry: copy large); } case None: { } };
+        RenderInfo bigger = this.draw(views: copy lens);
+        if (bigger.culled != 0 || bigger.calls != 2) { swapped = swapped + "a box of 6: culled ${bigger.culled}, calls ${bigger.calls}; "; }
+        // ...then one as new as it, its bounds as many edits old as the box of 6's: read all the same
+        Shared<BoxGeometry> newer = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+        match (this.one) { case Some(value: i): { i.setGeometry(geometry: copy newer); } case None: { } };
+        RenderInfo smaller = this.draw(views: copy lens);
+        if (smaller.culled != 1 || smaller.calls != 0) { swapped = swapped + "a unit box as new: culled ${smaller.culled}, calls ${smaller.calls}; "; }
+        match (this.one) { case Some(value: i): { i.setGeometry(geometry: copy large); } case None: { } };
+        match (this.one) { case Some(value: i): { i.setGeometry(geometry: copy unit); } case None: { } };
+        RenderInfo back = this.draw(views: copy lens);
+        if (back.culled != 1 || back.calls != 0) { swapped = swapped + "the unit box again: culled ${back.culled}, calls ${back.calls}; "; }
+        this.found.add(name: "culling: an instance given another geometry is tested by that geometry's bounds at the next render", why: give swapped);
+
+        // a geometry with no bounds, one of its positions not a number, is never left out; nor is an instance placed by
+        // a matrix that is not finite
+        float32 zero = 0.0;
+        Shared<BufferGeometry> broken = new BufferGeometry.make();
+        broken.setAttribute(name: "position", attribute: triangle(half: 0.5, bad: Optional::Some(value: zero / zero)));
+        match (this.one) { case Some(value: i): { i.setGeometry(geometry: copy broken); } case None: { } };
+        RenderInfo unbounded = this.placed(world: moveTo(x: -20.0, y: 0.0, z: -10.0), cell: Cell.origin(), views: copy lens);
+        this.found.add(name: "culling: an instance whose geometry has no bounds is never left out",
+                       why: unbounded.culled == 0 && unbounded.calls == 2 ? "" : "culled ${unbounded.culled}, calls ${unbounded.calls}");
+        match (this.one) { case Some(value: i): { i.setGeometry(geometry: copy unit); } case None: { } };
+        RenderInfo unplaced = this.placed(world: moveTo(x: zero / zero, y: 0.0, z: -10.0), cell: Cell.origin(), views: copy lens);
+        RenderInfo endless = this.placed(world: moveTo(x: -20.0, y: 0.0, z: -10.0) * sized(x: 1.0 / zero, y: 1.0, z: 1.0), cell: Cell.origin(), views: copy lens);
+        this.found.add(name: "culling: an instance placed by a matrix that is not finite is never left out",
+                       why: unplaced.culled == 0 && unplaced.calls == 2 && endless.culled == 0 && endless.calls == 2
+                            ? "" : "a NaN: culled ${unplaced.culled}, calls ${unplaced.calls}; an infinity: culled ${endless.culled}, calls ${endless.calls}");
+
+        // a box of the program's own that holds nothing, its least corner past its greatest on one axis, says nothing a
+        // view can test, nor does one that is not finite: far out of view, each is drawn
+        string empty = "";
+        for (int32 axis = 0; axis < 5; axis = axis + 1) {
+            F32Vec3 least = v3(x: axis == 0 ? 1.0 : -0.5, y: axis == 1 ? 1.0 : -0.5, z: axis == 2 ? 1.0 : -0.5);
+            F32Vec3 most = v3(x: axis == 0 ? -1.0 : axis == 3 ? 1.0 / zero : 0.5, y: axis == 1 ? -1.0 : axis == 4 ? zero / zero : 0.5, z: axis == 2 ? -1.0 : 0.5);
+            unit.buffersMut().setBoundingBox(box: Box3.of(min: least, max: most));
+            RenderInfo said = this.placed(world: moveTo(x: -20.0, y: 0.0, z: -10.0), cell: Cell.origin(), views: copy lens);
+            if (said.culled != 0 || said.calls != 2) { empty = empty + "box ${axis}: culled ${said.culled}, calls ${said.calls}; "; }
+        }
+        unit.buffersMut().clearBoundingBox();
+        empty = empty + this.heldAt(world: moveTo(x: -20.0, y: 0.0, z: -10.0), views: copy lens, gone: true, what: "cleared");
+        this.found.add(name: "culling: an instance whose geometry's own box is inside out on an axis, or not finite, is never left out", why: give empty);
+    }
+
+    // An instance made in the record a dropped one had is tested as itself: by its own geometry's bounds, and with its
+    // own switch, on. Each geometry is new, so each one's bounds are as many edits old as the one before it had.
+    unsafe fn void recordCases() {
+        DynamicArray<Shared<View>> lens = copy this.eye;
+        Shared<BoxGeometry> unit = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+        string why = this.heldAt(world: moveTo(x: 0.0, y: 0.0, z: -10.0), views: copy lens, gone: false, what: "the first alone");
+        F32Mat4 aside = moveTo(x: -8.5, y: 0.0, z: -10.0);
+        {
+            // twelve across, it reaches into view from 8.5 to the left
+            Shared<BoxGeometry> large = new BoxGeometry.make(width: 12.0, height: 12.0, depth: 12.0);
+            Instance wide = Instance.make(scene: this.flat(), geometry: give large, material: painted(colour: BLUE));
+            wide.place(world: aside, cell: Cell.origin());
+            RenderInfo said = this.draw(views: copy lens);
+            if (said.culled != 0 || said.calls != 4 || said.objects != 2) { why = why + "a box of 12: culled ${said.culled}, calls ${said.calls}, objects ${said.objects}; "; }
+        }
+        {
+            // the unit box in its record, in the same place: out of view
+            Instance small = Instance.make(scene: this.flat(), geometry: copy unit, material: painted(colour: BLUE));
+            small.place(world: aside, cell: Cell.origin());
+            RenderInfo said = this.draw(views: copy lens);
+            if (said.culled != 1 || said.calls != 2 || said.objects != 2) { why = why + "a unit box where it was: culled ${said.culled}, calls ${said.calls}, objects ${said.objects}; "; }
+            small.setFrustumCulled(on: false);
+            RenderInfo off = this.draw(views: copy lens);
+            if (off.culled != 0 || off.calls != 4) { why = why + "its switch off: culled ${off.culled}, calls ${off.calls}; "; }
+        }
+        {
+            // and another where that one was, whose switch was off
+            Instance next = Instance.make(scene: this.flat(), geometry: copy unit, material: painted(colour: BLUE));
+            if (!next.frustumCulled()) { why = why + "the next one's switch reads off; "; }
+            next.place(world: aside, cell: Cell.origin());
+            RenderInfo said = this.draw(views: copy lens);
+            if (said.culled != 1 || said.calls != 2 || said.objects != 2) { why = why + "the next where it was: culled ${said.culled}, calls ${said.calls}, objects ${said.objects}; "; }
+        }
+        this.found.add(name: "culling: an instance made in the record a dropped one had is tested by its own geometry's bounds, and its frustumCulled is on",
+                       why: give why);
+    }
+
+    // Rounded outward: GRAZES boxes that cross the near plane by GRAZE, less than a float32 holds of where they are. Each
+    // is a box of the program's own, its corners ones no float32 halves, scaled, mirrored or not, and moved so that its
+    // face nearest the view is about a thousandth before the camera, worked in float64; the near plane is then set
+    // GRAZE short of that face. A kept box rounded to nearest, or one whose reach leaves out what its middle lost to
+    // rounding, falls short of the face by far more, and the instance is left out.
+    unsafe fn void grazeCases(Shared<BoxGeometry> unit) {
+        Shared<View> v = new View.withInfiniteFar(scene: this.flat(), fovRad: radians(deg: 50.0), near: 0.001);
+        v.toneMappingMut() = ToneMapping::None;
+        v.targetMut() = Optional::Some(value: newTarget());
+        DynamicArray<Shared<View>> views = DynamicArray.empty();
+        views.add(item: copy v);
+        Dice dice = Dice.of(state: 20261230);
+        string wrong = "";
+        isize differ = 0;
+        isize asked = 0;
+        for (isize n = 0; n < GRAZES; n = n + 1) {
+            F32Vec3 least = v3(x: dice.between(low: -2.0, high: -0.1), y: dice.between(low: -2.0, high: -0.1), z: dice.between(low: -2.0, high: -0.1));
+            F32Vec3 most = v3(x: dice.between(low: 0.1, high: 2.0), y: dice.between(low: 0.1, high: 2.0), z: dice.between(low: 0.1, high: 2.0));
+            float32 wide = dice.between(low: 0.3, high: 3.0) * (dice.next() < 0.25 ? -1.0 : 1.0);
+            float32 high = dice.between(low: 0.3, high: 3.0);
+            float32 deep = dice.between(low: 0.3, high: 3.0) * (dice.next() < 0.5 ? -1.0 : 1.0);
+            // its face farthest along -z, before it is moved: the camera looks down -z from the origin
+            float64 a = cast<float64>(deep) * cast<float64>(least.z);
+            float64 b = cast<float64>(deep) * cast<float64>(most.z);
+            float64 face = a < b ? a : b;
+            float32 back = cast<float32>(-0.001 - face);
+            float64 lowest = face + cast<float64>(back);
+            float32 near = cast<float32>(0.0 - lowest - GRAZE);
+            // how far the box reaches inside the near plane: GRAZE, but for the rounding of `near`
+            float64 inside = 0.0 - cast<float64>(near) - lowest;
+            if (!(inside > 0.0 && inside < GRAZE * 2.0)) { continue; }
+            asked = asked + 1;
+            unit.buffersMut().setBoundingBox(box: Box3.of(min: least, max: most));
+            v.nearMut() = near;
+            RenderInfo said = this.placed(world: moveTo(x: 0.0, y: 0.0, z: back) * sized(x: wide, y: high, z: deep), cell: Cell.origin(), views: copy views);
+            if (said.culled != 0 || said.calls != 2) {
+                differ = differ + 1;
+                if (differ <= 3) { wrong = wrong + "box ${n}, ${inside} inside: culled ${said.culled}, calls ${said.calls}; "; }
+            }
+        }
+        unit.buffersMut().clearBoundingBox();
+        if (differ > 0) { wrong = "${differ} of ${asked} left out: " + wrong; }
+        if (asked != GRAZES) { wrong = wrong + "only ${asked} of ${GRAZES} boxes were asked about; "; }
+        this.found.add(name: "culling: 200 boxes that cross a view's near plane by less than a float32 holds of where they are are each drawn: the box kept is rounded outward",
+                       why: give wrong);
+    }
+
+    // The oracle: SWEEP placements, the camera's and the instance's, some in cells apart, some mirrored, a unit box and a
+    // long one, each compared with `reach`. One within a thousandth of a plane is not asked about.
+    unsafe fn void sweepCases(Shared<BoxGeometry> unit) {
+        Shared<BoxGeometry> beam = new BoxGeometry.make(width: 8.0, height: 0.2, depth: 0.2);
+        Shared<View> v = viewOf(scene: this.flat(), far: 50.0, world: F32Mat4.identity(), cell: Cell.origin());
+        DynamicArray<Shared<View>> views = DynamicArray.empty();
+        views.add(item: copy v);
+        float32 quarter = radians(deg: 25.0);
+        float32 slope = tan(x: quarter);
+        float64 ty = cast<float64>(slope);
+        float64 tx = ty * cast<float64>(WIDE) / cast<float64>(HIGH);
+        Dice dice = Dice.of(state: 20261229);
+        string wrong = "";
+        isize differ = 0;
+        isize asked = 0;
+        isize away = 0;
+        for (isize n = 0; n < SWEEP; n = n + 1) {
+            F32Mat4 camera = moveTo(x: dice.between(low: -5.0, high: 5.0), y: dice.between(low: -5.0, high: 5.0), z: dice.between(low: -5.0, high: 5.0))
+                             * F32Mat4.rotationY(rad: dice.between(low: 0.0, high: 6.2831853)) * F32Mat4.rotationX(rad: dice.between(low: -0.5, high: 0.5));
+            // a place before the camera or a little behind it, within 1.6 of the view's width and height at its depth
+            float32 depth = dice.between(low: -5.0, high: 60.0);
+            float32 spread = depth < 1.0 ? 1.0 : depth;
+            F32Vec3 seen = v3(x: dice.between(low: -1.6, high: 1.6) * spread * cast<float32>(tx), y: dice.between(low: -1.6, high: 1.6) * spread * cast<float32>(ty),
+                              z: 0.0 - depth);
+            F32Vec3 at = camera.transformPoint(p: seen);
+            bool lengthy = dice.next() < 0.5;
+            bool mirrored = dice.next() < 0.25;
+            F32Mat4 world = moveTo(x: at.x, y: at.y, z: at.z) * F32Mat4.rotationY(rad: dice.between(low: 0.0, high: 6.2831853))
+                            * F32Mat4.rotationX(rad: dice.between(low: 0.0, high: 6.2831853)) * F32Mat4.rotationZ(rad: dice.between(low: 0.0, high: 6.2831853))
+                            * sized(x: dice.between(low: 0.2, high: 4.0) * (mirrored ? -1.0 : 1.0), y: dice.between(low: 0.2, high: 4.0), z: dice.between(low: 0.2, high: 4.0));
+            // a third of them in cells apart: each matrix moved back by its cell, so both are where they were
+            Cell cell = Cell.origin();
+            Cell cameraCell = Cell.origin();
+            if (dice.next() < 0.34) {
+                cell = Cell.of(x: dice.step(), y: dice.step(), z: dice.step());
+                cameraCell = Cell.of(x: dice.step(), y: dice.step(), z: dice.step());
+                world = moveTo(x: 0.0 - cast<float32>(cell.x) * EDGE, y: 0.0 - cast<float32>(cell.y) * EDGE, z: 0.0 - cast<float32>(cell.z) * EDGE) * world;
+                camera = moveTo(x: 0.0 - cast<float32>(cameraCell.x) * EDGE, y: 0.0 - cast<float32>(cameraCell.y) * EDGE, z: 0.0 - cast<float32>(cameraCell.z) * EDGE) * camera;
+            }
+            F32Vec3 half = lengthy ? v3(x: 4.0, y: 0.1, z: 0.1) : v3(x: 0.5, y: 0.5, z: 0.5);
+            float64 inside = reach(world: world, cell: cell, min: v3(x: 0.0 - half.x, y: 0.0 - half.y, z: 0.0 - half.z), max: half, camera: camera,
+                                   cameraCell: cameraCell, tx: tx, ty: ty, near: 0.1, far: 50.0);
+            if (inside > -0.001 && inside < 0.001) { continue; }
+            asked = asked + 1;
+            match (this.one) { case Some(value: i): { i.setGeometry(geometry: lengthy ? copy beam : copy unit); } case None: { } };
+            v.place(world: camera, cell: cameraCell);
+            RenderInfo said = this.placed(world: world, cell: cell, views: copy views);
+            int32 want = inside < 0.0 ? 1 : 0;
+            if (want == 1) { away = away + 1; }
+            if (said.culled != want || said.calls != (want == 1 ? 0 : 2)) {
+                differ = differ + 1;
+                if (differ <= 3) { wrong = wrong + "placement ${n}, reaching ${inside} inside: culled ${said.culled}, calls ${said.calls}; "; }
+            }
+        }
+        match (this.one) { case Some(value: i): { i.setGeometry(geometry: copy unit); } case None: { } };
+        if (differ > 0) { wrong = "${differ} of ${asked} differ: " + wrong; }
+        // the placements must ask about both: at the least a quarter out of view and a quarter in it
+        if (away * 4 < asked || (asked - away) * 4 < asked || asked * 10 < SWEEP * 9) { wrong = wrong + "the placements ask too little: ${asked} asked, ${away} out of view; "; }
+        this.found.add(name: "culling: 400 placements of a camera and an instance, turned, scaled, mirrored and in cells apart, are each left out or drawn as every corner of the box around it worked in float64 says",
+                       why: give wrong);
+    }
+
+    // A mesh's frustumCulled, through a scene's render.
+    unsafe fn void meshCases() {
+        Shared<Scene> s = new Scene.make();
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.targetMut() = Optional::Some(value: newTarget());
+        Shared<BoxGeometry> shape = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+        Shared<Mesh> m = new Mesh.make(geometry: give shape, material: painted(colour: RED));
+        m.positionMut() = v3(x: -20.0, y: 0.0, z: -10.0);
+        bool added = s.add(object: copy m);
+        string why = added && m.frustumCulled() ? "" : "it is off at first, or was not added; ";
+        match (this.renderer) {
+            case Some(value: r): {
+                r.render(scene: copy s, camera: copy cam);
+                RenderInfo away = r.info();
+                if (away.culled != 1 || away.calls != 0) { why = why + "out of view: culled ${away.culled}, calls ${away.calls}; "; }
+                m.frustumCulledMut() = false;
+                r.render(scene: copy s, camera: copy cam);
+                RenderInfo off = r.info();
+                if (off.culled != 0 || off.calls != 2 || m.frustumCulled()) { why = why + "off: culled ${off.culled}, calls ${off.calls}; "; }
+                m.frustumCulledMut() = true;
+                m.positionMut() = v3(x: 0.0, y: 0.0, z: -10.0);
+                r.render(scene: copy s, camera: copy cam);
+                RenderInfo seen = r.info();
+                if (seen.culled != 0 || seen.calls != 2) { why = why + "in view: culled ${seen.culled}, calls ${seen.calls}; "; }
+            }
+            case None: { why = why + "no renderer; "; }
+        };
+        this.found.add(name: "culling: a mesh out of a camera's view is left out of a scene's render, drawn with its frustumCulled off, three.js's, and drawn in view",
+                       why: give why);
+    }
+
+    // An instance out of view is uploaded and compiled all the same: a renderer of its own, which has compiled nothing.
+    unsafe fn void readyCases() {
+        Renderer fresh = gpuResolved(device: copy this.device, queue: copy this.queue);
+        fresh.printErrorsMut() = false;
+        Shared<FlatRenderScene> apart = new FlatRenderScene.make(cellSize: EDGE);
+        Shared<BoxGeometry> shape = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+        Instance hidden = Instance.make(scene: copy apart, geometry: give shape, material: painted(colour: BLUE));
+        hidden.place(world: moveTo(x: -20.0, y: 0.0, z: -10.0), cell: Cell.origin());
+        DynamicArray<Shared<View>> views = DynamicArray.empty();
+        views.add(item: viewOf(scene: copy apart, far: 100.0, world: F32Mat4.identity(), cell: Cell.origin()));
+        fresh.renderViews(views: ref views);
+        RenderInfo first = fresh.info();
+        hidden.place(world: moveTo(x: 0.0, y: 0.0, z: -10.0), cell: Cell.origin());
+        fresh.renderViews(views: ref views);
+        RenderInfo second = fresh.info();
+        this.found.add(name: "culling: an instance out of view has its record uploaded and its pipelines compiled all the same, so it draws with no wait and no miss once it is in view",
+                       why: first.culled == 1 && first.calls == 0 && first.records == 1 && first.waited > 0 && second.culled == 0 && second.calls == 2
+                            && second.waited == 0 && second.misses == 0
+                            ? "" : "out of view: culled ${first.culled}, calls ${first.calls}, records ${first.records}, waited ${first.waited}; then in view: culled ${second.culled}, calls ${second.calls}, waited ${second.waited}, misses ${second.misses}");
+    }
+
+    public unsafe fn bool step() {
+        if (this.stage == 0) {
+            Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+            r.clearColorMut() = Color.fromHex(hex: 0x000000);
+            r.printErrorsMut() = false;
+            this.renderer = Optional::Some(value: give r);
+            Shared<FlatRenderScene> home = new FlatRenderScene.make(cellSize: EDGE);
+            this.scene = Optional::Some(value: copy home);
+            Shared<BoxGeometry> unit = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+            this.one = Optional::Some(value: Instance.make(scene: copy home, geometry: copy unit, material: painted(colour: RED)));
+            this.eye.add(item: viewOf(scene: copy home, far: 100.0, world: F32Mat4.identity(), cell: Cell.origin()));
+            this.planeCases();
+            this.placedCases(unit: copy unit);
+            this.cellCases();
+            this.viewCases();
+            this.shapeCases();
+            this.switchCases();
+            this.boundsCases(unit: copy unit);
+            this.recordCases();
+            this.sweepCases(unit: copy unit);
+            this.grazeCases(unit: copy unit);
+            this.meshCases();
+            this.readyCases();
+
+            // the frame: a scene of its own, a box in the middle and twelve around the view's edges at a depth of 10,
+            // each side's three across the edge, just inside it and just outside it, each turned, so the box around
+            // one at a side reaches up to 0.71 either way and is outside from 7.37
+            Shared<FlatRenderScene> shown = new FlatRenderScene.make(cellSize: EDGE);
+            DynamicArray<F32Vec3> places = DynamicArray.empty();
+            places.add(item: v3(x: 0.0, y: 0.0, z: -10.0));
+            places.add(item: v3(x: -6.2, y: 0.0, z: -10.0)); places.add(item: v3(x: -6.9, y: 2.0, z: -10.0)); places.add(item: v3(x: -7.5, y: -2.0, z: -10.0));
+            places.add(item: v3(x: 6.2, y: 0.5, z: -10.0)); places.add(item: v3(x: 6.9, y: -2.5, z: -10.0)); places.add(item: v3(x: 7.5, y: 2.5, z: -10.0));
+            places.add(item: v3(x: 1.0, y: 4.6, z: -10.0)); places.add(item: v3(x: -3.0, y: 5.25, z: -10.0)); places.add(item: v3(x: 3.0, y: 5.55, z: -10.0));
+            places.add(item: v3(x: -1.0, y: -4.6, z: -10.0)); places.add(item: v3(x: 3.5, y: -5.25, z: -10.0)); places.add(item: v3(x: -3.5, y: -5.55, z: -10.0));
+            for (isize i = 0; i < places.length(); i = i + 1) {
+                Instance made = Instance.make(scene: copy shown, geometry: copy unit, material: painted(colour: i % 2 == 0 ? RED : BLUE));
+                made.place(world: moveTo(x: places[i].x, y: places[i].y, z: places[i].z) * F32Mat4.rotationY(rad: 0.4 * cast<float32>(i)), cell: Cell.origin());
+                this.ring.add(item: give made);
+            }
+            this.framed.add(item: viewOf(scene: give shown, far: 100.0, world: F32Mat4.identity(), cell: Cell.origin()));
+            this.culledSaid = this.drawFrame();
+            this.stage = 1;
+            return false;
+        }
+        if (this.stage == 1) {
+            string why = "";
+            DynamicArray<uint8> first = DynamicArray.empty();
+            if (!this.polled(frame: ref first, why: ref why)) { return false; }
+            this.culledFrame = give first;
+            RenderInfo said = this.culledSaid;
+            // the four placed just outside are left out; the nine others drawn
+            this.found.add(name: "culling: of thirteen instances, the four wholly outside a plane are left out and the nine in view or across one are drawn",
+                           why: !why.isEmpty() ? copy why : said.culled == 4 && said.calls == 18 && said.triangles == 216 && said.objects == 13
+                                ? "" : "culled ${said.culled}, calls ${said.calls}, triangles ${said.triangles}, objects ${said.objects}");
+            for (isize i = 0; i < this.ring.length(); i = i + 1) { this.ring[i].setFrustumCulled(on: false); }
+            RenderInfo all = this.drawFrame();
+            this.found.add(name: "culling: with every instance's frustumCulled off, all thirteen are drawn and none is left out",
+                           why: all.culled == 0 && all.calls == 26 && all.triangles == 312 ? "" : "culled ${all.culled}, calls ${all.calls}, triangles ${all.triangles}");
+            this.stage = 2;
+            return false;
+        }
+        DynamicArray<uint8> whole = DynamicArray.empty();
+        string why = "";
+        if (!this.polled(frame: ref whole, why: ref why)) { return false; }
+        // a frame with something in it: the middle box alone covers some 30 texels
+        isize lit = 0;
+        for (isize i = 0; i + 3 < whole.length(); i = i + 4) { if (whole[i] > 8 || whole[i + 1] > 8 || whole[i + 2] > 8) { lit = lit + 1; } }
+        if (why.isEmpty() && lit < 60) { why = "the frame shows ${lit} texels of its boxes"; }
+        this.found.add(name: "culling: a frame drawn with culling is the frame drawn without it, byte for byte: no texel is removed",
+                       why: !why.isEmpty() ? copy why : sameFrame(a: this.culledFrame, b: whole));
+        return true;
+    }
+}

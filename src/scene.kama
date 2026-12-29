@@ -33,10 +33,11 @@ import {
     std::collections::DynamicArray,
     graphics::report::printLine,
     std::math::F32Vec2, std::math::F32Vec3, std::math::F32Vec4, std::math::F32Quat, std::math::F32Mat3, std::math::F32Mat4, std::math::sqrt, std::math::tan,
+    std::math::abs,
     std::math::pow, std::math::log2, std::memory::sameObject, std::memory::replace,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage,
     Euler, EulerOrder, Geometry, Material, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
-    MemoryKind, MemoryUse, GpuMemory,
+    MemoryKind, MemoryUse, GpuMemory, Box3,
 };
 export { putMatrix, Object3D, NodePart, Walk, Scene, Group, Mesh, PerspectiveCamera, DirectionalLight, LightAim, AmbientLight,
          ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Background, Instance, LightKind,
@@ -211,6 +212,78 @@ type value Cell implements Equatable<This> {
     public const fn bool equals(const ref Cell other) { return this.x == other.x && this.y == other.y && this.z == other.z; }
 }
 
+// A box lined up with the axes of the space it is in, as a view's test reads it: its middle, and how far it reaches
+// either side of it on each axis. `tested` is false for one no view leaves out: an instance whose geometry has no
+// bounds, or whose `frustumCulled` is off. A box that is not finite, from a matrix or a box of the program's own that
+// is not, needs no flag: a view's test never finds it outside a plane (`inView`).
+@generate(of)
+type value SlotBox {
+    public F32Vec3 center;
+    public F32Vec3 extent;
+    public bool tested;
+
+    public default ctor none() { return SlotBox.of(center: F32Vec3.zero(), extent: F32Vec3.zero(), tested: false); }
+}
+
+// One of a view's planes, pointing into the view: a point p is on its inner side where x·p.x + y·p.y + z·p.z + d is 0
+// or more. `ax`, `ay` and `az` are its normal's sizes, which a box's reach along it is worked from.
+@generate(of)
+type value ViewPlane {
+    public float64 x;
+    public float64 y;
+    public float64 z;
+    public float64 d;
+    public float64 ax;
+    public float64 ay;
+    public float64 az;
+}
+
+// Row `r` of `m` plus `sign` times its row `q`, as a plane: `q` below 0 for the row alone.
+fn ViewPlane planeOf(const ref F32Mat4 m, int32 r, int32 q, float64 sign) {
+    float64 x = cast<float64>(m.get(c: 0, r: r));
+    float64 y = cast<float64>(m.get(c: 1, r: r));
+    float64 z = cast<float64>(m.get(c: 2, r: r));
+    float64 d = cast<float64>(m.get(c: 3, r: r));
+    if (q >= 0) {
+        x = x + sign * cast<float64>(m.get(c: 0, r: q));
+        y = y + sign * cast<float64>(m.get(c: 1, r: q));
+        z = z + sign * cast<float64>(m.get(c: 2, r: q));
+        d = d + sign * cast<float64>(m.get(c: 3, r: q));
+    }
+    return ViewPlane.of(x: x, y: y, z: z, d: d, ax: abs(x: x), ay: abs(x: y), az: abs(x: z));
+}
+
+// `x`, 0 or more, as a float32 never below it: a reach rounded outward, so the box it measures holds what it should.
+fn float32 roundedUp(float64 x) {
+    float32 r = cast<float32>(x);
+    if (cast<float64>(r) < x) { r = bitcast<float32>(bitcast<uint32>(r) + 1); }
+    return r;
+}
+
+// How far `middle` is from the farther of `least` and `most`, rounded outward: an axis of a box's reach, its middle
+// being a float32 and so not always halfway.
+fn float32 reachOf(float32 least, float32 most, float32 middle) {
+    float64 up = cast<float64>(most) - cast<float64>(middle);
+    float64 down = cast<float64>(middle) - cast<float64>(least);
+    return roundedUp(x: up > down ? up : down);
+}
+
+// `box` as a view's test reads it, its middle and its reach, the reach rounded outward: untested where there is none,
+// and where its least corner is past its greatest on an axis or either is no number, as a box of the program's own may
+// be, since such a box holds nothing to test.
+fn SlotBox shapeOf(Optional<Box3> box) {
+    match (box) {
+        case Some(value: b): {
+            if (!(b.min.x <= b.max.x && b.min.y <= b.max.y && b.min.z <= b.max.z)) { return SlotBox.none(); }
+            F32Vec3 middle = b.center();
+            F32Vec3 reach = F32Vec3.of(x: reachOf(least: b.min.x, most: b.max.x, middle: middle.x), y: reachOf(least: b.min.y, most: b.max.y, middle: middle.y),
+                                       z: reachOf(least: b.min.z, most: b.max.z, middle: middle.z));
+            return SlotBox.of(center: middle, extent: reach, tested: true);
+        }
+        case None: { return SlotBox.none(); }
+    };
+}
+
 // A flat scene's records on one device: its storage buffer and how many records it has room for.
 type resource TableGpu {
     UnsafePtr device;
@@ -289,6 +362,12 @@ type resource FlatRenderScene {
     DynamicArray<Optional<Shared<Geometry>>> geometries;
     DynamicArray<Optional<Shared<Material>>> materials;
     DynamicArray<Optional<WhileCompiling>> ways;   // each instance's own way while its pipelines compile, None the renderer's
+    DynamicArray<bool> culls;     // each instance left out of a view it is not in: on unless its program turns it off
+    DynamicArray<SlotBox> boxes;  // each instance's box within its cell, lined up with the cell's axes: what a view tests
+    DynamicArray<SlotBox> shapes; // each instance's geometry's bounding box, in the geometry's own space, as last read
+    DynamicArray<uint32> boundsAt;   // the bounds version of its geometry each of `shapes` was read at
+    DynamicArray<bool> unread;    // each instance given a geometry since `shapes` was read
+    DynamicArray<isize> sight;    // the draws the last `inView` kept, by their index
     DynamicArray<bool> shown;     // each record uploaded since its instance was made: until then it shows no motion
     DynamicArray<bool> marked;    // each record in `dirty`
     DynamicArray<bool> inMotion;  // each record in `moving`
@@ -309,13 +388,13 @@ type resource FlatRenderScene {
     float32 ambientStrength = 0.0;
     Background backdrop = Background::None;
 
-    friend Instance[take, release, placeAt, teleportAt, setGeometryAt, setMaterialAt, setWayAt, worldAt, cellAt,
-                    previousAt, geometryAt, materialAt, wayAt];
-    friend Walk[placeAt, setGeometryAt, setMaterialAt, setWayAt];
+    friend Instance[take, release, placeAt, teleportAt, setGeometryAt, setMaterialAt, setWayAt, setCullAt, worldAt, cellAt,
+                    previousAt, geometryAt, materialAt, wayAt, cullAt];
+    friend Walk[placeAt, setGeometryAt, setMaterialAt, setWayAt, setCullAt];
     friend Scene[lights];
     friend LightInstance[lights];
     friend Renderer[recordsOn, recordsWritten, recordsScattered, scatterFrom, slots, live, geometryAt, materialAt, mirroredAt, wayAt, drawVersionAt, lightsOn,
-                    lightsWritten, lightRefusals, directionalCount, ambient, backdropOf];
+                    lightsWritten, lightRefusals, directionalCount, ambient, backdropOf, boundsFrom, inView, inSight];
 
     public ctor make(float32 cellSize) {
         this.edge = cellSize;
@@ -328,6 +407,12 @@ type resource FlatRenderScene {
         this.geometries = DynamicArray.empty();
         this.materials = DynamicArray.empty();
         this.ways = DynamicArray.empty();
+        this.culls = DynamicArray.empty();
+        this.boxes = DynamicArray.empty();
+        this.shapes = DynamicArray.empty();
+        this.boundsAt = DynamicArray.empty();
+        this.unread = DynamicArray.empty();
+        this.sight = DynamicArray.empty();
         this.shown = DynamicArray.empty();
         this.marked = DynamicArray.empty();
         this.inMotion = DynamicArray.empty();
@@ -371,6 +456,11 @@ type resource FlatRenderScene {
             this.geometries.add(item: Optional::None);
             this.materials.add(item: Optional::None);
             this.ways.add(item: Optional::None);
+            this.culls.add(item: true);
+            this.boxes.add(item: SlotBox.none());
+            this.shapes.add(item: SlotBox.none());
+            this.boundsAt.add(item: 0);
+            this.unread.add(item: true);
             this.shown.add(item: false);
             this.marked.add(item: false);
             this.inMotion.add(item: false);
@@ -392,6 +482,8 @@ type resource FlatRenderScene {
         this.geometries[slot] = give shape;
         this.materials[slot] = give look;
         this.ways[slot] = Optional::None;
+        this.culls[slot] = true;
+        this.unread[slot] = true;
         this.mark(slot: slot);
         return slot;
     }
@@ -440,14 +532,122 @@ type resource FlatRenderScene {
             this.flips[slot] = mirrored;
             this.drawVersions[slot] = this.drawVersions[slot] + 1;
         }
+        this.rebox(slot: slot);
         this.mark(slot: slot);
     }
+
+    // `slot`'s box made again, from its geometry's box as last read and its matrix (kyoten's rendering.md § Decided,
+    // 2026-12-28, the owner's entry on what a view tests): where the matrix puts the box's middle, and on each of the
+    // cell's axes the sum of what each of the box's three half-edges reaches along it, as Filament's
+    // `rigidTransformAabb` and Godot's `transformed_aabb`. Worked in float64 and rounded outward, the reach grown by
+    // what the middle lost to rounding, so it holds the geometry's box wherever the matrix puts it. Kept for each
+    // instance, so a view's test reads this array alone.
+    fn void rebox(isize slot) {
+        SlotBox shape = this.shapes[slot];
+        if (!shape.tested || !this.culls[slot]) { this.boxes[slot] = SlotBox.none(); return; }
+        F32Mat4 m = this.worlds[slot];
+        float64 sx = cast<float64>(shape.center.x);
+        float64 sy = cast<float64>(shape.center.y);
+        float64 sz = cast<float64>(shape.center.z);
+        float64 ex = cast<float64>(shape.extent.x);
+        float64 ey = cast<float64>(shape.extent.y);
+        float64 ez = cast<float64>(shape.extent.z);
+        F32Vec3 middle = F32Vec3.zero();
+        F32Vec3 reach = F32Vec3.zero();
+        for (int32 r = 0; r < 3; r = r + 1) {
+            float64 a = cast<float64>(m.get(c: 0, r: r));
+            float64 b = cast<float64>(m.get(c: 1, r: r));
+            float64 c = cast<float64>(m.get(c: 2, r: r));
+            float64 at = a * sx + b * sy + c * sz + cast<float64>(m.get(c: 3, r: r));
+            float32 kept = cast<float32>(at);
+            float32 far = roundedUp(x: abs(x: a) * ex + abs(x: b) * ey + abs(x: c) * ez + abs(x: at - cast<float64>(kept)));
+            if (r == 0) { middle.x = kept; reach.x = far; }
+            if (r == 1) { middle.y = kept; reach.y = far; }
+            if (r == 2) { middle.z = kept; reach.z = far; }
+        }
+        this.boxes[slot] = SlotBox.of(center: middle, extent: reach, tested: true);
+    }
+
+    // `slot`'s geometry's bounding box as it is at this render, `box` at its bounds' `version`: read again where the
+    // instance was given a geometry since, or the geometry's bounds moved, and its own box made again from it. The
+    // renderer hands it each instance's as it gathers a scene's draws, so a view tests what the geometry is now.
+    fn void boundsFrom(isize slot, uint32 version, Optional<Box3> box) {
+        if (!this.unread[slot] && this.boundsAt[slot] == version) { return; }
+        this.unread[slot] = false;
+        this.boundsAt[slot] = version;
+        this.shapes[slot] = shapeOf(box: box);
+        this.rebox(slot: slot);
+    }
+
+    // The draws a view shows of `drawn`, the instances a render gathered, each by its place in that list: `inSight()`
+    // after it, and how many it left out. An instance is left out where its box is wholly outside one of the view's
+    // planes (kyoten's rendering.md § Decided, 2026-12-28, the owner's entry on what a view tests):
+    // - the planes are `viewProjection`'s, a camera's in `cell`: its four sides, its near plane, and its far plane where
+    //   it has one, depth being reversed, so nearer than near is z above w and farther than far is z below 0;
+    // - the box is the one lined up with its cell's axes, kept for each instance, moved to the camera's cell, as
+    //   Godot, Filament and Unity test a world box. One that only touches a plane is drawn;
+    // - a box that is not finite is drawn: its reach is then an infinity or no number, a middle that is infinite
+    //   having lost an infinity to rounding, so the sum below is never below 0, a comparison with no number being false.
+    // The geometry's own box turned by the matrix, tested after it on those that cross a plane, was measured and left
+    // out (rendering.md's built entry): on 100,000 long boxes it left out 101 more and cost more than their draws.
+    fn int32 inView(const ref F32Mat4 viewProjection, Cell cell, const ref DynamicArray<uint32> drawn) {
+        this.sight.clear();
+        DynamicArray<ViewPlane> planes = DynamicArray.empty();
+        planes.add(item: planeOf(m: viewProjection, r: 3, q: 0, sign: 1.0));    // left: w + x
+        planes.add(item: planeOf(m: viewProjection, r: 3, q: 0, sign: -1.0));   // right: w - x
+        planes.add(item: planeOf(m: viewProjection, r: 3, q: 1, sign: 1.0));    // bottom: w + y
+        planes.add(item: planeOf(m: viewProjection, r: 3, q: 1, sign: -1.0));   // top: w - y
+        planes.add(item: planeOf(m: viewProjection, r: 3, q: 2, sign: -1.0));   // near: w - z
+        // far: z, whose row with an infinite far plane is (0, 0, 0, near), which no point is outside
+        planes.add(item: planeOf(m: viewProjection, r: 2, q: -1, sign: 0.0));
+        float64 cellEdge = cast<float64>(this.edge);
+        int32 left = 0;
+        for (isize i = 0; i < drawn.length(); i = i + 1) {
+            isize slot = cast<isize>(drawn[i]);
+            SlotBox box = this.boxes[slot];
+            if (!box.tested) { this.sight.add(item: i); continue; }
+            // from the instance's cell to the camera's
+            Cell at = this.cells[slot];
+            float64 ox = 0.0;
+            float64 oy = 0.0;
+            float64 oz = 0.0;
+            if (!at.equals(other: cell)) {
+                ox = cast<float64>(cast<int64>(at.x) - cast<int64>(cell.x)) * cellEdge;
+                oy = cast<float64>(cast<int64>(at.y) - cast<int64>(cell.y)) * cellEdge;
+                oz = cast<float64>(cast<int64>(at.z) - cast<int64>(cell.z)) * cellEdge;
+            }
+            float64 cx = cast<float64>(box.center.x) + ox;
+            float64 cy = cast<float64>(box.center.y) + oy;
+            float64 cz = cast<float64>(box.center.z) + oz;
+            float64 ex = cast<float64>(box.extent.x);
+            float64 ey = cast<float64>(box.extent.y);
+            float64 ez = cast<float64>(box.extent.z);
+            bool gone = false;
+            for (isize p = 0; p < planes.length(); p = p + 1) {
+                ViewPlane plane = planes[p];
+                float64 middle = plane.x * cx + plane.y * cy + plane.z * cz + plane.d;
+                float64 reach = plane.ax * ex + plane.ay * ey + plane.az * ez;
+                if (middle + reach < 0.0) { gone = true; break; }
+            }
+            if (gone) { left = left + 1; } else { this.sight.add(item: i); }
+        }
+        return left;
+    }
+    // The draws the last `inView` kept, each by its place in the list it was given.
+    const fn const ref DynamicArray<isize> inSight() { return this.sight; }
+
     unsafe fn void teleportAt(isize slot) {
         if (sameBits(a: this.befores[slot], b: this.worlds[slot])) { return; }
         this.befores[slot] = this.worlds[slot];
         this.mark(slot: slot);
     }
     unsafe fn void setGeometryAt(isize slot, Shared<Geometry> geometry) {
+        bool same = match (this.geometries[slot]) {
+            case Some(value: held): sameObject(a: copy held, b: copy geometry);
+            case None: false;
+        };
+        // another geometry's bounds are read at the next render
+        if (!same) { this.unread[slot] = true; }
         Optional<Shared<Geometry>> shape = Optional::Some(value: give geometry);
         this.geometries[slot] = give shape;
     }
@@ -461,6 +661,11 @@ type resource FlatRenderScene {
         this.materials[slot] = give look;
     }
     unsafe fn void setWayAt(isize slot, Optional<WhileCompiling> way) { this.ways[slot] = way; }
+    unsafe fn void setCullAt(isize slot, bool on) {
+        if (this.culls[slot] == on) { return; }
+        this.culls[slot] = on;
+        this.rebox(slot: slot);
+    }
 
     const fn F32Mat4 worldAt(isize slot) { return this.worlds[slot]; }
     const fn F32Mat4 previousAt(isize slot) { return this.befores[slot]; }
@@ -471,6 +676,7 @@ type resource FlatRenderScene {
     const fn bool mirroredAt(isize slot) { return this.flips[slot]; }
     // The way of the instance in `slot` while its pipelines compile: its own, or `None`, the renderer's.
     const fn Optional<WhileCompiling> wayAt(isize slot) { return this.ways[slot]; }
+    const fn bool cullAt(isize slot) { return this.culls[slot]; }
     const fn bool live(isize slot) { return this.geometries[slot].isSome(); }
     const fn isize liveCount() { return this.worlds.length() - this.free.length(); }
     unsafe fn Shared<Geometry> geometryAt(isize slot) {
@@ -617,6 +823,9 @@ type resource Instance {
     // What its draw does while its pipelines compile, over the renderer's `whileCompiling()`: `None`, the default, the
     // renderer's.
     public unsafe fn void setWhileCompiling(Optional<WhileCompiling> way) { this.table.setWayAt(slot: this.slot, way: way); }
+    // Whether a view leaves it out where it is not in view, as three.js's `frustumCulled`: on by default. Off for one
+    // drawn outside its geometry's bounds, where setting the geometry's own (`setBoundingBox`) does not serve.
+    public unsafe fn void setFrustumCulled(bool on) { this.table.setCullAt(slot: this.slot, on: on); }
 
     public unsafe const fn F32Mat4 world() { return this.table.worldAt(slot: this.slot); }
     public unsafe const fn Cell cell() { return this.table.cellAt(slot: this.slot); }
@@ -625,6 +834,7 @@ type resource Instance {
     public unsafe fn Shared<Geometry> geometry() { return this.table.geometryAt(slot: this.slot); }
     public unsafe fn Shared<Material> material() { return this.table.materialAt(slot: this.slot); }
     public unsafe const fn Optional<WhileCompiling> whileCompiling() { return this.table.wayAt(slot: this.slot); }
+    public unsafe const fn bool frustumCulled() { return this.table.cullAt(slot: this.slot); }
 
     unsafe const fn bool inTable(const ref FlatRenderScene other) { return addr(of: this.table.deref()) == addr(of: other); }
     const fn isize at() { return this.slot; }
@@ -939,7 +1149,7 @@ type resource Walk {
     // placed in the cell at the origin through the calls an `Instance` makes, so the scene graph is a client of its flat
     // scene, and a mesh that moved back where it was marks nothing.
     unsafe fn void push(ref Optional<Instance> instance, F32Mat4 world, Shared<Geometry> geometry, Shared<Material> material,
-                        Optional<WhileCompiling> way) {
+                        Optional<WhileCompiling> way, bool frustumCulled) {
         bool fresh = match (instance) {
             case Some(value: i): !i.inTable(other: this.table.deref());
             case None: true;
@@ -953,6 +1163,7 @@ type resource Walk {
         this.table.setGeometryAt(slot: slot, geometry: give geometry);
         this.table.setMaterialAt(slot: slot, material: give material);
         this.table.setWayAt(slot: slot, way: way);
+        this.table.setCullAt(slot: slot, on: frustumCulled);
     }
 }
 
@@ -1430,6 +1641,7 @@ type resource Mesh implements Object3D {
     Shared<Geometry> shape;
     Shared<Material> look;
     Optional<WhileCompiling> way = Optional::None;
+    bool culls = true;
 
     public unsafe ctor make(Shared<Geometry> geometry, Shared<Material> material) {
         this.part = NodePart.make();
@@ -1446,6 +1658,10 @@ type resource Mesh implements Object3D {
     // next render.
     public const fn Optional<WhileCompiling> whileCompiling() { return this.way; }
     public unsafe fn ref Optional<WhileCompiling> whileCompilingMut() { this.part.touched(); return this.way; }
+    // Whether a render leaves this mesh out where it is not in view, as three.js's `frustumCulled`: true by default.
+    // False for one drawn outside its geometry's bounds. A change takes effect at the next render.
+    public const fn bool frustumCulled() { return this.culls; }
+    public unsafe fn ref bool frustumCulledMut() { this.part.touched(); return this.culls; }
 
     public const fn const ref NodePart node() { return this.part; }
     public fn ref NodePart nodeMut() { return this.part; }
@@ -1453,7 +1669,7 @@ type resource Mesh implements Object3D {
         bool moved = this.part.placeSelf(walk: ref walk, parentWorld: parentWorld, parentMoved: parentMoved);
         if (moved) {
             walk.push(instance: ref this.part.drawn, world: this.part.anch.worldMatrix(), geometry: copy this.shape,
-                      material: copy this.look, way: this.way);
+                      material: copy this.look, way: this.way, frustumCulled: this.culls);
         }
         this.part.placeKids(walk: ref walk, moved: moved);
     }

@@ -48,6 +48,12 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
   browsers' settings (its IMG-4), and KTX2 through Basis Universal's own transcoder, vendored there (its IMG-5). Each
   image's bytes are kept on the `GLTF` until its decode reads them. The three are built, and
   glTF's normal map with them, on MikkTSpace tangents made at load where the file gives none (2026-12-28).
+- **Its third part, the scale** (kyoten's rendering.md § Decided, 2026-12-28, its order's entry), in this order: a
+  geometry's bounds, then frustum culling on the CPU, a world box kept for each instance and then the mesh's own box
+  turned with it; automatic instancing, the draws sorted and a geometry and a material in common drawn as one, with
+  `InstancedMesh`; `@kama/gpu`'s GPU-6 and GPU-7; GPU time per pass and the renderer's statistics; `BatchedMesh` and
+  render bundles. The first two need this package alone. Culling in compute and by occlusion, the rungs above, come
+  with the GPU-driven draws (GFX-7 and GFX-11).
 - **Questions for when it comes up:**
   - meshoptimizer's decoder as vendored C;
   - a flat scene past 699,050 records: they are bound whole, WebGPU's default `maxStorageBufferBindingSize`, 128 MiB,

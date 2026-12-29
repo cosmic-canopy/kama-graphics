@@ -26,7 +26,7 @@ programs ask, each technique a ladder of methods, best first.
 
 | id | item | why |
 |---|---|---|
-| GFX-2 | *Claimed: Linux box, 2026-12-13, its first part, the loader core, and 2026-12-19, its second part, textures and images.* **A level**: glTF with KTX2 textures, about 10⁴ draws by automatic instancing, frustum culling, and GPU time per pass | [detail](ROADMAP_DETAIL.md#level) |
+| GFX-2 | *Claimed: Linux box, 2026-12-13, its first part, the loader core, 2026-12-19, its second, textures and images, and 2026-12-29, its third, the scale.* **A level**: glTF with KTX2 textures, about 10⁴ draws by automatic instancing, frustum culling, and GPU time per pass | [detail](ROADMAP_DETAIL.md#level) |
 | GFX-22 | **Frames in flight bounded with no window**: natively, drawing with no surface waits for the oldest frame past `framesInFlight`, 2 by default, as a surface bounds them with one; on `@kama/gpu`'s `onSubmittedWorkDone`, brought forward from its GPU-8 | [detail](ROADMAP_DETAIL.md#frames-in-flight) |
 | GFX-23 | **A geometry's arrays let go once uploaded**, a geometry's switch as a texture source's `keepsImageMut()` is, so a program that reads, changes and uploads them no more holds them on the GPU alone, as Bevy's render-only usage and Filament's `releaseSourceData()`; kyoten's KYR-93 | [detail](ROADMAP_DETAIL.md#arrays-let-go) |
 | GFX-26 | *Claimed: Windows box, 2026-12-28.* **A model's lights and cameras read with no GPU**: `GLTFDocument` gives what each is, its color, intensity and cone or its lens, beside the index a node names it by, so a build tool places them; kyoten's KYR-10, part 4 | [detail](ROADMAP_DETAIL.md#lights-cameras-read) |

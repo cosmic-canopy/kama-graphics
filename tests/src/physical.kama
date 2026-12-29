@@ -45,13 +45,16 @@ comptime float64 ROLLED = 0.7853981633974483;
 // The glinting square's sun: faint, so a highlight as narrow as these is not past white.
 comptime float32 GLINT = 0.02;
 
-// A square from (-0.6, -0.6) to (0.6, 0.6) at z = 0.5, facing +z, its vertices' normals turning across it with x + y:
-// about +z, from it towards (1, 1, 0), or, where `aside`, about +x, from it towards +z (`turningNormal`).
+// A square from (-0.6, -0.6) to (0.6, 0.6) at z = 0.5, facing +z, its vertices' normals turning across it with x + y,
+// as `turning` says (`turningNormal`).
 // `onPixels`, its corners are nine pixels each way from the target's centre seen by the camera at (0.3, 0.2, 4), not
 // rolled, so they fall on pixels' own corners: an adapter snaps a vertex to a grid finer than a pixel, SwiftShader to
 // sixteenths, and a highlight a few hundredths of a pixel off its place is a few steps darker.
 comptime float64 TURN = 0.8;
-unsafe fn Shared<BufferGeometry> turningSquare(bool aside, bool onPixels) {
+// How the square's normals turn as x + y grows: from +z towards (1, 1, 0), as a bump's do; from +z away from it, as a
+// hollow's; or from +x towards +z.
+type enum Turning { Outward, Inward, Aside }
+unsafe fn Shared<BufferGeometry> turningSquare(Turning turning, bool onPixels) {
     InlineArray<float32>#(12) corners = [-0.6, -0.6,  0.6, -0.6,  0.6, 0.6,  -0.6, -0.6,  0.6, 0.6,  -0.6, 0.6];
     if (onPixels) {
         float64 nine = 9.0 * 7.0 * tan(x: 25.0 * PI64 / 180.0) / cast<float64>(HIGH);
@@ -65,7 +68,8 @@ unsafe fn Shared<BufferGeometry> turningSquare(bool aside, bool onPixels) {
         float32 x = corners[i * 2];
         float32 y = corners[i * 2 + 1];
         p.add(item: x); p.add(item: y); p.add(item: 0.5);
-        float32 turned = (x + y) * cast<float32>(TURN);
+        float32 turned = (x + y) * cast<float32>(turning == Turning::Inward ? -TURN : TURN);
+        bool aside = turning == Turning::Aside;
         n.add(item: aside ? 1.0 : turned); n.add(item: aside ? 0.0 : turned); n.add(item: aside ? turned : 1.0);
     }
     Shared<BufferGeometry> made = new BufferGeometry.make();
@@ -81,8 +85,9 @@ fn BufferAttribute floats(Result<BufferAttribute, GeometryError> made) {
 }
 
 // The square's normal at (x, y), of length 1, in world space.
-fn DynamicArray<float64> turningNormal(bool aside, float64 x, float64 y) {
-    float64 turned = (x + y) * TURN;
+fn DynamicArray<float64> turningNormal(Turning turning, float64 x, float64 y) {
+    float64 turned = (x + y) * (turning == Turning::Inward ? -TURN : TURN);
+    bool aside = turning == Turning::Aside;
     float64 nx = aside ? 1.0 : turned;
     float64 ny = aside ? 0.0 : turned;
     float64 nz = aside ? turned : 1.0;
@@ -103,9 +108,9 @@ fn DynamicArray<float64> onSquare(uint32 tx, uint32 ty, float64 roll) {
     return at;
 }
 // The square's normal in that camera's view space, through texel (`tx`, `ty`)'s centre.
-fn DynamicArray<float64> normalInView(bool aside, uint32 tx, uint32 ty, float64 roll) {
+fn DynamicArray<float64> normalInView(Turning turning, uint32 tx, uint32 ty, float64 roll) {
     DynamicArray<float64> at = onSquare(tx: tx, ty: ty, roll: roll);
-    DynamicArray<float64> n = turningNormal(aside: aside, x: at[0], y: at[1]);
+    DynamicArray<float64> n = turningNormal(turning: turning, x: at[0], y: at[1]);
     DynamicArray<float64> turned = DynamicArray.empty();
     turned.add(item: n[0] * cos(x: roll) + n[1] * sin(x: roll));
     turned.add(item: n[1] * cos(x: roll) - n[0] * sin(x: roll));
@@ -114,10 +119,10 @@ fn DynamicArray<float64> normalInView(bool aside, uint32 tx, uint32 ty, float64 
 }
 // r187's `getGeometryRoughness` at the target's centre texel: the largest change of the square's normal in view space, on
 // any axis, from that texel to the next across or down.
-fn float64 geometryRoughness(bool aside, float64 roll) {
-    DynamicArray<float64> here = normalInView(aside: aside, tx: WIDE / 2, ty: HIGH / 2, roll: roll);
-    DynamicArray<float64> across = normalInView(aside: aside, tx: WIDE / 2 + 1, ty: HIGH / 2, roll: roll);
-    DynamicArray<float64> down = normalInView(aside: aside, tx: WIDE / 2, ty: HIGH / 2 + 1, roll: roll);
+fn float64 geometryRoughness(Turning turning, float64 roll) {
+    DynamicArray<float64> here = normalInView(turning: turning, tx: WIDE / 2, ty: HIGH / 2, roll: roll);
+    DynamicArray<float64> across = normalInView(turning: turning, tx: WIDE / 2 + 1, ty: HIGH / 2, roll: roll);
+    DynamicArray<float64> down = normalInView(turning: turning, tx: WIDE / 2, ty: HIGH / 2 + 1, roll: roll);
     float64 most = 0.0;
     for (isize i = 0; i < 3; i = i + 1) {
         float64 a = across[i] - here[i];
@@ -662,14 +667,14 @@ type resource PhysicalRun {
         cam.positionMut() = F32Vec3.of(x: 0.3, y: 0.2, z: 4.0);
         cam.quaternionMut() = F32Quat.fromAxisAngle(axis: F32Vec3.of(x: 0.0, y: 0.0, z: 1.0), rad: cast<float32>(rad));
     }
-    unsafe fn Shared<Scene> squareWith(bool aside, Shared<ShowView> look) {
+    unsafe fn Shared<Scene> squareWith(Turning turning, Shared<ShowView> look) {
         Shared<Scene> s = new Scene.make();
-        Shared<Mesh> square = new Mesh.make(geometry: turningSquare(aside: aside, onPixels: false), material: give look);
+        Shared<Mesh> square = new Mesh.make(geometry: turningSquare(turning: turning, onPixels: false), material: give look);
         s.add(object: square);
         return s;
     }
-    unsafe fn string roughnessIs(bool aside, float64 roll) {
-        float64 g = geometryRoughness(aside: aside, roll: roll) * 4.0;
+    unsafe fn string roughnessIs(Turning turning, float64 roll) {
+        float64 g = geometryRoughness(turning: turning, roll: roll) * 4.0;
         return this.centreIs(want: storedAs(r: g, g: g, b: g));
     }
     // The square, white, under one faint sun placed so the camera's centre ray is mirrored into it, where the highlight's
@@ -678,7 +683,7 @@ type resource PhysicalRun {
         Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
         m.roughnessMut() = roughness;
         Shared<Scene> s = new Scene.make();
-        Shared<Mesh> square = new Mesh.make(geometry: turningSquare(aside: false, onPixels: true), material: m);
+        Shared<Mesh> square = new Mesh.make(geometry: turningSquare(turning: Turning::Outward, onPixels: true), material: m);
         s.add(object: square);
         DynamicArray<float64> to = this.mirrored();
         Shared<DirectionalLight> faint = new DirectionalLight.make();
@@ -690,7 +695,7 @@ type resource PhysicalRun {
     // Where the ray through the centre texel, the camera not rolled, leaves the square as from a mirror, × 4.
     const fn DynamicArray<float64> mirrored() {
         DynamicArray<float64> at = onSquare(tx: WIDE / 2, ty: HIGH / 2, roll: 0.0);
-        DynamicArray<float64> n = turningNormal(aside: false, x: at[0], y: at[1]);
+        DynamicArray<float64> n = turningNormal(turning: Turning::Outward, x: at[0], y: at[1]);
         float64 vx = 0.3 - at[0];
         float64 vy = 0.2 - at[1];
         float64 vz = 3.5;
@@ -705,10 +710,10 @@ type resource PhysicalRun {
     // What the centre texel of `glinting` shows by r187's formulas, its roughness `roughness` and the geometry's.
     unsafe fn uint32 glint(float64 roughness) {
         DynamicArray<float64> at = onSquare(tx: WIDE / 2, ty: HIGH / 2, roll: 0.0);
-        DynamicArray<float64> n = turningNormal(aside: false, x: at[0], y: at[1]);
+        DynamicArray<float64> n = turningNormal(turning: Turning::Outward, x: at[0], y: at[1]);
         DynamicArray<float64> to = this.mirrored();
         Lighting lights = Lighting.make();
-        lights.surface(hex: 0xffffff, roughness: roughness + geometryRoughness(aside: false, roll: 0.0), metalness: 0.0);
+        lights.surface(hex: 0xffffff, roughness: roughness + geometryRoughness(turning: Turning::Outward, roll: 0.0), metalness: 0.0);
         lights.sun(x: to[0], y: to[1], z: to[2], hex: 0xffffff, intensity: GLINT);
         float64 c = lights.seen(table: this.table, c: 0, nx: n[0], ny: n[1], nz: n[2], px: at[0], py: at[1], pz: 0.5, ex: 0.3, ey: 0.2, ez: 4.0);
         return storedAs(r: c, g: c, b: c);
@@ -922,7 +927,7 @@ type resource PhysicalRun {
             this.found.add(name: "PhysicalLightingModel: the ambient's indirect diffuse matches r187's in float64 to 1/128 of a step, its multiple scattering among it",
                            why: this.centreIs(want: storedAs(r: 0.5, g: 0.5, b: 0.5)));
             this.roll(rad: ROLLED);
-            this.draw(s: this.squareWith(aside: false, look: new ShowView.make(point: true, flat: false)));
+            this.draw(s: this.squareWith(turning: Turning::Outward, look: new ShowView.make(point: true, flat: false)));
             this.next(to: 13);
         } else if (this.stage == 13) {
             if (!this.settled()) { return false; }
@@ -931,28 +936,28 @@ type resource PhysicalRun {
             float64 vy = 1.8 * cos(x: ROLLED) - 0.7 * sin(x: ROLLED);
             this.found.add(name: "cameraViewMatrix(): a point of the world is taken to the camera's view space, the camera moved and rolled",
                            why: this.centreIs(want: storedAs(r: vx * 0.1 + 0.5, g: vy * 0.1 + 0.5, b: 0.4)));
-            this.draw(s: this.squareWith(aside: false, look: new ShowView.make(point: false, flat: false)));
+            this.draw(s: this.squareWith(turning: Turning::Outward, look: new ShowView.make(point: false, flat: false)));
             this.next(to: 14);
         } else if (this.stage == 14) {
             if (!this.settled()) { return false; }
             this.found.add(name: "getGeometryRoughness: normals turning across the screen: their change along the view's x, from a pixel to the next, not along the world's axes",
-                           why: this.roughnessIs(aside: false, roll: ROLLED));
+                           why: this.roughnessIs(turning: Turning::Outward, roll: ROLLED));
             this.roll(rad: -ROLLED);
-            this.draw(s: this.squareWith(aside: false, look: new ShowView.make(point: false, flat: false)));
+            this.draw(s: this.squareWith(turning: Turning::Outward, look: new ShowView.make(point: false, flat: false)));
             this.next(to: 15);
         } else if (this.stage == 15) {
             if (!this.settled()) { return false; }
             this.found.add(name: "getGeometryRoughness: normals turning down the screen: their change along the view's y",
-                           why: this.roughnessIs(aside: false, roll: -ROLLED));
+                           why: this.roughnessIs(turning: Turning::Outward, roll: -ROLLED));
             this.roll(rad: 0.0);
-            this.draw(s: this.squareWith(aside: true, look: new ShowView.make(point: false, flat: false)));
+            this.draw(s: this.squareWith(turning: Turning::Aside, look: new ShowView.make(point: false, flat: false)));
             this.next(to: 16);
         } else if (this.stage == 16) {
             if (!this.settled()) { return false; }
             this.found.add(name: "getGeometryRoughness: normals turning towards the camera, across and down alike: their change along the view's z, the larger of the two and not their sum",
-                           why: this.roughnessIs(aside: true, roll: 0.0));
+                           why: this.roughnessIs(turning: Turning::Aside, roll: 0.0));
             this.roll(rad: ROLLED);
-            this.draw(s: this.squareWith(aside: false, look: new ShowView.make(point: false, flat: true)));
+            this.draw(s: this.squareWith(turning: Turning::Outward, look: new ShowView.make(point: false, flat: true)));
             this.next(to: 17);
         } else if (this.stage == 17) {
             if (!this.settled()) { return false; }
@@ -971,13 +976,13 @@ type resource PhysicalRun {
             if (!this.settled()) { return false; }
             this.found.add(name: "MeshStandardMaterial: roughness 0.1 on turning normals: the geometry's roughness added to it",
                            why: this.centreIs(want: this.glint(roughness: 0.1)));
-            this.roll(rad: ROLLED + PI64);
-            this.draw(s: this.squareWith(aside: false, look: new ShowView.make(point: false, flat: false)));
+            this.roll(rad: ROLLED);
+            this.draw(s: this.squareWith(turning: Turning::Inward, look: new ShowView.make(point: false, flat: false)));
             this.next(to: 20);
         } else if (this.stage == 20) {
             if (!this.settled()) { return false; }
-            this.found.add(name: "getGeometryRoughness: normals turning the other way across the screen: their change along the view's x, whatever its sign",
-                           why: this.roughnessIs(aside: false, roll: ROLLED + PI64));
+            this.found.add(name: "getGeometryRoughness: normals turning inward across the screen, as a hollow's: their change along the view's x, whatever its sign",
+                           why: this.roughnessIs(turning: Turning::Inward, roll: ROLLED));
             DeviceErrors errs = this.device.takeErrors();
             isize nerr = errs.reports().length();
             string firstError = nerr > 0 ? errs.reports()[0].message() : "";

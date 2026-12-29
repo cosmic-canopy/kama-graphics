@@ -2977,9 +2977,9 @@ Firefox's WebGPU does.
   and settings. Then, on each leg's GPU, a square whose vertices' normals and tangents turn across it and are of no one
   length, each centre texel within a step of the normal worked in float64 at the exact point its ray meets:
   - `normalMap`'s normal on tangents of either w, on a mirrored mesh, on a back face under each side, scaled, shaded
-    flat on either face, and set again after a render; by the estimate at either coordinate set, on a mirrored mesh, on
-    a back face under each side, shaded flat, with tangents and no normals, scaled, and where the coordinates do not
-    change;
+    flat on either face, and set again after a render; by the estimate at each of three coordinate sets, on a mirrored
+    mesh, on a back face under each side, shaded flat, with tangents and no normals, scaled, and where the coordinates
+    do not change;
   - `MeshStandardMaterial` lit by a sun, held to r187's formulas at that normal: its map on tangents and on none,
     scaled, on another set, its texture turned, mirrored and stretched, its rows flipped and not, glTF's way; its
     `normalNode`; and both cleared, over tangents it then does not take. The frames raise no WebGPU error.

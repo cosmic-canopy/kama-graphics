@@ -3095,12 +3095,14 @@ Firefox's WebGPU does.
     record goes up, and it shows the move; the frame after, its previous matrix is its world, one record goes up once
     more, and it shows none; then it uploads nothing;
   - two moves in one frame keep the frame's first matrix, upload once, and show the frame's whole move; a move and a
-    `teleport()` upload once and show none, and leave nothing to settle;
+    `teleport()` upload once and show none, and leave nothing to settle; moved in two frames running, the second keeps
+    the first's matrix;
   - a move into the next cell, x = −63.5 in cell (1, 0, 0), re-expresses the previous matrix there, uploads once, draws
     it at x = 0.5 and shows only its true move;
   - an instance in cell (1, 0, 0) at x = −64 draws the same frame, byte for byte, as one in the origin's cell at x = 0;
     the same matrix in another cell uploads the record;
-  - a dropped instance is no object and draws nothing; one made in the record it left shows no motion at its first place,
+  - a dropped instance is no object and draws nothing; one made in the record it left is at the identity in the origin's
+    cell until it is placed, and shows no motion at its first place,
     one never placed is drawn at the identity beside it, the flat scene holds the two, and each record goes up;
   - its material, its geometry (48 triangles a pass) and its own way written through the instance take effect at the
     next render and upload no record;
@@ -3192,8 +3194,8 @@ Firefox's WebGPU does.
     geometry, material or way, and kept from culling. The two frames are the same, byte for byte, and the draws,
     triangles and instances left out are those worked out from what each was given;
   - fifty instances one draw a pass, and fifty with their own fifty; each change out of a group and back; one dropped,
-    the last of a draw, and one made in a dropped one's record; a group with none in view not drawn; nine cells in one
-    draw; a `Scene`'s meshes;
+    the last of a draw, and one made in a dropped one's record, a mirrored one's too; a group with none in view not
+    drawn; nine cells in one draw; a `Scene`'s meshes;
   - two views, each its own instances, and two renderers of one scene, whichever draws first after a change;
   - a material and a geometry changed in place, its bounds with it; a program's own geometry handing over other buffers;
     and a geometry and a material let go before any render once nothing draws them;

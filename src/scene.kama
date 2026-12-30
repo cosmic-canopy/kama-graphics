@@ -37,20 +37,14 @@ import {
     std::math::pow, std::math::log2, std::memory::sameObject, std::memory::replace,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage,
     Euler, EulerOrder, Geometry, BufferGeometry, Material, MaterialGpu, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
-    MemoryKind, MemoryUse, GpuMemory, Box3,
+    MemoryKind, MemoryUse, GpuMemory, Box3, ObjectRecord,
 };
 export { putMatrix, Object3D, NodePart, Walk, Scene, Group, Mesh, InstancedMesh, PerspectiveCamera, DirectionalLight, LightAim, AmbientLight,
          ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Background, Instance, LightKind,
          LightInstance, View, ViewClear, ViewDrawn, ViewRect };
 
-// An object's record, as WGSL's `Object` reads it (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's settled
-// record): its world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64, for motion vectors;
-// its normal matrix, a mat3x3f at 128, whose three columns take 16 bytes each (GFX-1's part 3, its second part's
-// question 1), its instance's own colour's red, green and blue in the 4 bytes after them, an f32 each (2026-12-29); its
-// cell, a vec3i at 176; and its flags, a u32 at 188.
-comptime isize RECORD_BYTES = 192;
-// A record's flag: its world matrix's 3x3 has a negative determinant, found when it is written.
-comptime uint32 MIRRORED = 1;
+// The bytes of an instance's record, `ObjectRecord`, whose layout src/object_record.kama gives.
+comptime isize RECORD_BYTES = cast<isize>(sizeof(ObjectRecord));
 // The cell size of a `Scene`'s own flat scene, whose meshes all sit in the cell at the origin, so it moves nothing.
 comptime float32 SCENE_CELL = 64.0;
 
@@ -89,22 +83,6 @@ fn F32Mat3 normalMatrixOf(const ref F32Mat4 world) {
     F32Mat3 m = upperLeft(m: world);
     if (m.determinant() == 0.0) { return F32Mat3.fromCols(c0: F32Vec3.zero(), c1: F32Vec3.zero(), c2: F32Vec3.zero()); }
     return m.inverse().transpose();
-}
-
-// A record as WGSL's `Object` reads it: the world matrix, the previous frame's, the normal matrix's columns, each padded
-// to 16 bytes, the cell and the flags.
-fn void putRecord(ref DynamicArray<uint8> into, const ref F32Mat4 world, const ref F32Mat4 previous, const ref F32Mat3 normal,
-                  F32Vec3 colour, Cell cell, uint32 flags) {
-    putMatrix(into: ref into, m: world);
-    putMatrix(into: ref into, m: previous);
-    for (int32 c = 0; c < 3; c = c + 1) {
-        for (int32 r = 0; r < 3; r = r + 1) { putFloat(into: ref into, value: normal.get(c: c, r: r)); }
-        putFloat(into: ref into, value: c == 0 ? colour.x : c == 1 ? colour.y : colour.z);
-    }
-    putWord(into: ref into, bits: truncate<uint32>(cell.x));
-    putWord(into: ref into, bits: truncate<uint32>(cell.y));
-    putWord(into: ref into, bits: truncate<uint32>(cell.z));
-    putWord(into: ref into, bits: flags);
 }
 
 // Whether two matrices hold the same 16 floats, bit for bit: a write that changes nothing marks nothing, and a matrix
@@ -382,8 +360,12 @@ type resource TableGpu {
 //   of their own (src/groups). One changes group only when one of them changes, and a renderer finds a group's pipeline
 //   again only when it is another group, or when its material's graph or the renderer's samples changed, never each
 //   render.
-// - **The records reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and
-//   otherwise where they changed.
+// - **The records are kept as the GPU reads them** (kyoten's rendering.md § Decided, 2026-12-30): each is one typed
+//   value, `ObjectRecord`, written where it lies as its instance changes, so a render packs nothing and an instance's
+//   matrices are held once. Its cell and its mirroring are kept beside it too, in small arrays of their own, since every
+//   render reads those of instances and groups that did not change.
+// - **They reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and otherwise
+//   where they changed.
 // - **It holds its environment** (GFX-21's part 3, question 3, (A)): an ambient light, `ambientColor` and
 //   `ambientIntensity`, none by default, which lights every surface alike and adds to any `AmbientLight` of a `Scene`'s
 //   tree; and its `background`, what every view of it shows behind everything unless the view clears to its own, as
@@ -391,11 +373,9 @@ type resource TableGpu {
 //   is read at every render, so a change shows at the next.
 type resource FlatRenderScene {
     float32 edge;
-    DynamicArray<F32Mat4> worlds;
-    DynamicArray<F32Mat4> befores;   // each record's previous frame's matrix, within its cell
-    DynamicArray<F32Mat3> normals;   // each world matrix's normal matrix, made when it is written
-    DynamicArray<Cell> cells;
-    DynamicArray<bool> flips;     // each world matrix mirrored, found when it is written
+    DynamicArray<ObjectRecord> records;   // every record as the GPU holds it, written as an instance changes and sent as it lies
+    DynamicArray<Cell> cells;     // each record's cell again, which a view's test reads of every instance...
+    DynamicArray<bool> flips;     // ...and its mirroring, which a render reads of every group: neither walks the records
     DynamicArray<Optional<Shared<Geometry>>> geometries;
     DynamicArray<Optional<Shared<Material>>> materials;
     DynamicArray<Optional<WhileCompiling>> ways;   // each instance's own way while its pipelines compile, None the renderer's
@@ -418,8 +398,6 @@ type resource FlatRenderScene {
     uint64 frame = 0;             // the uploads made so far: the frame now being made
     int32 written = 0;            // the records the last upload wrote
     int32 placed = 0;             // ...and those of them it scattered
-    DynamicArray<uint8> packed;   // every record as the GPU holds it, the CPU's copy, which the whole buffer is written from
-    DynamicArray<uint8> one;      // a record being packed
     DynamicArray<uint8> outgoing; // the scatter's one write: the count, the slots, then the records
     bool rewrite = true;          // the GPU's copy is to be written whole
     Optional<TableGpu> gpu = Optional::None;
@@ -438,9 +416,7 @@ type resource FlatRenderScene {
 
     public ctor make(float32 cellSize) {
         this.edge = cellSize;
-        this.worlds = DynamicArray.empty();
-        this.befores = DynamicArray.empty();
-        this.normals = DynamicArray.empty();
+        this.records = DynamicArray.empty();
         this.cells = DynamicArray.empty();
         this.flips = DynamicArray.empty();
         this.geometries = DynamicArray.empty();
@@ -462,8 +438,6 @@ type resource FlatRenderScene {
         this.free = DynamicArray.empty();
         this.dirty = DynamicArray.empty();
         this.moving = DynamicArray.empty();
-        this.packed = DynamicArray.empty();
-        this.one = DynamicArray.empty();
         this.outgoing = DynamicArray.empty();
         Shared<LightTable> l = new LightTable.make();
         this.lighting = give l;
@@ -472,7 +446,7 @@ type resource FlatRenderScene {
     // A cell's edge, in world units.
     public const fn float32 cellSize() { return this.edge; }
     // How many instances it holds.
-    public const fn isize instanceCount() { return this.worlds.length() - this.free.length(); }
+    public const fn isize instanceCount() { return this.records.length() - this.free.length(); }
 
     // Its ambient light's colour, written in sRGB and held linear, as every colour is: white by default.
     public const fn Color ambientColor() { return this.ambientTint; }
@@ -489,9 +463,7 @@ type resource FlatRenderScene {
         Optional<isize> reused = this.free.pop();
         isize slot = match (reused) { case Some(value: s): s; case None: -1; };
         if (slot < 0) {
-            this.worlds.add(item: F32Mat4.identity());
-            this.befores.add(item: F32Mat4.identity());
-            this.normals.add(item: F32Mat3.identity());
+            this.records.add(item: ObjectRecord.identity());
             this.cells.add(item: Cell.origin());
             this.flips.add(item: false);
             this.geometries.add(item: Optional::None);
@@ -504,11 +476,9 @@ type resource FlatRenderScene {
             this.marked.add(item: false);
             this.inMotion.add(item: false);
             this.movedAt.add(item: 0);
-            slot = this.worlds.length() - 1;
+            slot = this.records.length() - 1;
         } else {
-            this.worlds[slot] = F32Mat4.identity();
-            this.befores[slot] = F32Mat4.identity();
-            this.normals[slot] = F32Mat3.identity();
+            this.records[slot] = ObjectRecord.identity();
             this.cells[slot] = Cell.origin();
             this.flips[slot] = false;
             this.shown[slot] = false;
@@ -546,11 +516,11 @@ type resource FlatRenderScene {
     unsafe fn void placeAt(isize slot, F32Mat4 world, Cell cell) {
         Cell held = this.cells[slot];
         bool sameCell = held.equals(other: cell);
-        if (sameCell && sameBits(a: this.worlds[slot], b: world)) { return; }
+        if (sameCell && this.records[slot].isAt(m: world)) { return; }
         if (this.shown[slot]) {
             // the first move of this frame keeps the matrix it moved from
             if (this.movedAt[slot] != this.frame + 1) {
-                this.befores[slot] = this.worlds[slot];
+                this.records[slot].settle();
                 this.movedAt[slot] = this.frame + 1;
                 if (!this.inMotion[slot]) {
                     this.inMotion[slot] = true;
@@ -558,18 +528,21 @@ type resource FlatRenderScene {
                 }
             }
             if (!sameCell) {
-                this.befores[slot] = shifted(m: this.befores[slot], by: cellOffset(from: held, to: cell, edge: this.edge));
+                F32Mat4 before = this.records[slot].previous();
+                this.records[slot].setPrevious(m: shifted(m: before, by: cellOffset(from: held, to: cell, edge: this.edge)));
             }
         } else {
-            this.befores[slot] = world;
+            this.records[slot].setPrevious(m: world);
         }
-        this.worlds[slot] = world;
+        this.records[slot].setWorld(m: world);
+        this.records[slot].setCell(cell: cell);
+        this.records[slot].setNormal(m: normalMatrixOf(world: world));
         this.cells[slot] = cell;
-        this.normals[slot] = normalMatrixOf(world: world);
         F32Mat3 turn = upperLeft(m: world);
         bool mirrored = turn.determinant() < 0.0;
         if (mirrored != this.flips[slot]) {
             this.flips[slot] = mirrored;
+            this.records[slot].setMirrored(on: mirrored);
             this.regroup(slot: slot);
         }
         this.rebox(slot: slot);
@@ -587,7 +560,7 @@ type resource FlatRenderScene {
         if (group < 0) { return; }
         SlotBox shape = this.groupBoxes[group];
         if (!shape.tested || !this.culls[slot]) { this.boxes[slot] = SlotBox.none(); return; }
-        F32Mat4 m = this.worlds[slot];
+        F32Mat4 m = this.records[slot].world();
         float64 sx = cast<float64>(shape.center.x);
         float64 sy = cast<float64>(shape.center.y);
         float64 sz = cast<float64>(shape.center.z);
@@ -750,8 +723,8 @@ type resource FlatRenderScene {
     }
 
     unsafe fn void teleportAt(isize slot) {
-        if (sameBits(a: this.befores[slot], b: this.worlds[slot])) { return; }
-        this.befores[slot] = this.worlds[slot];
+        if (this.records[slot].settled()) { return; }
+        this.records[slot].settle();
         this.mark(slot: slot);
     }
     unsafe fn void setGeometryAt(isize slot, Shared<Geometry> geometry) {
@@ -789,18 +762,19 @@ type resource FlatRenderScene {
         if (sameColour(a: held, b: color)) { return; }
         if (held.isSome() != color.isSome()) { this.regroup(slot: slot); }
         this.colours[slot] = color;
+        this.records[slot].setColor(rgb: heldColour(of: color));
         this.mark(slot: slot);
     }
 
-    const fn F32Mat4 worldAt(isize slot) { return this.worlds[slot]; }
-    const fn F32Mat4 previousAt(isize slot) { return this.befores[slot]; }
+    const fn F32Mat4 worldAt(isize slot) { return this.records[slot].world(); }
+    const fn F32Mat4 previousAt(isize slot) { return this.records[slot].previous(); }
     const fn Cell cellAt(isize slot) { return this.cells[slot]; }
     // The way of the instance in `slot` while its pipelines compile: its own, or `None`, the renderer's.
     const fn Optional<WhileCompiling> wayAt(isize slot) { return this.ways[slot]; }
     const fn bool cullAt(isize slot) { return this.culls[slot]; }
     const fn Optional<Color> colorAt(isize slot) { return this.colours[slot]; }
     const fn bool live(isize slot) { return this.geometries[slot].isSome(); }
-    const fn isize liveCount() { return this.worlds.length() - this.free.length(); }
+    const fn isize liveCount() { return this.records.length() - this.free.length(); }
     unsafe fn Shared<Geometry> geometryAt(isize slot) {
         return match (this.geometries[slot]) { case Some(value: g): copy g; case None: { panic(msg: "no geometry in a free slot"); } };
     }
@@ -849,14 +823,14 @@ type resource FlatRenderScene {
                 continue;
             }
             this.inMotion[s] = false;
-            if (!sameBits(a: this.befores[s], b: this.worlds[s])) {
-                this.befores[s] = this.worlds[s];
+            if (!this.records[s].settled()) {
+                this.records[s].settle();
                 this.mark(slot: s);
             }
         }
         while (this.moving.length() > kept) { Optional<isize> gone = this.moving.pop(); }
 
-        isize need = this.worlds.length() < 64 ? 64 : this.worlds.length();
+        isize need = this.records.length() < 64 ? 64 : this.records.length();
         bool fresh = match (this.gpu) {
             case Some(value: g): g.on() != device.raw() || g.room() < need;
             case None: true;
@@ -872,25 +846,16 @@ type resource FlatRenderScene {
             this.rewrite = true;
         }
         Buffer target = match (this.gpu) { case Some(value: g): g.records(); case None: { panic(msg: "the records were just made"); } };
-        // each changed record packed into the CPU's copy, grown to every slot; a slot is changed from the frame it is
-        // taken, so every other is as the GPU last held it
-        isize count = this.worlds.length();
-        while (this.packed.length() < count * RECORD_BYTES) { this.packed.add(item: 0); }
-        for (isize i = 0; i < this.dirty.length(); i = i + 1) {
-            isize s = this.dirty[i];
-            this.one.clear();
-            putRecord(into: ref this.one, world: this.worlds[s], previous: this.befores[s], normal: this.normals[s], colour: heldColour(of: this.colours[s]),
-                      cell: this.cells[s], flags: this.flips[s] ? MIRRORED : 0);
-            borrow this.packed.viewMut() as all { all.slice(from: s * RECORD_BYTES, count: RECORD_BYTES).copyFrom(source: this.one.view()); }
-            this.shown[s] = true;
-        }
+        // from here on a changed record is one the GPU has held, so its next move shows motion
+        isize count = this.records.length();
+        for (isize i = 0; i < this.dirty.length(); i = i + 1) { this.shown[this.dirty[i]] = true; }
         isize changed = this.dirty.length();
         // above the share, strictly, as Bevy's test is; a share that is not a number never is
         bool above = cast<float64>(changed) > cast<float64>(share) * cast<float64>(count);
         this.placed = 0;
         if (this.rewrite || (changed > 0 && (above || !scatters))) {
             if (count > 0) {
-                queue.writeBuffer(buffer: target, offset: 0, data: this.packed.slice(from: 0, count: count * RECORD_BYTES));
+                borrow this.records.view() as all { queue.writeBuffer(buffer: target, offset: 0, data: all.bytes()); }
             }
             this.written = cast<int32>(count);
         } else if (changed > 0) {
@@ -898,7 +863,8 @@ type resource FlatRenderScene {
             putWord(into: ref this.outgoing, bits: cast<uint32>(changed));
             for (isize i = 0; i < changed; i = i + 1) { putWord(into: ref this.outgoing, bits: cast<uint32>(this.dirty[i])); }
             for (isize i = 0; i < changed; i = i + 1) {
-                this.outgoing.addAll(items: this.packed.slice(from: this.dirty[i] * RECORD_BYTES, count: RECORD_BYTES));
+                isize s = this.dirty[i];
+                borrow this.records.view() as all { this.outgoing.addAll(items: all.slice(from: s, count: 1).bytes()); }
             }
             Buffer write = match (this.gpu) {
                 case Some(value: g): g.outgoingFor(device: ref device, bytes: this.outgoing.length(), memory: ref memory);

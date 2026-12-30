@@ -1,0 +1,256 @@
+// An instance's record as the GPU reads it, `ObjectRecord` (GFX-2's third part; kyoten's rendering.md § Decided,
+// 2026-12-30): the 192 bytes it hands out are WGSL's `Object`, held against a packer that writes each number a byte at
+// a time at the offsets SPEC gives, which is how the library itself wrote a record until it was a typed value.
+//
+// - **Each field alone,** a number no other field holds, so one written in another's place shows, and by name.
+// - **Whole records:** one at the identity, one moved, one mirrored, one with a colour of its own, ones in cells far
+//   from the origin on either side of it, and 200 of random numbers, a not-a-number and both infinities among them.
+// - **What is read back** is what was written, bit for bit: the scene compares a matrix it is handed with the record's.
+// - **A run of records** is its records' bytes, one after another with nothing between them, which is how they go up.
+
+import {
+    std::collections::DynamicArray, std::collections::ConstView,
+    std::math::F32Vec3, std::math::F32Vec4, std::math::F32Mat3, std::math::F32Mat4,
+    graphics::ObjectRecord, graphics::Cell,
+    Verdicts,
+};
+export { recordCases };
+
+comptime isize BYTES = 192;
+comptime isize RANDOM = 200;
+
+// ---- the reference: a byte at a time, little-endian ----
+
+fn void word(ref DynamicArray<uint8> into, uint32 bits) {
+    into.add(item: truncate<uint8>(bits));
+    into.add(item: truncate<uint8>(bits >> 8));
+    into.add(item: truncate<uint8>(bits >> 16));
+    into.add(item: truncate<uint8>(bits >> 24));
+}
+fn void number(ref DynamicArray<uint8> into, float32 value) { word(into: ref into, bits: bitcast<uint32>(value)); }
+fn void matrix(ref DynamicArray<uint8> into, const ref F32Mat4 m) {
+    for (int32 c = 0; c < 4; c = c + 1) {
+        for (int32 r = 0; r < 4; r = r + 1) { number(into: ref into, value: m.get(c: c, r: r)); }
+    }
+}
+
+// What a record is made of, and its 192 bytes as the shader reads them.
+type value Parts {
+    public F32Mat4 world;
+    public F32Mat4 previous;
+    public F32Mat3 normal;
+    public F32Vec3 color;
+    public Cell cell;
+    public bool mirrored;
+
+    public ctor still() {
+        this.world = F32Mat4.identity();
+        this.previous = F32Mat4.identity();
+        this.normal = F32Mat3.identity();
+        this.color = F32Vec3.zero();
+        this.cell = Cell.origin();
+        this.mirrored = false;
+    }
+    public const fn DynamicArray<uint8> reference() {
+        DynamicArray<uint8> b = DynamicArray.empty();
+        matrix(into: ref b, m: this.world);
+        matrix(into: ref b, m: this.previous);
+        for (int32 c = 0; c < 3; c = c + 1) {
+            for (int32 r = 0; r < 3; r = r + 1) { number(into: ref b, value: this.normal.get(c: c, r: r)); }
+            number(into: ref b, value: c == 0 ? this.color.x : c == 1 ? this.color.y : this.color.z);
+        }
+        word(into: ref b, bits: truncate<uint32>(this.cell.x));
+        word(into: ref b, bits: truncate<uint32>(this.cell.y));
+        word(into: ref b, bits: truncate<uint32>(this.cell.z));
+        word(into: ref b, bits: this.mirrored ? 1 : 0);
+        return b;
+    }
+    // The library's record of the same.
+    public const fn ObjectRecord record() {
+        ObjectRecord r = ObjectRecord.identity();
+        r.setWorld(m: this.world);
+        r.setPrevious(m: this.previous);
+        r.setNormal(m: this.normal);
+        r.setColor(rgb: this.color);
+        r.setCell(cell: this.cell);
+        r.setMirrored(on: this.mirrored);
+        return r;
+    }
+}
+
+// "" where `got` is `want`, byte for byte.
+fn string sameBytes(ConstView<uint8> got, const ref DynamicArray<uint8> want) {
+    isize has = got.length();
+    isize wants = want.length();
+    if (has != wants) { return "${has} bytes, where ${wants}; "; }
+    for (isize i = 0; i < wants; i = i + 1) {
+        uint8 a = got[i];
+        uint8 b = want[i];
+        if (a != b) { return "byte ${i} is ${a}, where ${b}; "; }
+    }
+    return "";
+}
+
+fn string recordIs(const ref Parts parts) {
+    ObjectRecord r = parts.record();
+    DynamicArray<uint8> want = parts.reference();
+    return sameBytes(got: r.bytes(), want: want);
+}
+
+// "" where `got` holds `want`'s 16 floats, bit for bit.
+fn string sameMatrix(string what, const ref F32Mat4 got, const ref F32Mat4 want) {
+    for (int32 c = 0; c < 4; c = c + 1) {
+        for (int32 r = 0; r < 4; r = r + 1) {
+            if (bitcast<uint32>(got.get(c: c, r: r)) != bitcast<uint32>(want.get(c: c, r: r))) {
+                return "${what} differs at column ${c}, row ${r}; ";
+            }
+        }
+    }
+    return "";
+}
+
+// A matrix whose element at column c, row r is `from` + 4 c + r.
+fn F32Mat4 counted(float32 from) {
+    return F32Mat4.fromCols(c0: F32Vec4.of(x: from, y: from + 1.0, z: from + 2.0, w: from + 3.0),
+                            c1: F32Vec4.of(x: from + 4.0, y: from + 5.0, z: from + 6.0, w: from + 7.0),
+                            c2: F32Vec4.of(x: from + 8.0, y: from + 9.0, z: from + 10.0, w: from + 11.0),
+                            c3: F32Vec4.of(x: from + 12.0, y: from + 13.0, z: from + 14.0, w: from + 15.0));
+}
+
+// The same numbers on every run: xorshift32, its bits a float32's, so a not-a-number, an infinity and a subnormal come.
+type value Bits {
+    uint32 state;
+    public ctor from(uint32 seed) { this.state = seed; }
+    public fn uint32 next() {
+        uint32 s = this.state;
+        s = s ^ (s << 13);
+        s = s ^ (s >> 17);
+        s = s ^ (s << 5);
+        this.state = s;
+        return s;
+    }
+    public fn float32 any() { uint32 b = this.next(); return bitcast<float32>(b); }
+    public fn F32Vec4 four() {
+        float32 x = this.any(); float32 y = this.any(); float32 z = this.any(); float32 w = this.any();
+        return F32Vec4.of(x: x, y: y, z: z, w: w);
+    }
+    public fn F32Vec3 three() {
+        float32 x = this.any(); float32 y = this.any(); float32 z = this.any();
+        return F32Vec3.of(x: x, y: y, z: z);
+    }
+    public fn F32Mat4 matrix() {
+        F32Vec4 a = this.four(); F32Vec4 b = this.four(); F32Vec4 c = this.four(); F32Vec4 d = this.four();
+        return F32Mat4.fromCols(c0: a, c1: b, c2: c, c3: d);
+    }
+    public fn Parts parts() {
+        Parts p = Parts.still();
+        p.world = this.matrix();
+        p.previous = this.matrix();
+        F32Vec3 a = this.three(); F32Vec3 b = this.three(); F32Vec3 c = this.three();
+        p.normal = F32Mat3.fromCols(c0: a, c1: b, c2: c);
+        p.color = this.three();
+        uint32 x = this.next(); uint32 y = this.next(); uint32 z = this.next();
+        p.cell = Cell.of(x: bitcast<int32>(x), y: bitcast<int32>(y), z: bitcast<int32>(z));
+        p.mirrored = (this.next() & 1) == 1;
+        return p;
+    }
+}
+
+fn void recordCases(ref Verdicts found) {
+    Parts still = Parts.still();
+    found.add(name: "record: one at the identity is the shader's 192 bytes", why: recordIs(parts: still));
+
+    Parts one = Parts.still();
+    one.world = counted(from: 1.0);
+    found.add(name: "record: the world matrix is at 0, column by column", why: recordIs(parts: one));
+    one = Parts.still();
+    one.previous = counted(from: 21.0);
+    found.add(name: "record: the previous frame's is at 64", why: recordIs(parts: one));
+    one = Parts.still();
+    one.normal = F32Mat3.fromCols(c0: F32Vec3.of(x: 41.0, y: 42.0, z: 43.0), c1: F32Vec3.of(x: 44.0, y: 45.0, z: 46.0),
+                                  c2: F32Vec3.of(x: 47.0, y: 48.0, z: 49.0));
+    found.add(name: "record: the normal matrix is at 128, 16 bytes a column", why: recordIs(parts: one));
+    one = Parts.still();
+    one.color = F32Vec3.of(x: 51.0, y: 52.0, z: 53.0);
+    found.add(name: "record: a colour's red, green and blue are after the normal matrix's three columns", why: recordIs(parts: one));
+    one = Parts.still();
+    one.cell = Cell.of(x: 61, y: 62, z: 63);
+    found.add(name: "record: the cell is at 176", why: recordIs(parts: one));
+    one = Parts.still();
+    one.mirrored = true;
+    found.add(name: "record: the flags are at 188, bit 0 the mirroring", why: recordIs(parts: one));
+
+    Parts moved = Parts.still();
+    moved.world = F32Mat4.translation(t: F32Vec3.of(x: 3.0, y: -2.0, z: 0.5));
+    moved.previous = F32Mat4.translation(t: F32Vec3.of(x: 2.5, y: -2.0, z: 0.5));
+    found.add(name: "record: one moved holds where it is and where it was", why: recordIs(parts: moved));
+    Parts far = copy moved;
+    far.cell = Cell.of(x: 2147483647, y: -2147483648, z: -1);
+    found.add(name: "record: one in the farthest cells, on either side of the origin", why: recordIs(parts: far));
+
+    string random = "";
+    string read = "";
+    Bits bits = Bits.from(seed: 20261230);
+    for (isize i = 0; i < RANDOM; i = i + 1) {
+        Parts p = bits.parts();
+        if (random.isEmpty()) {
+            string why = recordIs(parts: p);
+            if (!why.isEmpty()) { random = "record ${i}: ${why}"; }
+        }
+        if (read.isEmpty()) {
+            ObjectRecord r = p.record();
+            string why = sameMatrix(what: "its world", got: r.world(), want: p.world)
+                       + sameMatrix(what: "its previous", got: r.previous(), want: p.previous)
+                       + (r.mirrored() == p.mirrored ? "" : "its mirroring differs; ")
+                       + (r.isAt(m: p.world) ? "" : "it is not at the matrix it was given; ")
+                       + (r.isAt(m: p.previous) ? "it is at a matrix it was not given; " : "")
+                       + (r.settled() ? "it is settled, its two matrices differing; " : "");
+            r.settle();
+            why = why + sameMatrix(what: "its previous, settled,", got: r.previous(), want: p.world)
+                + sameMatrix(what: "its world, settled,", got: r.world(), want: p.world)
+                + (r.settled() ? "" : "it is not settled once it is; ");
+            if (!why.isEmpty()) { read = "record ${i}: ${why}"; }
+        }
+    }
+    found.add(name: "record: ${RANDOM} of random numbers, each the shader's bytes", why: give random);
+    found.add(name: "record: what is read back is what was written, bit for bit, and settling makes the previous matrix the world", why: give read);
+
+    // each of a matrix's 16 numbers changed alone, by its last bit, is another matrix
+    string bitwise = "";
+    for (isize i = 0; i < 16; i = i + 1) {
+        InlineArray<float32>#(16) n = [0.5; 16];
+        ObjectRecord r = ObjectRecord.identity();
+        r.setWorld(m: columns(n: n));
+        r.settle();
+        n[i] = 0.50000006;
+        F32Mat4 other = columns(n: n);
+        if (r.isAt(m: other)) { bitwise = "${bitwise}number ${i} is not compared; "; }
+        r.setPrevious(m: other);
+        if (r.settled()) { bitwise = "${bitwise}number ${i} is not compared as it settles; "; }
+    }
+    ObjectRecord zero = ObjectRecord.identity();
+    InlineArray<float32>#(16) zeros = [0.0; 16];
+    zero.setWorld(m: columns(n: zeros));
+    zeros[5] = -0.0;
+    if (zero.isAt(m: columns(n: zeros))) { bitwise = "${bitwise}0 and -0 are the same; "; }
+    found.add(name: "record: two matrices are the same only where all 16 numbers are, bit for bit", why: give bitwise);
+
+    // a run of them, as the scene sends it
+    DynamicArray<ObjectRecord> run = DynamicArray.empty();
+    DynamicArray<uint8> want = DynamicArray.empty();
+    for (isize i = 0; i < 5; i = i + 1) {
+        Parts p = bits.parts();
+        run.add(item: p.record());
+        DynamicArray<uint8> b = p.reference();
+        want.addAll(items: b.view());
+    }
+    string whole = "";
+    borrow run.view() as v { whole = sameBytes(got: v.bytes(), want: want); }
+    found.add(name: "record: a run of them is their bytes, one after another", why: give whole);
+}
+
+// A matrix of 16 numbers, column by column.
+fn F32Mat4 columns(const ref InlineArray<float32>#(16) n) {
+    return F32Mat4.fromCols(c0: F32Vec4.of(x: n[0], y: n[1], z: n[2], w: n[3]), c1: F32Vec4.of(x: n[4], y: n[5], z: n[6], w: n[7]),
+                            c2: F32Vec4.of(x: n[8], y: n[9], z: n[10], w: n[11]), c3: F32Vec4.of(x: n[12], y: n[13], z: n[14], w: n[15]));
+}

@@ -1,0 +1,109 @@
+// An instance's record, as the GPU reads it, 192 bytes (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's settled
+// record, and 2026-12-30, the record the scene's own copy).
+//
+// - **It is laid out as WGSL's `Object`** (src/node_builder.kama), field by field, so an array of them goes to the GPU
+//   as it lies: `@generate(BytesViewable)` proves that every one of its bytes is a field's, and the C compiler holds
+//   each field to its place on the target being built.
+// - **Its matrices are 16 floats each and not `F32Mat4`s,** since std::math's matrices do not declare that proof
+//   (kyoten's KAMA_GAPS, KY-108): `setWorld` and `world` copy one across.
+//
+// It is exported for the tests, as the scatter's shader is: a program places an `Instance`.
+
+import {
+    std::collections::ConstView,
+    std::math::F32Vec3, std::math::F32Vec4, std::math::F32Mat3, std::math::F32Mat4,
+    Cell,
+};
+export { ObjectRecord };
+
+// A record's flag: its world matrix's 3x3 has a negative determinant, found when it is written.
+comptime uint32 MIRRORED = 1;
+
+// `m`'s 16 floats into `into`, column by column.
+fn void copied(ref InlineArray<float32>#(16) into, const ref F32Mat4 m) {
+    F32Vec4 a = m.cols[0];
+    F32Vec4 b = m.cols[1];
+    F32Vec4 c = m.cols[2];
+    F32Vec4 d = m.cols[3];
+    into[0] = a.x;  into[1] = a.y;  into[2] = a.z;  into[3] = a.w;
+    into[4] = b.x;  into[5] = b.y;  into[6] = b.z;  into[7] = b.w;
+    into[8] = c.x;  into[9] = c.y;  into[10] = c.z; into[11] = c.w;
+    into[12] = d.x; into[13] = d.y; into[14] = d.z; into[15] = d.w;
+}
+
+fn F32Mat4 asMatrix(const ref InlineArray<float32>#(16) n) {
+    return F32Mat4.fromCols(c0: F32Vec4.of(x: n[0], y: n[1], z: n[2], w: n[3]), c1: F32Vec4.of(x: n[4], y: n[5], z: n[6], w: n[7]),
+                            c2: F32Vec4.of(x: n[8], y: n[9], z: n[10], w: n[11]), c3: F32Vec4.of(x: n[12], y: n[13], z: n[14], w: n[15]));
+}
+
+@generate(BytesViewable)
+type value ObjectRecord {
+    InlineArray<float32>#(16) placed;    // at 0: its world matrix within its cell, a mat4x4f
+    InlineArray<float32>#(16) before;    // at 64: the previous frame's, a mat4x4f, for motion vectors
+    // at 128: its normal matrix, a mat3x3f, whose three columns take 16 bytes each, and in the 4 left after each, its
+    // instance's own colour's red, green and blue
+    InlineArray<float32>#(12) turned;
+    int32 cellX;                         // at 176: its cell, a vec3i
+    int32 cellY;
+    int32 cellZ;
+    uint32 flags;                        // at 188
+
+    // At the identity in the cell at the origin, with no colour of its own.
+    public ctor identity() {
+        this.placed = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0];
+        this.before = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0,  0.0, 0.0, 0.0, 1.0];
+        this.turned = [1.0, 0.0, 0.0, 0.0,  0.0, 1.0, 0.0, 0.0,  0.0, 0.0, 1.0, 0.0];
+        this.cellX = 0;
+        this.cellY = 0;
+        this.cellZ = 0;
+        this.flags = 0;
+    }
+
+    public const fn F32Mat4 world() { return asMatrix(n: this.placed); }
+    public const fn F32Mat4 previous() { return asMatrix(n: this.before); }
+    public const fn bool mirrored() { return (this.flags & MIRRORED) != 0; }
+
+    public fn void setWorld(const ref F32Mat4 m) { copied(into: ref this.placed, m: m); }
+    public fn void setPrevious(const ref F32Mat4 m) { copied(into: ref this.before, m: m); }
+    // Its previous matrix made its world, so it shows no motion.
+    public fn void settle() { this.before = this.placed; }
+    public fn void setNormal(const ref F32Mat3 m) {
+        F32Vec3 a = m.cols[0];
+        F32Vec3 b = m.cols[1];
+        F32Vec3 c = m.cols[2];
+        this.turned[0] = a.x; this.turned[1] = a.y; this.turned[2] = a.z;
+        this.turned[4] = b.x; this.turned[5] = b.y; this.turned[6] = b.z;
+        this.turned[8] = c.x; this.turned[9] = c.y; this.turned[10] = c.z;
+    }
+    // Its own colour, linear, 0 for none.
+    public fn void setColor(F32Vec3 rgb) {
+        this.turned[3] = rgb.x;
+        this.turned[7] = rgb.y;
+        this.turned[11] = rgb.z;
+    }
+    public fn void setCell(Cell cell) {
+        this.cellX = cell.x;
+        this.cellY = cell.y;
+        this.cellZ = cell.z;
+    }
+    public fn void setMirrored(bool on) { this.flags = on ? MIRRORED : 0; }
+
+    // Whether its world matrix is `m`, and whether its previous one is its world, each bit for bit: a write that
+    // changes nothing marks nothing, and a matrix holding a not-a-number is never equal to itself under `==`.
+    public const fn bool isAt(const ref F32Mat4 m) {
+        for (int32 c = 0; c < 4; c = c + 1) {
+            F32Vec4 col = m.cols[c];
+            if (bitcast<uint32>(this.placed[c * 4]) != bitcast<uint32>(col.x) || bitcast<uint32>(this.placed[c * 4 + 1]) != bitcast<uint32>(col.y)
+                || bitcast<uint32>(this.placed[c * 4 + 2]) != bitcast<uint32>(col.z) || bitcast<uint32>(this.placed[c * 4 + 3]) != bitcast<uint32>(col.w)) {
+                return false;
+            }
+        }
+        return true;
+    }
+    public const fn bool settled() {
+        for (int32 i = 0; i < 16; i = i + 1) {
+            if (bitcast<uint32>(this.placed[i]) != bitcast<uint32>(this.before[i])) { return false; }
+        }
+        return true;
+    }
+}

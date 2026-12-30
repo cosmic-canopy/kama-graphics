@@ -592,8 +592,12 @@ beside the tree's meshes, and its lights; a view draws any flat scene (§ Views)
     renderer's clear colour, as three.js's `scene.background` of null does; or `Color(color:)`, opaque, the scene's
     light, so scaled by each view's exposure as every material's light is. GFX-3's HDR background and GFX-12's sky join
     as cases of their own, and every view of the scene draws them with no wiring a view.
-- **The records reach the GPU as one storage buffer,** the CPU keeping a copy of every record, as Bevy keeps its values
-  (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's question 2, (A), and its part 4):
+- **The scene keeps each record as the GPU reads it, and no other copy of its matrices** (kyoten's rendering.md §
+  Decided, 2026-12-30): a typed value of 192 bytes, written where it lies as its instance is placed or coloured, so a
+  render packs nothing and sends the records as they are, as Bevy keeps its `MeshInputUniform`s and three.js an
+  `InstancedMesh`'s `instanceMatrix`. `world()` and `previous()` read it back, bit for bit as written.
+- **The records reach the GPU as one storage buffer** (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's question 2,
+  (A), and its part 4):
   - **written whole** when it is new, grown or another device's, and when more of its records changed than the
     renderer's share of them (below);
   - **otherwise the frame's changed records are scattered,** as Bevy's `sparse_buffer_update` and Unity's Entities
@@ -3249,6 +3253,11 @@ Firefox's WebGPU does.
   miss; two views over the window's left half and top-right quarter fill their rectangles of the frame, the quarter no
   view covers the clear colour, as the window read shows; and a frame acquired for views that draw no pixel is still
   filled, all of it the clear colour.
+- **An instance's record, `record:`** (`tests/src/records.kama`; kyoten's rendering.md § Decided, 2026-12-30), with no
+  GPU: its bytes held to a packer that writes each number a byte at a time at the offsets § The flat scene gives, for
+  each field alone, one moved, ones in the farthest cells on either side of the origin, and 200 of random bits, a
+  not-a-number and infinities among them; what is read back, bit for bit; a matrix told from another by the last bit of
+  any of its 16 numbers, and 0 from −0; and a run of records their bytes with nothing between them.
 - **GFX-21's fourth part, the scatter** (`tests/src/scatter.kama`). With no GPU, the dispatch's shape,
   `scatterGroups(records:, limit:)`: one workgroup for 1 record and for 5, 240 words, and two for 6; one row of 65,535
   for 349,520 records and two rows for 349,525, past what Bevy's one row takes; under a limit of 1 a row, 6 records as

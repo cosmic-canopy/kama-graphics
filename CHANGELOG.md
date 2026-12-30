@@ -21,6 +21,10 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Added: a colour for each instance** (GFX-2): `Instance.setColor` and `InstancedMesh`'s `setColorAt`, which the
   material's colour is multiplied by, as three.js's `instanceColor`, and `instanceColor()` for a program's own nodes.
   Instances of one geometry and material in as many colours as they are stay one draw.
+- **Changed: what moves costs a third or less** (GFX-2; kyoten's rendering.md § Decided, 2026-12-30). A scene keeps each
+  instance's record as the GPU reads it and nothing packs it at a render: on the reference machine, 100,000 instances
+  placed again every frame take 6.1 ms of CPU, those calls included, where they took 23.8, and each instance holds 164
+  bytes less. No frame changes.
 - **Changed: `RenderInfo.calls` counts the draws issued,** two for the instances of one geometry and material in view,
   no longer two for each instance, and `RenderInfo.triangles` is an `int64`, since one draw may now hold any number.
 - **Changed: a material's vertex stage finds its record through `shown`,** a list in group 0 at binding 5, its instance

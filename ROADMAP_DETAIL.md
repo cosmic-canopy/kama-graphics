@@ -112,6 +112,23 @@ model is held twice on the CPU and once on the GPU. A geometry keeps its arrays 
   first, and one drawn again on a second device draws nothing and says so once; kyoten's platform turns it off for a
   model's meshes.
 
+<a id="image-files-kept"></a>
+## GFX-27: an image's file kept until it is drawn
+
+**What drives it:** kyoten's step 14, textures (its `docs/design/rendering.md` § Decided, 2026-12-30, question 61, (A)): a
+model's images are decoded by the platform when they are first drawn. kyoten reads a model on a thread that has no
+renderer, and no handle may be shared from it with the thread that draws, so what crosses is each image's file.
+
+- **What it builds:** `TextureSource.ktx2` keeps a KTX2's file until a renderer draws it. The same for a PNG's and a
+  JPEG's, one constructor for the three, told apart by their first bytes, on `Workers` where there are some, and its file
+  read back while it is kept.
+- **A `GLTFLoader` switch, on by default.** Off, each map is made with its settings, its sharing and its tangents as now,
+  and no image is decoded. One that does not decode is found by the renderer that draws it, which says so, as a KTX2's is
+  where the loader was told of no renderer.
+- **Done:** a glTF of a PNG, a JPEG and a KTX2 read with the switch off draws the frame it draws with it on, natively and on
+  the web, debug and release; each file's bytes read back are the file's; and the cube's web code is no larger, since the
+  decoders are reached through the constructor alone.
+
 <a id="viewer"></a>
 ## GFX-3: a product viewer
 

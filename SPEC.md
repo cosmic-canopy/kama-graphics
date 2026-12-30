@@ -2441,7 +2441,8 @@ prints a line for each view.
   view, by one in its middle and by one looking away.
 - **A line** gives the draws, the instances culled, the triangles and the misses; `frame`, the CPU's milliseconds in
   `renderViews`, the least and the middle one; and natively `done`, until the GPU has finished too, and for `moving`
-  `placing`, its `place` calls. `node`'s are placed in `frame`, by its scene's walk. A page has no `done`, since a browser cannot wait for its GPU.
+  `placing`, its `place` calls. `node`'s are placed in `frame`, by its scene's walk. A page has no `done`, since a
+  browser cannot wait for its GPU.
 - **`instances --count N`** draws N of each in place of 10,000 and 100,000, `--frames N` times N frames in place of 40,
   and `--scene <name>` draws one scene alone. It exits 1 where it timed nothing or a misuse was reported.
 - **The gate** builds it natively, debug and release, and runs it at 60 instances, held to every view timed and no
@@ -3174,14 +3175,16 @@ Firefox's WebGPU does.
   - a material and a geometry changed in place, its bounds with it; a program's own geometry handing over other buffers;
     and a geometry and a material let go before any render once nothing draws them;
   - surfaces at one depth, by pipeline, then by material, in the order first met; a view's list grown, to the byte; and
-    the instances skipped, drawn by the general form or by the stand-in while their pipelines compile, each counted.
+    the instances skipped, drawn by the general form or by the stand-in while their pipelines compile, or skipped while
+    their map's image is on its way, each counted.
 - **Instanced meshes, `instanced mesh:`** (`tests/src/instancedmesh.kama`; kyoten's rendering.md § Decided, 2026-12-29).
   With no GPU: what one is made with, a count lowered and raised again, and each misuse. On each leg's GPU:
   - 16 rounds of random changes, matrices set, some mirrored, the count set, the node moved, another geometry or
     material: the frame, draws, triangles and instances left out of the same instances placed one by one in a flat
     scene;
   - what a render places, by `info()`'s `records` and `matrices`: the one set, one set twice once, none where nothing
-    changed, every one where the node or a group above it moved, and the new alone where the count rose;
+    changed, every one where the node or a group above it moved, and the new alone where the count rose, each with the
+    mesh's `whileCompiling` and `frustumCulled`;
   - each left out by its own box; drawn with a mesh and another instanced mesh that share its geometry and material, and
     apart once one of the four a group shares differs;
   - out of its scene and back, with a group above it, into another scene, in a scene under a scene, and dropped; and a

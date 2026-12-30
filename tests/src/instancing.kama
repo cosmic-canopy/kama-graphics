@@ -25,7 +25,7 @@ import {
     graphics::GeometryError, graphics::Geometry, graphics::Material, graphics::MeshBasicMaterial, graphics::MeshStandardMaterial,
     graphics::PixelRead, graphics::PixelStatus, graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::View,
     graphics::WhileCompiling, graphics::MemoryInfo, graphics::CompileRequest, graphics::CompileStatus,
-    gpuResolved, Verdicts, sameFrame,
+    gpuResolved, Verdicts, sameFrame, plain, Asked, later, mapped, showing,
 };
 export { InstancingRun, FramePair, Dice, moveTo, mirrorX, lookOf, shapeOf, viewOf, newTarget };
 
@@ -563,11 +563,11 @@ type resource InstancingRun {
 
         // one no instance draws any more, let go before any render
         Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
-        Shared<MeshBasicMaterial> plain = new MeshBasicMaterial.make();
+        Shared<MeshBasicMaterial> unlit = new MeshBasicMaterial.make();
         Weak<BoxGeometry> boxNow = box.downgrade();
-        Weak<MeshBasicMaterial> plainNow = plain.downgrade();
+        Weak<MeshBasicMaterial> plainNow = unlit.downgrade();
         Shared<FlatRenderScene> third = new FlatRenderScene.make(cellSize: EDGE);
-        Instance only = Instance.make(scene: copy third, geometry: give box, material: give plain);
+        Instance only = Instance.make(scene: copy third, geometry: give box, material: give unlit);
         only.place(world: moveTo(x: 0.0, y: 0.0, z: -10.0), cell: Cell.origin());
         Shared<View> w = viewOf(scene: copy third, world: F32Mat4.identity());
         RenderInfo drawn = this.draw(v: copy w);
@@ -615,14 +615,14 @@ type resource InstancingRun {
         again.add(shape: 0, look: 1, world: centre, cell: Cell.origin());
         again.add(shape: 1, look: 0, world: centre, cell: Cell.origin());
         // ...and is let go with the last group it draws: red met, dropped, blue met, then red, now the last met, shows
-        Crowd later = Crowd.make(apart: false);
-        later.add(shape: 0, look: 0, world: centre, cell: Cell.origin());
-        Shared<View> l = viewOf(scene: later.flat(), world: F32Mat4.identity());
+        Crowd relay = Crowd.make(apart: false);
+        relay.add(shape: 0, look: 0, world: centre, cell: Cell.origin());
+        Shared<View> l = viewOf(scene: relay.flat(), world: F32Mat4.identity());
         RenderInfo first = this.draw(v: copy l);
-        later.remove(at: 0);
-        later.add(shape: 0, look: 1, world: centre, cell: Cell.origin());
+        relay.remove(at: 0);
+        relay.add(shape: 0, look: 1, world: centre, cell: Cell.origin());
         RenderInfo second = this.draw(v: copy l);
-        later.add(shape: 0, look: 0, world: centre, cell: Cell.origin());
+        relay.add(shape: 0, look: 0, world: centre, cell: Cell.origin());
         this.shows(name: "instancing: a material that draws two shapes keeps the place it was first met at", v: viewOf(scene: again.flat(), world: F32Mat4.identity()), look: 1);
         this.shows(name: "instancing: a material no instance draws any more loses its place, and is met anew", v: give l, look: 0);
         // a lit material met between two unlit ones, all at one place, by a renderer that has met none before: the lit
@@ -687,6 +687,31 @@ type resource InstancingRun {
         MemoryInfo at200 = r.memory();
         if (at200.storageAttributesSize != 256 * 192 + 4 * 32 + 256 * 4) { held = held + "at 129 of 200 the storage is ${at200.storageAttributesSize} B; "; }
         this.found.add(name: "instancing: a view's list has room for 64 instances and doubles until it holds what the view shows, counted in memory()", why: give held);
+    }
+
+    // Five instances of a material whose map's image is on its way, and then in.
+    unsafe fn void awaitedCases() {
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.whileCompilingMut() = WhileCompiling::Wait;
+        Shared<Asked> asked = new Asked.make();
+        Shared<BufferGeometry> quads = mapped();
+        Shared<Material> look = showing(source: later(after: 1, image: Optional::Some(value: plain(high: 2, r: 255, g: 0, b: 0)), asked: copy asked), colour: 0xffffff);
+        Shared<FlatRenderScene> scene = new FlatRenderScene.make(cellSize: EDGE);
+        DynamicArray<Instance> five = DynamicArray.empty();
+        for (isize i = 0; i < 5; i = i + 1) {
+            Instance one = Instance.make(scene: copy scene, geometry: copy quads, material: copy look);
+            one.place(world: moveTo(x: cast<float32>(i) - 2.0, y: 0.0, z: -10.0), cell: Cell.origin());
+            five.add(item: give one);
+        }
+        Shared<View> v = viewOf(scene: copy scene, world: F32Mat4.identity());
+        RenderInfo first = this.drawIn(r: ref r, v: copy v);
+        string held = first.skipped == 5 && first.misses == 5 && first.objects == 5 && first.calls == 0 && first.triangles == 0 ? ""
+                    : "on its way: skipped ${first.skipped}, misses ${first.misses}, objects ${first.objects}, calls ${first.calls}, triangles ${first.triangles}; ";
+        RenderInfo second = this.drawIn(r: ref r, v: copy v);
+        if (!(second.skipped == 0 && second.misses == 0 && second.calls == 2 && second.triangles == 5 * 2 * 2)) {
+            held = held + "in: skipped ${second.skipped}, misses ${second.misses}, calls ${second.calls}, triangles ${second.triangles}; ";
+        }
+        this.found.add(name: "instancing: five whose map's image is on its way count five skipped, and once it is in are one draw a pass", why: give held);
     }
 
     // Five instances of one material while its pipelines compile: each count says five, and the draws one a pass.
@@ -767,6 +792,7 @@ type resource InstancingRun {
             this.orderCases();
             this.meshCases();
             this.listCases();
+            this.awaitedCases();
             this.began = monotonicNow();
             this.stage = 1;
             return false;

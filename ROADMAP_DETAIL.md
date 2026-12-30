@@ -56,9 +56,12 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
   `BatchedMesh` and render bundles, where that leaves them something to save. The first two need this package alone.
   Culling by occlusion, a detail level for each instance, a compact instance for millions and one multi-draw natively
   are the rungs above it, each measured by `examples/instances` before the next is chosen (kyoten's rendering.md §
-  Decided, 2026-12-29, the track). Bounds and culling are built (2026-12-29), on the kept box alone: the
-  mesh's own box turned with it was measured beside it and cost more than it saved, and is measured again with GPU
-  time per pass (kyoten's rendering.md § Decided, 2026-12-28, that entry's built one).
+  Decided, 2026-12-29, the track). Bounds and culling are built (2026-12-29), on the kept box alone: the mesh's own box
+  turned with it was measured beside it and cost more than it saved, and is measured again with GPU time per pass
+  (kyoten's rendering.md § Decided, 2026-12-28, that entry's built one). Automatic instancing, `InstancedMesh` and a
+  colour for each instance are built (2026-12-29). What they leave on the CPU is what moves: 100,000 instances placed
+  again a frame, three fifths of it each record packed a byte at a time (kyoten's rendering.md § Decided, 2026-12-29,
+  the kept groups' built entry), which packing a record whole would take most of.
 - **Questions for when it comes up:**
   - meshoptimizer's decoder as vendored C;
   - a flat scene past 699,050 records: they are bound whole, WebGPU's default `maxStorageBufferBindingSize`, 128 MiB,

@@ -589,7 +589,7 @@ else
 fi
 
 step "kama check"
-for manifest in kama.json tests/kama.json examples/cube/kama.json examples/inspect/kama.json; do
+for manifest in kama.json tests/kama.json examples/cube/kama.json examples/inspect/kama.json examples/instances/kama.json; do
     must "kama pkg install $manifest" quiet "$KAMA" pkg install "$manifest"
     must "kama check $manifest" "$KAMA" check "$manifest"
 done
@@ -914,6 +914,28 @@ for mode in debug release; do
     else
         echo "FAIL examples/inspect, $mode, given no model said: $(echo "$said" | tr '\n' '|' | cut -c1-300)"; failed=1
     fi
+done
+
+# examples/instances: what a frame of many instances costs, the numbers each step of instancing is chosen by (kyoten's
+# rendering.md § Decided, 2026-12-29). Here it is held to run, each of its five scenes from each of its three cameras at 60
+# instances, so it cannot rot, and to no time, which a runner's load would decide. Its page is `kama check`ed above and
+# run by hand.
+step "examples/instances natively, debug and release: each scene drawn at 60 instances, no time held"
+for mode in debug release; do
+    if ! buildInstances "$mode"; then
+        buildFailed "examples/instances, native, $mode," "tests/out/build-instances-$mode.log"
+        continue
+    fi
+    log="tests/out/run-instances-$mode.log"
+    boundedFor 120 "tests/out/instances-native-$mode/instances$EXE" --count 60 --frames 2 < /dev/null 2>&1 | tr -d '\r' > "$log" && code=0 || code=$?
+    if [ "$code" = 0 ] && hasLine "$log" "instances: 15 views timed, 0 misuses reported"; then
+        echo "ok   examples/instances, native, $mode, draws its five scenes from three cameras each, no misuse reported"
+    else
+        cut -c1-200 "$log"
+        echo "FAIL examples/instances, native, $mode: the run's status is $code, or it did not time its 15 views with no misuse"
+        failed=1
+    fi
+    builtAs "$log" "$mode" "examples/instances, native, $mode"
 done
 
 # The browsers the leg names (tools/browsers.mjs): KAMA_BROWSERS_INSTALLED=0 leaves Edge and Chrome as installed out,

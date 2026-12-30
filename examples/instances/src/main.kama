@@ -1,0 +1,403 @@
+// instances: what a frame of many instances costs on @kama/graphics, natively and in a browser, from this one source. It
+// is a benchmark and not a picture: it opens no window, draws into a target of its own and prints a table. Each step of
+// instancing is measured by it before the next is chosen (kyoten's rendering.md § Decided, 2026-12-29, the track), so a
+// scene here is a question:
+//
+// - `one`: one box and one material, where every instance can be one draw;
+// - `mix`: 100 boxes and 10 materials, as a level's props, each instance one of each at random;
+// - `apart`: a geometry and a material of its own for each instance, where nothing can be merged, so what merging costs
+//   a scene it cannot help. To 10,000 alone, since each is a buffer or more;
+// - `dense`: one box of 3,072 triangles, where the triangles are the cost and not the draws;
+// - `moving`: `one` with every instance placed again before each frame.
+//
+// Each instance stands on a square at one density, 16 square units each, seen by a camera drawn back until all are in
+// view, by one in the middle that sees about a sixth, and by one above looking up that sees none.
+//
+// A line a view: the draws issued, the instances left out and the triangles; `frame`, the CPU's milliseconds in
+// `renderViews`, the least of the frames timed and then the middle one; and natively `done`, until the GPU has finished
+// the frame too, since nothing else says what it took until @kama/gpu has timestamps (its GPU-6). A browser cannot wait
+// for its GPU, so a page leaves `done` out.
+//
+// `instances --count N` draws N of each instead of 10,000 and 100,000, `--frames N` times N frames instead of 40, and
+// `--scene <name>` draws one scene alone. Its exit status is 1 where it drew nothing it could time or the renderer
+// reported a misuse, which is all the gate holds: no time is a limit. Run it on a machine doing nothing else.
+
+import {
+    core::println,
+    core::env::args, core::env::Args,
+    std::app::App, std::app::Lifecycle, std::app::run, std::app::Pace, std::app::quit,
+    std::collections::DynamicArray,
+    std::fmt::ParseError, std::fmt::Parseable,
+    std::math::F32Vec3, std::math::F32Mat4, std::math::radians, std::math::sqrt,
+    std::memory::Owned, std::memory::replace,
+    std::time::Instant as Moment, std::time::monotonicNow,
+    gpu::Instance as Gpu, gpu::AdapterOptions, gpu::AdapterRequest, gpu::AdapterStatus, gpu::AdapterInfo, gpu::PowerPreference,
+    gpu::DeviceOptions, gpu::Device, gpu::Queue, gpu::DeviceRequest, gpu::DeviceStatus, gpu::GpuError,
+    graphics::Color, graphics::Renderer, graphics::RendererErrors, graphics::RenderInfo, graphics::RenderTarget,
+    graphics::ToneMapping, graphics::BoxGeometry, graphics::Geometry, graphics::Material, graphics::MeshBasicMaterial,
+    graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::View, graphics::WhileCompiling,
+};
+
+comptime isize WARM = 3;              // the frames drawn before any is timed
+comptime isize APART_MOST = 10000;    // the most instances `apart` draws
+comptime isize SHAPES = 100;          // `mix`'s boxes...
+comptime isize LOOKS = 10;            // ...and its materials
+comptime int64 SETTLE_MS = 30000;     // the most it waits for the GPU
+
+// What follows `flag` in the program's arguments: "" when it is not given, `flag` itself when nothing follows it.
+unsafe fn string argumentAfter(const ref string flag) {
+    Args a = args();
+    int32 i = 0;
+    while (i < a.count()) {
+        Optional<string> one = a.get(at: i);
+        bool found = match (one) { case Some(value: s): s == flag; case None: false; };
+        if (found) {
+            Optional<string> next = a.get(at: i + 1);
+            return match (give next) { case Some(value: s): give s; case None: copy flag; };
+        }
+        i = i + 1;
+    }
+    return "";
+}
+
+// The number after `flag`, `otherwise` when there is none above 0.
+unsafe fn isize numberAfter(const ref string flag, isize otherwise) {
+    string given = argumentAfter(flag: flag);
+    if (given.isEmpty()) { return otherwise; }
+    Result<int32, ParseError> n = Parseable::<int32>.parse(text: given);
+    return match (n) { case Ok(value: k): k > 0 ? cast<isize>(k) : otherwise; case Err(error: e): otherwise; };
+}
+
+// The status `main` returns natively; on the web `run` never returns, so the program ends with `quit`.
+static int32 exitStatus = 1;
+
+@compileFor(ARCH_WASM32)
+fn void endOnTheWeb(int32 status) { quit(code: cast<uint8>(status)); }
+@compileFor(!ARCH_WASM32)
+fn void endOnTheWeb(int32 status) { }
+
+// Natively a frame is timed until the GPU has finished it too; a page cannot wait for it.
+@compileFor(ARCH_WASM32)
+fn bool waitsForTheGpu() { return false; }
+@compileFor(!ARCH_WASM32)
+fn bool waitsForTheGpu() { return true; }
+
+@compileFor(RELEASE)
+fn string buildKind() { return "release"; }
+@compileFor(DEBUG)
+fn string buildKind() { return "debug"; }
+
+// The same numbers on every run and every machine.
+@generate(of)
+type value Dice {
+    public uint64 state;
+    public fn float32 next() {
+        this.state = (this.state * 1664525 + 1013904223) & 0xffffffff;
+        return cast<float32>(this.state >> 8) / 16777216.0;
+    }
+    public fn float32 between(float32 low, float32 high) { return low + (high - low) * this.next(); }
+    public fn isize below(isize count) { return cast<isize>(this.state >> 8) % count; }
+}
+
+type enum Field { One, Mix, Apart, Dense, Moving }
+
+fn string nameOf(Field f) {
+    return match (f) { case One: "one"; case Mix: "mix"; case Apart: "apart"; case Dense: "dense"; case Moving: "moving"; };
+}
+
+fn F32Mat4 moveTo(float32 x, float32 y, float32 z) { return F32Mat4.translation(t: F32Vec3.of(x: x, y: y, z: z)); }
+
+// Nanoseconds as milliseconds to two decimals.
+fn string inMs(int64 nanos) {
+    int64 hundredths = (nanos + 5000) / 10000;
+    int64 whole = hundredths / 100;
+    int64 rest = hundredths % 100;
+    return rest < 10 ? "${whole}.0${rest}" : "${whole}.${rest}";
+}
+
+// `values` in order, the least first.
+fn void inOrder(ref DynamicArray<int64> values) {
+    for (isize i = 1; i < values.length(); i = i + 1) {
+        int64 v = values[i];
+        isize j = i - 1;
+        while (j >= 0 && values[j] > v) { values[j + 1] = values[j]; j = j - 1; }
+        values[j + 1] = v;
+    }
+}
+
+unsafe fn Shared<Material> painted(uint32 colour) {
+    Shared<MeshBasicMaterial> look = new MeshBasicMaterial.make();
+    look.colorMut() = Color.fromHex(hex: colour);
+    return look;
+}
+
+// One scene of `count` instances, and the three views of it.
+type resource Crowd {
+    Field field;
+    isize count;
+    DynamicArray<Instance> all;
+    DynamicArray<F32Mat4> worlds;
+    DynamicArray<Shared<View>> views;
+
+    public unsafe ctor make(Field field, isize count) {
+        this.field = field;
+        this.count = count;
+        this.all = DynamicArray.empty();
+        this.worlds = DynamicArray.empty();
+        this.views = DynamicArray.empty();
+        float32 side = 4.0 * sqrt(x: cast<float32>(count));
+        Shared<FlatRenderScene> scene = new FlatRenderScene.make(cellSize: 4096.0);
+        Dice dice = Dice.of(state: 20261229);
+        DynamicArray<Shared<Geometry>> shapes = DynamicArray.empty();
+        DynamicArray<Shared<Material>> looks = DynamicArray.empty();
+        isize shapeCount = field == Field::Mix ? SHAPES : field == Field::Apart ? count : 1;
+        isize lookCount = field == Field::Mix ? LOOKS : field == Field::Apart ? count : 1;
+        for (isize i = 0; i < shapeCount; i = i + 1) {
+            float32 wide = shapeCount == 1 ? 1.0 : dice.between(low: 0.5, high: 1.5);
+            if (field == Field::Dense) {
+                Shared<BoxGeometry> fine = new BoxGeometry.withSegments(width: 1.0, height: 1.0, depth: 1.0, widthSegments: 16, heightSegments: 16, depthSegments: 16);
+                shapes.add(item: give fine);
+            } else {
+                Shared<BoxGeometry> box = new BoxGeometry.make(width: wide, height: 1.0, depth: 1.0);
+                shapes.add(item: give box);
+            }
+        }
+        for (isize i = 0; i < lookCount; i = i + 1) { looks.add(item: painted(colour: cast<uint32>(0x203040 + (i * 7919) % 0xc0c0c0))); }
+        for (isize i = 0; i < count; i = i + 1) {
+            F32Mat4 world = moveTo(x: dice.between(low: 0.0 - side / 2.0, high: side / 2.0), y: dice.between(low: -2.0, high: 2.0), z: dice.between(low: 0.0 - side / 2.0, high: side / 2.0))
+                            * F32Mat4.rotationY(rad: dice.between(low: 0.0, high: 6.2831853)) * F32Mat4.rotationX(rad: dice.between(low: 0.0, high: 6.2831853));
+            isize s = field == Field::Apart ? i : dice.below(count: shapeCount);
+            float32 turned = dice.next();
+            isize l = field == Field::Apart ? i : dice.below(count: lookCount);
+            Instance made = Instance.make(scene: copy scene, geometry: copy shapes[s], material: copy looks[l]);
+            made.place(world: world, cell: Cell.origin());
+            this.all.add(item: give made);
+            this.worlds.add(item: world);
+        }
+        Shared<RenderTarget> target = new RenderTarget.make(width: 256, height: 192);
+        float32 fov = radians(deg: 50.0);
+        Shared<View> wide = new View.make(scene: copy scene, fovRad: fov, near: 0.1, far: side * 3.0 + 10.0);
+        wide.place(world: moveTo(x: 0.0, y: 0.0, z: side * 1.35 + 4.0), cell: Cell.origin());
+        Shared<View> wedge = new View.make(scene: copy scene, fovRad: fov, near: 0.1, far: side);
+        Shared<View> up = new View.make(scene: copy scene, fovRad: fov, near: 0.1, far: side);
+        up.place(world: moveTo(x: 0.0, y: 50.0, z: 0.0) * F32Mat4.rotationX(rad: radians(deg: 90.0)), cell: Cell.origin());
+        this.views.add(item: give wide);
+        this.views.add(item: give wedge);
+        this.views.add(item: give up);
+        for (isize i = 0; i < this.views.length(); i = i + 1) {
+            Shared<View> v = copy this.views[i];
+            v.toneMappingMut() = ToneMapping::None;
+            v.targetMut() = Optional::Some(value: copy target);
+        }
+    }
+
+    public const fn Field fieldOf() { return this.field; }
+    public const fn isize size() { return this.count; }
+    public unsafe fn DynamicArray<Shared<View>> only(isize view) {
+        DynamicArray<Shared<View>> one = DynamicArray.empty();
+        one.add(item: copy this.views[view]);
+        return one;
+    }
+
+    // Every instance placed again, a little along from where it began.
+    public unsafe fn void shift(float32 by) {
+        F32Mat4 along = moveTo(x: by, y: 0.0, z: 0.0);
+        for (isize i = 0; i < this.all.length(); i = i + 1) { this.all[i].place(world: along * this.worlds[i], cell: Cell.origin()); }
+    }
+}
+
+type resource Bench implements App {
+    int32 stage = 0;    // 0 the adapter, 1 the device, 2 the frames, 3 done
+    Moment began = monotonicNow();
+    isize frames;       // the frames timed of each view
+    string only;        // the one scene to draw, "" for all
+    DynamicArray<isize> counts;
+    isize atCount = 0;
+    isize atField = 0;
+    isize atView = 0;
+    isize atFrame = 0;
+    isize lines = 0;
+    bool wrong = false;
+    DynamicArray<int64> cpu;
+    DynamicArray<int64> done;
+    DynamicArray<int64> placing;
+    Optional<Gpu> gpu = Optional::None;
+    Optional<AdapterRequest> adapterAsked = Optional::None;
+    Optional<DeviceRequest> deviceAsked = Optional::None;
+    Optional<Device> device = Optional::None;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Crowd> crowd = Optional::None;
+
+    public unsafe ctor make() {
+        this.counts = DynamicArray.empty();
+        isize asked = numberAfter(flag: "--count", otherwise: 0);
+        if (asked > 0) { this.counts.add(item: asked); } else { this.counts.add(item: 10000); this.counts.add(item: 100000); }
+        this.frames = numberAfter(flag: "--frames", otherwise: 40);
+        this.only = argumentAfter(flag: "--scene");
+        this.cpu = DynamicArray.empty();
+        this.done = DynamicArray.empty();
+        this.placing = DynamicArray.empty();
+    }
+
+    unsafe fn void fail(string words) {
+        println(s: "instances: " + words);
+        this.wrong = true;
+        this.stage = 3;
+    }
+
+    unsafe fn void open() {
+        if (this.adapterAsked.isNone()) {
+            Result<Gpu, GpuError> made = Gpu.make();
+            match (give made) {
+                case Ok(value: g): {
+                    this.adapterAsked = Optional::Some(value: g.requestAdapter(options: AdapterOptions.make(power: PowerPreference::HighPerformance)));
+                    this.gpu = Optional::Some(value: give g);
+                }
+                case Err(error: e): { string why = e.message(); this.fail(words: "no GPU: " + why); }
+            };
+            return;
+        }
+        AdapterStatus s = match (this.adapterAsked) { case Some(value: r): r.poll(); case None: AdapterStatus::Pending; };
+        match (give s) {
+            case Pending: { }
+            case Ready(adapter: a): {
+                AdapterInfo info = a.info();
+                string name = info.device();
+                string more = info.description();
+                string arch = info.architecture();
+                println(s: "instances: adapter '${name}' '${more}' '${arch}'");
+                DeviceOptions options = DeviceOptions.defaults();
+                this.deviceAsked = Optional::Some(value: a.requestDevice(options: options));
+                this.stage = 1;
+            }
+            case Failed(error: e): { string why = e.message(); this.fail(words: "no adapter: " + why); }
+        };
+    }
+
+    unsafe fn void openDevice() {
+        DeviceStatus s = match (this.deviceAsked) { case Some(value: r): r.poll(); case None: DeviceStatus::Pending; };
+        match (give s) {
+            case Pending: { }
+            case Ready(device: d, queue: q): {
+                Renderer r = Renderer.withDevice(device: copy d, queue: give q);
+                r.whileCompilingMut() = WhileCompiling::Wait;
+                r.clearColorMut() = Color.fromHex(hex: 0x000000);
+                this.renderer = Optional::Some(value: give r);
+                this.device = Optional::Some(value: give d);
+                this.stage = 2;
+            }
+            case Failed(error: e): { string why = e.message(); this.fail(words: "no device: " + why); }
+        };
+    }
+
+    // The scene next to draw, made: false once every one is drawn.
+    unsafe fn bool nextCrowd() {
+        InlineArray<Field>#(5) fields = [Field::One, Field::Mix, Field::Apart, Field::Dense, Field::Moving];
+        while (this.atCount < this.counts.length()) {
+            while (this.atField < 5) {
+                Field f = fields[this.atField];
+                isize n = this.counts[this.atCount];
+                string name = nameOf(f: f);
+                bool wanted = this.only.isEmpty() || this.only == name;
+                if (wanted && !(f == Field::Apart && n > APART_MOST)) {
+                    this.crowd = Optional::None;
+                    this.crowd = Optional::Some(value: Crowd.make(field: f, count: n));
+                    this.atView = 0;
+                    this.atFrame = 0;
+                    return true;
+                }
+                this.atField = this.atField + 1;
+            }
+            this.atField = 0;
+            this.atCount = this.atCount + 1;
+        }
+        return false;
+    }
+
+    unsafe fn void frame() {
+        if (this.crowd.isNone() && !this.nextCrowd()) { this.totals(); return; }
+        Optional<Crowd> held = replace(place: this.crowd, with: Optional::None);
+        Crowd c = match (give held) { case Some(value: v): give v; case None: { this.fail(words: "no scene to draw"); return; } };
+        if (c.fieldOf() == Field::Moving) {
+            Moment from = monotonicNow();
+            c.shift(by: 0.001 * cast<float32>(this.atFrame + 1));
+            if (this.atFrame >= WARM) { this.placing.add(item: from.elapsed().asNanos()); }
+        }
+        DynamicArray<Shared<View>> views = c.only(view: this.atView);
+        Moment from = monotonicNow();
+        RenderInfo said = match (this.renderer) {
+            case Some(value: r): { r.renderViews(views: ref views); := r.info(); }
+            case None: { this.fail(words: "no renderer"); return; }
+        };
+        int64 took = from.elapsed().asNanos();
+        if (waitsForTheGpu()) { match (this.device) { case Some(value: d): { d.poll(wait: true); } case None: { } }; }
+        int64 finished = from.elapsed().asNanos();
+        if (this.atFrame >= WARM) { this.cpu.add(item: took); this.done.add(item: finished); }
+        this.atFrame = this.atFrame + 1;
+        if (this.atFrame < WARM + this.frames) { this.crowd = Optional::Some(value: give c); return; }
+        this.line(c: c, said: said);
+        this.atFrame = 0;
+        this.atView = this.atView + 1;
+        if (this.atView < 3) { this.crowd = Optional::Some(value: give c); return; }
+        this.atField = this.atField + 1;
+    }
+
+    // A view's line, and the times let go.
+    fn void line(const ref Crowd c, const ref RenderInfo said) {
+        inOrder(values: ref this.cpu);
+        inOrder(values: ref this.done);
+        inOrder(values: ref this.placing);
+        isize middle = this.cpu.length() / 2;
+        string name = nameOf(f: c.fieldOf());
+        string seen = this.atView == 0 ? "all" : this.atView == 1 ? "a sixth" : "none";
+        isize n = c.size();
+        string text = "instances: ${name} ${n}, ${seen} in view: calls ${said.calls}, culled ${said.culled}, triangles ${said.triangles}, misses ${said.misses}; frame ";
+        text = text + inMs(nanos: this.cpu[0]) + "/" + inMs(nanos: this.cpu[middle]) + " ms";
+        if (waitsForTheGpu()) { text = text + ", done " + inMs(nanos: this.done[0]) + "/" + inMs(nanos: this.done[middle]) + " ms"; }
+        if (this.placing.length() > 0) { text = text + ", placing " + inMs(nanos: this.placing[0]) + "/" + inMs(nanos: this.placing[middle]) + " ms"; }
+        println(s: give text);
+        this.lines = this.lines + 1;
+        this.cpu.clear();
+        this.done.clear();
+        this.placing.clear();
+    }
+
+    unsafe fn void totals() {
+        int32 reported = 0;
+        match (this.renderer) {
+            case Some(value: r): {
+                RendererErrors errs = r.takeErrors();
+                reported = cast<int32>(errs.reports().length()) + cast<int32>(errs.dropped());
+            }
+            case None: { }
+        };
+        isize n = this.lines;
+        println(s: "instances: ${n} views timed, ${reported} misuses reported");
+        if (n == 0 || reported > 0) { this.wrong = true; }
+        this.stage = 3;
+    }
+
+    public unsafe fn bool tick() {
+        if (this.stage < 2 && this.began.elapsed().asMillis() > SETTLE_MS) { this.fail(words: "the GPU never answered"); }
+        if (this.stage == 0) { this.open(); }
+        else if (this.stage == 1) { this.openDevice(); }
+        else if (this.stage == 2) { this.frame(); }
+        if (this.stage != 3) { return true; }
+        exitStatus = this.wrong ? 1 : 0;
+        endOnTheWeb(status: exitStatus);
+        return false;
+    }
+    public fn void lifecycle(Lifecycle event) { }
+}
+
+unsafe fn void runBench() {
+    string built = buildKind();
+    println(s: "build: ${built}");
+    Owned<App> app = new Bench.make();
+    run(app: give app, pace: Pace::EveryRefresh);
+}
+
+fn uint8 main() {
+    runBench();
+    return cast<uint8>(exitStatus);
+}

@@ -2374,12 +2374,30 @@ names are read beside it, through a resolver of its own on `std::fs`.
   eight meshes each, on `PointLightIntensityTest`, eight lights, on `Cameras`, two lenses, on the Draco `Box`, refused,
   and with no model.
 
+## The example, `examples/instances`
+
+What a frame of many instances costs, a benchmark and not a picture: each step of instancing is measured by it before
+the next is chosen (kyoten's rendering.md § Decided, 2026-12-29). It opens no window, draws into a target of its own and
+prints a line for each view.
+
+- **Its scenes** are `one`, one box and one material; `mix`, 100 boxes and 10 materials, an instance one of each at
+  random; `apart`, a geometry and a material of its own for each instance, where nothing can be merged, to 10,000;
+  `dense`, one box of 3,072 triangles; and `moving`, `one` placed again before every frame. Each stands at one density,
+  seen by a camera with all of it in view, by one in its middle and by one looking away.
+- **A line** gives the draws, the instances culled, the triangles and the misses; `frame`, the CPU's milliseconds in
+  `renderViews`, the least and the middle one; and natively `done`, until the GPU has finished too, and for `moving`
+  `placing`, its `place` calls. A page has no `done`, since a browser cannot wait for its GPU.
+- **`instances --count N`** draws N of each in place of 10,000 and 100,000, `--frames N` times N frames in place of 40,
+  and `--scene <name>` draws one scene alone. It exits 1 where it timed nothing or a misuse was reported.
+- **The gate** builds it natively, debug and release, and runs it at 60 instances, held to every view timed and no
+  misuse, and to no time.
+
 ## Tests
 
 `tools/test.sh` is the gate:
 - `tools/check-roadmap.sh` and `tools/check-features.sh`;
 - `tools/goldens-agree.sh` on five crafted records;
-- `kama check` on the library, its tests and `examples/cube`;
+- `kama check` on the library, its tests and its examples;
 - then `tests/`, one program, built debug and release and run natively, and built for the web and run under `kama run`
   in Edge, Firefox and the pinned Chrome for Testing, each started as `tools/browsers.mjs` says;
 - and `examples/cube` for 60 frames, built debug and release: natively on the GPU, held against WARP's golden by FLIP on

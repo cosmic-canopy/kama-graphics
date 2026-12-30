@@ -259,6 +259,16 @@ runCubeKama() {
         ${flags[@]+"${flags[@]}"} "${args[@]}" < /dev/null 2>&1 | tr -d '\r' | tee "$log"
 }
 
+# examples/instances, the instancing benchmark, natively.
+buildInstances() {
+    local mode="$1" flag=""
+    [ "$mode" = release ] && flag="--release"
+    if ! "$KAMA" build examples/instances/kama.json $flag -o "tests/out/instances-native-$mode/instances$EXE" > "tests/out/build-instances-$mode.log" 2>&1; then
+        tail -20 "tests/out/build-instances-$mode.log"
+        return 1
+    fi
+}
+
 # examples/cube as a player gets it (GFX-1's part 6, step 4; kyoten's rendering.md § Decided, 2026-11-20): the same source
 # at --release with --define CUBE_PLAYER, which leaves its harness out (src/check.kama's goldens, PNG and FLIP). Its web
 # build is what the ratchet measures (tools/web-size.mjs): its wasm plus its JS at brotli quality 11, held to the record

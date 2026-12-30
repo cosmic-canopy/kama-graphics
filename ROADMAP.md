@@ -38,7 +38,7 @@ programs ask, each technique a ladder of methods, best first.
 | GFX-4 | **A shooter's level**: sun, spot and point shadows, many clustered lights, bloom, ambient occlusion, TAA with the library's upscaler, auto exposure, LODs, decals, GPU particles, sprites and text | [detail](ROADMAP_DETAIL.md#shooter) |
 | GFX-5 | **Stereo on a standalone headset, natively** (Meta Quest 3): multiview, foveated rendering, motion vectors for space warp, and a mobile GPU's budget | [detail](ROADMAP_DETAIL.md#headset) |
 | GFX-6 | **An editor viewport**: helpers and a grid, transform gizmos, ID-buffer picking, selection outlines, debug views, and several views at once | [detail](ROADMAP_DETAIL.md#editor) |
-| GFX-7 | **A data visualization**: thick lines, a million points, crisp text, orthographic views, and GPU-driven draws | [detail](ROADMAP_DETAIL.md#dataviz) |
+| GFX-7 | **A data visualization**: thick lines, a million points, crisp text and orthographic views | [detail](ROADMAP_DETAIL.md#dataviz) |
 
 ## LATER: the state of the art, as programs ask
 

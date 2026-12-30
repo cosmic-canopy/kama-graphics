@@ -51,9 +51,12 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
 - **Its third part, the scale** (kyoten's rendering.md § Decided, 2026-12-28, its order's entry), in this order: a
   geometry's bounds, then frustum culling on the CPU, a world box kept for each instance and then the mesh's own box
   turned with it; automatic instancing, the draws sorted and a geometry and a material in common drawn as one, with
-  `InstancedMesh`; `@kama/gpu`'s GPU-6 and GPU-7; GPU time per pass and the renderer's statistics; `BatchedMesh` and
-  render bundles. The first two need this package alone. Culling in compute and by occlusion, the rungs above, come
-  with the GPU-driven draws (GFX-7 and GFX-11). Bounds and culling are built (2026-12-29), on the kept box alone: the
+  `InstancedMesh`; `@kama/gpu`'s GPU-6 and GPU-7; GPU time per pass and the renderer's statistics; culling in compute,
+  which writes the list the draws read and one indirect draw a group, moved up from GFX-7 (the owner, 2026-12-29); and
+  `BatchedMesh` and render bundles, where that leaves them something to save. The first two need this package alone.
+  Culling by occlusion, a detail level for each instance, a compact instance for millions and one multi-draw natively
+  are the rungs above it, each measured by `examples/instances` before the next is chosen (kyoten's rendering.md §
+  Decided, 2026-12-29, the track). Bounds and culling are built (2026-12-29), on the kept box alone: the
   mesh's own box turned with it was measured beside it and cost more than it saved, and is measured again with GPU
   time per pass (kyoten's rendering.md § Decided, 2026-12-28, that entry's built one).
 - **Questions for when it comes up:**
@@ -187,7 +190,6 @@ the XR package, and `@kama/gpu`'s Android surface (GPU-11). The owner may move i
 - **What it builds:**
   - thick lines, points at a million, and MSDF text;
   - `OrthographicCamera`;
-  - GPU-driven draws, as one multi-draw with a count natively;
   - data, 3D and array textures, and volume rendering;
   - shapes, extrusions and vector paths.
 - **Done:** a million points and their labels draw at the display's rate on the laptop's browsers.

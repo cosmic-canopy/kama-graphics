@@ -132,7 +132,7 @@ that kind needs.
 | Batching many meshes | `BatchedMesh` | one multi-draw (mdi) · an indirect draw per mesh | planned | level | batching | — |
 | Render bundles | WebGPU's render bundles | recorded once for static draws | planned | level | render-bundles | — |
 | Culling | `frustumCulled` | two-phase occlusion on a depth pyramid in compute · frustum culling in compute · frustum culling on the CPU, each view by its own camera ✓ | partial | level | culling | 243.9 KB, the cube's |
-| GPU-driven draws | Unity's GPU Resident Drawer | one multi-draw with a count (mdi, bindless) · indirect draws per pipeline · direct draws | planned | dataviz | gpu-driven | — |
+| GPU-driven draws | Unity's GPU Resident Drawer | one multi-draw with a count (mdi, bindless) · an indirect draw a group, culled in compute · direct draws | planned | level | gpu-driven | — |
 | LOD | `LOD`; Unity's LOD Group; Godot's visibility ranges | virtualized geometry · discrete LODs with a dithered cross-fade · discrete LODs | planned | shooter | lod | — |
 | Virtualized geometry | Unreal's Nanite; Bevy's meshlets; three.js's meshlet pipeline (experimental) | clusters by mesh shaders (mesh, a64) · clusters rasterized in compute (a64) · discrete LODs | planned | dense | virtual-geometry | — |
 | Lines | `Line`, `LineSegments`, `LineLoop`, `LineBasicMaterial`, `LineDashedMaterial` | one-pixel lines | planned | editor | lines | — |

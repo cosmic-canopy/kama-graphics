@@ -198,14 +198,15 @@ corpusHeld() {
 # scaled to 0 along it, each drawn twice (tests/src/lights.kama), two light instances placed with no direction (tests/src/flatlights.kama), and one material's
 # pipeline the device refuses, found by a render of the renderer that prints
 # and never reads takeErrors() (tests/src/compiling.kama), and an InstancedMesh given two indices past its count, the
-# count set between them, and one count below 0 (tests/src/instancedmesh.kama). Each refusal printed once, on every leg. A mesh's two
-# pipelines, shaded and depth-only, are refused as one, in the words of whichever is found first, since natively each
-# answers on its own: either counts, once. The glTF loader prints what a file holds and the library does not draw yet
-# (kyoten's rendering.md § Decided, 2026-12-14), then the rules of glTF's the file breaks (2026-12-16): the loader that
-# prints reads a file of an orthographic camera, a LINES primitive, a BLEND material and a point light, whose POSITION
-# has no min and max, five lines, each once, and every other loader the tests make, one told not to print and one
-# reading a file it refuses among them, prints none (tests/src/gltf_not_drawn.kama). On the web alone, `late` 1, one more
-# line, once: a JPEG the browser refuses after its file is read, which GLTF.imagesPending() finds (tests/src/gltf_jpegs.kama).
+# count set between them, and one count below 0 (tests/src/instancedmesh.kama), and another one index for a colour
+# (tests/src/instancecolors.kama). Each refusal printed once, on every leg. A mesh's two pipelines, shaded and
+# depth-only, are refused as one, in the words of whichever is found first, since natively each answers on its own:
+# either counts, once. The glTF loader prints what a file holds and the library does not draw yet (kyoten's rendering.md
+# § Decided, 2026-12-14), then the rules of glTF's the file breaks (2026-12-16): the loader that prints reads a file of
+# an orthographic camera, a LINES primitive, a BLEND material and a point light, whose POSITION has no min and max, five
+# lines, each once, and every other loader the tests make, one told not to print and one reading a file it refuses among
+# them, prints none (tests/src/gltf_not_drawn.kama). On the web alone, `late` 1, one more line, once: a JPEG the browser
+# refuses after its file is read, which GLTF.imagesPending() finds (tests/src/gltf_jpegs.kama).
 refusalsPrinted() {
     local log="$1" leg="$2" late="$3" renders adds materials lights scaled placed pipelines indices belows notices lines came
     renders="$(grep -c '@kama/graphics: render drew nothing' "$log" || true)"
@@ -226,10 +227,10 @@ refusalsPrinted() {
         "$log" || true)"
     came="$(grep -cxF '@kama/graphics: glTF: /images/1, its JPEG does not decode: image data (glTF-Validator: IMAGE_DATA_INVALID, Error)' "$log" || true)"
     if [ "$renders" = 1 ] && [ "$adds" = 10 ] && [ "$materials" = 1 ] && [ "$lights" = 1 ] && [ "$scaled" = 1 ] && [ "$placed" = 2 ] && [ "$pipelines" = 1 ] \
-            && [ "$indices" = 2 ] && [ "$belows" = 1 ] && [ "$notices" = $((5 + late)) ] && [ "$lines" = 5 ] && [ "$came" = "$late" ]; then
+            && [ "$indices" = 3 ] && [ "$belows" = 1 ] && [ "$notices" = $((5 + late)) ] && [ "$lines" = 5 ] && [ "$came" = "$late" ]; then
         echo "ok   each refused misuse was printed once, and none by the renderer told not to print, and the glTF loader's four notices and one issue once each, and none by a loader told not to ($leg)"
     else
-        echo "FAIL ($leg) the refused misuses printed: ${renders} render line(s), not 1, ${adds} add line(s), not 10, ${materials} material line(s), not 1, ${lights} light line(s) at its target, not 1, ${scaled} light line(s) scaled to 0, not 1, ${placed} placed light line(s), not 2, ${pipelines} pipeline line(s), not 1, ${indices} index line(s) past an InstancedMesh's count, not 2, and ${belows} of a count below 0, not 1; and the glTF loader ${notices} line(s), not $((5 + late)), ${lines} of them the five it prints, not 5, and ${came} of a JPEG that failed late, not ${late}"
+        echo "FAIL ($leg) the refused misuses printed: ${renders} render line(s), not 1, ${adds} add line(s), not 10, ${materials} material line(s), not 1, ${lights} light line(s) at its target, not 1, ${scaled} light line(s) scaled to 0, not 1, ${placed} placed light line(s), not 2, ${pipelines} pipeline line(s), not 1, ${indices} index line(s) past an InstancedMesh's count, not 3, and ${belows} of a count below 0, not 1; and the glTF loader ${notices} line(s), not $((5 + late)), ${lines} of them the five it prints, not 5, and ${came} of a JPEG that failed late, not ${late}"
         failed=1
     fi
 }

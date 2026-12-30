@@ -172,9 +172,10 @@ a resource the program owns.
     Tint write it as HLSL's `precise` and SPIR-V's `Invariant`, and a prepass and a shaded pass shade exactly the texels
     one pass does on every leg (kyoten's part 4 check 1);
   - what shares a geometry and a material is one draw in each pass (§ The flat scene), of its geometry's triangles, with
-    back faces not drawn (three.js's `FrontSide`), its vertex shader reading its world matrix, moved by its cell's offset from the camera's (§ The flat scene), and its
-    normal matrix from the scene's records by its number in the list of what the view shows, which each view writes
-    into a buffer of its own, and each vertex's position and normal from the geometry's buffers;
+    back faces not drawn (three.js's `FrontSide`), its vertex shader reading its world matrix, moved by its cell's
+    offset from the camera's (§ The flat scene), and its normal matrix from the scene's records by its number in the
+    list of what the view shows, which each view writes into a buffer of its own, and each vertex's position and normal
+    from the geometry's buffers;
   - a mirrored mesh, whose world matrix's 3x3 has a negative determinant (its record's mirrored flag, found when the
     matrix is written), is drawn with its winding flipped, as three.js r187 flips it (`WebGPUPipelineUtils.js`), so its
     front faces stay its front. Its pipelines are its material's other ones;
@@ -325,8 +326,9 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
 - **A node added under itself or one of its own children is refused** (§ The scene graph): `add` changes nothing,
   prints the refusal and says `false`.
 - **An `InstancedMesh`'s index at or past its count, or below 0, is refused** (§ The scene graph): `setMatrixAt` and
-  `setColorAt` change nothing and say `false`, `getMatrixAt` hands back the identity and `getColorAt` white, and it is printed once a mesh until its count is set
-  again, so a loop past the end says so once. `setCount` of a count below 0 changes nothing, is printed and says `false`.
+  `setColorAt` change nothing and say `false`, `getMatrixAt` hands back the identity and `getColorAt` white, and it is
+  printed once a mesh until its count is set again, so a loop past the end says so once. `setCount` of a count below 0
+  changes nothing, is printed and says `false`.
 - **A material whose compile is refused draws nothing** (§ The compiler): every mesh using it is skipped, and the renderer
   records the error once, of kind `GraphicsErrorKind::Material`, in the compile's words. It never compiles the material
   again, so it is reported once, however many frames draw.
@@ -449,15 +451,15 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   Decided, 2026-12-29), three.js's name: `InstancedMesh.make(geometry:, material:, count:)`. Meshes that share both are
   one draw already (§ The flat scene), so it is a convenience, one node to move and one list of matrices, and draws no
   faster than as many meshes.
-  - **`setMatrixAt(index:, matrix:)` and `getMatrixAt(index:)`,** an instance's matrix within the node, an `F32Mat4`, the
-    identity until it is set. It is drawn at the next render at the node's world matrix times it.
+  - **`setMatrixAt(index:, matrix:)` and `getMatrixAt(index:)`,** an instance's matrix within the node, an `F32Mat4`,
+    the identity until it is set. It is drawn at the next render at the node's world matrix times it.
   - **`count()` and `setCount(count:)`,** how many are drawn. More start at the identity. Those a lower count leaves out
     keep their matrices and colours, as three.js's do, and are drawn there once the count takes them in again.
-  - **`setColorAt(index:, color:)` and `getColorAt(index:)`,** an instance's own colour, a `Color`, white until it is set,
-    as an `Instance`'s `setColor` (§ The flat scene). Once one is set each has one, so they are still one draw.
+  - **`setColorAt(index:, color:)` and `getColorAt(index:)`,** an instance's own colour, a `Color`, white until it is
+    set, as an `Instance`'s `setColor` (§ The flat scene). Once one is set each has one, so they are still one draw.
   - **Each is a full instance of the scene:** it has a record of its own, is left out of a view by its own box, may be
-    mirrored by its own matrix, and is drawn with whatever else shares its geometry and material. **Departure:** three.js
-    culls the whole by one sphere, which a program computes again itself once a matrix changes.
+    mirrored by its own matrix, and is drawn with whatever else shares its geometry and material. **Departure:**
+    three.js culls the whole by one sphere, which a program computes again itself once a matrix changes.
   - **A render places the instances whose matrix was set, and no other,** or every one where the node moved.
     **Departure:** there is no `needsUpdate`, since the library knows what was set.
   - `geometry()`, `material()`, `whileCompiling()` and `frustumCulled()` are a `Mesh`'s property pairs, each for every
@@ -553,9 +555,9 @@ beside the tree's meshes, and its lights; a view draws any flat scene (§ Views)
   - **A group is known by the buffers its geometry hands over and by its material,** not by their values: two materials
     of one colour are two draws. A program's own `Geometry` that hands over other buffers from one render to the next is
     drawn with them, its bounds with it.
-  - **The draws are sorted by pipeline, then material, then geometry,** each in the order the renderer or the scene first
-    met it, so it is the same on every run and each is bound once for the draws that share it. Of surfaces at exactly one
-    depth, the last drawn shows.
+  - **The draws are sorted by pipeline, then material, then geometry,** each in the order the renderer or the scene
+    first met it, so it is the same on every run and each is bound once for the draws that share it. Of surfaces at
+    exactly one depth, the last drawn shows.
 - **Each group keeps its pipeline** (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's draw path): a renderer keeps,
   for each flat scene it draws, each group's pipeline, found again only when what it was found for changed: the group,
   one made in an ended one's place being another; its material's graph version; the renderer's samples a texel; and its
@@ -614,8 +616,8 @@ beside the tree's meshes, and its lights; a view draws any flat scene (§ Views)
   WGSL's `Object` reads it: the world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64; the
   normal matrix, a mat3x3f at 128, its three columns 16 bytes each (kyoten's rendering.md § Decided, GFX-1's part 3, its
   second part's question 1), and in the 4 bytes after each column its instance's own colour's red, green and blue, an
-  f32 each, 0 where it has none (2026-12-29); the cell, a vec3i at 176; and the flags, a u32 at 188, bit 0 set when the matrix is
-  mirrored.
+  f32 each, 0 where it has none (2026-12-29); the cell, a vec3i at 176; and the flags, a u32 at 188, bit 0 set when the
+  matrix is mirrored.
 - **The normal matrix** is the inverse transpose of the world matrix's 3x3, made on the CPU when the world matrix is
   written, as three.js's `modelNormalMatrix`, so a normal stays at right angles to its surface under any scale, shear or
   mirror. A world matrix with no inverse (a scale of 0) gives zeros, as three.js's `invert` does.
@@ -884,9 +886,9 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
   program's own material reads `vertexColor()` (§ Typed nodes) where it wants it.
 - **A library material's colour is multiplied by its instance's own,** `Instance.setColor`'s or `InstancedMesh`'s
   `setColorAt`'s, with no switch, as three.js r187's is by an object's `instanceColor` (`NodeMaterial.js:849-852`), over
-  vertex colours by the two's product. It is compiled for such instances apart, so the WGSL of a material whose instances
-  have none is what it was before any could. A program's own material reads `instanceColor()` (§ Typed nodes). The
-  stand-in, drawn while a pipeline compiles, shows its own colour.
+  vertex colours by the two's product. It is compiled for such instances apart, so the WGSL of a material whose
+  instances have none is what it was before any could. A program's own material reads `instanceColor()` (§ Typed nodes).
+  The stand-in, drawn while a pipeline compiles, shows its own colour.
 - **Whether each face is lit by its own normal is its state's `flatShading`, three.js's `flatShading`, off by default,
   and a geometry with no normals is shaded so whatever it says** (kyoten's rendering.md § Decided, 2026-12-14, the
   owner's entry on flat normals), as three.js r187's `isFlatShading()` (`material.flatShading === true ||
@@ -1264,8 +1266,8 @@ the material's nodes: `vertexPosition(node:)` and `fragmentColor(node:)`, as TSL
     `directionalCount`, `cameraPosition`, `exposure`, what the scene's light is scaled by, `cameraCell`,
     `cellSize` and `view`, 176 bytes;
   - `objects`, at binding 1: each record's `Object`, its `world`, `previous` and `normal` matrices, its `cell` and its
-    `flags` (§ The flat scene); compiled for instances with colours of their own, the normal matrix's three columns, each
-    with the colour's `red`, `green` or `blue` after it, handed to the fragment stage `@interpolate(flat)`;
+    `flags` (§ The flat scene); compiled for instances with colours of their own, the normal matrix's three columns,
+    each with the colour's `red`, `green` or `blue` after it, handed to the fragment stage `@interpolate(flat)`;
   - `shown`, at binding 5, read by the vertex stage: the numbers of the records the view shows, a u32 each. A draw's
     `instance_index` is a place in it, and the stage's first line, `let object = shown[instance];`, is the record it
     draws, so one draw takes records wherever they lie (kyoten's rendering.md § Decided, 2026-12-29);
@@ -3164,9 +3166,9 @@ Firefox's WebGPU does.
     one with a copy for each instance, so nothing merges: instances made, dropped, placed, mirrored, given another
     geometry, material or way, and kept from culling. The two frames are the same, byte for byte, and the draws,
     triangles and instances left out are those worked out from what each was given;
-  - fifty instances one draw a pass, and fifty with their own fifty; each change out of a group and back; one dropped, the
-    last of a draw, and one made in a dropped one's record; a group with none in view not drawn; nine cells in one draw;
-    a `Scene`'s meshes;
+  - fifty instances one draw a pass, and fifty with their own fifty; each change out of a group and back; one dropped,
+    the last of a draw, and one made in a dropped one's record; a group with none in view not drawn; nine cells in one
+    draw; a `Scene`'s meshes;
   - two views, each its own instances, and two renderers of one scene, whichever draws first after a change;
   - a material and a geometry changed in place, its bounds with it; a program's own geometry handing over other buffers;
     and a geometry and a material let go before any render once nothing draws them;
@@ -3174,8 +3176,9 @@ Firefox's WebGPU does.
     the instances skipped, drawn by the general form or by the stand-in while their pipelines compile, each counted.
 - **Instanced meshes, `instanced mesh:`** (`tests/src/instancedmesh.kama`; kyoten's rendering.md § Decided, 2026-12-29).
   With no GPU: what one is made with, a count lowered and raised again, and each misuse. On each leg's GPU:
-  - 16 rounds of random changes, matrices set, some mirrored, the count set, the node moved, another geometry or material:
-    the frame, draws, triangles and instances left out of the same instances placed one by one in a flat scene;
+  - 16 rounds of random changes, matrices set, some mirrored, the count set, the node moved, another geometry or
+    material: the frame, draws, triangles and instances left out of the same instances placed one by one in a flat
+    scene;
   - what a render places, by `info()`'s `records` and `matrices`: the one set, one set twice once, none where nothing
     changed, every one where the node or a group above it moved, and the new alone where the count rose;
   - each left out by its own box; drawn with a mesh and another instanced mesh that share its geometry and material, and
@@ -3184,8 +3187,8 @@ Firefox's WebGPU does.
     child placed by the node.
 - **An instance's own colour, `instance colours:`** (`tests/src/instancecolors.kama`; kyoten's rendering.md § Decided,
   2026-12-29). With no GPU: the WGSL of a library material and of a program's own, for instances with colours and with
-  none, over vertex colours and in a shader function; a layout's; and what `setColor` and `setColorAt` hand back. On each
-  leg's GPU:
+  none, over vertex colours and in a shader function; a layout's; and what `setColor` and `setColorAt` hand back. On
+  each leg's GPU:
   - twenty instances of one material in twenty colours, turned, stretched and some mirrored: the frame twenty materials
     of those colours make, byte for byte, unlit, lit, over a material's own colour and over vertex colours, and an
     `InstancedMesh`'s; and five drawn by the general form, the frame their own pipelines draw;

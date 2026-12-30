@@ -12,8 +12,8 @@
 // changed and writes its meshes' records. Then two passes over the same draws (kyoten's rendering.md § Decided, area 3
 // and part 4): a depth prepass, the depth cleared to 0 since depth is reversed (GFX-1's question 1: near 1, far 0, the
 // test Greater), keeps each texel's nearest depth; and the shaded pass clears the colour to the clear colour and shades
-// each mesh where its depth equals the prepass's, so each texel is shaded once. Each mesh is one draw a pass, reading its
-// record by its instance index. Sorting draws and drawing a mesh and material in common as one instanced draw come with
+// each mesh where its depth equals the prepass's, so each texel is shaded once. Each mesh is one draw a pass, its record
+// the one its view's list of what it shows names at its instance index. Sorting draws and drawing a mesh and material in common as one instanced draw come with
 // automatic instancing (GFX-2). Both passes draw at the samples a texel of the renderer's anti-aliasing method
 // (antialiasing.kama), and the scene's 16-bit float texture is made from them by the GPU's resolve, by the tone-mapped
 // resolve's own pass, or, at one sample, by drawing it; then the output pass writes an 8-bit target from it through the
@@ -61,7 +61,7 @@ import {
     gpu::SurfaceError, gpu::ConfigureError, gpu::PresentMode, gpu::AlphaMode as SurfaceAlpha,
     window::Window, window::NativeWindow, window::Size,
     image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace, image::TextureOptions,
-    Color, RenderTarget, depthTexture, putMatrix, Scene, Walk, FlatRenderScene, PerspectiveCamera, Geometry, BufferGeometry, VertexLayout, Material, MaterialSettings, NodeBuilder,
+    Color, RenderTarget, depthTexture, putMatrix, Scene, Walk, FlatRenderScene, ShownList, PerspectiveCamera, Geometry, BufferGeometry, VertexLayout, Material, MaterialSettings, NodeBuilder,
     MeshStandardMaterial, Side, View, ViewClear, ViewDrawn, ViewRect, Cell, Background,
     dfgTable, ToneMapping, outputWgsl, readsTable, blenderAgxTable, blenderAgxSize, Antialiasing, samplesOf, resolveWgsl,
     Quality, scatterWgsl, scatterGroups, ScatterGroups, SCATTER_ROW,
@@ -195,17 +195,17 @@ fn RenderPipelineDescriptor generalDepthDescriptor(PipelineLayout layout, Shader
 
 // One pass's draws, the depth prepass's or the shaded pass's: each mesh `render` gathered, with its pipeline, which
 // `chosen` names so a run of draws with one pipeline binds it once (a general form's named below -1), its material's
-// group, its geometry's buffers, and its record by its instance index. Its positions are bound at slot 0, then its
-// normals and its colours where its pipeline reads them, then each texture coordinate set it reads and its tangents
-// where it reads them, each at the next slot, as `meshVertex` lays them out: `rest` holds every draw's sets and
-// tangents in turn, draw i's ending before `restEnd[i]`. It draws `visible`'s alone, each a draw's index, and says how
-// many draws it made.
+// group, its geometry's buffers, and its record's number by its instance index, its place in the view's list. Its
+// positions are bound at slot 0, then its normals and its colours where its pipeline reads them, then each texture
+// coordinate set it reads and its tangents where it reads them, each at the next slot, as `meshVertex` lays them out:
+// `rest` holds every draw's sets and tangents in turn, draw i's ending before `restEnd[i]`. It draws `visible`'s alone,
+// each a draw's index, and says how many draws it made.
 unsafe fn int32 drawEach(ref RenderPass pass, const ref DynamicArray<RenderPipeline> pipelines, const ref DynamicArray<isize> chosen,
                         const ref DynamicArray<BindGroup> looks, const ref DynamicArray<Buffer> positions,
                         const ref DynamicArray<Optional<Buffer>> normals, const ref DynamicArray<Optional<Buffer>> colors,
                         const ref DynamicArray<Buffer> rest, const ref DynamicArray<isize> restEnd, const ref DynamicArray<Buffer> indices,
                         const ref DynamicArray<IndexFormat> formats, const ref DynamicArray<uint32> counts,
-                        const ref DynamicArray<uint32> slots, const ref DynamicArray<isize> visible) {
+                        const ref DynamicArray<isize> visible) {
     isize bound = -1;
     for (isize k = 0; k < visible.length(); k = k + 1) {
         isize i = visible[k];
@@ -227,7 +227,7 @@ unsafe fn int32 drawEach(ref RenderPass pass, const ref DynamicArray<RenderPipel
             next = next + 1;
         }
         pass.setIndexBuffer(binding: BufferBinding.whole(buffer: copy indices[i]), format: formats[i]);
-        pass.drawIndexed(indexCount: counts[i], instanceCount: 1, firstIndex: 0, baseVertex: 0, firstInstance: slots[i]);
+        pass.drawIndexed(indexCount: counts[i], instanceCount: 1, firstIndex: 0, baseVertex: 0, firstInstance: cast<uint32>(k));
     }
     return cast<int32>(visible.length());
 }
@@ -408,6 +408,26 @@ type resource KeptDraws {
 // 2026-12-26). A later way joins the list, so a program's `match` on it has a `case _:`.
 @nonExhaustive
 type enum WhileCompiling { General, StandIn, Skip, Wait }
+
+// How many records' numbers a view's buffer holds at first.
+comptime isize SHOWN_AT_FIRST = 64;
+
+// One view's buffer of the numbers of the records it shows, a u32 each, and how many it has room for.
+type resource ShownGpu {
+    Buffer buffer;
+    isize room;
+    MemoryUse counted;   // the buffer, counted
+    public unsafe ctor make(ref Device device, isize room, ref GpuMemory memory) {
+        BufferDescriptor described = BufferDescriptor.make(size: cast<uint64>(room * 4), usage: BufferUsage::Storage | BufferUsage::CopyDst);
+        described.label(text: "what a view shows");
+        Buffer made = device.createBuffer(descriptor: give described);
+        this.counted = memory.buffer(kind: MemoryKind::Storage, buffer: made);
+        this.buffer = give made;
+        this.room = room;
+    }
+    public const fn isize holds() { return this.room; }
+    public unsafe fn Buffer list() { return copy this.buffer; }
+}
 
 // A refused pipeline's words: the device's, then its stages' first error each, where they say more.
 fn string refusalWords(const ref PipelineError error) {
@@ -879,7 +899,8 @@ type resource RendererGpu {
     Queue queue;
     GpuMemory memory;                 // what counts each thing made below as its renderer's (memory.kama)...
     MemoryUse use;                    // ...those held as long as this is: its tables and each view's blocks
-    BindGroupLayout frameLayout;      // group 0: the frame, the object records, the DFG table and its sampler, the lights
+    BindGroupLayout frameLayout;      // group 0: the frame, the object records, the DFG table and its sampler, the lights,
+                                      // and the numbers of the records the view shows
     DynamicArray<BindGroupLayout> materialLayouts;   // group 1: a material's settings, and its textures, by how many
     DynamicArray<PipelineLayout> layouts;            // ...and a mesh's pipeline layout over each
     MipMaker mips;                     // the passes that make the materials' textures' mip levels
@@ -887,6 +908,8 @@ type resource RendererGpu {
     DynamicArray<uint32> samplerKeys;  // the materials' textures' samplers, by their settings (`samplerKey`)
     DynamicArray<Sampler> samplers;
     DynamicArray<Buffer> frames;      // each view's frame block, the first view of a render's first: its camera, its lights
+    DynamicArray<ShownGpu> shown;     // ...and the numbers of the records it shows
+    ShownList showing;                // what the view being drawn shows, as it goes up
     TextureView dfgView;              // three.js r187's DFG table, 16 x 16 RG16F, made once (src/dfg.kama)
     Sampler dfgSampling;              // linear, clamped to the edge, as r187's
     DynamicArray<string> sources;     // the meshes' pipelines, by the WGSL they run
@@ -933,7 +956,7 @@ type resource RendererGpu {
     DynamicArray<VertexLayout> layoutsMet;   // each layout a geometry it drew had, once: its place is the layout's
                                              // number here, which this renderer's caches of draws key on (`layoutId`)
 
-    friend Renderer[make, device, queue, memory, use, frameLayout, materialLayouts, layouts, layoutsUpTo, mips, samplerFor, frames, dfgView, dfgSampling,
+    friend Renderer[make, device, queue, memory, use, frameLayout, materialLayouts, layouts, layoutsUpTo, mips, samplerFor, frames, shown, showing, dfgView, dfgSampling,
                     sources, flipped, sides, drawnAt, reads, textureCounts, pipelines, prepasses, generalOf, generalSources, generalAt, generalReads, generalTextures, generalShaded, generalDepth,
                     generalStandIn, outputLayout, outputPipelineLayout, tableLayout, tablePipelineLayout, agxTableView,
                     outputCurves, outputFormats, outputBlended, outputs, resolveLayout, resolvePipelineLayout, resolving,
@@ -959,7 +982,11 @@ type resource RendererGpu {
         BufferBindingLayout lights = BufferBindingLayout.make();
         lights.kind = BufferBindingType::ReadOnlyStorage;
         g0.entry(binding: 4, visibility: ShaderStage::Vertex | ShaderStage::Fragment, layout: BindingLayout::Buffer(layout: lights));
-        g0.label(text: "the frame, the object records, the DFG table and the lights");
+        // the numbers of the records the view shows, which the draw's instance indexes
+        BufferBindingLayout numbers = BufferBindingLayout.make();
+        numbers.kind = BufferBindingType::ReadOnlyStorage;
+        g0.entry(binding: 5, visibility: ShaderStage::Vertex, layout: BindingLayout::Buffer(layout: numbers));
+        g0.label(text: "the frame, the object records, the DFG table, the lights and what the view shows");
         this.frameLayout = device.createBindGroupLayout(descriptor: give g0);
         // group 1's layouts, one for each number of textures a material binds, made the first time one is drawn
         this.materialLayouts = DynamicArray.empty();
@@ -969,6 +996,8 @@ type resource RendererGpu {
         this.samplerKeys = DynamicArray.empty();
         this.samplers = DynamicArray.empty();
         this.frames = DynamicArray.empty();
+        this.shown = DynamicArray.empty();
+        this.showing = ShownList.make();
         // the DFG table, r187's 512 half floats as they are, 64 bytes a row
         TextureDescriptor table = TextureDescriptor.make(width: 16, height: 16, format: TextureFormat::RG16Float,
                                                          usage: TextureUsage::TextureBinding | TextureUsage::CopyDst);
@@ -2463,6 +2492,18 @@ type resource Renderer {
         return copy gpu.frames[i];
     }
 
+    // The buffer of the numbers of the records a render's `i`th view drawn shows, with room for `numbers` of them: made
+    // the first time a render draws that many views, for 64, and made again at twice its size until it holds them.
+    unsafe fn Buffer shownAt(ref RendererGpu gpu, isize i, isize numbers) {
+        while (gpu.shown.length() <= i) { gpu.shown.add(item: ShownGpu.make(device: ref gpu.device, room: SHOWN_AT_FIRST, memory: ref gpu.memory)); }
+        if (gpu.shown[i].holds() < numbers) {
+            isize room = gpu.shown[i].holds();
+            while (room < numbers) { room = room * 2; }
+            gpu.shown[i] = ShownGpu.make(device: ref gpu.device, room: room, memory: ref gpu.memory);
+        }
+        return gpu.shown[i].list();
+    }
+
     // Draw `views` on the GPU's half (see `renderViews`), in one command buffer: `matrices`, the world matrices a scene's
     // walk made first, and `fromCamera`, whether they are one camera's view of a scene, whose refusal names the camera.
     unsafe fn void drawViews(ref RendererGpu gpu, ref DynamicArray<Shared<View>> views, int32 matrices, bool fromCamera) {
@@ -2739,6 +2780,11 @@ type resource Renderer {
             putInt(into: ref placeBytes, value: 0);
             Buffer placeBuffer = this.originAt(gpu: ref gpu, i: drawnCount);
             gpu.queue.writeBuffer(buffer: placeBuffer, offset: 0, data: placeBytes.view());
+            // what of its scene this view shows: each instance not wholly outside one of its planes (kyoten's
+            // rendering.md § Decided, 2026-12-28), found once, its records' numbers written, and drawn by both passes
+            int32 leftOut = viewed.inView(viewProjection: v.viewProjection(), cell: cameraCell, drawn: made[m].drawn, into: ref gpu.showing);
+            Buffer shownBuffer = this.shownAt(gpu: ref gpu, i: drawnCount, numbers: gpu.showing.length());
+            gpu.showing.writeInto(queue: ref gpu.queue, buffer: shownBuffer);
             drawnCount = drawnCount + 1;
             BindGroupDescriptor bound = BindGroupDescriptor.make(layout: copy gpu.frameLayout);
             bound.entry(binding: 0, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: give frameBuffer)));
@@ -2746,7 +2792,8 @@ type resource Renderer {
             bound.entry(binding: 2, resource: BindingResource::Texture(view: copy gpu.dfgView));
             bound.entry(binding: 3, resource: BindingResource::Sampler(sampler: copy gpu.dfgSampling));
             bound.entry(binding: 4, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: copy made[m].lights)));
-            bound.label(text: "the frame, the object records, the DFG table and the lights");
+            bound.entry(binding: 5, resource: BindingResource::Buffer(binding: BufferBinding.whole(buffer: give shownBuffer)));
+            bound.label(text: "the frame, the object records, the DFG table, the lights and what the view shows");
             BindGroup frameGroup = gpu.device.createBindGroup(descriptor: give bound);
 
             CommandEncoder encoder = match (give pending) {
@@ -2761,12 +2808,9 @@ type resource Renderer {
             depthPass.label(text: "a scene's depth");
             RenderPass dp = give encoder.beginRenderPass(descriptor: give depthPass);
             dp.setBindGroup(index: 0, group: frameGroup);
-            // what of its scene this view shows: each instance not wholly outside one of its planes (kyoten's
-            // rendering.md § Decided, 2026-12-28), found once and drawn by both passes
-            int32 leftOut = viewed.inView(viewProjection: v.viewProjection(), cell: cameraCell, drawn: made[m].drawn);
             int32 depthDraws = drawEach(pass: ref dp, pipelines: made[m].depthWith, chosen: made[m].chosen, looks: made[m].looks,
                      positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, rest: made[m].restOf, restEnd: made[m].restEnd, indices: made[m].indicesOf,
-                     formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn, visible: viewed.inSight());
+                     formats: made[m].formats, counts: made[m].counts, visible: viewed.inSight());
             encoder = give dp.end();
             // the shaded pass, into the multisampled scene: cleared as the view's clear says, exposed, or under
             // `ViewClear::None` to nothing at all, so its output pass blends only what it draws; then each instance shaded
@@ -2797,7 +2841,7 @@ type resource Renderer {
             rp.setBindGroup(index: 0, group: frameGroup);
             int32 shadedDraws = drawEach(pass: ref rp, pipelines: made[m].shadedWith, chosen: made[m].chosen, looks: made[m].looks,
                      positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, rest: made[m].restOf, restEnd: made[m].restEnd, indices: made[m].indicesOf,
-                     formats: made[m].formats, counts: made[m].counts, slots: made[m].drawn, visible: viewed.inSight());
+                     formats: made[m].formats, counts: made[m].counts, visible: viewed.inSight());
             // what it drew, for `info()`: the triangles of the instances it showed
             int32 shownTriangles = 0;
             borrow viewed.inSight() as shownNow {

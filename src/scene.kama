@@ -41,7 +41,7 @@ import {
 };
 export { putMatrix, Object3D, NodePart, Walk, Scene, Group, Mesh, PerspectiveCamera, DirectionalLight, LightAim, AmbientLight,
          ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Background, Instance, LightKind,
-         LightInstance, View, ViewClear, ViewDrawn, ViewRect };
+         LightInstance, View, ViewClear, ViewDrawn, ViewRect, ShownList };
 
 // An object's record, as WGSL's `Object` reads it (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's settled
 // record): its world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64, for motion vectors;
@@ -323,6 +323,33 @@ type resource TableGpu {
     }
 }
 
+// The numbers of the records a view shows, a u32 each, as its buffer holds them and the vertex stage reads them
+// (kyoten's rendering.md § Decided, 2026-12-29). Kept as the bytes they go up as, so they are written once.
+type resource ShownList {
+    DynamicArray<uint8> bytes;
+    isize count = 0;
+    public ctor make() { this.bytes = DynamicArray.empty(); }
+    public const fn isize length() { return this.count; }
+    // Emptied, with room for `most` numbers.
+    public unsafe fn void begin(isize most) {
+        this.count = 0;
+        if (this.bytes.length() >= most * 4) { return; }
+        this.bytes.reserve(n: most * 4);
+        while (this.bytes.length() < most * 4) { this.bytes.add(item: 0); }
+    }
+    // One more, of no more than `begin` made room for.
+    public unsafe fn void add(uint32 record) {
+        if ((this.count + 1) * 4 > this.bytes.length()) { panic(msg: "a view showed more instances than its scene has"); }
+        UnsafePtr<uint32> words = cast<UnsafePtr<uint32>>(this.bytes.dataPtrMut());
+        words[this.count] = record;
+        this.count = this.count + 1;
+    }
+    // Written into `buffer`, from its start; nothing where it is empty.
+    public unsafe fn void writeInto(ref Queue queue, const ref Buffer buffer) {
+        if (this.count > 0) { queue.writeBuffer(buffer: buffer, offset: 0, data: this.bytes.slice(from: 0, count: this.count * 4)); }
+    }
+}
+
 // A flat container of instances, for drawing alone (kyoten's rendering.md § Decided, 2026-12-02, GFX-21's container,
 // (A)): each a geometry drawn with a material at a world matrix within a cell. Not a tree: an engine that already has
 // its world matrices keeps one and fills it directly, an `Instance` for each thing it draws, and a `Scene` holds one, its
@@ -580,7 +607,7 @@ type resource FlatRenderScene {
     }
 
     // The draws a view shows of `drawn`, the instances a render gathered, each by its place in that list: `inSight()`
-    // after it, and how many it left out. An instance is left out where its box is wholly outside one of the view's
+    // after it, their records' numbers in that order in `into`, and how many it left out. An instance is left out where its box is wholly outside one of the view's
     // planes (kyoten's rendering.md § Decided, 2026-12-28, the owner's entry on what a view tests):
     // - the planes are `viewProjection`'s, a camera's in `cell`: its four sides, its near plane, and its far plane where
     //   it has one, depth being reversed, so nearer than near is z above w and farther than far is z below 0;
@@ -590,8 +617,9 @@ type resource FlatRenderScene {
     //   having lost an infinity to rounding, so the sum below is never below 0, a comparison with no number being false.
     // The geometry's own box turned by the matrix, tested after it on those that cross a plane, was measured and left
     // out (rendering.md's built entry): on 100,000 long boxes it left out 101 more and cost more than their draws.
-    fn int32 inView(const ref F32Mat4 viewProjection, Cell cell, const ref DynamicArray<uint32> drawn) {
+    unsafe fn int32 inView(const ref F32Mat4 viewProjection, Cell cell, const ref DynamicArray<uint32> drawn, ref ShownList into) {
         this.sight.clear();
+        into.begin(most: drawn.length());
         DynamicArray<ViewPlane> planes = DynamicArray.empty();
         planes.add(item: planeOf(m: viewProjection, r: 3, q: 0, sign: 1.0));    // left: w + x
         planes.add(item: planeOf(m: viewProjection, r: 3, q: 0, sign: -1.0));   // right: w - x
@@ -605,7 +633,7 @@ type resource FlatRenderScene {
         for (isize i = 0; i < drawn.length(); i = i + 1) {
             isize slot = cast<isize>(drawn[i]);
             SlotBox box = this.boxes[slot];
-            if (!box.tested) { this.sight.add(item: i); continue; }
+            if (!box.tested) { this.sight.add(item: i); into.add(record: drawn[i]); continue; }
             // from the instance's cell to the camera's
             Cell at = this.cells[slot];
             float64 ox = 0.0;
@@ -629,7 +657,7 @@ type resource FlatRenderScene {
                 float64 reach = plane.ax * ex + plane.ay * ey + plane.az * ez;
                 if (middle + reach < 0.0) { gone = true; break; }
             }
-            if (gone) { left = left + 1; } else { this.sight.add(item: i); }
+            if (gone) { left = left + 1; } else { this.sight.add(item: i); into.add(record: drawn[i]); }
         }
         return left;
     }

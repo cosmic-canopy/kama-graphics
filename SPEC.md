@@ -173,8 +173,8 @@ a resource the program owns.
     one pass does on every leg (kyoten's part 4 check 1);
   - each mesh is one draw in each pass, of its geometry's triangles, with back faces not drawn (three.js's `FrontSide`),
     its vertex shader reading its world matrix, moved by its cell's offset from the camera's (§ The flat scene), and its
-    normal matrix from the scene's records by its instance index, and each vertex's position and normal from the
-    geometry's buffers;
+    normal matrix from the scene's records by its number in the list of what the view shows, which each view writes
+    into a buffer of its own, and each vertex's position and normal from the geometry's buffers;
   - a mirrored mesh, whose world matrix's 3x3 has a negative determinant (its record's mirrored flag, found when the
     matrix is written), is drawn with its winding flipped, as three.js r187 flips it (`WebGPUPipelineUtils.js`), so its
     front faces stay its front. Its pipelines are its material's other ones;
@@ -1217,6 +1217,9 @@ the material's nodes: `vertexPosition(node:)` and `fragmentColor(node:)`, as TSL
     `cellSize` and `view`, 176 bytes;
   - `objects`, at binding 1: each record's `Object`, its `world`, `previous` and `normal` matrices, its `cell` and its
     `flags` (§ The flat scene);
+  - `shown`, at binding 5, read by the vertex stage: the numbers of the records the view shows, a u32 each. A draw's
+    `instance_index` is a place in it, and the stage's first line, `let object = shown[instance];`, is the record it
+    draws, so one draw takes records wherever they lie (kyoten's rendering.md § Decided, 2026-12-29);
   - `objectShift`, `objectWorld` and `objectPrevious`, the functions that read a record's matrices relative to the
     camera's cell, which `modelWorldMatrix()` and `modelPreviousWorldMatrix()` call;
   - to a material that reads it, the DFG table, `dfgTable` (a `texture_2d<f32>` at binding 2), and its sampler,

@@ -2436,11 +2436,12 @@ prints a line for each view.
 
 - **Its scenes** are `one`, one box and one material; `mix`, 100 boxes and 10 materials, an instance one of each at
   random; `apart`, a geometry and a material of its own for each instance, where nothing can be merged, to 10,000;
-  `dense`, one box of 3,072 triangles; and `moving`, `one` placed again before every frame. Each stands at one density,
-  seen by a camera with all of it in view, by one in its middle and by one looking away.
+  `dense`, one box of 3,072 triangles; `moving`, `one` placed again before every frame; and `node`, `one` as an
+  `InstancedMesh` whose node moves before every frame. Each stands at one density, seen by a camera with all of it in
+  view, by one in its middle and by one looking away.
 - **A line** gives the draws, the instances culled, the triangles and the misses; `frame`, the CPU's milliseconds in
   `renderViews`, the least and the middle one; and natively `done`, until the GPU has finished too, and for `moving`
-  `placing`, its `place` calls. A page has no `done`, since a browser cannot wait for its GPU.
+  `placing`, its `place` calls. `node`'s are placed in `frame`, by its scene's walk. A page has no `done`, since a browser cannot wait for its GPU.
 - **`instances --count N`** draws N of each in place of 10,000 and 100,000, `--frames N` times N frames in place of 40,
   and `--scene <name>` draws one scene alone. It exits 1 where it timed nothing or a misuse was reported.
 - **The gate** builds it natively, debug and release, and runs it at 60 instances, held to every view timed and no

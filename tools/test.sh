@@ -932,11 +932,11 @@ for mode in debug release; do
     fi
     log="tests/out/run-instances-$mode.log"
     boundedFor 120 "tests/out/instances-native-$mode/instances$EXE" --count 60 --frames 2 < /dev/null 2>&1 | tr -d '\r' > "$log" && code=0 || code=$?
-    if [ "$code" = 0 ] && hasLine "$log" "instances: 15 views timed, 0 misuses reported"; then
-        echo "ok   examples/instances, native, $mode, draws its five scenes from three cameras each, no misuse reported"
+    if [ "$code" = 0 ] && hasLine "$log" "instances: 18 views timed, 0 misuses reported"; then
+        echo "ok   examples/instances, native, $mode, draws its six scenes from three cameras each, no misuse reported"
     else
         cut -c1-200 "$log"
-        echo "FAIL examples/instances, native, $mode: the run's status is $code, or it did not time its 15 views with no misuse"
+        echo "FAIL examples/instances, native, $mode: the run's status is $code, or it did not time its 18 views with no misuse"
         failed=1
     fi
     builtAs "$log" "$mode" "examples/instances, native, $mode"

@@ -8,7 +8,8 @@
 // - `apart`: a geometry and a material of its own for each instance, where nothing can be merged, so what merging costs
 //   a scene it cannot help. To 10,000 alone, since each is a buffer or more;
 // - `dense`: one box of 3,072 triangles, where the triangles are the cost and not the draws;
-// - `moving`: `one` with every instance placed again before each frame.
+// - `moving`: `one` with every instance placed again before each frame;
+// - `node`: `one` as an `InstancedMesh`, its node moved before each frame, which places every instance again.
 //
 // Each instance stands on a square at one density, 16 square units each, seen by a camera drawn back until all are in
 // view, by one in the middle that sees about a sixth, and by one above looking up that sees none.
@@ -36,6 +37,7 @@ import {
     graphics::Color, graphics::Renderer, graphics::RendererErrors, graphics::RenderInfo, graphics::RenderTarget,
     graphics::ToneMapping, graphics::BoxGeometry, graphics::Geometry, graphics::Material, graphics::MeshBasicMaterial,
     graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::View, graphics::WhileCompiling,
+    graphics::Scene, graphics::InstancedMesh, graphics::PerspectiveCamera,
 };
 
 comptime isize WARM = 3;              // the frames drawn before any is timed
@@ -99,10 +101,10 @@ type value Dice {
     public fn isize below(isize count) { return cast<isize>(this.state >> 8) % count; }
 }
 
-type enum Field { One, Mix, Apart, Dense, Moving }
+type enum Field { One, Mix, Apart, Dense, Moving, Node }
 
 fn string nameOf(Field f) {
-    return match (f) { case One: "one"; case Mix: "mix"; case Apart: "apart"; case Dense: "dense"; case Moving: "moving"; };
+    return match (f) { case One: "one"; case Mix: "mix"; case Apart: "apart"; case Dense: "dense"; case Moving: "moving"; case Node: "node"; };
 }
 
 fn F32Mat4 moveTo(float32 x, float32 y, float32 z) { return F32Mat4.translation(t: F32Vec3.of(x: x, y: y, z: z)); }
@@ -138,6 +140,10 @@ type resource Crowd {
     DynamicArray<Instance> all;
     DynamicArray<F32Mat4> worlds;
     DynamicArray<Shared<View>> views;
+    // `node`'s alone, drawn as a scene and not as views
+    Optional<Shared<InstancedMesh>> many = Optional::None;
+    Shared<Scene> tree;
+    DynamicArray<Shared<PerspectiveCamera>> cameras;
 
     public unsafe ctor make(Field field, isize count) {
         this.field = field;
@@ -145,6 +151,9 @@ type resource Crowd {
         this.all = DynamicArray.empty();
         this.worlds = DynamicArray.empty();
         this.views = DynamicArray.empty();
+        Shared<Scene> root = new Scene.make();
+        this.tree = give root;
+        this.cameras = DynamicArray.empty();
         float32 side = 4.0 * sqrt(x: cast<float32>(count));
         Shared<FlatRenderScene> scene = new FlatRenderScene.make(cellSize: 4096.0);
         Dice dice = Dice.of(state: 20261229);
@@ -169,10 +178,11 @@ type resource Crowd {
             isize s = field == Field::Apart ? i : dice.below(count: shapeCount);
             float32 turned = dice.next();
             isize l = field == Field::Apart ? i : dice.below(count: lookCount);
+            this.worlds.add(item: world);
+            if (field == Field::Node) { continue; }
             Instance made = Instance.make(scene: copy scene, geometry: copy shapes[s], material: copy looks[l]);
             made.place(world: world, cell: Cell.origin());
             this.all.add(item: give made);
-            this.worlds.add(item: world);
         }
         Shared<RenderTarget> target = new RenderTarget.make(width: 256, height: 192);
         float32 fov = radians(deg: 50.0);
@@ -189,18 +199,43 @@ type resource Crowd {
             v.toneMappingMut() = ToneMapping::None;
             v.targetMut() = Optional::Some(value: copy target);
         }
+        if (field == Field::Node) { this.asNode(shape: copy shapes[0], look: copy looks[0], side: side, target: copy target); }
+    }
+
+    // The same instances as one node of a scene, and the same three views of it as cameras.
+    unsafe fn void asNode(Shared<Geometry> shape, Shared<Material> look, float32 side, Shared<RenderTarget> target) {
+        Shared<InstancedMesh> crowd = new InstancedMesh.make(geometry: give shape, material: give look, count: this.count);
+        for (isize i = 0; i < this.count; i = i + 1) { crowd.setMatrixAt(index: i, matrix: this.worlds[i]); }
+        this.tree.add(object: copy crowd);
+        this.many = Optional::Some(value: give crowd);
+        for (isize i = 0; i < 3; i = i + 1) {
+            Shared<PerspectiveCamera> camera = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: i == 0 ? side * 3.0 + 10.0 : side);
+            if (i == 0) { camera.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: side * 1.35 + 4.0); }
+            if (i == 2) { camera.positionMut() = F32Vec3.of(x: 0.0, y: 50.0, z: 0.0); camera.rotateX(rad: radians(deg: 90.0)); }
+            camera.toneMappingMut() = ToneMapping::None;
+            camera.targetMut() = Optional::Some(value: copy target);
+            this.cameras.add(item: give camera);
+        }
     }
 
     public const fn Field fieldOf() { return this.field; }
     public const fn isize size() { return this.count; }
-    public unsafe fn DynamicArray<Shared<View>> only(isize view) {
+    unsafe fn DynamicArray<Shared<View>> only(isize view) {
         DynamicArray<Shared<View>> one = DynamicArray.empty();
         one.add(item: copy this.views[view]);
         return one;
     }
 
+    // One frame of its view `at`, drawn by `with`.
+    public unsafe fn void draw(ref Renderer with, isize at) {
+        if (this.many.isSome()) { with.render(scene: copy this.tree, camera: copy this.cameras[at]); return; }
+        DynamicArray<Shared<View>> one = this.only(view: at);
+        with.renderViews(views: ref one);
+    }
+
     // Every instance placed again, a little along from where it began.
     public unsafe fn void shift(float32 by) {
+        match (this.many) { case Some(value: m): { m.positionMut() = F32Vec3.of(x: by, y: 0.0, z: 0.0); } case None: { } };
         F32Mat4 along = moveTo(x: by, y: 0.0, z: 0.0);
         for (isize i = 0; i < this.all.length(); i = i + 1) { this.all[i].place(world: along * this.worlds[i], cell: Cell.origin()); }
     }
@@ -292,9 +327,9 @@ type resource Bench implements App {
 
     // The scene next to draw, made: false once every one is drawn.
     unsafe fn bool nextCrowd() {
-        InlineArray<Field>#(5) fields = [Field::One, Field::Mix, Field::Apart, Field::Dense, Field::Moving];
+        InlineArray<Field>#(6) fields = [Field::One, Field::Mix, Field::Apart, Field::Dense, Field::Moving, Field::Node];
         while (this.atCount < this.counts.length()) {
-            while (this.atField < 5) {
+            while (this.atField < 6) {
                 Field f = fields[this.atField];
                 isize n = this.counts[this.atCount];
                 string name = nameOf(f: f);
@@ -318,15 +353,14 @@ type resource Bench implements App {
         if (this.crowd.isNone() && !this.nextCrowd()) { this.totals(); return; }
         Optional<Crowd> held = replace(place: this.crowd, with: Optional::None);
         Crowd c = match (give held) { case Some(value: v): give v; case None: { this.fail(words: "no scene to draw"); return; } };
-        if (c.fieldOf() == Field::Moving) {
+        if (c.fieldOf() == Field::Moving || c.fieldOf() == Field::Node) {
             Moment from = monotonicNow();
             c.shift(by: 0.001 * cast<float32>(this.atFrame + 1));
             if (this.atFrame >= WARM) { this.placing.add(item: from.elapsed().asNanos()); }
         }
-        DynamicArray<Shared<View>> views = c.only(view: this.atView);
         Moment from = monotonicNow();
         RenderInfo said = match (this.renderer) {
-            case Some(value: r): { r.renderViews(views: ref views); := r.info(); }
+            case Some(value: r): { c.draw(with: ref r, at: this.atView); := r.info(); }
             case None: { this.fail(words: "no renderer"); return; }
         };
         int64 took = from.elapsed().asNanos();

@@ -1066,12 +1066,24 @@ kyoten's rendering.md § Decided, 2026-12-22, the texture path's first four ques
     meets the last;
   - **`TextureSource.transcoding(request:)`** takes `@kama/image`'s `TextureRequest`, on its way as an image's request
     is;
-  - **`TextureSource.ktx2(file:, workers:)` takes a KTX2's bytes, and waits for its renderer:** the first that draws it
-    has it transcoded for its own device, on the workers where it was handed some, natively, and on the web by a worker
-    of the page's, its mesh appearing once it is in. `isUnasked()` says it waits for one, and `isPending()` is true
-    meanwhile: `poll()` asks for nothing, since only a renderer knows its device. A program with its renderer at hand
-    asks itself, `TextureSource.transcoding(request: image::ktx2::request(bytes:, options:))` with the renderer's
-    `textureOptions()`. The texture is one device's choice: a renderer on another that does not take it refuses it.
+  - a program with its renderer at hand asks for a KTX2 itself, `TextureSource.transcoding(request:
+    image::ktx2::request(bytes:, options:))` with the renderer's `textureOptions()`. The texture is one device's choice:
+    a renderer on another that does not take it refuses it.
+- **`TextureSource.ofFile(file:, workers:)` keeps an image's file, a PNG's, a JPEG's or a KTX2's, until a renderer draws
+  it** (GFX-27; kyoten's rendering.md § Decided, 2026-12-30, question 61), for a program that has the file before it has
+  a renderer, or reads it on another thread. The three are told apart by their first bytes, and any other is refused as
+  a PNG is, at its signature.
+  - **The first renderer that draws it asks for it:** a PNG and a JPEG are decoded, at `@kama/image`'s default limits,
+    and a KTX2 is transcoded for that renderer's own device; on the workers where it was handed some, natively, its mesh
+    appearing once it is in. With none, a PNG on every leg and the other two natively are in at that render. On the web
+    the browser decodes a JPEG and a worker of the page's transcodes a KTX2.
+  - `file()` is its bytes, none once it was asked for, so a program can carry them to where they are drawn.
+    `isUnasked()` says it waits for a renderer, and `isPending()` is true meanwhile: `poll()` asks for nothing.
+  - One that does not decode is found then, and is drawn as one white texel, as any that fails.
+    `TextureSource.tellsFailureMut() = false`, of any source, leaves saying so to the program, which asks `failure()`
+    and can name the file, where a renderer cannot.
+  - `TextureSource.ktx2(file:, workers:)` is the same of a KTX2's, by the name it had before `ofFile` took the others.
+  - A program that makes no source of a file, and loads no glTF, links none of the decoders.
 - **A source keeps its image once uploaded by default, and `keepsImageMut() = false` lets it go** (kyoten's rendering.md
   § Decided, 2026-12-22, the texture path's second question), so a program that does not read, change or upload it again
   halves what it costs, as Bevy's image without `RenderAssetUsages::MAIN_WORLD`. The switch is the source's, as Bevy's
@@ -1670,9 +1682,16 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   first draw"). Told, each KTX2 a map samples is transcoded from the load on, as any image is decoded: natively before
   `load` and `parse` return, or on the loader's workers, and on the web by a worker of the page's, `imagesPending()`
   counting it. False where the renderer's GPU has not answered yet, and then nothing changes. Told nothing, a file loads
-  alike, where three.js throws: each KTX2 waits for the first renderer that draws it (§ Textures, `TextureSource.ktx2`),
+  alike, where three.js throws: each KTX2 waits for the first renderer that draws it (§ Textures, `TextureSource.ofFile`),
   which has it transcoded for its own device, and one that does not decode is found by `imagesPending()` once it was
   drawn.
+- **`GLTFLoader.decodeImages()`, true by default, says whether a file's images are decoded as it is read** (GFX-27;
+  kyoten's rendering.md § Decided, 2026-12-30, question 61). Off, every map is made as with it on, its settings, its
+  sharing and its mesh's tangents, and each image's source keeps its file (§ Textures, `TextureSource.ofFile`), on the
+  loader's workers once it is asked for. So a program reads a model on a thread with no renderer and carries each
+  image's `file()` to the one that draws, as Filament's gltfio hands an image's bytes to a `TextureProvider`.
+  `imagesPending()` counts none of them, `detectSupport` changes nothing, and an image that does not decode is found by
+  `imagesPending()` once it was drawn.
 - **`GLTFLoader.setWorkers(workers:)` hands the loader threads to decode a file's images on,** natively (kyoten's
   frame-phases.md § Decided, 2026-12-27, question 11). It is opt-in: this package starts no thread by itself, and a loader
   handed none decodes each image before `load` and `parse` return, so a program that loads a model and draws one frame has

@@ -5,9 +5,9 @@ people's work that the library carries, which travel with every copy of a progra
 
 ## Through `@kama/image`
 
-A program that loads a glTF model, or makes a `TextureSource.ktx2`, decodes a KTX2 through `@kama/image`, so it contains
-Basis Universal's transcoder and Zstandard's decoder, compiled in, and carries their notices, which are that package's
-`THIRD-PARTY-NOTICES.md`. This library holds no copy of either.
+A program that loads a glTF model, or makes a `TextureSource` of an image's file, decodes a KTX2 through `@kama/image`,
+so it contains Basis Universal's transcoder and Zstandard's decoder, compiled in, and carries their notices, which are
+that package's `THIRD-PARTY-NOTICES.md`. This library holds no copy of either.
 
 ## meshoptimizer
 

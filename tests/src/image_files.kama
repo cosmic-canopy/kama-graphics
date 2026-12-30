@@ -1,0 +1,371 @@
+// An image's file kept until it is drawn, GFX-27 (kyoten's rendering.md § Decided, 2026-12-30, question 61): a
+// `TextureSource` of a PNG's, a JPEG's or a KTX2's file, and a glTF read with `GLTFLoader.decodeImages()` off, whose
+// every map is one. With no GPU: what such a source says of itself, its file read back, polled and given an image; and
+// a glTF's maps read so, made as they are with it on, each image's file its own, no job handed to the workers, nothing
+// said of one that does not decode, and a mesh's tangents made all the same. Then on the device the check opened, a
+// step a tick: each of the three drawn as with it on, byte for byte, with no workers and on some, and one that does not
+// decode found once it is drawn.
+
+import {
+    std::collections::DynamicArray, std::memory::Shared, std::memory::sameObject, std::math::F32Vec3, std::math::radians,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue, image::Image, image::ImageError,
+    graphics::Scene, graphics::Group, graphics::Color, graphics::Renderer, graphics::RenderTarget, graphics::PerspectiveCamera,
+    graphics::ToneMapping, graphics::DirectionalLight, graphics::PixelRead, graphics::PixelStatus, graphics::GraphicsErrorReport, graphics::RendererErrors, graphics::Texture, graphics::TextureSource,
+    graphics::loaders::GLTF, graphics::loaders::GLTFError, graphics::loaders::GLTFLoader, graphics::loaders::NoFiles,
+    Verdicts, Bin, Held, gpuResolved, gltfUvs, heldMaps, colourMap, glowMap, bumpMap, pointersOf, issuesNamed, fourPng, fourJpeg, fourKtx2, plain,
+};
+export { imageFileCases, ImageFilesRun };
+
+comptime int64 PATIENCE_MS = 10000;
+comptime uint32 EDGE = 32;
+
+@compileFor(ARCH_WASM32) fn bool onWeb() { return true; }
+@compileFor(!ARCH_WASM32) fn bool onWeb() { return false; }
+
+fn string expect(const ref string got, const ref string want) { return got == want ? "" : "it says '" + got + "', not '" + want + "'; "; }
+fn string counts(const ref string what, isize got, isize want) { return got == want ? "" : "${got} ${what}, not ${want}; "; }
+
+// The three kinds of file a source takes, by number; and each spoiled so that it does not decode, its header whole, which
+// the loader reads: a PNG's and a KTX2's first compressed bytes zeros, and a JPEG cut short.
+fn DynamicArray<uint8> fileOf(int32 kind) { return kind == 0 ? fourPng() : kind == 1 ? fourJpeg() : fourKtx2(etc1s: false); }
+fn string wordOf(int32 kind) { return kind == 0 ? "a PNG" : kind == 1 ? "a JPEG" : "a KTX2"; }
+fn string typeOf(int32 kind) { return kind == 0 ? "image/png" : kind == 1 ? "image/jpeg" : "image/ktx2"; }
+fn DynamicArray<uint8> spoiled(int32 kind) {
+    DynamicArray<uint8> file = fileOf(kind: kind);
+    if (kind == 1) {
+        DynamicArray<uint8> cut = DynamicArray.empty();
+        for (isize i = 0; i < file.length() - 40; i = i + 1) { cut.add(item: file[i]); }
+        return cut;
+    }
+    // where its IDAT's bytes start, after the signature and an IHDR of 25; and where its level index says level 0's do
+    isize at = kind == 0 ? 41 : cast<isize>(file[80]) + 256 * cast<isize>(file[81]);
+    for (isize i = 0; i < 4; i = i + 1) { file[at + i] = 0; }
+    return file;
+}
+
+// How many bytes of `got` are not `want`'s, "" where it is `want`.
+fn string differing(const ref DynamicArray<uint8> got, const ref DynamicArray<uint8> want) {
+    if (got.length() != want.length()) { isize n = got.length(); isize m = want.length(); return "its file is ${n} bytes, not ${m}; "; }
+    isize differ = 0;
+    for (isize i = 0; i < got.length(); i = i + 1) { if (got[i] != want[i]) { differ = differ + 1; } }
+    return differ == 0 ? "" : "${differ} bytes of its file differ; ";
+}
+
+// What `s` says of itself: whether it waits, of what, what it holds, and its size.
+unsafe fn string saysOf(Shared<TextureSource> s) {
+    string pending = s.isPending() ? "pending" : "settled";
+    string unasked = s.isUnasked() ? " and unasked" : "";
+    string of = s.isData() ? "data" : "image";
+    string held = s.image().isSome() ? " an image" : s.textureData().isSome() ? " data" : "";
+    isize w = s.width();
+    isize n = s.file().length();
+    string kept = n > 0 ? ", its file kept" : "";
+    return pending + unasked + ", of " + of + ", holds" + held + ", ${w} wide" + kept;
+}
+unsafe fn string mapSays(Optional<Shared<Texture>> map) {
+    match (map) { case Some(value: t): { return saysOf(s: t.source()); } case None: { return "none"; } };
+}
+unsafe fn string mapFile(Optional<Shared<Texture>> map, const ref DynamicArray<uint8> want) {
+    match (map) { case Some(value: t): { const Shared<TextureSource> s = t.source(); return differing(got: s.file(), want: want); } case None: { return "it has no map; "; } };
+}
+
+unsafe fn Result<GLTF, GLTFError> readWith(const ref DynamicArray<uint8> file, bool decode, Optional<Shared<Held>> workers) {
+    GLTFLoader loader = GLTFLoader.make();
+    loader.printNoticesMut() = false;
+    loader.decodeImagesMut() = decode;
+    match (give workers) { case Some(value: w): { loader.setWorkers(workers: give w); } case None: { } };
+    NoFiles none = NoFiles.make();
+    return loader.parse(bytes: file.view(), resolver: none);
+}
+
+// A quad facing the camera under one material, its base color map image 0 and, with `more`, its emissive map image 0 too
+// and its normal map image 1, a PNG; with no tangents of its own.
+unsafe fn DynamicArray<uint8> quadFile(const ref DynamicArray<uint8> file, int32 kind, bool more) {
+    Bin bin = Bin.make();
+    DynamicArray<float32> corners = DynamicArray.empty();
+    InlineArray<float32>#(12) at = [-0.5, -0.5, 0.0, 0.5, -0.5, 0.0, 0.5, 0.5, 0.0, -0.5, 0.5, 0.0];
+    for (isize i = 0; i < 12; i = i + 1) { corners.add(item: at[i]); }
+    DynamicArray<float32> up = DynamicArray.empty();
+    for (isize i = 0; i < 4; i = i + 1) { up.add(item: 0.0); up.add(item: 0.0); up.add(item: 1.0); }
+    InlineArray<uint16>#(6) facing = [0, 1, 2, 0, 2, 3];
+    DynamicArray<uint16> order = DynamicArray.empty();
+    for (isize i = 0; i < 6; i = i + 1) { order.add(item: facing[i]); }
+    isize pos = bin.floatsBounded(values: corners, shape: "VEC3", size: 3);
+    isize nrm = bin.floats(values: up, shape: "VEC3", size: 3);
+    isize uv = bin.floats(values: gltfUvs(), shape: "VEC2", size: 2);
+    isize index = bin.u16s(values: order, shape: "SCALAR", size: 1, normalized: false);
+    isize four = bin.rawView(data: file, members: "");
+    isize bumps = bin.rawView(data: fourPng(), members: "");
+    string type = typeOf(kind: kind);
+    string from = kind == 2 ? "\"extensions\": {\"KHR_texture_basisu\": {\"source\": 0}}" : "\"source\": 0";
+    string used = kind == 2 ? ", \"extensionsUsed\": [\"KHR_texture_basisu\"]" : "";
+    string others = more ? ", \"emissiveTexture\": {\"index\": 0}, \"normalTexture\": {\"index\": 1}" : "";
+    return bin.file(rest: "\"materials\": [{\"pbrMetallicRoughness\": {\"metallicFactor\": 0.0, \"roughnessFactor\": 0.5, \"baseColorTexture\": {\"index\": 0}}" + others + "}], "
+        + "\"textures\": [{" + from + ", \"sampler\": 0}, {\"source\": 1}], \"samplers\": [{\"magFilter\": 9728, \"minFilter\": 9728, \"wrapS\": 33071}], "
+        + "\"images\": [{\"bufferView\": ${four}, \"mimeType\": \"" + type + "\"}, {\"bufferView\": ${bumps}, \"mimeType\": \"image/png\"}], "
+        + "\"meshes\": [{\"primitives\": [{\"attributes\": {\"POSITION\": ${pos}, \"NORMAL\": ${nrm}, \"TEXCOORD_0\": ${uv}}, \"indices\": ${index}, \"material\": 0}]}], "
+        + "\"nodes\": [{\"mesh\": 0}], \"scenes\": [{\"nodes\": [0]}]" + used);
+}
+
+unsafe fn void imageFileCases(ref Verdicts found) {
+    for (int32 kind = 0; kind < 3; kind = kind + 1) {
+        string word = wordOf(kind: kind);
+        string of = kind == 2 ? "data" : "image";
+        DynamicArray<uint8> file = fileOf(kind: kind);
+        Shared<TextureSource> s = new TextureSource.ofFile(file: fileOf(kind: kind), workers: Optional::None);
+        uint32 before = s.version();
+        bool one = s.poll();
+        bool two = s.poll();
+        string why = one && two && s.version() == before ? "" : "it is not pending, or moved; ";
+        why = why + expect(got: saysOf(s: copy s), want: "pending and unasked, of " + of + ", holds, 0 wide, its file kept") + differing(got: s.file(), want: file);
+        found.add(name: "image files: " + word + "'s is kept, its bytes read back, and polled by a program asks for nothing and stays so", why: give why);
+        s.imageMut() = Optional::Some(value: plain(high: 1, r: 1, g: 2, b: 3));
+        found.add(name: "image files: ..." + word + "'s given an image is let go", why: expect(got: saysOf(s: copy s), want: "settled, of image, holds an image, 1 wide"));
+    }
+    for (int32 kind = 0; kind < 3; kind = kind + 1) {
+        string word = wordOf(kind: kind);
+        string of = kind == 2 ? "data" : "image";
+        DynamicArray<uint8> file = fileOf(kind: kind);
+        Shared<Held> held = new Held.make();
+        string why = "";
+        match (readWith(file: quadFile(file: file, kind: kind, more: true), decode: false, workers: Optional::Some(value: copy held))) {
+            case Err(error: e): { why = "it was refused: " + e.message(); }
+            case Ok(value: g): {
+                bool shared = match (colourMap(g: ref g, m: 0)) {
+                    case Some(value: a): match (glowMap(g: ref g, m: 0)) { case Some(value: b): sameObject(a: a.source(), b: b.source()); case None: false; };
+                    case None: false;
+                };
+                bool spaced = g.meshes()[0].primitives()[0].geometry().hasAttribute(name: "tangent");
+                why = expect(got: heldMaps(g: ref g, m: 0), want: " map bump glow") + expect(got: pointersOf(g: g), want: "")
+                    + expect(got: mapSays(map: colourMap(g: ref g, m: 0)), want: "pending and unasked, of " + of + ", holds, 0 wide, its file kept")
+                    + mapFile(map: colourMap(g: ref g, m: 0), want: file) + mapFile(map: bumpMap(g: ref g, m: 0), want: fourPng())
+                    + (shared ? "" : "two maps of one image are of two sources; ") + (spaced ? "" : "its mesh was given no tangents; ")
+                    + counts(what: "images on their way", got: g.imagesPending(), want: 0) + counts(what: "jobs handed over", got: held.count(), want: 0);
+            }
+        };
+        found.add(name: "image files: a glTF of " + word + " read with decodeImages off has every map it has with it on, one source an image, each its file's bytes, its mesh's tangents made, and nothing decoded or handed to workers",
+                  why: copy why);
+        match (readWith(file: quadFile(file: spoiled(kind: kind), kind: kind, more: false), decode: false, workers: Optional::None)) {
+            case Err(error: e): { why = "it was refused: " + e.message(); }
+            case Ok(value: g): {
+                isize n = g.imagesPending();
+                why = expect(got: heldMaps(g: ref g, m: 0), want: " map") + expect(got: issuesNamed(g: g, code: "IMAGE_DATA_INVALID"), want: "") + counts(what: "images on their way", got: n, want: 0);
+            }
+        };
+        found.add(name: "image files: ...and of " + word + " that does not decode, says nothing of it as it is read", why: give why);
+    }
+    GLTFLoader loader = GLTFLoader.make();
+    found.add(name: "image files: a loader decodes its images by default", why: loader.decodeImages() ? "" : "it does not");
+}
+
+// What a drawn case draws: a quad's file of a kind, whole or cut short, read with the switch on or off, on workers or none.
+// The first of each kind is kept, and those after it held to it.
+type value Drawn {
+    public int32 kind = 0;
+    public bool cut = false;
+    public bool decode = true;
+    public bool working = false;
+    public ctor of(int32 kind, bool cut, bool decode, bool working) { this.kind = kind; this.cut = cut; this.decode = decode; this.working = working; }
+}
+
+type resource ImageFilesRun {
+    int32 at = 0;
+    bool staged = false;
+    bool reading = false;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Shared<Held> workers;
+    Optional<GLTF> file = Optional::None;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<Shared<Scene>> scene = Optional::None;
+    Optional<Shared<PerspectiveCamera>> camera = Optional::None;
+    Optional<PixelRead> read = Optional::None;
+    string why = "";
+    DynamicArray<uint8> kept;           // the frame each after it is held to
+
+    public unsafe ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.device = give device;
+        this.queue = give queue;
+        Shared<Held> none = new Held.make();
+        this.workers = give none;
+        this.kept = DynamicArray.empty();
+    }
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    fn void note(string more) { this.why = this.why + more; }
+    const fn bool patient() { return this.began.elapsed().asMillis() < PATIENCE_MS; }
+
+    // Each kind three times whole, and twice cut short.
+    const fn Drawn drawn() {
+        int32 step = this.at % 5;
+        return Drawn.of(kind: this.at / 5, cut: step > 2, decode: step == 0 || step == 3, working: step == 2);
+    }
+
+    // Whether the drawn one's source is told not to say it failed: the PNG's cut short, read with the switch off.
+    const fn bool hushed(Drawn d) { return d.kind == 0 && d.cut && !d.decode; }
+
+    unsafe fn void stage(Drawn d) {
+        Shared<Scene> s = new Scene.make();
+        Shared<DirectionalLight> sun = new DirectionalLight.make();
+        sun.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 5.0);
+        sun.intensityMut() = 2.0;
+        s.add(object: sun);
+        Optional<Shared<Held>> on = Optional::None;
+        if (d.working) { on = Optional::Some(value: copy this.workers); }
+        DynamicArray<uint8> image = d.cut ? spoiled(kind: d.kind) : fileOf(kind: d.kind);
+        Result<GLTF, GLTFError> made = readWith(file: quadFile(file: image, kind: d.kind, more: false), decode: d.decode, workers: on);
+        match (give made) {
+            case Err(error: e): { this.note(more: "it was refused: " + e.message() + "; "); }
+            case Ok(value: g): {
+                if (this.hushed(d: d)) {
+                    match (colourMap(g: ref g, m: 0)) {
+                        case Some(value: t): { Shared<TextureSource> own = t.source(); own.tellsFailureMut() = false; }
+                        case None: { this.note(more: "it has no map; "); }
+                    };
+                }
+                Optional<Shared<Group>> root = g.scene();
+                match (give root) { case Some(value: x): { s.add(object: give x); } case None: { this.note(more: "it has no scene; "); } };
+                this.file = Optional::Some(value: give g);
+            }
+        };
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.clearColorMut() = Color.fromHex(hex: 0x000000);
+        r.printErrorsMut() = false;
+        Shared<RenderTarget> t = new RenderTarget.make(width: EDGE, height: EDGE);
+        Shared<PerspectiveCamera> cam = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        cam.toneMappingMut() = ToneMapping::None;
+        cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 2.0);
+        cam.targetMut() = Optional::Some(value: give t);
+        this.renderer = Optional::Some(value: give r);
+        this.camera = Optional::Some(value: give cam);
+        this.scene = Optional::Some(value: give s);
+        this.reading = false;
+        this.staged = true;
+        this.began = monotonicNow();
+    }
+
+    // The scene drawn until its mesh is, then read back into `frame`: true then.
+    unsafe fn bool pictured(ref DynamicArray<uint8> frame) {
+        Shared<PerspectiveCamera> c = match (this.camera) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+        if (!this.reading) {
+            Shared<Scene> s = match (this.scene) { case Some(value: x): copy x; case None: { panic(msg: "staged first"); } };
+            int32 skipped = 0;
+            match (this.renderer) { case Some(value: r): { r.render(scene: copy s, camera: copy c); skipped = r.info().skipped; } case None: { } };
+            if (skipped > 0 && this.patient()) { return false; }
+            if (skipped > 0) { this.note(more: "its mesh was still skipped after ${PATIENCE_MS} ms; "); }
+            Optional<Shared<RenderTarget>> t = c.target();
+            Shared<RenderTarget> into = match (give t) { case Some(value: x): give x; case None: { panic(msg: "staged first"); } };
+            match (this.renderer) { case Some(value: r): { this.read = Optional::Some(value: r.readRenderTargetPixels(target: copy into)); } case None: { } };
+            this.reading = true;
+            this.began = monotonicNow();
+            return false;
+        }
+        PixelStatus s = match (this.read) { case Some(value: r): r.poll(); case None: PixelStatus::Pending; };
+        bool pending = match (s) { case Pending: true; case _: false; };
+        if (pending && this.patient()) { return false; }
+        this.read = Optional::None;
+        this.reading = false;
+        match (give s) {
+            case Ready(image: img): { borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { frame.add(item: px[i]); } } }
+            case Failed(error: e): { this.note(more: "the read failed: " + e.message() + "; "); }
+            case Pending: { this.note(more: "the read never answered; "); }
+        };
+        return true;
+    }
+
+    // The colours of `fourPng`'s, `fourJpeg`'s and `fourKtx2`'s four quarters, each where it is drawn upright.
+    fn void upright(const ref DynamicArray<uint8> frame) {
+        InlineArray<isize>#(8) places = [12, 12, 19, 12, 12, 19, 19, 19];
+        for (int32 which = 0; which < 4; which = which + 1) {
+            isize x = places[cast<isize>(which) * 2];
+            isize y = places[cast<isize>(which) * 2 + 1];
+            isize from = (y * cast<isize>(EDGE) + x) * 4;
+            if (frame.length() < from + 3) { this.note(more: "too few bytes read; "); return; }
+            int32 r = cast<int32>(frame[from]);
+            int32 g = cast<int32>(frame[from + 1]);
+            int32 b = cast<int32>(frame[from + 2]);
+            bool fits = which == 0 ? r > 40 && r > 2 * g && r > 2 * b : which == 1 ? g > 40 && g > 2 * r && g > 2 * b
+                      : which == 2 ? b > 40 && b > 2 * r && b > 2 * g : r > 40 && g > 40 && b > 40;
+            if (!fits) { this.note(more: "the texel at (${x}, ${y}) is ${r} ${g} ${b}, not quarter ${which}'s; "); }
+        }
+    }
+    fn void sameAsKept(const ref DynamicArray<uint8> frame) {
+        isize differ = 0;
+        for (isize i = 0; i < frame.length() && i < this.kept.length(); i = i + 1) { if (frame[i] != this.kept[i]) { differ = differ + 1; } }
+        if (differ > 0 || frame.length() != this.kept.length()) { this.note(more: "${differ} bytes differ; "); }
+    }
+    // The renderer's reports of a texture that did not decode since they were last taken, held to `want` of them.
+    fn string told(isize want) {
+        isize n = 0;
+        match (this.renderer) {
+            case Some(value: r): {
+                RendererErrors taken = r.takeErrors();
+                foreach (const ref GraphicsErrorReport e in taken.reports().iterConst()) {
+                    if (e.message().startsWith(prefix: "a texture's image did not decode, so it is drawn as one white texel: ")) { n = n + 1; }
+                }
+            }
+            case None: { return "staged first; "; }
+        };
+        return counts(what: "reports of it", got: n, want: want);
+    }
+    // What the drawn file says after: how many images are on their way, and its IMAGE_DATA_INVALID, asked twice.
+    unsafe fn string issuesNow() {
+        string said = "";
+        match (this.file) {
+            case Some(value: g): {
+                isize n = g.imagesPending();
+                n = g.imagesPending();
+                string issues = issuesNamed(g: g, code: "IMAGE_DATA_INVALID");
+                said = "${n}, " + issues;
+            }
+            case None: { said = "no file"; }
+        };
+        return said;
+    }
+
+    public unsafe fn bool step() {
+        Drawn d = this.drawn();
+        if (!this.staged) {
+            isize had = this.workers.count();
+            this.stage(d: d);
+            if (d.working) {
+                this.note(more: counts(what: "jobs handed over as it is read", got: this.workers.count() - had, want: 0));
+                DynamicArray<uint8> none = DynamicArray.empty();
+                this.pictured(frame: ref none);
+                this.note(more: counts(what: "jobs handed over once it is drawn", got: this.workers.count() - had, want: onWeb() ? 0 : 1));
+                this.workers.runAll();
+            }
+            return false;
+        }
+        DynamicArray<uint8> frame = DynamicArray.empty();
+        if (!this.pictured(frame: ref frame)) { return false; }
+        string word = wordOf(kind: d.kind);
+        if (d.decode) {
+            if (!d.cut) { this.upright(frame: frame); }
+            this.kept = copy frame;
+        } else {
+            this.sameAsKept(frame: frame);
+            string after = this.issuesNow();
+            if (d.cut) {
+                string start = "0, /images/0 Error its ";
+                if (!after.startsWith(prefix: start) || after.contains(substring: " | ")) { this.note(more: "it says '" + after + "'; "); }
+                this.found.add(name: "image files: ...and the renderer that draws " + word + " that does not decode "
+                                     + (this.hushed(d: d) ? "says nothing of it where its source's tellsFailure is off" : "says so, once"),
+                               why: this.told(want: this.hushed(d: d) ? 0 : 1));
+                this.found.add(name: "image files: ...and " + word + " that does not decode is found once it is drawn, IMAGE_DATA_INVALID at its image, once, its quad drawn as the one read with it on", why: copy this.why);
+            } else {
+                this.note(more: expect(got: after, want: "0, "));
+                string on = d.working ? ", decoded natively on the workers the loader was handed, a job an image, as it is drawn" : ", decoded as it is drawn";
+                this.found.add(name: "image files: a glTF of " + word + " read with decodeImages off is drawn as with it on, byte for byte" + on, why: copy this.why);
+            }
+            this.why = "";
+        }
+        this.staged = false;
+        this.at = this.at + 1;
+        return this.at == 15;
+    }
+}

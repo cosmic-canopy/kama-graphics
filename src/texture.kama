@@ -9,12 +9,14 @@
 // are (the same, 2026-12-27).
 
 import {
-    std::collections::DynamicArray, std::collections::FixedArray, std::memory::Owned, std::math::F32Vec2, std::math::F32Vec3, std::math::F32Mat3, std::math::cos, std::math::sin,
+    std::collections::DynamicArray, std::collections::FixedArray, std::memory::Owned, std::memory::replace, std::math::F32Vec2, std::math::F32Vec3, std::math::F32Mat3, std::math::cos, std::math::sin,
     gpu::Device, gpu::Feature, gpu::FeatureSet, gpu::Queue, gpu::Texture as GpuTexture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureDescriptor,
     gpu::TextureFormat, gpu::TextureUsage, gpu::TexelCopyTextureInfo, gpu::TexelCopyBufferLayout, gpu::Extent3D,
     image::Image, image::PixelFormat, image::AlphaMode, image::ColorSpace as ImageColorSpace, image::ImageError, image::DecodeRequest,
     image::DecodeStatus, image::TextureData, image::TextureFormat as DataFormat, image::TextureOptions, image::TextureRequest, image::TextureStatus,
-    image::Workers, image::ktx2::request as ktx2Request, image::ktx2::requestOn as ktx2RequestOn,
+    image::Workers, image::ktx2::request as ktx2Request, image::ktx2::requestOn as ktx2RequestOn, image::jpeg::request as jpegRequest,
+    image::jpeg::requestOn as jpegRequestOn, image::png::decode as pngDecode, image::png::requestOn as pngRequestOn,
+    image::DecodeOptions, image::ImageFormat, image::header::formatOf,
     graphics::mipmaps::MipMaker, graphics::mipmaps::mipLevels,
     graphics::encoding::srgbToLinear, graphics::encoding::halfOf, graphics::encoding::valueOfHalf,
     Renderer, MaterialGpu, MemoryKind, MemoryUse, GpuMemory, textureBytes,
@@ -94,8 +96,8 @@ type resource Decode implements ImageRequest {
 }
 
 // A texture as a GPU takes it, on its way to a `TextureSource`: `@kama/image`'s request is one, through
-// `TextureSource.transcoding`; a KTX2's file another, `TextureSource.ktx2`, which waits to be told what the device
-// takes; and a program's own a third, a file fetched and then transcoded (kyoten's rendering.md § Decided, 2026-12-27).
+// `TextureSource.transcoding`, and a program's own another, a file fetched and then transcoded, which may wait to be told
+// what the device takes (kyoten's rendering.md § Decided, 2026-12-27).
 type contract TextureDataRequest for resource {
     // Whether it waits for `ask`, having asked for nothing yet.
     const fn bool isUnasked();
@@ -116,23 +118,53 @@ type resource Transcode implements TextureDataRequest {
     public fn TextureStatus poll() { return this.request.poll(); }
 }
 
-// A KTX2's file, kept until a renderer tells what its device takes, then its transcode, on `workers` where it has some.
-type resource Ktx2File implements TextureDataRequest {
-    DynamicArray<uint8> file;
+// What a file is once it is asked for: an image, in or on its way, or a texture as a GPU takes it on its way. Each request
+// is behind its contract, since a source holds this in every program that draws, and `@kama/image`'s own would bring
+// their decoders into it.
+type enum AskedFile { Decoded(Image image), Refused(ImageError error), Decoding(Owned<ImageRequest> request), Transcoding(Owned<TextureDataRequest> request) }
+
+// What asks for the image of the file a `TextureSource` keeps until a renderer draws it (GFX-27). A contract, so that a
+// program that makes no source of a file links none of the decoders `ask` reaches.
+type contract FileAsker for resource {
+    // `file`'s decode, or its transcode to a format a device takes, asked for: on its workers, natively, where it has some.
+    fn AskedFile ask(const ref DynamicArray<uint8> file, const ref TextureOptions options);
+}
+type resource ImageAsker implements FileAsker {
     Optional<Shared<Workers>> workers;
-    Optional<TextureRequest> request = Optional::None;
-    public ctor of(DynamicArray<uint8> file, Optional<Shared<Workers>> workers) { this.file = give file; this.workers = give workers; }
-    public const fn bool isUnasked() { return this.request.isNone(); }
-    public fn void ask(const ref TextureOptions options) {
-        if (this.request.isSome()) { return; }
-        TextureRequest asked = match (this.workers) {
-            case Some(value: w): ktx2RequestOn(bytes: this.file.view(), options: options, workers: copy w);
-            case None: ktx2Request(bytes: this.file.view(), options: options);
+    public ctor on(Optional<Shared<Workers>> workers) { this.workers = give workers; }
+    public fn AskedFile ask(const ref DynamicArray<uint8> file, const ref TextureOptions options) {
+        DecodeOptions plainly = DecodeOptions.defaults();
+        if (isOf(bytes: file, format: ImageFormat::Ktx2)) {
+            TextureRequest asked = match (this.workers) {
+                case Some(value: w): ktx2RequestOn(bytes: file.view(), options: options, workers: copy w);
+                case None: ktx2Request(bytes: file.view(), options: options);
+            };
+            Owned<TextureDataRequest> boxed = new Transcode.of(request: give asked);
+            return AskedFile::Transcoding(request: give boxed);
+        }
+        if (isOf(bytes: file, format: ImageFormat::Jpeg)) {
+            DecodeRequest asked = match (this.workers) {
+                case Some(value: w): jpegRequestOn(bytes: file.view(), options: plainly, workers: copy w);
+                case None: jpegRequest(bytes: file.view(), options: plainly);
+            };
+            return AskedFile::Decoding(request: decodingOf(request: give asked));
+        }
+        match (this.workers) {
+            case Some(value: w): { return AskedFile::Decoding(request: decodingOf(request: pngRequestOn(bytes: file.view(), options: plainly, workers: copy w))); }
+            case None: { }
         };
-        this.request = Optional::Some(value: give asked);
-        this.file = DynamicArray.empty();
+        Result<Image, ImageError> read = pngDecode(bytes: file.view(), options: plainly);
+        return match (give read) { case Ok(value: i): AskedFile::Decoded(image: give i); case Err(error: e): AskedFile::Refused(error: e); };
     }
-    public fn TextureStatus poll() { return match (this.request) { case Some(value: r): r.poll(); case None: TextureStatus::Pending; }; }
+}
+fn Owned<ImageRequest> decodingOf(DecodeRequest request) {
+    Owned<ImageRequest> own = new Decode.of(request: give request);
+    return give own;
+}
+// Whether `bytes` starts as a file of `format` does.
+fn bool isOf(const ref DynamicArray<uint8> bytes, ImageFormat format) {
+    Optional<ImageFormat> found = formatOf(bytes: bytes.view());
+    return match (found) { case Some(value: f): f == format; case None: false; };
 }
 
 // Which compressed formats a device given `features` takes, for a KTX2's request.
@@ -171,14 +203,18 @@ fn Optional<Image> whiteTexel() {
 // first draw that samples it, and draws nothing with it until it is in, and a program that draws none asks with `poll()`.
 // One that fails leaves a white texel, so what it is a map of draws as with no map, and `failure()` says why.
 //
+// Made by `ofFile`, it keeps an image's file, `file()`, and decodes nothing until a renderer draws it.
+//
 // It may hold a texture as a GPU takes it in place of an image, a `TextureData`: made by `holding`, or on its way by
-// `transcoding`, `ktx2` or `awaitingData`. Its blocks and its mip levels are uploaded as they are: none is made, and
+// `transcoding`, `awaitingData`, or `ofFile` of a KTX2. Its blocks and its mip levels are uploaded as they are: none is made, and
 // its rows are not flipped, which a texture asking for it is told.
 type resource TextureSource {
     Optional<Image> pixels;
     Optional<TextureData> data = Optional::None;            // what it holds in place of an image...
     Optional<Owned<TextureDataRequest>> dataComing = Optional::None;   // ...or its request, until it answers
     bool ofData = false;                                    // whether it holds one, or one is on its way or was let go
+    DynamicArray<uint8> kept = DynamicArray.empty();        // its image's file, until a renderer draws it...
+    Optional<Owned<FileAsker>> asker = Optional::None;      // ...and what asks for its image then
     bool keep = true;
     isize goneWidth = 0;    // its image's size, once let go
     isize goneHeight = 0;
@@ -186,6 +222,7 @@ type resource TextureSource {
     Optional<Owned<ImageRequest>> coming = Optional::None;  // its image's request, until it answers
     Optional<ImageError> refusal = Optional::None;          // why that failed...
     bool told = false;                                      // ...and that a renderer has said so
+    bool tells = true;                                      // ...which it does unless the program says so itself
     uint64 askedAt = 0;                                     // the render that last asked it, a renderer's own number
     TextureSourceGpu gpu;
 
@@ -232,24 +269,42 @@ type resource TextureSource {
         this.ofData = true;
         this.gpu = TextureSourceGpu.make();
     }
-    // ...a KTX2's `file`, transcoded for the first renderer that draws it, to a format its device takes; on `workers`
-    // where there are some, natively.
-    public ctor ktx2(DynamicArray<uint8> file, Optional<Shared<Workers>> workers) {
-        Owned<TextureDataRequest> own = new Ktx2File.of(file: give file, workers: give workers);
+    // A source of an image's `file`, a PNG's, a JPEG's or a KTX2's, told apart by their first bytes and any other refused
+    // as a PNG is, kept until the first renderer that draws it (GFX-27; kyoten's rendering.md § Decided, 2026-12-30): a
+    // PNG and a JPEG decoded then, at @kama/image's default limits, and a KTX2 transcoded to a format its device takes;
+    // on `workers` where there are some, natively.
+    public ctor ofFile(DynamicArray<uint8> file, Optional<Shared<Workers>> workers) {
+        this.ofData = isOf(bytes: file, format: ImageFormat::Ktx2);
+        Owned<FileAsker> own = new ImageAsker.on(workers: give workers);
+        this.kept = give file;
         this.pixels = Optional::None;
-        this.dataComing = Optional::Some(value: give own);
+        this.asker = Optional::Some(value: give own);
+        this.gpu = TextureSourceGpu.make();
+    }
+    // `ofFile`'s of a KTX2's, by the name it had before that took the other two.
+    public ctor ktx2(DynamicArray<uint8> file, Optional<Shared<Workers>> workers) {
+        Owned<FileAsker> own = new ImageAsker.on(workers: give workers);
+        this.kept = give file;
+        this.pixels = Optional::None;
+        this.asker = Optional::Some(value: give own);
         this.ofData = true;
         this.gpu = TextureSourceGpu.make();
     }
 
     // Whether its image, or its texture data, is still on its way, as it was last asked.
-    public const fn bool isPending() { return this.coming.isSome() || this.dataComing.isSome(); }
+    public const fn bool isPending() { return this.asker.isSome() || this.coming.isSome() || this.dataComing.isSome(); }
     // Whether it is on its way and waits for a renderer to draw it, which tells it what its device takes: polled, it
     // asks for nothing, so a program that waits for what is on its way does not wait for it.
-    public const fn bool isUnasked() { return match (this.dataComing) { case Some(value: r): r.isUnasked(); case None: false; }; }
+    public const fn bool isUnasked() {
+        if (this.asker.isSome()) { return true; }
+        return match (this.dataComing) { case Some(value: r): r.isUnasked(); case None: false; };
+    }
+    // Its image's file, while it is kept: none once a renderer has asked for it, or where it was made of no file.
+    public const fn const ref DynamicArray<uint8> file() { return this.kept; }
     // Its image asked for, where it is on its way: true while it still is. A renderer asks as it draws, so only a program
     // that waits before it draws, a loading screen's, needs to.
     public fn bool poll() {
+        if (this.asker.isSome()) { return true; }
         if (this.dataComing.isSome()) { return this.pollData(); }
         DecodeStatus answer = match (this.coming) { case Some(value: r): r.poll(); case None: { return false; } };
         match (give answer) {
@@ -274,6 +329,10 @@ type resource TextureSource {
     }
     // Why its image never came, one white texel standing for it; None where it came, or may yet.
     public const fn Optional<ImageError> failure() { return copy this.refusal; }
+    // Whether a renderer that draws it says so when its image fails, true by default; false for a program that asks
+    // `failure()` and says it itself, naming the file.
+    public const fn bool tellsFailure() { return this.tells; }
+    public fn ref bool tellsFailureMut() { return this.tells; }
 
     // Whether its image is still on its way at the render numbered `render`, asked once in it, so every mesh drawn with it
     // agrees; and told what the renderer's device `takes`, where it waits for that.
@@ -281,12 +340,27 @@ type resource TextureSource {
         if (!this.isPending()) { return false; }
         if (this.askedAt == render) { return true; }
         this.askedAt = render;
+        this.askFile(takes: takes);
         match (this.dataComing) { case Some(value: r): { r.ask(options: takes); } case None: { } };
         return this.poll();
     }
+    // Its file asked for, where it keeps one, and let go.
+    fn void askFile(const ref TextureOptions takes) {
+        Optional<Owned<FileAsker>> nobody = Optional::None;
+        Optional<Owned<FileAsker>> held = replace(place: ref this.asker, with: give nobody);
+        DynamicArray<uint8> none = DynamicArray.empty();
+        DynamicArray<uint8> bytes = replace(place: ref this.kept, with: give none);
+        AskedFile asked = match (give held) { case Some(value: a): a.ask(file: bytes, options: takes); case None: { return; } };
+        match (give asked) {
+            case Decoded(image: i): { this.pixels = Optional::Some(value: give i); this.changes = this.changes + 1; }
+            case Refused(error: e): { this.refusal = Optional::Some(value: e); this.pixels = whiteTexel(); this.changes = this.changes + 1; }
+            case Decoding(request: r): { this.coming = Optional::Some(value: give r); }
+            case Transcoding(request: r): { this.dataComing = Optional::Some(value: give r); }
+        };
+    }
     // Why its image never came, for a renderer to say, the first time; "" after, and where none failed.
     fn string failureUntold() {
-        if (this.told) { return ""; }
+        if (this.told || !this.tells) { return ""; }
         string why = match (this.refusal) { case Some(value: e): e.message(); case None: { return ""; } };
         this.told = true;
         return "a texture's image did not decode, so it is drawn as one white texel: " + why;
@@ -299,6 +373,8 @@ type resource TextureSource {
     // ...to change, as `imageMut()` its image: it is then of texture data, and the image it had is gone.
     public fn ref Optional<TextureData> textureDataMut() {
         this.pixels = Optional::None;
+        this.asker = Optional::None;
+        this.kept = DynamicArray.empty();
         this.coming = Optional::None;
         this.dataComing = Optional::None;
         this.refusal = Optional::None;
@@ -312,6 +388,8 @@ type resource TextureSource {
     // `source.needsUpdate = true`. An image on its way is given up, and one that failed forgotten: the program's stands.
     public fn ref Optional<Image> imageMut() {
         this.data = Optional::None;
+        this.asker = Optional::None;
+        this.kept = DynamicArray.empty();
         this.dataComing = Optional::None;
         this.ofData = false;
         this.coming = Optional::None;

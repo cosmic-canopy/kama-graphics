@@ -2734,22 +2734,18 @@ unsafe fn Result<Shared<TextureSource>, Reason> sourceOf(ConstView<uint8> bytes,
     };
 }
 
-// ...of a KTX2, a texture KHR_texture_basisu gives (kyoten's rendering.md § Decided, 2026-12-27). Where the loader was
-// told what a renderer's device `takes`, it is asked for here as a JPEG is, on `workers` where there are some, and on
-// the web a worker of the page's. Where it was not, its file is kept for the first renderer that draws it, so one that
-// does not decode is found then.
-unsafe fn Result<Shared<TextureSource>, Reason> ktx2SourceOf(ConstView<uint8> bytes, const ref Optional<TextureOptions> takes,
-                                                             ref Optional<Shared<Workers>> workers) {
-    TextureOptions options = TextureOptions.defaults();
-    match (takes) {
-        case Some(value: o): { options = o; }
-        case None: {
-            DynamicArray<uint8> file = DynamicArray.empty();
-            file.addAll(items: bytes);
-            Shared<TextureSource> kept = new TextureSource.ktx2(file: give file, workers: copy workers);
-            return Result::Ok(value: give kept);
-        }
-    };
+// ...of any of the three, its file kept for the first renderer that draws it, so one that does not decode is found then.
+unsafe fn Shared<TextureSource> keptSourceOf(ConstView<uint8> bytes, ref Optional<Shared<Workers>> workers) {
+    DynamicArray<uint8> file = DynamicArray.empty();
+    file.addAll(items: bytes);
+    Shared<TextureSource> kept = new TextureSource.ofFile(file: give file, workers: copy workers);
+    return kept;
+}
+
+// ...of a KTX2, a texture KHR_texture_basisu gives (kyoten's rendering.md § Decided, 2026-12-27), for a renderer whose
+// device takes `options`: asked for here as a JPEG is, on `workers` where there are some, and on the web a worker of the
+// page's.
+unsafe fn Result<Shared<TextureSource>, Reason> ktx2SourceOf(ConstView<uint8> bytes, const ref TextureOptions options, ref Optional<Shared<Workers>> workers) {
     if (threaded()) {
         match (workers) {
             case Some(value: w): {
@@ -2766,11 +2762,24 @@ unsafe fn Result<Shared<TextureSource>, Reason> ktx2SourceOf(ConstView<uint8> by
     return Result::Ok(value: give asked);
 }
 
-// The source of the image `bytes` holds, of type `type`, one the loader decodes: `sourceOf`'s or `ktx2SourceOf`'s.
-unsafe fn Result<Shared<TextureSource>, Reason> typedSourceOf(ConstView<uint8> bytes, const ref string type, const ref Optional<TextureOptions> takes,
+// How a file's images are read: each decoded, a KTX2 for what a renderer's device `takes` where the loader was told, or
+// with `decode` off each one's file kept.
+type value ImageReading {
+    public bool decode = true;
+    public Optional<TextureOptions> takes = Optional::None;
+    public ctor of(bool decode, const ref Optional<TextureOptions> takes) { this.decode = decode; this.takes = copy takes; }
+}
+
+// The source of the image `bytes` holds, of type `type`, one the loader decodes: `sourceOf`'s or `ktx2SourceOf`'s, or
+// `keptSourceOf`'s where it is told to decode none, and of a KTX2 where it was told of no renderer.
+unsafe fn Result<Shared<TextureSource>, Reason> typedSourceOf(ConstView<uint8> bytes, const ref string type, const ref ImageReading how,
                                                               ref Optional<Shared<Workers>> workers) {
-    if (type == "image/ktx2") { return ktx2SourceOf(bytes: bytes, takes: takes, workers: ref workers); }
-    return sourceOf(bytes: bytes, jpeg: type == "image/jpeg", workers: ref workers);
+    if (!how.decode) { return Result::Ok(value: keptSourceOf(bytes: bytes, workers: workers)); }
+    if (type != "image/ktx2") { return sourceOf(bytes: bytes, jpeg: type == "image/jpeg", workers: ref workers); }
+    match (how.takes) {
+        case Some(value: o): { return ktx2SourceOf(bytes: bytes, options: o, workers: ref workers); }
+        case None: { return Result::Ok(value: keptSourceOf(bytes: bytes, workers: workers)); }
+    };
 }
 
 // Whether a decode can be handed to threads: natively. On the web the browser decodes a JPEG off the page's thread by
@@ -2875,13 +2884,13 @@ type resource GLTFParser {
 
     // Image `image`'s source, decoded by @kama/image at its default limits from the bytes `imageIssues` read, its own or
     // its view's, a PNG's, a JPEG's or a KTX2's as `type` says, or why they do not decode, as `typedSourceOf` gives it.
-    unsafe const fn Result<Shared<TextureSource>, Reason> imageSource(isize image, const ref string type, const ref Optional<TextureOptions> takes,
+    unsafe const fn Result<Shared<TextureSource>, Reason> imageSource(isize image, const ref string type, const ref ImageReading how,
                                                                       ref Optional<Shared<Workers>> workers) {
-        if (this.ownBytes(image: image)) { return typedSourceOf(bytes: this.images[image].bytes().view(), type: type, takes: takes, workers: ref workers); }
+        if (this.ownBytes(image: image)) { return typedSourceOf(bytes: this.images[image].bytes().view(), type: type, how: how, workers: ref workers); }
         Optional<int64> view = this.f.document().imageAt(at: image).viewIndex();
         Optional<ImageSpan> span = this.spanOf(view: view);
         match (span) {
-            case Some(value: p): { return typedSourceOf(bytes: this.f.bufferBytes()[p.buffer].slice(from: p.start, count: p.count), type: type, takes: takes, workers: ref workers); }
+            case Some(value: p): { return typedSourceOf(bytes: this.f.bufferBytes()[p.buffer].slice(from: p.start, count: p.count), type: type, how: how, workers: ref workers); }
             case None: { return Result::Err(error: Reason.because(why: "it has no bytes of its own and its view holds none")); }
         };
     }
@@ -2904,7 +2913,7 @@ type resource GLTFParser {
     // same, and is added to `coming`. It writes the materials, so it takes the meshes by `ref` and is no `const fn`:
     // since kama 0.9.1156 (KR-531) a handle copied out of a `const` place is read-only, and a map set through one is
     // refused.
-    unsafe fn DynamicArray<DrawnMaps> textureMaps(const ref DynamicArray<string> types, const ref Optional<TextureOptions> takes,
+    unsafe fn DynamicArray<DrawnMaps> textureMaps(const ref DynamicArray<string> types, const ref ImageReading how,
                                                   ref Optional<Shared<Workers>> workers,
                                                   ref BuiltMeshes meshes,
                                                   ref DynamicArray<ComingImage> coming, ref DynamicArray<GLTFIssue> out) {
@@ -2932,7 +2941,7 @@ type resource GLTFParser {
             if (drawable(info: colour, transforms: transforms)) {
                 isize t = match (colour) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
                 map = this.textureFor(texture: t, space: TextureColorSpace::SRGB, set: setOf(info: colour, transforms: transforms),
-                                      transform: mapTransformOf(info: colour, transforms: transforms), types: types, takes: takes, workers: ref workers,
+                                      transform: mapTransformOf(info: colour, transforms: transforms), types: types, how: how, workers: ref workers,
                                       sources: ref sources, tried: ref tried, keys: ref keys, made: ref made, out: ref out);
             }
             bool madeColour = map.isSome();
@@ -2942,7 +2951,7 @@ type resource GLTFParser {
                     if (drawable(info: data, transforms: transforms)) {
                         isize t = match (data) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
                         both = this.textureFor(texture: t, space: TextureColorSpace::None, set: setOf(info: data, transforms: transforms),
-                                      transform: mapTransformOf(info: data, transforms: transforms), types: types, takes: takes, workers: ref workers,
+                                      transform: mapTransformOf(info: data, transforms: transforms), types: types, how: how, workers: ref workers,
                                                sources: ref sources,
                                                tried: ref tried, keys: ref keys, made: ref made, out: ref out);
                     }
@@ -2950,7 +2959,7 @@ type resource GLTFParser {
                     if (drawable(info: normals, transforms: transforms)) {
                         isize t = match (normals) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
                         bumps = this.textureFor(texture: t, space: TextureColorSpace::None, set: setOf(info: normals, transforms: transforms),
-                                      transform: mapTransformOf(info: normals, transforms: transforms), types: types, takes: takes, workers: ref workers,
+                                      transform: mapTransformOf(info: normals, transforms: transforms), types: types, how: how, workers: ref workers,
                                                 sources: ref sources,
                                                 tried: ref tried, keys: ref keys, made: ref made, out: ref out);
                     }
@@ -2958,7 +2967,7 @@ type resource GLTFParser {
                     if (drawable(info: occlusion, transforms: transforms)) {
                         isize t = match (occlusion) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
                         shade = this.textureFor(texture: t, space: TextureColorSpace::None, set: setOf(info: occlusion, transforms: transforms),
-                                      transform: mapTransformOf(info: occlusion, transforms: transforms), types: types, takes: takes, workers: ref workers,
+                                      transform: mapTransformOf(info: occlusion, transforms: transforms), types: types, how: how, workers: ref workers,
                                                 sources: ref sources,
                                                 tried: ref tried, keys: ref keys, made: ref made, out: ref out);
                     }
@@ -2966,7 +2975,7 @@ type resource GLTFParser {
                     if (drawable(info: emission, transforms: transforms)) {
                         isize t = match (emission) { case Some(value: x): cast<isize>(x.textureIndex()); case None: -1; };
                         glow = this.textureFor(texture: t, space: TextureColorSpace::SRGB, set: setOf(info: emission, transforms: transforms),
-                                      transform: mapTransformOf(info: emission, transforms: transforms), types: types, takes: takes, workers: ref workers,
+                                      transform: mapTransformOf(info: emission, transforms: transforms), types: types, how: how, workers: ref workers,
                                                sources: ref sources,
                                                tried: ref tried, keys: ref keys, made: ref made, out: ref out);
                     }
@@ -3128,7 +3137,7 @@ type resource GLTFParser {
     // decode, then IMAGE_DATA_INVALID at it in `out`. No `const fn`, so the texture it gives is writable, as the
     // material it is set on takes it.
     unsafe fn Optional<Shared<Texture>> textureFor(isize texture, TextureColorSpace space, uint32 set, MapTransform transform,
-                                                   const ref DynamicArray<string> types, const ref Optional<TextureOptions> takes,
+                                                   const ref DynamicArray<string> types, const ref ImageReading how,
                                                    ref Optional<Shared<Workers>> workers,
                                                    ref DynamicArray<Optional<Shared<TextureSource>>> sources,
                                                    ref DynamicArray<bool> tried, ref DynamicArray<TextureKey> keys,
@@ -3144,7 +3153,7 @@ type resource GLTFParser {
         }
         if (!tried[image]) {
             tried[image] = true;
-            Result<Shared<TextureSource>, Reason> read = this.imageSource(image: image, type: types[image], takes: takes, workers: ref workers);
+            Result<Shared<TextureSource>, Reason> read = this.imageSource(image: image, type: types[image], how: how, workers: ref workers);
             match (give read) {
                 case Ok(value: x): { sources[image] = Optional::Some(value: give x); }
                 case Err(error: why): { out.add(item: undecoded(image: image, type: types[image], why: why.message())); }
@@ -6280,8 +6289,8 @@ type resource GLTF {
     // decoded them; on the web a frame or more after for a file holding JPEGs, which the browser decodes. A mesh one of
     // whose maps is on its way draws nothing until it is in, a renderer asking as it draws, so only a program that
     // waits for the whole needs this: a loading screen, or one that adds the model to its scene at 0 (kyoten's
-    // rendering.md § Decided, 2026-12-26). A KTX2 that waits for a renderer to draw it, the loader not told of one
-    // (`detectSupport`), is not counted. An image that fails is found here, IMAGE_DATA_INVALID at it in `issues()`,
+    // rendering.md § Decided, 2026-12-26). An image whose file waits for a renderer to draw it, a KTX2's where the loader
+    // was told of none (`detectSupport`) and each one's with `decodeImages()` off, is not counted. An image that fails is found here, IMAGE_DATA_INVALID at it in `issues()`,
     // printed as the loader prints the others, and draws as no map.
     public unsafe fn isize imagesPending() {
         DynamicArray<ComingImage> left = DynamicArray.empty();
@@ -6384,7 +6393,7 @@ fn DynamicArray<DrawnMaps> noMaps(isize count) {
 // built, `textures` whether its texture maps are, and `notes` whether its notes are checked; refused where building
 // finds what the document cannot say, a material's, a primitive's or a skin's data at fault.
 unsafe fn Result<GLTF, GLTFError> built(GltfFile file, DynamicArray<ImageBytes> images, bool cameras, bool lights, bool textures,
-                                        const ref Optional<TextureOptions> takes, ref Optional<Shared<Workers>> workers, bool notes, bool printing) {
+                                        const ref ImageReading how, ref Optional<Shared<Workers>> workers, bool notes, bool printing) {
     // the rules the file breaks, in glTF-Validator's order (40a561d, `lib/src/base/gltf.dart`'s `fromMap`): a .glb's
     // framing; then what it finds as it reads the file, the file's own, its accessors', its animations', its buffers',
     // its views', its cameras', its images', its materials', its meshes', its nodes', its samplers', its scenes', its
@@ -6449,7 +6458,7 @@ unsafe fn Result<GLTF, GLTFError> built(GltfFile file, DynamicArray<ImageBytes> 
     DynamicArray<DrawnMaps> unloaded = noMaps(count: parser.document().materialCount());
     DynamicArray<ComingImage> coming = DynamicArray.empty();
     if (textures) {
-        drawn = parser.textureMaps(types: types, takes: takes, workers: ref workers, meshes: ref kept, coming: ref coming, out: ref issues);
+        drawn = parser.textureMaps(types: types, how: how, workers: ref workers, meshes: ref kept, coming: ref coming, out: ref issues);
         parser.tangentSpaces(drawn: drawn, meshes: ref kept);
     } else {
         unloaded = parser.loadableMaps(types: types);
@@ -6466,6 +6475,7 @@ type resource GLTFLoader {
     bool withCameras = true;
     bool withLights = true;
     bool withTextures = true;
+    bool decoding = true;
     bool printing = true;
     bool noting = false;
     Optional<Shared<Workers>> workers = Optional::None;
@@ -6514,6 +6524,15 @@ type resource GLTFLoader {
     // alike, its images' headers read, but an image that does not decode is not found, as no decode reads it.
     public const fn bool loadTextures() { return this.withTextures; }
     public fn ref bool loadTexturesMut() { return this.withTextures; }
+    // Whether a file's images are decoded as it is read: true by default. Off, each map is made all the same, with its
+    // settings, its sharing and its mesh's tangents, and holds its image's file, `TextureSource.file()`, decoded for the
+    // first renderer that draws it, on the threads `setWorkers` gave where it gave some (`TextureSource.ofFile`). For a
+    // program that reads a model where it has no renderer and draws it somewhere else, as Filament's gltfio hands each
+    // image's bytes to a `TextureProvider` (GFX-27; kyoten's rendering.md § Decided, 2026-12-30, question 61). Then
+    // `GLTF.imagesPending()` counts none, an image that does not decode is found once it is drawn, and
+    // `detectSupport` changes nothing, since the renderer that draws a KTX2 has it transcoded for its own device.
+    public const fn bool decodeImages() { return this.decoding; }
+    public fn ref bool decodeImagesMut() { return this.decoding; }
     // Whether `parse` prints each thing a file holds that the library does not draw yet, `GLTF.notDrawn()`'s each item
     // as a line to stderr, `@kama/graphics: glTF: <pointer>, <what>, is read but not drawn yet (FEATURES: <row>)`: true by
     // default, as three.js's `GLTFLoader` warns of what it skips and the renderer prints a misuse, so a one-shot program
@@ -6557,7 +6576,8 @@ type resource GLTFLoader {
         // its images' bytes, its data uris' and its files'; a file the resolver cannot read is an issue, not a refusal
         DynamicArray<ImageBytes> images = imageBytesOf(json: file.document(), resolver: resolver);
         Result<GLTF, GLTFError> made = built(file: give file, images: give images, cameras: this.withCameras,
-                                             lights: this.withLights, textures: this.withTextures, takes: this.takes, workers: ref this.workers, notes: this.noting,
+                                             lights: this.withLights, textures: this.withTextures, how: ImageReading.of(decode: this.decoding, takes: this.takes),
+                                             workers: ref this.workers, notes: this.noting,
                                              printing: this.printing);
         if (this.printing) {
             match (made) {

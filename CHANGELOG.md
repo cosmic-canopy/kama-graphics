@@ -5,6 +5,11 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: an image's file kept until it is drawn** (GFX-27; kyoten's rendering.md § Decided, 2026-12-30, question 61).
+  `TextureSource.ofFile(file:, workers:)` takes a PNG's, a JPEG's or a KTX2's bytes, decoded for the first renderer that
+  draws it, `file()` reading them back until then, and `GLTFLoader.decodeImages()` off makes every map of a file one,
+  so a model is read on a thread that has no renderer. `TextureSource.ktx2` is `ofFile` of a KTX2. A source's
+  `tellsFailureMut() = false` leaves it to the program to say that its image failed.
 - **Added: automatic instancing** (GFX-2; kyoten's rendering.md § Decided, 2026-12-29). The instances and meshes that
   share a geometry and a material, mirrored alike, are one draw a pass, with nothing asked for and no frame changed: on
   the reference machine's RTX 4090, 100,000 boxes in view take 1.0 ms of CPU a frame, where they took 59. The draws are

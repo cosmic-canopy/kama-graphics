@@ -324,6 +324,9 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   rather than an option at its making, since a renderer's own misuses never arise while it is made.
 - **A node added under itself or one of its own children is refused** (§ The scene graph): `add` changes nothing,
   prints the refusal and says `false`.
+- **An `InstancedMesh`'s index at or past its count, or below 0, is refused** (§ The scene graph): `setMatrixAt` changes
+  nothing and says `false`, `getMatrixAt` hands back the identity, and it is printed once a mesh until its count is set
+  again, so a loop past the end says so once. `setCount` of a count below 0 changes nothing, is printed and says `false`.
 - **A material whose compile is refused draws nothing** (§ The compiler): every mesh using it is skipped, and the renderer
   records the error once, of kind `GraphicsErrorKind::Material`, in the compile's words. It never compiles the material
   again, so it is reported once, however many frames draw.
@@ -438,10 +441,25 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   3's question 1): `whileCompiling()` and `whileCompilingMut()`, an `Optional<WhileCompiling>`, `None` by default,
   the renderer's. A hero beside the camera may wait while fifty of its material in the distance skip, which a way on
   the material could not say. A write marks the mesh changed, as a transform's does, so the next render writes its
-  record again, and takes effect there. A later drawable kind, such as an instanced mesh, carries the same pair.
+  record again, and takes effect there. An `InstancedMesh` carries the same pair, and so will a later drawable kind.
 - **A mesh has three.js's `frustumCulled`,** `frustumCulled()` and `frustumCulledMut()`, a `bool`, `true` by default
   (kyoten's rendering.md § Decided, 2026-12-28): whether a view may leave it out when it is out of view (§ Views). A
-  write marks the mesh changed and takes effect at the next render. A later drawable kind carries the same pair.
+  write marks the mesh changed and takes effect at the next render. An `InstancedMesh` carries the same pair.
+- **An `InstancedMesh` is many instances of one geometry and one material as one node** (kyoten's rendering.md §
+  Decided, 2026-12-29), three.js's name: `InstancedMesh.make(geometry:, material:, count:)`. Meshes that share both are
+  one draw already (§ The flat scene), so it is a convenience, one node to move and one list of matrices, and draws no
+  faster than as many meshes.
+  - **`setMatrixAt(index:, matrix:)` and `getMatrixAt(index:)`,** an instance's matrix within the node, an `F32Mat4`, the
+    identity until it is set. It is drawn at the next render at the node's world matrix times it.
+  - **`count()` and `setCount(count:)`,** how many are drawn. More start at the identity. Those a lower count leaves out
+    keep their matrices, as three.js's do, and are drawn there once the count takes them in again.
+  - **Each is a full instance of the scene:** it has a record of its own, is left out of a view by its own box, may be
+    mirrored by its own matrix, and is drawn with whatever else shares its geometry and material. **Departure:** three.js
+    culls the whole by one sphere, which a program computes again itself once a matrix changes.
+  - **A render places the instances whose matrix was set, and no other,** or every one where the node moved.
+    **Departure:** there is no `needsUpdate`, since the library knows what was set.
+  - `geometry()`, `material()`, `whileCompiling()` and `frustumCulled()` are a `Mesh`'s property pairs, each for every
+    instance. Its children are placed by the node, by none of its instances.
 - **The flat core:** a scene holds a `FlatRenderScene` (§ The flat scene), `flat()`, and each mesh in it owns an
   instance there, placed in the cell at the origin through the calls an engine's `Instance` makes, so the scene graph is
   a client of the same surface. A mesh's record is written when it moved, and given up when the mesh leaves the scene. A
@@ -3139,6 +3157,16 @@ Firefox's WebGPU does.
     and a geometry and a material let go before any render once nothing draws them;
   - surfaces at one depth, by pipeline, then by material, in the order first met; a view's list grown, to the byte; and
     the instances skipped, drawn by the general form or by the stand-in while their pipelines compile, each counted.
+- **Instanced meshes, `instanced mesh:`** (`tests/src/instancedmesh.kama`; kyoten's rendering.md § Decided, 2026-12-29).
+  With no GPU: what one is made with, a count lowered and raised again, and each misuse. On each leg's GPU:
+  - 16 rounds of random changes, matrices set, some mirrored, the count set, the node moved, another geometry or material:
+    the frame, draws, triangles and instances left out of the same instances placed one by one in a flat scene;
+  - what a render places, by `info()`'s `records` and `matrices`: the one set, one set twice once, none where nothing
+    changed, every one where the node or a group above it moved, and the new alone where the count rose;
+  - each left out by its own box; drawn with a mesh and another instanced mesh that share its geometry and material, and
+    apart once one of the four a group shares differs;
+  - out of its scene and back, with a group above it, into another scene, in a scene under a scene, and dropped; and a
+    child placed by the node.
 - **GFX-21's third part, lights in a flat scene** (`tests/src/flatlights.kama`): with no GPU, a `LightInstance`'s
   defaults and what its writers hand back; on each leg's GPU, drawn through `renderViews(views:)`:
   - four boxes lit only by a flat scene's `LightInstance`s, each a program's own model showing what it reads (the lights'

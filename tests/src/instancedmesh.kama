@@ -1,0 +1,369 @@
+// `InstancedMesh` on the GPU (FEATURES' instancing row; kyoten's rendering.md § Decided, 2026-12-29, the owner's entry
+// that each is full instances of the scene). A step a tick on the device the check opened.
+//
+// - **Held to an oracle:** the same instances placed one by one in a flat scene, each at the node's world matrix times its
+//   own. The two frames are the same, byte for byte, through 16 rounds of random changes: matrices set, the count
+//   lowered and raised, the node moved, another geometry and material.
+// - **Only what changed is placed:** `info()`'s `records` and `matrices` say one for one matrix set, none for none, and
+//   every instance's for a node that moved.
+// - **Each instance is its own:** culled by its own box, mirrored by its own matrix, and drawn with whatever else shares
+//   its geometry and its material.
+// - **It leaves with its node:** taken out of its scene, or dropped, or with a group above it, its records are given up.
+
+import {
+    std::collections::DynamicArray, std::memory::Shared, std::memory::sameObject,
+    std::math::F32Vec3, std::math::F32Mat4, std::math::F32Quat, std::math::radians,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue,
+    graphics::Renderer, graphics::RenderInfo, graphics::RenderTarget, graphics::Scene, graphics::Group, graphics::Mesh,
+    graphics::InstancedMesh, graphics::PerspectiveCamera, graphics::ToneMapping, graphics::Geometry, graphics::Material,
+    graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::View, graphics::WhileCompiling, graphics::PixelRead,
+    gpuResolved, Verdicts, FramePair, Dice, moveTo, mirrorX, lookOf, shapeOf, viewOf, newTarget,
+};
+export { InstancedMeshRun, instancedMeshCases };
+
+comptime int64 SETTLE_MS = 20000;
+comptime isize ROUNDS = 16;
+
+fn bool sameMatrix(const ref F32Mat4 a, const ref F32Mat4 b) {
+    for (int32 c = 0; c < 4; c = c + 1) { for (int32 r = 0; r < 4; r = r + 1) { if (a.get(c: c, r: r) != b.get(c: c, r: r)) { return false; } } }
+    return true;
+}
+
+// The same one, as a call's result, which is what a place handed out takes.
+unsafe fn Shared<Material> sameLook(Shared<Material> of) { return give of; }
+unsafe fn Shared<Geometry> sameShape(Shared<Geometry> of) { return give of; }
+
+// "" when `m`'s count is `want`.
+unsafe fn string counts(const ref InstancedMesh m, isize want) {
+    isize count = m.count();
+    return count == want ? "" : "count ${count}, not ${want}; ";
+}
+
+// What it holds, with no GPU: 3 lines printed, one for each kind of misuse of the last case's two meshes.
+unsafe fn void instancedMeshCases(ref Verdicts found) {
+    Shared<Geometry> shape = shapeOf(k: 0);
+    Shared<Material> look = lookOf(k: 0);
+    Shared<InstancedMesh> m = new InstancedMesh.make(geometry: copy shape, material: copy look, count: 3);
+    string held = "";
+    held = held + counts(m: m.deref(), want: 3);
+    F32Mat4 one = F32Mat4.identity();
+    for (isize i = 0; i < 3; i = i + 1) { F32Mat4 at = m.getMatrixAt(index: i); if (!sameMatrix(a: at, b: one)) { held = held + "matrix ${i} is not the identity; "; } }
+    if (m.whileCompiling().isSome()) { held = held + "a way of its own; "; }
+    if (!m.frustumCulled()) { held = held + "not frustumCulled; "; }
+    if (!sameObject(a: m.geometry(), b: copy shape)) { held = held + "another geometry; "; }
+    if (!sameObject(a: m.material(), b: copy look)) { held = held + "another material; "; }
+    found.add(name: "instanced mesh: made with a geometry, a material and a count, each matrix the identity, culled, its way the renderer's", why: give held);
+
+    string kept = "";
+    F32Mat4 two = moveTo(x: 2.0, y: 0.0, z: 0.0);
+    if (!m.setMatrixAt(index: 2, matrix: two)) { kept = kept + "the last one refused; "; }
+    m.setCount(count: 2);
+    kept = kept + counts(m: m.deref(), want: 2);
+    m.setCount(count: 5);
+    F32Mat4 again = m.getMatrixAt(index: 2);
+    F32Mat4 more = m.getMatrixAt(index: 4);
+    if (!sameMatrix(a: again, b: two)) { kept = kept + "matrix 2 is not as it was set; "; }
+    if (!sameMatrix(a: more, b: one)) { kept = kept + "matrix 4 is not the identity; "; }
+    m.setCount(count: 0);
+    kept = kept + counts(m: m.deref(), want: 0);
+    found.add(name: "instanced mesh: a count lowered and raised again finds each matrix as it was, and the identity past them", why: give kept);
+
+    // past the count, and before it: printed once for each mesh until its count is set, and a count below 0
+    Shared<InstancedMesh> few = new InstancedMesh.make(geometry: copy shape, material: copy look, count: 2);
+    string past = "";
+    if (few.setMatrixAt(index: 2, matrix: two)) { past = past + "an index at the count was taken; "; }
+    if (few.setMatrixAt(index: -1, matrix: two)) { past = past + "an index below 0 was taken; "; }
+    F32Mat4 none = few.getMatrixAt(index: 7);
+    if (!sameMatrix(a: none, b: one)) { past = past + "a matrix past the count is not the identity; "; }
+    if (few.setCount(count: -1)) { past = past + "a count below 0 was taken; "; }
+    past = past + counts(m: few.deref(), want: 2);
+    if (!few.setCount(count: 3)) { past = past + "a count of 3 was refused; "; }
+    F32Mat4 third = few.getMatrixAt(index: 2);
+    if (!sameMatrix(a: third, b: one)) { past = past + "the matrix refused was kept; "; }
+    if (few.setMatrixAt(index: 3, matrix: two)) { past = past + "an index at the new count was taken; "; }
+    found.add(name: "instanced mesh: an index past its count, or a count below 0, changes nothing and says so", why: give past);
+}
+
+type resource InstancedMeshRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Renderer renderer;
+    Shared<PerspectiveCamera> lens;
+    DynamicArray<FramePair> pairs;
+
+    public unsafe ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.renderer = gpuResolved(device: give device, queue: give queue);
+        this.pairs = DynamicArray.empty();
+        Shared<PerspectiveCamera> eye = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        eye.toneMappingMut() = ToneMapping::None;
+        eye.targetMut() = Optional::Some(value: newTarget());
+        this.lens = give eye;
+    }
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    unsafe fn RenderInfo draw(Shared<Scene> scene) {
+        this.renderer.render(scene: give scene, camera: copy this.lens);
+        return this.renderer.info();
+    }
+    // `scene`'s frame held to that of `scene`'s instances placed one by one: what its render said.
+    unsafe fn RenderInfo held(string name, Shared<Scene> scene, Shared<FlatRenderScene> flat, isize least) {
+        RenderInfo said = this.draw(scene: give scene);
+        this.lensRead(name: give name, flat: give flat, least: least);
+        return said;
+    }
+    unsafe fn void lensRead(string name, Shared<FlatRenderScene> flat, isize least) {
+        PixelRead a = this.readOf(target: this.lens.target());
+        Shared<View> v = viewOf(scene: give flat, world: F32Mat4.identity());
+        DynamicArray<Shared<View>> one = DynamicArray.empty();
+        one.add(item: copy v);
+        this.renderer.renderViews(views: ref one);
+        PixelRead b = this.readOf(target: v.target());
+        this.pairs.add(item: FramePair.make(name: give name, first: give a, second: give b, least: least));
+    }
+    unsafe fn PixelRead readOf(Optional<Shared<RenderTarget>> target) {
+        Shared<RenderTarget> t = match (give target) { case Some(value: x): give x; case None: { panic(msg: "each frame here has a target"); } };
+        return this.renderer.readRenderTargetPixels(target: give t);
+    }
+    // "" when `said` says so many draws, instances, records uploaded, matrices made and instances left out.
+    fn string says(const ref RenderInfo said, int32 calls, int32 objects, int32 records, int32 matrices, int32 culled, string what) {
+        if (said.calls == calls && said.objects == objects && said.records == records && said.matrices == matrices && said.culled == culled) { return ""; }
+        return what + ": calls ${said.calls}, objects ${said.objects}, records ${said.records}, matrices ${said.matrices}, culled ${said.culled}, where ${calls}, ${objects}, ${records}, ${matrices} and ${culled}; ";
+    }
+
+    // Twenty in a row under a node that turns, one changed at a time.
+    unsafe fn void changeCases() {
+        Shared<Scene> scene = new Scene.make();
+        Shared<InstancedMesh> m = new InstancedMesh.make(geometry: shapeOf(k: 0), material: lookOf(k: 0), count: 20);
+        for (isize i = 0; i < 20; i = i + 1) { m.setMatrixAt(index: i, matrix: moveTo(x: 0.3 * cast<float32>(i) - 3.0, y: 0.0, z: 0.0)); }
+        m.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: -10.0);
+        Shared<Group> above = new Group.make();
+        above.add(object: copy m);
+        scene.add(object: copy above);
+        string held = this.says(said: this.draw(scene: copy scene), calls: 2, objects: 20, records: 20, matrices: 23, culled: 0, what: "the first render");
+        held = held + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 20, records: 0, matrices: 0, culled: 0, what: "nothing changed");
+        m.setMatrixAt(index: 4, matrix: moveTo(x: -2.0, y: 1.0, z: 0.0));
+        held = held + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 20, records: 1, matrices: 1, culled: 0, what: "one set");
+        // the one that moved keeps its last place as the previous frame's, written again as it comes to rest
+        held = held + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 20, records: 1, matrices: 0, culled: 0, what: "...at rest");
+        m.setMatrixAt(index: 4, matrix: moveTo(x: -2.0, y: 1.0, z: 0.0));
+        held = held + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 20, records: 0, matrices: 1, culled: 0, what: "set to what it was");
+        m.setMatrixAt(index: 7, matrix: moveTo(x: -1.0, y: 1.0, z: 0.0));
+        m.setMatrixAt(index: 9, matrix: moveTo(x: 1.0, y: 1.0, z: 0.0));
+        m.setMatrixAt(index: 7, matrix: moveTo(x: -1.0, y: -1.0, z: 0.0));
+        held = held + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 20, records: 2, matrices: 2, culled: 0, what: "two set, one of them twice");
+        held = held + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 20, records: 2, matrices: 0, culled: 0, what: "...at rest");
+        this.found.add(name: "instanced mesh: a render places the instances whose matrix was set and no other", why: give held);
+
+        string moved = "";
+        m.positionMut() = F32Vec3.of(x: 0.5, y: 0.0, z: -10.0);
+        moved = moved + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 20, records: 20, matrices: 21, culled: 0, what: "its node moved");
+        RenderInfo rest = this.draw(scene: copy scene);
+        above.positionMut() = F32Vec3.of(x: 0.0, y: 0.5, z: 0.0);
+        moved = moved + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 20, records: 20, matrices: 22, culled: 0, what: "the group above moved");
+        rest = this.draw(scene: copy scene);
+        // set and moved at once, and set after a move with no render between
+        m.setMatrixAt(index: 0, matrix: F32Mat4.identity());
+        m.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: -10.0);
+        moved = moved + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 20, records: 20, matrices: 21, culled: 0, what: "one set and its node moved");
+        rest = this.draw(scene: copy scene);
+        moved = moved + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 20, records: 0, matrices: 0, culled: 0, what: "...and nothing left to place");
+        this.found.add(name: "instanced mesh: a node that moves, or one above it, places every instance", why: give moved);
+
+        string counted = "";
+        m.setCount(count: 12);
+        counted = counted + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 12, records: 0, matrices: 0, culled: 0, what: "lowered to 12");
+        m.setMatrixAt(index: 11, matrix: moveTo(x: 0.0, y: 2.0, z: 0.0));
+        m.setCount(count: 5);
+        counted = counted + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 5, records: 0, matrices: 0, culled: 0, what: "one set, then lowered below it");
+        m.setCount(count: 10);
+        counted = counted + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 10, records: 5, matrices: 5, culled: 0, what: "raised to 10");
+        m.setCount(count: 0);
+        counted = counted + this.says(said: this.draw(scene: copy scene), calls: 0, objects: 0, records: 0, matrices: 0, culled: 0, what: "lowered to none");
+        m.setCount(count: 24);
+        counted = counted + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 24, records: 24, matrices: 24, culled: 0, what: "raised past where it began");
+        this.found.add(name: "instanced mesh: a count set takes instances out and puts them in, placing the new alone", why: give counted);
+    }
+
+    // Each instance by itself: culled, mirrored, and drawn with a mesh and another instanced mesh that share what it does.
+    unsafe fn void ownCases() {
+        Shared<Scene> scene = new Scene.make();
+        Shared<Geometry> shape = shapeOf(k: 1);
+        Shared<Material> look = lookOf(k: 1);
+        Shared<InstancedMesh> m = new InstancedMesh.make(geometry: copy shape, material: copy look, count: 10);
+        // six before the camera and four behind it
+        for (isize i = 0; i < 10; i = i + 1) { m.setMatrixAt(index: i, matrix: moveTo(x: 0.5 * cast<float32>(i) - 2.0, y: 0.0, z: i < 6 ? -10.0 : 10.0)); }
+        scene.add(object: copy m);
+        string held = this.says(said: this.draw(scene: copy scene), calls: 2, objects: 10, records: 10, matrices: 12, culled: 4, what: "six in view");
+        m.frustumCulledMut() = false;
+        held = held + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 10, records: 0, matrices: 11, culled: 0, what: "none left out");
+        m.frustumCulledMut() = true;
+        held = held + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 10, records: 0, matrices: 11, culled: 4, what: "...and again");
+        this.found.add(name: "instanced mesh: each instance is left out by its own box, and none with frustumCulled off", why: give held);
+
+        string shared = "";
+        Shared<Mesh> beside = new Mesh.make(geometry: copy shape, material: copy look);
+        beside.positionMut() = F32Vec3.of(x: 0.0, y: 2.0, z: -10.0);
+        Shared<InstancedMesh> second = new InstancedMesh.make(geometry: copy shape, material: copy look, count: 2);
+        second.positionMut() = F32Vec3.of(x: 0.0, y: -2.0, z: -10.0);
+        scene.add(object: copy beside);
+        scene.add(object: copy second);
+        shared = shared + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 13, records: 3, matrices: 4, culled: 4, what: "a mesh and two more");
+        m.setMatrixAt(index: 2, matrix: moveTo(x: -1.0, y: 0.0, z: -10.0) * mirrorX());
+        shared = shared + this.says(said: this.draw(scene: copy scene), calls: 4, objects: 13, records: 1, matrices: 1, culled: 4, what: "one mirrored");
+        RenderInfo rest = this.draw(scene: copy scene);
+        m.materialMut() = lookOf(k: 2);
+        shared = shared + this.says(said: this.draw(scene: copy scene), calls: 6, objects: 13, records: 0, matrices: 11, culled: 4, what: "another material");
+        m.geometryMut() = shapeOf(k: 0);
+        shared = shared + this.says(said: this.draw(scene: copy scene), calls: 6, objects: 13, records: 0, matrices: 11, culled: 4, what: "another geometry");
+        m.materialMut() = sameLook(of: copy look);
+        m.geometryMut() = sameShape(of: copy shape);
+        m.whileCompilingMut() = Optional::Some(value: WhileCompiling::Wait);
+        shared = shared + this.says(said: this.draw(scene: copy scene), calls: 6, objects: 13, records: 0, matrices: 11, culled: 4, what: "a way of its own");
+        m.whileCompilingMut() = Optional::None;
+        shared = shared + this.says(said: this.draw(scene: copy scene), calls: 4, objects: 13, records: 0, matrices: 11, culled: 4, what: "as at first");
+        this.found.add(name: "instanced mesh: it is drawn with whatever shares its geometry, material, mirroring and way, a mesh or another", why: give shared);
+    }
+
+    // In and out of a scene, by itself and under a group, from one scene to another, and with children of its own.
+    unsafe fn void treeCases() {
+        Shared<Scene> scene = new Scene.make();
+        Shared<Group> above = new Group.make();
+        Shared<InstancedMesh> m = new InstancedMesh.make(geometry: shapeOf(k: 0), material: lookOf(k: 0), count: 6);
+        for (isize i = 0; i < 6; i = i + 1) { m.setMatrixAt(index: i, matrix: moveTo(x: cast<float32>(i) - 2.5, y: 0.0, z: -10.0)); }
+        above.add(object: copy m);
+        scene.add(object: copy above);
+        RenderInfo first = this.draw(scene: copy scene);
+        string held = "";
+        above.remove(object: copy m);
+        held = held + this.says(said: this.draw(scene: copy scene), calls: 0, objects: 0, records: 0, matrices: 0, culled: 0, what: "taken out");
+        m.setMatrixAt(index: 0, matrix: moveTo(x: 0.0, y: 1.0, z: -10.0));
+        above.add(object: copy m);
+        held = held + this.says(said: this.draw(scene: copy scene), calls: 2, objects: 6, records: 6, matrices: 7, culled: 0, what: "put back");
+        scene.remove(object: copy above);
+        held = held + this.says(said: this.draw(scene: copy scene), calls: 0, objects: 0, records: 0, matrices: 0, culled: 0, what: "the group above taken out");
+        Shared<Scene> other = new Scene.make();
+        other.add(object: copy above);
+        held = held + this.says(said: this.draw(scene: copy other), calls: 2, objects: 6, records: 6, matrices: 9, culled: 0, what: "in another scene");
+        // a scene under a scene, drawn by each: its records are in whichever drew it last
+        Shared<Scene> outer = new Scene.make();
+        outer.add(object: copy other);
+        held = held + this.says(said: this.draw(scene: copy outer), calls: 2, objects: 6, records: 6, matrices: 10, culled: 0, what: "that scene under another");
+        m.setMatrixAt(index: 1, matrix: moveTo(x: 0.0, y: -1.0, z: -10.0));
+        held = held + this.says(said: this.draw(scene: copy other), calls: 2, objects: 6, records: 6, matrices: 6, culled: 0, what: "drawn by its own again, one set");
+        this.found.add(name: "instanced mesh: taken out of its scene, or with a group above it, it gives its records up, and has them again where it is put", why: give held);
+
+        string kids = "";
+        Shared<Mesh> child = new Mesh.make(geometry: shapeOf(k: 1), material: lookOf(k: 1));
+        child.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: -12.0);
+        m.add(object: copy child);
+        kids = kids + this.says(said: this.draw(scene: copy other), calls: 4, objects: 7, records: 1, matrices: 1, culled: 0, what: "a mesh under it");
+        m.positionMut() = F32Vec3.of(x: 1.0, y: 0.0, z: 0.0);
+        RenderInfo moved = this.draw(scene: copy other);
+        F32Mat4 there = child.matrixWorld();
+        if (there.get(c: 3, r: 0) != 1.0 || there.get(c: 3, r: 2) != -12.0) { kids = kids + "its child is not placed by the node's matrix; "; }
+        this.found.add(name: "instanced mesh: a child is placed by the node, once, and by none of its instances", why: give kids);
+
+        string gone = "";
+        other.remove(object: copy above);
+        above.remove(object: copy m);
+        Shared<Scene> last = new Scene.make();
+        {
+            Shared<InstancedMesh> brief = new InstancedMesh.make(geometry: shapeOf(k: 0), material: lookOf(k: 0), count: 4);
+            last.add(object: copy brief);
+            RenderInfo said = this.draw(scene: copy last);
+            if (said.objects != 4) { gone = gone + "${said.objects} instances, not 4; "; }
+            last.remove(object: give brief);
+        }
+        gone = gone + this.says(said: this.draw(scene: copy last), calls: 0, objects: 0, records: 0, matrices: 0, culled: 0, what: "dropped");
+        this.found.add(name: "instanced mesh: one dropped is drawn no more", why: give gone);
+    }
+
+    // Random changes, the frame held to the same instances placed one by one.
+    unsafe fn void randomCases() {
+        Shared<Scene> scene = new Scene.make();
+        scene.flat().ambientIntensityMut() = 0.7;
+        Dice dice = Dice.of(state: 1229);
+        isize shape = 0;
+        isize look = 3;
+        Shared<Geometry> drawn = shapeOf(k: shape);
+        Shared<Material> with = lookOf(k: look);
+        Shared<InstancedMesh> m = new InstancedMesh.make(geometry: copy drawn, material: copy with, count: 30);
+        DynamicArray<F32Mat4> given = DynamicArray.empty();
+        for (isize i = 0; i < 30; i = i + 1) { given.add(item: F32Mat4.identity()); }
+        m.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: -12.0);
+        scene.add(object: copy m);
+        isize count = 30;
+        string held = "";
+        for (isize round = 0; round < ROUNDS; round = round + 1) {
+            isize sets = round == 0 ? 60 : dice.below(count: 8);
+            for (isize s = 0; s < sets; s = s + 1) {
+                if (count == 0) { break; }
+                isize at = round == 0 ? s % count : dice.below(count: count);
+                F32Mat4 matrix = moveTo(x: dice.between(low: -4.0, high: 4.0), y: dice.between(low: -3.0, high: 3.0), z: dice.between(low: -3.0, high: 3.0))
+                                 * F32Mat4.rotationY(rad: dice.between(low: 0.0, high: 6.0)) * F32Mat4.rotationZ(rad: dice.between(low: 0.0, high: 6.0));
+                if (dice.below(count: 4) == 0) { matrix = matrix * mirrorX(); }
+                m.setMatrixAt(index: at, matrix: matrix);
+                given[at] = matrix;
+            }
+            isize what = dice.below(count: 5);
+            if (what == 0) {
+                count = 10 + dice.below(count: 30);
+                m.setCount(count: count);
+                while (given.length() < count) { given.add(item: F32Mat4.identity()); }
+            } else if (what == 1) {
+                m.positionMut() = F32Vec3.of(x: dice.between(low: -1.0, high: 1.0), y: dice.between(low: -1.0, high: 1.0), z: -12.0);
+                m.rotateY(rad: dice.between(low: 0.0, high: 6.0));
+            } else if (what == 2) {
+                shape = dice.below(count: 3);
+                drawn = shapeOf(k: shape);
+                m.geometryMut() = sameShape(of: copy drawn);
+            } else if (what == 3) {
+                look = dice.below(count: 4);
+                with = lookOf(k: look);
+                m.materialMut() = sameLook(of: copy with);
+            }
+            RenderInfo said = this.draw(scene: copy scene);
+            // the same instances, one by one, at the node's world matrix times each's own
+            Shared<FlatRenderScene> flat = new FlatRenderScene.make(cellSize: 1000.0);
+            flat.ambientIntensityMut() = 0.7;
+            DynamicArray<Instance> all = DynamicArray.empty();
+            F32Mat4 world = m.matrixWorld();
+            for (isize i = 0; i < count; i = i + 1) {
+                Instance one = Instance.make(scene: copy flat, geometry: copy drawn, material: copy with);
+                one.place(world: world * given[i], cell: Cell.origin());
+                all.add(item: give one);
+            }
+            this.lensRead(name: "instanced mesh: round ${round} of random changes, the frame of its instances placed one by one", flat: give flat, least: 100);
+            RenderInfo other = this.renderer.info();
+            if (said.calls != other.calls || said.triangles != other.triangles || said.culled != other.culled || said.objects != cast<int32>(count)) {
+                held = held + "round ${round}: calls ${said.calls}, triangles ${said.triangles}, culled ${said.culled}, objects ${said.objects}, where ${other.calls}, ${other.triangles}, ${other.culled} and ${count}; ";
+            }
+        }
+        this.found.add(name: "instanced mesh: through ${ROUNDS} rounds of random changes, the draws, triangles and instances left out of the same placed one by one", why: give held);
+    }
+
+    // One tick's step: true once every case has run.
+    public unsafe fn bool step() {
+        if (this.stage == 0) {
+            this.changeCases();
+            this.ownCases();
+            this.treeCases();
+            this.randomCases();
+            this.began = monotonicNow();
+            this.stage = 1;
+            return false;
+        }
+        bool all = true;
+        for (isize i = 0; i < this.pairs.length(); i = i + 1) { if (!this.pairs[i].arrived()) { all = false; } }
+        if (!all && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+        for (isize i = 0; i < this.pairs.length(); i = i + 1) {
+            string why = all ? this.pairs[i].why() : "its reads were still pending after ${SETTLE_MS} ms";
+            this.found.add(name: copy this.pairs[i].called(), why: give why);
+        }
+        this.pairs.clear();
+        return true;
+    }
+}

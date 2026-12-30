@@ -10,6 +10,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the reference machine's RTX 4090, 100,000 boxes in view take 1.0 ms of CPU a frame, where they took 59. The draws are
   sorted by pipeline, then material, then geometry, so of surfaces at exactly one depth, which one shows may differ from
   before: the last drawn, no longer the last made. `examples/instances` measures it.
+- **Added: `InstancedMesh`** (GFX-2; kyoten's rendering.md § Decided, 2026-12-29): many instances of one geometry and
+  one material as one node, `setMatrixAt`, `getMatrixAt`, `count` and `setCount`, each a full instance of the scene,
+  culled by its own box, with no `needsUpdate` and no bounds to compute.
 - **Changed: `RenderInfo.calls` counts the draws issued,** two for the instances of one geometry and material in view,
   no longer two for each instance, and `RenderInfo.triangles` is an `int64`, since one draw may now hold any number.
 - **Changed: a material's vertex stage finds its record through `shown`,** a list in group 0 at binding 5, its instance

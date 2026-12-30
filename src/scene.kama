@@ -39,7 +39,7 @@ import {
     Euler, EulerOrder, Geometry, BufferGeometry, Material, MaterialGpu, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
     MemoryKind, MemoryUse, GpuMemory, Box3,
 };
-export { putMatrix, Object3D, NodePart, Walk, Scene, Group, Mesh, PerspectiveCamera, DirectionalLight, LightAim, AmbientLight,
+export { putMatrix, Object3D, NodePart, Walk, Scene, Group, Mesh, InstancedMesh, PerspectiveCamera, DirectionalLight, LightAim, AmbientLight,
          ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Background, Instance, LightKind,
          LightInstance, View, ViewClear, ViewDrawn, ViewRect };
 
@@ -1202,6 +1202,7 @@ type resource Walk {
     friend Scene[make, matrices];
     friend NodePart[counted];
     friend Mesh[push];
+    friend InstancedMesh[pushAll, pushOne, counted];
     friend DirectionalLight[pushLight, refuse];
     friend AmbientLight[pushLight];
     friend Renderer::renderSceneOn[matrices, refusals];
@@ -1251,6 +1252,40 @@ type resource Walk {
         this.table.setMaterialAt(slot: slot, material: give material);
         this.table.setWayAt(slot: slot, way: way);
         this.table.setCullAt(slot: slot, on: frustumCulled);
+    }
+
+    // An instanced mesh's records written, instance i's in `instances[i]`, as `push` writes a mesh's: each made the first
+    // time and again when the node came from another scene, and those past its count given up. `all` places every one,
+    // its node having moved, else only those made here are, and those `pushOne` is handed. `redressed` hands each what
+    // it is drawn with again, which one made here is handed always. How many it had a record for already.
+    unsafe fn isize pushAll(ref DynamicArray<Instance> instances, const ref DynamicArray<F32Mat4> matrices, isize count, F32Mat4 node, bool all,
+                           bool redressed, Shared<Geometry> geometry, Shared<Material> material,
+                           Optional<WhileCompiling> way, bool frustumCulled) {
+        if (instances.length() > 0 && !instances[0].inTable(other: this.table.deref())) { instances.clear(); }
+        while (instances.length() > count) { Optional<Instance> gone = instances.pop(); }
+        isize held = instances.length();
+        if (redressed) {
+            for (isize i = 0; i < held; i = i + 1) {
+                isize slot = instances[i].at();
+                this.table.setGeometryAt(slot: slot, geometry: copy geometry);
+                this.table.setMaterialAt(slot: slot, material: copy material);
+                this.table.setWayAt(slot: slot, way: way);
+                this.table.setCullAt(slot: slot, on: frustumCulled);
+            }
+        }
+        if (all) { for (isize i = 0; i < held; i = i + 1) { this.pushOne(instance: instances[i], world: node * matrices[i]); } }
+        for (isize i = held; i < count; i = i + 1) {
+            Instance fresh = Instance.make(scene: copy this.table, geometry: copy geometry, material: copy material);
+            this.table.setWayAt(slot: fresh.at(), way: way);
+            this.table.setCullAt(slot: fresh.at(), on: frustumCulled);
+            this.pushOne(instance: fresh, world: node * matrices[i]);
+            instances.add(item: give fresh);
+        }
+        return held;
+    }
+    unsafe fn void pushOne(const ref Instance instance, F32Mat4 world) {
+        this.table.placeAt(slot: instance.at(), world: world, cell: Cell.origin());
+        this.counted();
     }
 }
 
@@ -1341,12 +1376,14 @@ type resource NodePart {
     bool looksBack = false;      // a camera: `lookAt` aims its -Z at the target, as three.js's cameras do
     Shared<Anchor> anch;
     Optional<Instance> drawn = Optional::None;   // a mesh's record in its scene's table, while it has one
+    DynamicArray<Instance> crowd;                // an instanced mesh's records there, while it has them
     Optional<LightSlot> lit = Optional::None;    // a light's slot in its scene's lights table, while it has one
     string label = "";                           // its name, three.js's `name`
 
     friend Scene[...];
     friend Group[...];
     friend Mesh[...];
+    friend InstancedMesh[...];
     friend PerspectiveCamera[...];
     friend DirectionalLight[...];
     friend AmbientLight[...];
@@ -1357,6 +1394,7 @@ type resource NodePart {
         this.rot = Euler.make(xRad: 0.0, yRad: 0.0, zRad: 0.0, order: EulerOrder::XYZ);
         this.quat = F32Quat.identity();
         this.scl = F32Vec3.one();
+        this.crowd = DynamicArray.empty();
         Shared<Anchor> a = new Anchor.make();
         this.anch = give a;
     }
@@ -1578,6 +1616,7 @@ type resource NodePart {
 
     unsafe fn void dropDraws() {
         this.drawn = Optional::None;
+        this.crowd.clear();
         this.lit = Optional::None;
         for (isize i = 0; i < this.anch.count(); i = i + 1) {
             Shared<Object3D> k = this.anch.at(i: i);
@@ -1758,6 +1797,137 @@ type resource Mesh implements Object3D {
             walk.push(instance: ref this.part.drawn, world: this.part.anch.worldMatrix(), geometry: copy this.shape,
                       material: copy this.look, way: this.way, frustumCulled: this.culls);
         }
+        this.part.placeKids(walk: ref walk, moved: moved);
+    }
+
+    public const fn F32Vec3 position() { return this.part.position(); }
+    public unsafe fn ref F32Vec3 positionMut() { return this.part.positionMut(); }
+    public const fn Euler rotation() { return this.part.rotation(); }
+    public unsafe fn ref Euler rotationMut() { return this.part.rotationMut(); }
+    public const fn F32Quat quaternion() { return this.part.quaternion(); }
+    public unsafe fn ref F32Quat quaternionMut() { return this.part.quaternionMut(); }
+    public const fn F32Vec3 scale() { return this.part.scale(); }
+    public unsafe fn ref F32Vec3 scaleMut() { return this.part.scaleMut(); }
+    public unsafe fn void rotateX(float32 rad) { this.part.rotateX(rad: rad); }
+    public unsafe fn void rotateY(float32 rad) { this.part.rotateY(rad: rad); }
+    public unsafe fn void rotateZ(float32 rad) { this.part.rotateZ(rad: rad); }
+    public unsafe fn void rotateOnAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnAxis(axis: axis, rad: rad); }
+    public unsafe fn void rotateOnWorldAxis(F32Vec3 axis, float32 rad) { this.part.rotateOnWorldAxis(axis: axis, rad: rad); }
+    public unsafe fn void lookAt(F32Vec3 target) { this.part.lookAt(target: target); }
+    public unsafe fn bool add(Shared<Object3D> object) {
+        return !this.part.refusesItself(object: object) && this.part.add(object: object);
+    }
+    public unsafe const fn bool isAncestorOf(Shared<Object3D> object) { return this.part.isAncestorOf(object: object); }
+    public unsafe fn void remove(Shared<Object3D> object) { this.part.remove(object: object); }
+    public const fn isize childCount() { return this.part.childCount(); }
+    public unsafe const fn Shared<Object3D> child(isize index) { return this.part.child(index: index); }
+    public const fn F32Mat4 matrixWorld() { return this.part.matrixWorld(); }
+    public const fn const ref string name() { return this.part.name(); }
+    public fn ref string nameMut() { return this.part.nameMut(); }
+    public unsafe const fn Optional<Shared<Object3D>> getObjectByName(const ref string name) {
+        return this.part.getObjectByName(name: name);
+    }
+}
+
+// Many instances of one geometry and one material as one node, as three.js's `InstancedMesh` (kyoten's rendering.md §
+// Decided, 2026-12-29, the owner's entry on what one is): each its own matrix within the node, and a full instance of
+// the scene, with a record of its own, culled by its own box and drawn with whatever else shares its geometry and its
+// material. Meshes that share both are one draw already, so this is a convenience: one node to move and one list of
+// matrices in place of a node each. A matrix set is placed at the next render, alone, with no `needsUpdate` and no
+// bounds to compute, where three.js asks for both.
+type resource InstancedMesh implements Object3D {
+    NodePart part;
+    Shared<Geometry> shape;
+    Shared<Material> look;
+    Optional<WhileCompiling> way = Optional::None;
+    bool culls = true;
+    bool dressed = false;             // each instance has the four above, none of them handed out since
+    DynamicArray<F32Mat4> matrices;   // each instance's, and those a lower count left out, as they were
+    DynamicArray<bool> waits;         // whether each is in `unplaced`
+    DynamicArray<isize> unplaced;     // those set since the last render
+    isize drawnCount;
+    bool told = false;                // an index past this count was reported
+
+    // `count` instances, each at the identity within the node; none for a count below 0.
+    public unsafe ctor make(Shared<Geometry> geometry, Shared<Material> material, isize count) {
+        this.part = NodePart.make();
+        this.shape = give geometry;
+        this.look = give material;
+        this.matrices = DynamicArray.empty();
+        this.waits = DynamicArray.empty();
+        this.unplaced = DynamicArray.empty();
+        this.drawnCount = count > 0 ? count : 0;
+        while (this.matrices.length() < this.drawnCount) { this.matrices.add(item: F32Mat4.identity()); this.waits.add(item: false); }
+    }
+
+    // How many it draws, and that set, at the next render: more start at the identity, and those a lower count leaves
+    // out keep their matrices and are drawn there once the count takes them in again. False for one below 0, which
+    // changes nothing.
+    public const fn isize count() { return this.drawnCount; }
+    public unsafe fn bool setCount(isize count) {
+        if (count < 0) {
+            printLine(words: "an InstancedMesh was given a count below 0; nothing changed");
+            return false;
+        }
+        while (this.matrices.length() < count) { this.matrices.add(item: F32Mat4.identity()); this.waits.add(item: false); }
+        this.drawnCount = count;
+        this.told = false;
+        markAbove(start: this.part.anch.upLink());
+        return true;
+    }
+    // Instance `index`'s matrix within the node, and that set, drawn there at the next render. An index past the count
+    // changes nothing and is false, the identity where it is read, printed once until the count is set again.
+    public unsafe fn F32Mat4 getMatrixAt(isize index) {
+        return this.holds(index: index) ? this.matrices[index] : F32Mat4.identity();
+    }
+    public unsafe fn bool setMatrixAt(isize index, F32Mat4 matrix) {
+        if (!this.holds(index: index)) { return false; }
+        this.matrices[index] = matrix;
+        if (!this.waits[index]) {
+            this.waits[index] = true;
+            this.unplaced.add(item: index);
+            markAbove(start: this.part.anch.upLink());
+        }
+        return true;
+    }
+    fn bool holds(isize index) {
+        if (index >= 0 && index < this.drawnCount) { return true; }
+        if (!this.told) {
+            printLine(words: "an InstancedMesh was given the index ${index}, past its count of ${this.drawnCount}; nothing changed");
+            this.told = true;
+        }
+        return false;
+    }
+
+    public unsafe const fn Shared<Geometry> geometry() { return copy this.shape; }
+    public unsafe fn ref Shared<Geometry> geometryMut() { this.redress(); return this.shape; }
+    public unsafe const fn Shared<Material> material() { return copy this.look; }
+    public unsafe fn ref Shared<Material> materialMut() { this.redress(); return this.look; }
+    // As a `Mesh`'s, for each of its instances.
+    public const fn Optional<WhileCompiling> whileCompiling() { return this.way; }
+    public unsafe fn ref Optional<WhileCompiling> whileCompilingMut() { this.redress(); return this.way; }
+    public const fn bool frustumCulled() { return this.culls; }
+    public unsafe fn ref bool frustumCulledMut() { this.redress(); return this.culls; }
+    // One of the four handed out to be changed, so each instance is given them again at the next render.
+    unsafe fn void redress() { this.dressed = false; this.part.touched(); }
+
+    public const fn const ref NodePart node() { return this.part; }
+    public fn ref NodePart nodeMut() { return this.part; }
+    public unsafe fn void place(ref Walk walk, F32Mat4 parentWorld, bool parentMoved) {
+        bool moved = this.part.placeSelf(walk: ref walk, parentWorld: parentWorld, parentMoved: parentMoved);
+        F32Mat4 node = this.part.anch.worldMatrix();
+        isize held = 0;
+        if (moved || this.part.crowd.length() != this.drawnCount || this.unplaced.length() > 0) {
+            held = walk.pushAll(instances: ref this.part.crowd, matrices: this.matrices, count: this.drawnCount, node: node, all: moved,
+                                redressed: !this.dressed, geometry: copy this.shape, material: copy this.look, way: this.way, frustumCulled: this.culls);
+        }
+        for (isize i = 0; i < this.unplaced.length(); i = i + 1) {
+            isize at = this.unplaced[i];
+            this.waits[at] = false;
+            if (!moved && at < held) { walk.pushOne(instance: this.part.crowd[at], world: node * this.matrices[at]); }
+        }
+        this.unplaced.clear();
+        this.dressed = true;
         this.part.placeKids(walk: ref walk, moved: moved);
     }
 

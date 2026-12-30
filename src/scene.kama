@@ -46,7 +46,7 @@ export { putMatrix, Object3D, NodePart, Walk, Scene, Group, Mesh, InstancedMesh,
 // An object's record, as WGSL's `Object` reads it (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's settled
 // record): its world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64, for motion vectors;
 // its normal matrix, a mat3x3f at 128, whose three columns take 16 bytes each (GFX-1's part 3, its second part's
-// question 1); its cell, a vec3i at 176; and its flags, a u32 at 188.
+// question 1), its instance's own colour's red, green and blue in the 4 bytes after them, an f32 each (2026-12-29); its cell, a vec3i at 176; and its flags, a u32 at 188.
 comptime isize RECORD_BYTES = 192;
 // A record's flag: its world matrix's 3x3 has a negative determinant, found when it is written.
 comptime uint32 MIRRORED = 1;
@@ -93,12 +93,12 @@ fn F32Mat3 normalMatrixOf(const ref F32Mat4 world) {
 // A record as WGSL's `Object` reads it: the world matrix, the previous frame's, the normal matrix's columns, each padded
 // to 16 bytes, the cell and the flags.
 fn void putRecord(ref DynamicArray<uint8> into, const ref F32Mat4 world, const ref F32Mat4 previous, const ref F32Mat3 normal,
-                  Cell cell, uint32 flags) {
+                  F32Vec3 colour, Cell cell, uint32 flags) {
     putMatrix(into: ref into, m: world);
     putMatrix(into: ref into, m: previous);
     for (int32 c = 0; c < 3; c = c + 1) {
         for (int32 r = 0; r < 3; r = r + 1) { putFloat(into: ref into, value: normal.get(c: c, r: r)); }
-        putFloat(into: ref into, value: 0.0);
+        putFloat(into: ref into, value: c == 0 ? colour.x : c == 1 ? colour.y : colour.z);
     }
     putWord(into: ref into, bits: truncate<uint32>(cell.x));
     putWord(into: ref into, bits: truncate<uint32>(cell.y));
@@ -260,6 +260,26 @@ fn float32 roundedUp(float64 x) {
     return r;
 }
 
+// Whether `a` and `b` are the same colour, bit for bit, or both none.
+fn bool sameColour(const ref Optional<Color> a, const ref Optional<Color> b) {
+    match (a) {
+        case Some(value: x): {
+            match (b) {
+                case Some(value: y): {
+                    return bitcast<uint32>(x.linearR()) == bitcast<uint32>(y.linearR()) && bitcast<uint32>(x.linearG()) == bitcast<uint32>(y.linearG())
+                        && bitcast<uint32>(x.linearB()) == bitcast<uint32>(y.linearB());
+                }
+                case None: { return false; }
+            };
+        }
+        case None: { return b.isNone(); }
+    };
+}
+// A colour as a record holds it, linear, and none as zeros, which nothing reads.
+fn F32Vec3 heldColour(const ref Optional<Color> of) {
+    return match (of) { case Some(value: c): F32Vec3.of(x: c.linearR(), y: c.linearG(), z: c.linearB()); case None: F32Vec3.zero(); };
+}
+
 // A way while compiling as a number, 0 for none of its own: what a group's instances share.
 fn uint32 wayNumber(const ref Optional<WhileCompiling> way) {
     uint32 number = 0;
@@ -357,9 +377,9 @@ type resource TableGpu {
 // - **The mirrored flag is found when a matrix is written,** not at each render: its 3x3 has a negative determinant, as
 //   three.js's `determinantAffine() < 0` and Godot's `set_transform` find it, so its triangles wind the other way.
 // - **What shares a geometry and a material is one draw** (kyoten's rendering.md § Decided, 2026-12-29): the scene keeps
-//   its instances in groups, by geometry, material, mirroring and way while compiling (src/groups). One changes group
-//   only when one of them changes, and a renderer finds a group's pipeline again only when it is another group, or when
-//   its material's graph or the renderer's samples changed, never each render.
+//   its instances in groups, by geometry, material, mirroring, way while compiling and whether they have colours of their
+//   own (src/groups). One changes group only when one of them changes, and a renderer finds a group's pipeline again only
+//   when it is another group, or when its material's graph or the renderer's samples changed, never each render.
 // - **The records reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and
 //   otherwise where they changed.
 // - **It holds its environment** (GFX-21's part 3, question 3, (A)): an ambient light, `ambientColor` and
@@ -377,6 +397,7 @@ type resource FlatRenderScene {
     DynamicArray<Optional<Shared<Geometry>>> geometries;
     DynamicArray<Optional<Shared<Material>>> materials;
     DynamicArray<Optional<WhileCompiling>> ways;   // each instance's own way while its pipelines compile, None the renderer's
+    DynamicArray<Optional<Color>> colours;         // ...and its own colour, None for none
     DynamicArray<bool> culls;     // each instance left out of a view it is not in: on unless its program turns it off
     DynamicArray<SlotBox> boxes;  // each instance's box within its cell, lined up with the cell's axes: what a view tests
     DrawGroups groups;            // which instances are drawn together, and by a group's place in it, each group's:
@@ -405,12 +426,12 @@ type resource FlatRenderScene {
     float32 ambientStrength = 0.0;
     Background backdrop = Background::None;
 
-    friend Instance[take, release, placeAt, teleportAt, setGeometryAt, setMaterialAt, setWayAt, setCullAt, worldAt, cellAt,
-                    previousAt, geometryAt, materialAt, wayAt, cullAt];
-    friend Walk[placeAt, setGeometryAt, setMaterialAt, setWayAt, setCullAt];
+    friend Instance[take, release, placeAt, teleportAt, setGeometryAt, setMaterialAt, setWayAt, setCullAt, setColorAt, worldAt, cellAt,
+                    previousAt, geometryAt, materialAt, wayAt, cullAt, colorAt];
+    friend Walk[placeAt, setGeometryAt, setMaterialAt, setWayAt, setCullAt, setColorAt];
     friend Scene[lights];
     friend LightInstance[lights];
-    friend Renderer[recordsOn, recordsWritten, recordsScattered, scatterFrom, settle, groups, groupGeometry, groupMaterial, groupMirrored, groupWay, groupSize,
+    friend Renderer[recordsOn, recordsWritten, recordsScattered, scatterFrom, settle, groups, groupGeometry, groupMaterial, groupMirrored, groupColored, groupWay, groupSize,
                     lightsOn, lightsWritten, lightRefusals, directionalCount, ambient, backdropOf, boundsFrom, inView];
 
     public ctor make(float32 cellSize) {
@@ -423,6 +444,7 @@ type resource FlatRenderScene {
         this.geometries = DynamicArray.empty();
         this.materials = DynamicArray.empty();
         this.ways = DynamicArray.empty();
+        this.colours = DynamicArray.empty();
         this.culls = DynamicArray.empty();
         this.boxes = DynamicArray.empty();
         this.groups = DrawGroups.make();
@@ -473,6 +495,7 @@ type resource FlatRenderScene {
             this.geometries.add(item: Optional::None);
             this.materials.add(item: Optional::None);
             this.ways.add(item: Optional::None);
+            this.colours.add(item: Optional::None);
             this.culls.add(item: true);
             this.boxes.add(item: SlotBox.none());
             this.shown.add(item: false);
@@ -495,6 +518,7 @@ type resource FlatRenderScene {
         this.geometries[slot] = give shape;
         this.materials[slot] = give look;
         this.ways[slot] = Optional::None;
+        this.colours[slot] = Optional::None;
         this.culls[slot] = true;
         this.regroup(slot: slot);
         this.mark(slot: slot);
@@ -612,7 +636,7 @@ type resource FlatRenderScene {
             Shared<Geometry> geometry = this.geometryAt(slot: slot);
             Shared<Material> material = this.materialAt(slot: slot);
             GroupKey key = GroupKey.of(geometry: whereBuffers(of: geometry.buffers()), material: whereMaterial(of: material.gpuMut()),
-                                       kind: wayNumber(way: this.ways[slot]) * 2 + (this.flips[slot] ? 1 : 0));
+                                       kind: wayNumber(way: this.ways[slot]) * 4 + (this.colours[slot].isSome() ? 2 : 0) + (this.flips[slot] ? 1 : 0));
             isize group = this.groups.find(key: key);
             if (group < 0) {
                 group = this.groups.begin(key: key);
@@ -640,9 +664,10 @@ type resource FlatRenderScene {
         return match (this.groupMaterials[group]) { case Some(value: m): copy m; case None: { panic(msg: "a live group has its material"); } };
     }
     const fn isize groupSize(isize group) { return this.groups.recordsOf(group: group).length(); }
-    // What `group`'s instances share, read from its first: whether they are mirrored, as their records' flags say, and
-    // their way while their pipelines compile, `None` the renderer's.
+    // What `group`'s instances share, read from its first: whether they are mirrored, as their records' flags say,
+    // whether they have colours of their own, and their way while their pipelines compile, `None` the renderer's.
     const fn bool groupMirrored(isize group) { return this.flips[this.groups.recordsOf(group: group)[0]]; }
+    const fn bool groupColored(isize group) { return this.colours[this.groups.recordsOf(group: group)[0]].isSome(); }
     const fn Optional<WhileCompiling> groupWay(isize group) { return this.ways[this.groups.recordsOf(group: group)[0]]; }
 
     // `group`'s geometry's bounding box as it is at this render, `box` at its bounds' `version`: read again where the
@@ -757,6 +782,13 @@ type resource FlatRenderScene {
         this.culls[slot] = on;
         this.rebox(slot: slot);
     }
+    unsafe fn void setColorAt(isize slot, Optional<Color> color) {
+        Optional<Color> held = this.colours[slot];
+        if (sameColour(a: held, b: color)) { return; }
+        if (held.isSome() != color.isSome()) { this.regroup(slot: slot); }
+        this.colours[slot] = color;
+        this.mark(slot: slot);
+    }
 
     const fn F32Mat4 worldAt(isize slot) { return this.worlds[slot]; }
     const fn F32Mat4 previousAt(isize slot) { return this.befores[slot]; }
@@ -764,6 +796,7 @@ type resource FlatRenderScene {
     // The way of the instance in `slot` while its pipelines compile: its own, or `None`, the renderer's.
     const fn Optional<WhileCompiling> wayAt(isize slot) { return this.ways[slot]; }
     const fn bool cullAt(isize slot) { return this.culls[slot]; }
+    const fn Optional<Color> colorAt(isize slot) { return this.colours[slot]; }
     const fn bool live(isize slot) { return this.geometries[slot].isSome(); }
     const fn isize liveCount() { return this.worlds.length() - this.free.length(); }
     unsafe fn Shared<Geometry> geometryAt(isize slot) {
@@ -844,7 +877,7 @@ type resource FlatRenderScene {
         for (isize i = 0; i < this.dirty.length(); i = i + 1) {
             isize s = this.dirty[i];
             this.one.clear();
-            putRecord(into: ref this.one, world: this.worlds[s], previous: this.befores[s], normal: this.normals[s],
+            putRecord(into: ref this.one, world: this.worlds[s], previous: this.befores[s], normal: this.normals[s], colour: heldColour(of: this.colours[s]),
                       cell: this.cells[s], flags: this.flips[s] ? MIRRORED : 0);
             borrow this.packed.viewMut() as all { all.slice(from: s * RECORD_BYTES, count: RECORD_BYTES).copyFrom(source: this.one.view()); }
             this.shown[s] = true;
@@ -913,6 +946,10 @@ type resource Instance {
     // Whether a view leaves it out where it is not in view, as three.js's `frustumCulled`: on by default. Off for one
     // drawn outside its geometry's bounds, where setting the geometry's own (`setBoundingBox`) does not serve.
     public unsafe fn void setFrustumCulled(bool on) { this.table.setCullAt(slot: this.slot, on: on); }
+    // A colour of its own, which its material's is multiplied by, as three.js's `instanceColor`: `None`, the default,
+    // none. Instances of one geometry and material that have one are one draw, whatever their colours, and those with
+    // none another, whose shader reads none.
+    public unsafe fn void setColor(Optional<Color> color) { this.table.setColorAt(slot: this.slot, color: color); }
 
     public unsafe const fn F32Mat4 world() { return this.table.worldAt(slot: this.slot); }
     public unsafe const fn Cell cell() { return this.table.cellAt(slot: this.slot); }
@@ -922,6 +959,7 @@ type resource Instance {
     public unsafe fn Shared<Material> material() { return this.table.materialAt(slot: this.slot); }
     public unsafe const fn Optional<WhileCompiling> whileCompiling() { return this.table.wayAt(slot: this.slot); }
     public unsafe const fn bool frustumCulled() { return this.table.cullAt(slot: this.slot); }
+    public unsafe const fn Optional<Color> color() { return this.table.colorAt(slot: this.slot); }
 
     unsafe const fn bool inTable(const ref FlatRenderScene other) { return addr(of: this.table.deref()) == addr(of: other); }
     const fn isize at() { return this.slot; }
@@ -1260,7 +1298,7 @@ type resource Walk {
     // it is drawn with again, which one made here is handed always. How many it had a record for already.
     unsafe fn isize pushAll(ref DynamicArray<Instance> instances, const ref DynamicArray<F32Mat4> matrices, isize count, F32Mat4 node, bool all,
                            bool redressed, Shared<Geometry> geometry, Shared<Material> material,
-                           Optional<WhileCompiling> way, bool frustumCulled) {
+                           Optional<WhileCompiling> way, bool frustumCulled, const ref DynamicArray<Color> colours) {
         if (instances.length() > 0 && !instances[0].inTable(other: this.table.deref())) { instances.clear(); }
         while (instances.length() > count) { Optional<Instance> gone = instances.pop(); }
         isize held = instances.length();
@@ -1273,20 +1311,29 @@ type resource Walk {
                 this.table.setCullAt(slot: slot, on: frustumCulled);
             }
         }
-        if (all) { for (isize i = 0; i < held; i = i + 1) { this.pushOne(instance: instances[i], world: node * matrices[i]); } }
+        if (all) {
+            for (isize i = 0; i < held; i = i + 1) { this.pushOne(instance: instances[i], world: node * matrices[i], colour: colourOf(colours: colours, index: i)); }
+        }
         for (isize i = held; i < count; i = i + 1) {
             Instance fresh = Instance.make(scene: copy this.table, geometry: copy geometry, material: copy material);
             this.table.setWayAt(slot: fresh.at(), way: way);
             this.table.setCullAt(slot: fresh.at(), on: frustumCulled);
-            this.pushOne(instance: fresh, world: node * matrices[i]);
+            this.pushOne(instance: fresh, world: node * matrices[i], colour: colourOf(colours: colours, index: i));
             instances.add(item: give fresh);
         }
         return held;
     }
-    unsafe fn void pushOne(const ref Instance instance, F32Mat4 world) {
+    unsafe fn void pushOne(const ref Instance instance, F32Mat4 world, Optional<Color> colour) {
         this.table.placeAt(slot: instance.at(), world: world, cell: Cell.origin());
+        this.table.setColorAt(slot: instance.at(), color: colour);
         this.counted();
     }
+}
+
+// Instance `index`'s colour of `colours`, an instanced mesh's: none where it holds none.
+fn Optional<Color> colourOf(const ref DynamicArray<Color> colours, isize index) {
+    if (index < colours.length()) { return Optional::Some(value: colours[index]); }
+    return Optional::None;
 }
 
 // ---- the tree ----
@@ -1843,6 +1890,7 @@ type resource InstancedMesh implements Object3D {
     bool culls = true;
     bool dressed = false;             // each instance has the four above, none of them handed out since
     DynamicArray<F32Mat4> matrices;   // each instance's, and those a lower count left out, as they were
+    DynamicArray<Color> colours;      // ...and its colour, once one was set, else empty
     DynamicArray<bool> waits;         // whether each is in `unplaced`
     DynamicArray<isize> unplaced;     // those set since the last render
     isize drawnCount;
@@ -1854,10 +1902,11 @@ type resource InstancedMesh implements Object3D {
         this.shape = give geometry;
         this.look = give material;
         this.matrices = DynamicArray.empty();
+        this.colours = DynamicArray.empty();
         this.waits = DynamicArray.empty();
         this.unplaced = DynamicArray.empty();
         this.drawnCount = count > 0 ? count : 0;
-        while (this.matrices.length() < this.drawnCount) { this.matrices.add(item: F32Mat4.identity()); this.waits.add(item: false); }
+        this.grow(count: this.drawnCount);
     }
 
     // How many it draws, and that set, at the next render: more start at the identity, and those a lower count leaves
@@ -1869,7 +1918,7 @@ type resource InstancedMesh implements Object3D {
             printLine(words: "an InstancedMesh was given a count below 0; nothing changed");
             return false;
         }
-        while (this.matrices.length() < count) { this.matrices.add(item: F32Mat4.identity()); this.waits.add(item: false); }
+        this.grow(count: count);
         this.drawnCount = count;
         this.told = false;
         markAbove(start: this.part.anch.upLink());
@@ -1883,12 +1932,41 @@ type resource InstancedMesh implements Object3D {
     public unsafe fn bool setMatrixAt(isize index, F32Mat4 matrix) {
         if (!this.holds(index: index)) { return false; }
         this.matrices[index] = matrix;
-        if (!this.waits[index]) {
-            this.waits[index] = true;
-            this.unplaced.add(item: index);
-            markAbove(start: this.part.anch.upLink());
-        }
+        this.unplace(index: index);
         return true;
+    }
+    // Instance `index`'s colour, which the material's is multiplied by, as three.js's `instanceColor`, white until it is
+    // set, and that set, drawn at the next render: an index past the count as `setMatrixAt`'s. Once one is set each
+    // instance has a colour, white where none was, so all are still one draw, a shader's that reads it.
+    public unsafe fn Color getColorAt(isize index) {
+        if (!this.holds(index: index) || this.colours.length() == 0) { return Color.fromLinear(r: 1.0, g: 1.0, b: 1.0); }
+        return this.colours[index];
+    }
+    public unsafe fn bool setColorAt(isize index, Color color) {
+        if (!this.holds(index: index)) { return false; }
+        if (this.colours.length() == 0) {
+            for (isize i = 0; i < this.matrices.length(); i = i + 1) { this.colours.add(item: Color.fromLinear(r: 1.0, g: 1.0, b: 1.0)); }
+            this.part.touched();
+        }
+        this.colours[index] = color;
+        this.unplace(index: index);
+        return true;
+    }
+    // Instance `index` to be placed at the next render.
+    unsafe fn void unplace(isize index) {
+        if (this.waits[index]) { return; }
+        this.waits[index] = true;
+        this.unplaced.add(item: index);
+        markAbove(start: this.part.anch.upLink());
+    }
+    // Room for `count` instances, each new one at the identity, and white where they have colours.
+    fn void grow(isize count) {
+        bool coloured = this.colours.length() > 0;
+        while (this.matrices.length() < count) {
+            this.matrices.add(item: F32Mat4.identity());
+            this.waits.add(item: false);
+            if (coloured) { this.colours.add(item: Color.fromLinear(r: 1.0, g: 1.0, b: 1.0)); }
+        }
     }
     fn bool holds(isize index) {
         if (index >= 0 && index < this.drawnCount) { return true; }
@@ -1919,12 +1997,12 @@ type resource InstancedMesh implements Object3D {
         isize held = 0;
         if (moved || this.part.crowd.length() != this.drawnCount || this.unplaced.length() > 0) {
             held = walk.pushAll(instances: ref this.part.crowd, matrices: this.matrices, count: this.drawnCount, node: node, all: moved,
-                                redressed: !this.dressed, geometry: copy this.shape, material: copy this.look, way: this.way, frustumCulled: this.culls);
+                                redressed: !this.dressed, geometry: copy this.shape, material: copy this.look, way: this.way, frustumCulled: this.culls, colours: this.colours);
         }
         for (isize i = 0; i < this.unplaced.length(); i = i + 1) {
             isize at = this.unplaced[i];
             this.waits[at] = false;
-            if (!moved && at < held) { walk.pushOne(instance: this.part.crowd[at], world: node * this.matrices[at]); }
+            if (!moved && at < held) { walk.pushOne(instance: this.part.crowd[at], world: node * this.matrices[at], colour: colourOf(colours: this.colours, index: at)); }
         }
         this.unplaced.clear();
         this.dressed = true;

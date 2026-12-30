@@ -1,0 +1,450 @@
+// A colour for each instance (FEATURES' instancing row; kyoten's rendering.md § Decided, 2026-12-29): `Instance.setColor`,
+// an `InstancedMesh`'s `setColorAt`, and the node `instanceColor()`. With no GPU: what a builder writes for instances with
+// colours of their own and for those with none, whose WGSL is as it was before instances had any. Then, on the device the
+// check opened:
+//
+// - **Held to an oracle:** instances of one white material, each its own colour, and the same with a material of that
+//   colour each: the same frame, byte for byte, unlit and lit, turned, stretched and mirrored, over a material's own colour
+//   and over a geometry's vertex colours.
+// - **One draw** for the instances with colours, whatever they are, and another for those with none.
+// - **The general form and the stand-in:** a draw while its pipelines compile takes the colours by the first, not the second.
+
+import {
+    std::collections::DynamicArray, std::memory::Shared, std::memory::replace,
+    std::math::F32Vec3, std::math::F32Mat4,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue,
+    graphics::Color, graphics::Renderer, graphics::RenderInfo, graphics::RenderTarget, graphics::Scene, graphics::InstancedMesh,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::Geometry, graphics::BufferGeometry, graphics::BufferAttribute,
+    graphics::GeometryError, graphics::Material, graphics::MaterialSettings, graphics::MaterialState, graphics::MaterialGpu,
+    graphics::MeshBasicMaterial, graphics::MeshStandardMaterial, graphics::NodeBuilder, graphics::VertexLayout, graphics::Vec3Node,
+    graphics::instanceColor, graphics::vec4, graphics::constant, graphics::param, graphics::called, graphics::ShaderFunction,
+    graphics::FlatRenderScene, graphics::Instance, graphics::LightInstance, graphics::LightKind, graphics::Cell, graphics::View,
+    graphics::WhileCompiling, graphics::PixelRead, graphics::CompileRequest, graphics::CompileStatus,
+    gpuResolved, Verdicts, FramePair, Dice, moveTo, mirrorX, shapeOf, viewOf,
+};
+export { instanceColorCases, InstanceColorsRun };
+
+comptime int64 SETTLE_MS = 20000;
+
+fn bool sameColour(Color a, Color b) { return a.linearR() == b.linearR() && a.linearG() == b.linearG() && a.linearB() == b.linearB(); }
+fn string held(bool right, const ref string words) { if (right) { return ""; } return words + "; "; }
+
+// A program's own material that shows its instance's colour, itself or handed to a shader function, or reads it inside one.
+type enum Reads { Colour, Handed, Inside }
+type resource ShowInstance implements Material {
+    Reads reads;
+    MaterialGpu cache;
+    public ctor make(Reads reads) { this.reads = reads; this.cache = MaterialGpu.make(); }
+    public const fn MaterialState state() { return MaterialState.defaults(); }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return 0; }
+    public const fn uint32 graphVersion() { return 0; }
+    public fn void settings(ref MaterialSettings into) { }
+    public fn void shade(ref NodeBuilder builder) {
+        Shared<ShaderFunction> f = new ShaderFunction.make(name: "halved");
+        Vec3Node given = param(function: f, name: "k", value: instanceColor());
+        Shared<ShaderFunction> g = new ShaderFunction.make(name: "within");
+        Vec3Node other = param(function: g, name: "k", value: instanceColor());
+        Vec3Node shown = match (this.reads) {
+            case Colour: instanceColor();
+            case Handed: called(function: f, body: given * constant(value: 0.5));
+            case Inside: called(function: g, body: other * instanceColor());
+        };
+        builder.fragmentColor(node: vec4(xyz: shown, w: constant(value: 1.0)));
+    }
+}
+
+// `material`'s WGSL over a geometry with normals, and with vertex colours or none, drawn by instances with colours or none.
+fn string wgslOf<M: Material>(ref M material, bool vertex, bool instance, ref string problems, ref string warnings) {
+    MaterialSettings declared = MaterialSettings.make();
+    material.settings(into: ref declared);
+    VertexLayout bare = VertexLayout.of(normal: true, color: vertex, uvs: DynamicArray.empty());
+    NodeBuilder b = NodeBuilder.drawing(settings: give declared, state: material.state(), layout: instance ? bare.withInstanceColor() : copy bare);
+    material.shade(builder: ref b);
+    string all = b.wgsl();
+    DynamicArray<string> refused = b.problems();
+    for (isize i = 0; i < refused.length(); i = i + 1) { problems = problems + refused[i] + "; "; }
+    DynamicArray<string> warned = b.warnings();
+    for (isize i = 0; i < warned.length(); i = i + 1) { warnings = warnings + warned[i] + "; "; }
+    return all;
+}
+
+unsafe fn void instanceColorCases(ref Verdicts found) {
+    string problems = "";
+    string warnings = "";
+    MeshBasicMaterial basic = MeshBasicMaterial.make();
+    MeshStandardMaterial standard = MeshStandardMaterial.make();
+    string none = wgslOf::<MeshBasicMaterial>(material: ref basic, vertex: false, instance: false, problems: ref problems, warnings: ref warnings);
+    string own = wgslOf::<MeshBasicMaterial>(material: ref basic, vertex: false, instance: true, problems: ref problems, warnings: ref warnings);
+    string litNone = wgslOf::<MeshStandardMaterial>(material: ref standard, vertex: false, instance: false, problems: ref problems, warnings: ref warnings);
+    string litOwn = wgslOf::<MeshStandardMaterial>(material: ref standard, vertex: false, instance: true, problems: ref problems, warnings: ref warnings);
+    string plain = "struct Object { world: mat4x4f, previous: mat4x4f, normal: mat3x3f, cell: vec3i, flags: u32 };\n";
+    string split = "struct Object { world: mat4x4f, previous: mat4x4f, normalX: vec3f, red: f32, normalY: vec3f, green: f32, normalZ: vec3f, blue: f32, cell: vec3i, flags: u32 };\n";
+    string why = held(right: none.contains(substring: plain) && litNone.contains(substring: plain), words: "the record is not as it was")
+        + held(right: !none.contains(substring: "red") && !litNone.contains(substring: "red"), words: "a colour is read")
+        + held(right: !none.contains(substring: "v0") && litNone.contains(substring: "objects[object].normal "), words: "a varying is passed, or the normal matrix is not read whole");
+    found.add(name: "instance colours: a material drawn by instances with none is written as before instances had any", why: give why);
+    string read = held(right: own.contains(substring: split) && litOwn.contains(substring: split), words: "the record does not hold it")
+        + held(right: own.contains(substring: "  @location(0) @interpolate(flat) v0: vec3f,\n"), words: "it is not handed over flat")
+        + held(right: own.contains(substring: "  v.v0 = vec3f(objects[object].red, objects[object].green, objects[object].blue);\n"), words: "it is not read of the record")
+        + held(right: own.contains(substring: "(material.color * v.v0)"), words: "it does not multiply the material's colour")
+        + held(right: litOwn.contains(substring: "mat3x3f(objects[object].normalX, objects[object].normalY, objects[object].normalZ)") && !litOwn.contains(substring: "objects[object].normal "),
+               words: "the normal matrix is not read by its columns")
+        + held(right: problems.isEmpty() && warnings.isEmpty(), words: "it was refused or warned of: " + problems + warnings);
+    if (!read.isEmpty()) { read = read + "its WGSL is " + own; }
+    found.add(name: "instance colours: one drawn by instances with colours reads each's of its record and multiplies its own by it", why: give read);
+
+    basic.vertexColorsMut() = true;
+    string both = wgslOf::<MeshBasicMaterial>(material: ref basic, vertex: true, instance: true, problems: ref problems, warnings: ref warnings);
+    string onVertex = wgslOf::<MeshBasicMaterial>(material: ref basic, vertex: true, instance: false, problems: ref problems, warnings: ref warnings);
+    string two = held(right: both.contains(substring: "(material.color * (v.v0.xyz * v.v1))"), words: "the two do not multiply it, vertex colours first")
+        + held(right: onVertex.contains(substring: "(material.color * v.v0.xyz)"), words: "vertex colours alone are not as they were");
+    if (!two.isEmpty()) { two = two + "its WGSL is " + both; }
+    found.add(name: "instance colours: ...over vertex colours, their product, as three.js r187's setupDiffuseColor", why: give two);
+
+    ShowInstance shows = ShowInstance.make(reads: Reads::Colour);
+    string white = wgslOf::<ShowInstance>(material: ref shows, vertex: false, instance: false, problems: ref problems, warnings: ref warnings);
+    ShowInstance hands = ShowInstance.make(reads: Reads::Handed);
+    string handed = wgslOf::<ShowInstance>(material: ref hands, vertex: false, instance: true, problems: ref problems, warnings: ref warnings);
+    string node = held(right: white.contains(substring: "vec4f(vec3f(1.0), 1.0)"), words: "with none it is not white")
+        + held(right: handed.contains(substring: "halved(v.v0)"), words: "it is not handed to a function")
+        + held(right: problems.isEmpty() && warnings.isEmpty(), words: "refused or warned of: " + problems + warnings);
+    if (!node.isEmpty()) { node = node + "its WGSL is " + white + handed; }
+    found.add(name: "instance colours: instanceColor() in a program's own nodes is the instance's, white with none, with no warning", why: give node);
+    ShowInstance within = ShowInstance.make(reads: Reads::Inside);
+    string inside = wgslOf::<ShowInstance>(material: ref within, vertex: false, instance: true, problems: ref problems, warnings: ref warnings);
+    found.add(name: "instance colours: ...and read inside a shader function it is refused, as every attribute is",
+              why: problems.contains(substring: "`instanceColor` is read inside a shader function") ? "" : "the refusal is '" + problems + "'");
+
+    VertexLayout bare = VertexLayout.of(normal: true, color: false, uvs: DynamicArray.empty());
+    VertexLayout coloured = bare.withInstanceColor();
+    found.add(name: "instance colours: a layout drawn by instances with colours is another, and the rest of it the same",
+              why: held(right: coloured.instanceColor() && !bare.instanceColor(), words: "it does not say so")
+                   + held(right: !coloured.sameAs(other: bare) && !bare.sameAs(other: coloured), words: "the two are the same")
+                   + held(right: coloured.normal() && !coloured.color() && !coloured.tangent(), words: "the rest is not the same"));
+
+    // an instance's and an instanced mesh's, with no render
+    Shared<FlatRenderScene> scene = new FlatRenderScene.make(cellSize: 100.0);
+    Shared<Material> look = new MeshBasicMaterial.make();
+    Instance one = Instance.make(scene: copy scene, geometry: shapeOf(k: 0), material: copy look);
+    Color c = Color.fromLinear(r: 0.25, g: 0.5, b: 2.0);
+    string set = held(right: one.color().isNone(), words: "one is made with a colour");
+    one.setColor(color: Optional::Some(value: c));
+    set = set + held(right: match (one.color()) { case Some(value: x): sameColour(a: x, b: c); case None: false; }, words: "it is not what was set");
+    one.setColor(color: Optional::None);
+    set = set + held(right: one.color().isNone(), words: "it is not taken away");
+    Shared<InstancedMesh> many = new InstancedMesh.make(geometry: shapeOf(k: 0), material: copy look, count: 3);
+    Color one1 = Color.fromLinear(r: 1.0, g: 1.0, b: 1.0);
+    set = set + held(right: sameColour(a: many.getColorAt(index: 1), b: one1), words: "an instanced mesh's is not white at first");
+    set = set + held(right: many.setColorAt(index: 1, color: c), words: "setColorAt refused");
+    set = set + held(right: sameColour(a: many.getColorAt(index: 1), b: c) && sameColour(a: many.getColorAt(index: 2), b: one1), words: "getColorAt is not what was set, and white beside it");
+    many.setCount(count: 1);
+    many.setCount(count: 5);
+    set = set + held(right: sameColour(a: many.getColorAt(index: 1), b: c) && sameColour(a: many.getColorAt(index: 4), b: one1), words: "a count lowered and raised does not find it, and white past it");
+    // past the count: printed once, for the index
+    set = set + held(right: !many.setColorAt(index: 5, color: c) && sameColour(a: many.getColorAt(index: 5), b: one1), words: "an index past the count was taken");
+    found.add(name: "instance colours: Instance.setColor and color(), and InstancedMesh's setColorAt and getColorAt, white where none was set", why: give set);
+}
+
+// One white look or a coloured one, unlit or lit, taking vertex colours or not.
+unsafe fn Shared<Material> lookOf(bool lit, bool vertex, Color colour) {
+    if (lit) {
+        Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
+        m.colorMut() = colour;
+        m.vertexColorsMut() = vertex;
+        return m;
+    }
+    Shared<MeshBasicMaterial> m = new MeshBasicMaterial.make();
+    m.colorMut() = colour;
+    m.vertexColorsMut() = vertex;
+    return m;
+}
+// Shape `k`, its vertices each a colour of their own.
+unsafe fn Shared<Geometry> paintedShape() {
+    Shared<BufferGeometry> g = new BufferGeometry.make();
+    InlineArray<float32>#(9) at = [-0.5, -0.5, 0.0, 0.5, -0.5, 0.0, 0.0, 0.6, 0.0];
+    InlineArray<float32>#(9) tint = [1.0, 0.2, 0.1, 0.1, 0.9, 0.3, 0.2, 0.4, 1.0];
+    DynamicArray<float32> p = DynamicArray.empty();
+    DynamicArray<float32> c = DynamicArray.empty();
+    for (isize i = 0; i < 9; i = i + 1) { p.add(item: at[i]); c.add(item: tint[i]); }
+    g.setAttribute(name: "position", attribute: floats(values: give p));
+    g.setAttribute(name: "color", attribute: floats(values: give c));
+    g.computeVertexNormals();
+    return g;
+}
+fn BufferAttribute floats(DynamicArray<float32> values) {
+    Result<BufferAttribute, GeometryError> made = BufferAttribute.ofFloat32(array: give values, itemSize: 3);
+    match (give made) { case Ok(value: a): { return give a; } case Err(error: e): { panic(msg: e.message()); } };
+}
+
+type resource InstanceColorsRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Renderer renderer;
+    DynamicArray<FramePair> pairs;
+    Optional<CompileRequest> warming = Optional::None;
+    // what is drawn while its pipelines compile
+    Optional<Renderer> lazy = Optional::None;
+    DynamicArray<Instance> waiting;
+    Optional<Shared<View>> eye = Optional::None;
+    Optional<PixelRead> early = Optional::None;
+    Optional<CompileRequest> ahead = Optional::None;
+    bool mirrored = false;
+
+    public unsafe ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.renderer = gpuResolved(device: copy device, queue: copy queue);
+        this.device = give device;
+        this.queue = give queue;
+        this.pairs = DynamicArray.empty();
+        this.waiting = DynamicArray.empty();
+    }
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    unsafe fn RenderInfo draw(Shared<View> v) {
+        DynamicArray<Shared<View>> one = DynamicArray.empty();
+        one.add(item: give v);
+        this.renderer.renderViews(views: ref one);
+        return this.renderer.info();
+    }
+    unsafe fn PixelRead readOf(Optional<Shared<RenderTarget>> target) {
+        Shared<RenderTarget> t = match (give target) { case Some(value: x): give x; case None: { panic(msg: "each frame here has a target"); } };
+        return this.renderer.readRenderTargetPixels(target: give t);
+    }
+    unsafe fn void both(string name, Shared<View> first, Shared<View> second, isize least) {
+        PixelRead a = this.readOf(target: first.target());
+        RenderInfo other = this.draw(v: copy second);
+        this.pairs.add(item: FramePair.make(name: give name, first: give a, second: this.readOf(target: second.target()), least: least));
+    }
+    static unsafe fn Shared<FlatRenderScene> litScene() {
+        Shared<FlatRenderScene> s = new FlatRenderScene.make(cellSize: 100.0);
+        s.ambientIntensityMut() = 0.4;
+        return s;
+    }
+
+    // Twenty of one material in colours of their own, and each with a material of that colour.
+    unsafe fn void frameCases(bool lit, bool vertex, Color over, string what) {
+        Shared<FlatRenderScene> one = InstanceColorsRun::litScene();
+        Shared<FlatRenderScene> two = InstanceColorsRun::litScene();
+        LightInstance sunOne = LightInstance.make(scene: copy one, kind: LightKind::Directional);
+        LightInstance sunTwo = LightInstance.make(scene: copy two, kind: LightKind::Directional);
+        F32Mat4 slant = F32Mat4.rotationX(rad: -0.7) * F32Mat4.rotationY(rad: 0.4);
+        sunOne.place(world: slant, cell: Cell.origin());
+        sunTwo.place(world: slant, cell: Cell.origin());
+        Shared<Geometry> shape = vertex ? paintedShape() : shapeOf(k: 0);
+        Shared<Material> shared = lookOf(lit: lit, vertex: vertex, colour: over);
+        DynamicArray<Instance> all = DynamicArray.empty();
+        Dice dice = Dice.of(state: 77);
+        for (isize i = 0; i < 20; i = i + 1) {
+            F32Mat4 world = moveTo(x: dice.between(low: -4.0, high: 4.0), y: dice.between(low: -3.0, high: 3.0), z: dice.between(low: -14.0, high: -9.0))
+                            * F32Mat4.rotationY(rad: vertex ? dice.between(low: -0.8, high: 0.8) : dice.between(low: 0.0, high: 6.0))
+                            * F32Mat4.scale(s: F32Vec3.of(x: dice.between(low: 0.6, high: 1.8), y: dice.between(low: 0.6, high: 1.8), z: 1.0));
+            if (i % 4 == 3) { world = world * mirrorX(); }
+            Color c = Color.fromLinear(r: dice.between(low: 0.1, high: 1.0), g: dice.between(low: 0.1, high: 1.0), b: dice.between(low: 0.1, high: 1.0));
+            Color product = Color.fromLinear(r: over.linearR() * c.linearR(), g: over.linearG() * c.linearG(), b: over.linearB() * c.linearB());
+            Instance a = Instance.make(scene: copy one, geometry: copy shape, material: copy shared);
+            a.place(world: world, cell: Cell.origin());
+            a.setColor(color: Optional::Some(value: c));
+            Instance b = Instance.make(scene: copy two, geometry: copy shape, material: lookOf(lit: lit, vertex: vertex, colour: product));
+            b.place(world: world, cell: Cell.origin());
+            all.add(item: give a);
+            all.add(item: give b);
+        }
+        Shared<View> first = viewOf(scene: give one, world: F32Mat4.identity());
+        RenderInfo said = this.draw(v: copy first);
+        this.both(name: "instance colours: twenty of one " + what + ", the frame a material of each colour makes", first: copy first,
+                  second: viewOf(scene: give two, world: F32Mat4.identity()), least: 150);
+        this.found.add(name: "instance colours: ...in one draw a pass, and one for the mirrored: " + what,
+                       why: said.calls == 4 && said.culled == 0 ? "" : "calls ${said.calls}, culled ${said.culled}");
+    }
+
+    // What a colour set, changed and taken away draws, and uploads.
+    unsafe fn void drawCases() {
+        Shared<FlatRenderScene> scene = InstanceColorsRun::litScene();
+        Shared<Geometry> shape = shapeOf(k: 0);
+        Shared<Material> look = new MeshBasicMaterial.make();
+        DynamicArray<Instance> all = DynamicArray.empty();
+        for (isize i = 0; i < 8; i = i + 1) {
+            Instance a = Instance.make(scene: copy scene, geometry: copy shape, material: copy look);
+            a.place(world: moveTo(x: cast<float32>(i) - 3.5, y: 0.0, z: -10.0), cell: Cell.origin());
+            all.add(item: give a);
+        }
+        Shared<View> v = viewOf(scene: copy scene, world: F32Mat4.identity());
+        string why = this.says(said: this.draw(v: copy v), calls: 2, records: 8, what: "none coloured");
+        all[1].setColor(color: Optional::Some(value: Color.fromHex(hex: 0xff0000)));
+        all[2].setColor(color: Optional::Some(value: Color.fromHex(hex: 0x00ff00)));
+        why = why + this.says(said: this.draw(v: copy v), calls: 4, records: 2, what: "two coloured");
+        all[1].setColor(color: Optional::Some(value: Color.fromHex(hex: 0x0000ff)));
+        why = why + this.says(said: this.draw(v: copy v), calls: 4, records: 1, what: "one changed");
+        all[1].setColor(color: Optional::Some(value: Color.fromHex(hex: 0x0000ff)));
+        why = why + this.says(said: this.draw(v: copy v), calls: 4, records: 0, what: "set to what it was");
+        all[1].setColor(color: Optional::None);
+        why = why + this.says(said: this.draw(v: copy v), calls: 4, records: 1, what: "one taken away");
+        all[2].setColor(color: Optional::None);
+        why = why + this.says(said: this.draw(v: copy v), calls: 2, records: 1, what: "both taken away");
+        // a record a coloured one had is another's with none
+        all[7].setColor(color: Optional::Some(value: Color.fromHex(hex: 0xff0000)));
+        Instance gone = all.remove(index: 7);
+        this.letGo(it: give gone);
+        Instance fresh = Instance.make(scene: copy scene, geometry: copy shape, material: copy look);
+        fresh.place(world: moveTo(x: 3.5, y: 0.0, z: -10.0), cell: Cell.origin());
+        why = why + this.says(said: this.draw(v: copy v), calls: 2, records: 1, what: "one made in a coloured one's record");
+        this.found.add(name: "instance colours: those with one are a draw, those with none another, and a colour set uploads its record alone", why: give why);
+    }
+    unsafe fn void letGo(Instance it) { }
+    fn string says(const ref RenderInfo said, int32 calls, int32 records, const ref string what) {
+        if (said.calls == calls && said.records == records) { return ""; }
+        return what + ": calls ${said.calls}, records ${said.records}, where ${calls} and ${records}; ";
+    }
+
+    // An instanced mesh's, held to the same placed one by one.
+    unsafe fn void meshCases() {
+        Shared<Scene> scene = new Scene.make();
+        scene.flat().ambientIntensityMut() = 0.4;
+        Shared<Geometry> shape = shapeOf(k: 0);
+        Shared<Material> look = new MeshStandardMaterial.make();
+        Shared<InstancedMesh> m = new InstancedMesh.make(geometry: copy shape, material: copy look, count: 12);
+        for (isize i = 0; i < 12; i = i + 1) { m.setMatrixAt(index: i, matrix: moveTo(x: 0.7 * cast<float32>(i) - 3.9, y: cast<float32>(i % 3) - 1.0, z: 0.0) * F32Mat4.rotationY(rad: cast<float32>(i))); }
+        m.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: -10.0);
+        scene.add(object: copy m);
+        Shared<PerspectiveCamera> lens = new PerspectiveCamera.make(fovRad: 0.8726646, near: 0.1, far: 100.0);
+        lens.toneMappingMut() = ToneMapping::None;
+        lens.targetMut() = Optional::Some(value: new RenderTarget.make(width: 64, height: 48));
+        this.renderer.render(scene: copy scene, camera: copy lens);
+        string why = this.says(said: this.renderer.info(), calls: 2, records: 12, what: "none coloured");
+        m.setColorAt(index: 3, color: Color.fromHex(hex: 0xff4400));
+        this.renderer.render(scene: copy scene, camera: copy lens);
+        why = why + this.says(said: this.renderer.info(), calls: 2, records: 12, what: "the first coloured, each with one");
+        m.setColorAt(index: 4, color: Color.fromHex(hex: 0x0044ff));
+        this.renderer.render(scene: copy scene, camera: copy lens);
+        why = why + this.says(said: this.renderer.info(), calls: 2, records: 1, what: "another");
+        m.setCount(count: 4);
+        this.renderer.render(scene: copy scene, camera: copy lens);
+        m.setCount(count: 12);
+        this.renderer.render(scene: copy scene, camera: copy lens);
+        why = why + this.says(said: this.renderer.info(), calls: 2, records: 12, what: "its count lowered and raised");
+        this.found.add(name: "instance colours: an instanced mesh's are one draw a pass, and one set places that instance alone", why: give why);
+        PixelRead a = this.readOf(target: lens.target());
+        Shared<FlatRenderScene> flat = InstanceColorsRun::litScene();
+        DynamicArray<Instance> all = DynamicArray.empty();
+        for (isize i = 0; i < 12; i = i + 1) {
+            Color c = i == 3 ? Color.fromHex(hex: 0xff4400) : i == 4 ? Color.fromHex(hex: 0x0044ff) : Color.fromLinear(r: 1.0, g: 1.0, b: 1.0);
+            Instance one = Instance.make(scene: copy flat, geometry: copy shape, material: lookOf(lit: true, vertex: false, colour: c));
+            one.place(world: m.matrixWorld() * m.getMatrixAt(index: i), cell: Cell.origin());
+            all.add(item: give one);
+        }
+        Shared<View> v = viewOf(scene: give flat, world: F32Mat4.identity());
+        RenderInfo other = this.draw(v: copy v);
+        this.pairs.add(item: FramePair.make(name: "instance colours: an instanced mesh's, white where none was set, the frame a material of each colour makes",
+                                            first: give a, second: this.readOf(target: v.target()), least: 100));
+    }
+
+    // The renderer's scatter compiled, so `records` counts the records that changed: until it is, a render writes them
+    // whole. True once it is.
+    unsafe fn bool warmed() {
+        if (this.warming.isNone()) {
+            DynamicArray<Shared<View>> one = DynamicArray.empty();
+            one.add(item: viewOf(scene: new FlatRenderScene.make(cellSize: 1.0), world: F32Mat4.identity()));
+            this.warming = Optional::Some(value: this.renderer.compileViews(views: ref one));
+        }
+        return match (this.warming) {
+            case Some(value: r): match (r.poll()) { case Ready: true; case Pending: this.began.elapsed().asMillis() > SETTLE_MS; };
+            case None: false;
+        };
+    }
+
+    // One tick's step: true once every case has run.
+    public unsafe fn bool step() {
+        if (this.stage == 0) {
+            if (!this.warmed()) { return false; }
+            Color white = Color.fromLinear(r: 1.0, g: 1.0, b: 1.0);
+            this.frameCases(lit: false, vertex: false, over: white, what: "unlit white material");
+            this.frameCases(lit: true, vertex: false, over: white, what: "lit white material");
+            this.frameCases(lit: false, vertex: false, over: Color.fromLinear(r: 0.5, g: 0.75, b: 0.25), what: "unlit coloured material");
+            this.frameCases(lit: false, vertex: true, over: white, what: "unlit material over vertex colours");
+            this.drawCases();
+            this.meshCases();
+            this.beginCompiling();
+            this.began = monotonicNow();
+            this.stage = 1;
+            return false;
+        }
+        if (this.stage == 1) {
+            if (!this.compiled()) { return false; }
+            this.stage = 2;
+            return false;
+        }
+        bool all = true;
+        for (isize i = 0; i < this.pairs.length(); i = i + 1) { if (!this.pairs[i].arrived()) { all = false; } }
+        if (!all && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+        for (isize i = 0; i < this.pairs.length(); i = i + 1) {
+            string why = all ? this.pairs[i].why() : "its reads were still pending after ${SETTLE_MS} ms";
+            this.found.add(name: copy this.pairs[i].called(), why: give why);
+        }
+        this.pairs.clear();
+        return true;
+    }
+
+    // Five coloured, on a renderer that compiles them ahead under `General`, their general form with them. Mirrored then,
+    // their own pipelines are others, still to compile, so the first render draws them by the general form.
+    unsafe fn void beginCompiling() {
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.whileCompilingMut() = WhileCompiling::General;
+        Shared<FlatRenderScene> scene = InstanceColorsRun::litScene();
+        Shared<Geometry> shape = shapeOf(k: 0);
+        Shared<Material> look = new MeshStandardMaterial.make();
+        for (isize i = 0; i < 5; i = i + 1) {
+            Instance a = Instance.make(scene: copy scene, geometry: copy shape, material: copy look);
+            a.place(world: moveTo(x: cast<float32>(i) - 2.0, y: 0.0, z: -8.0) * F32Mat4.rotationY(rad: cast<float32>(i)), cell: Cell.origin());
+            a.setColor(color: Optional::Some(value: Color.fromHex(hex: i == 0 ? 0xff0000 : i == 1 ? 0x00ff00 : i == 2 ? 0x0000ff : i == 3 ? 0xffff00 : 0x00ffff)));
+            this.waiting.add(item: give a);
+        }
+        Shared<View> v = viewOf(scene: give scene, world: F32Mat4.identity());
+        DynamicArray<Shared<View>> one = DynamicArray.empty();
+        one.add(item: copy v);
+        this.ahead = Optional::Some(value: r.compileViews(views: ref one));
+        this.eye = Optional::Some(value: give v);
+        this.lazy = Optional::Some(value: give r);
+    }
+    // One render of them: true once their own pipelines drew them and both frames are being read.
+    unsafe fn bool compiled() {
+        Shared<View> v = match (this.eye) { case Some(value: x): copy x; case None: { panic(msg: "begun first"); } };
+        DynamicArray<Shared<View>> one = DynamicArray.empty();
+        one.add(item: copy v);
+        Shared<RenderTarget> t = match (v.target()) { case Some(value: x): copy x; case None: { panic(msg: "each view here has a target"); } };
+        bool late = this.began.elapsed().asMillis() > SETTLE_MS;
+        if (!this.mirrored) {
+            bool ready = match (this.ahead) { case Some(value: q): match (q.poll()) { case Ready: true; case Pending: false; }; case None: true; };
+            if (!ready && !late) { return false; }
+            this.mirrored = true;
+            for (isize i = 0; i < this.waiting.length(); i = i + 1) { this.waiting[i].place(world: this.waiting[i].world() * mirrorX(), cell: Cell.origin()); }
+        }
+        bool own = false;
+        match (this.lazy) {
+            case Some(value: r): {
+                r.renderViews(views: ref one);
+                RenderInfo said = r.info();
+                own = said.skipped + said.general == 0 && said.calls == 2;
+                if (said.general == 5 && this.early.isNone()) { this.early = Optional::Some(value: r.readRenderTargetPixels(target: copy t)); }
+                if (own) {
+                    Optional<PixelRead> first = replaceRead(place: ref this.early);
+                    match (give first) {
+                        case Some(value: a): {
+                            this.pairs.add(item: FramePair.make(name: "instance colours: five drawn by their material's general form are the frame their own pipelines draw",
+                                                                first: give a, second: r.readRenderTargetPixels(target: copy t), least: 60));
+                        }
+                        case None: { this.found.add(name: "instance colours: five drawn by their material's general form while their pipelines compile", why: "none was, in any render"); }
+                    };
+                }
+            }
+            case None: { panic(msg: "begun first"); }
+        };
+        if (late && !own) { this.found.add(name: "instance colours: five drawn by their own pipelines", why: "still compiling after ${SETTLE_MS} ms"); return true; }
+        return own;
+    }
+}
+unsafe fn Optional<PixelRead> replaceRead(ref Optional<PixelRead> place) { return replace(place: ref place, with: Optional::None); }

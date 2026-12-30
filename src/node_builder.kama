@@ -738,6 +738,9 @@ fn string nameProblem(const ref string name, const ref string what) {
     return "";
 }
 
+// The normal matrix of a record that holds its instance's colour beside it (`prelude`).
+comptime string COLORED_NORMAL = "mat3x3f(objects[object].normalX, objects[object].normalY, objects[object].normalZ)";
+
 // What the renderer gives every material's WGSL in group 0: the frame (the camera's view and projection, the ambient
 // lights' sum, how many directional lights there are, the camera's position in world space, its exposure, what the
 // scene's light is scaled by, the camera's cell and the scene's cell size), the object records, each a world matrix within
@@ -748,10 +751,14 @@ fn string nameProblem(const ref string name, const ref string what) {
 // World space in a shader is relative to the camera's cell (kyoten's
 // rendering.md § Decided, 2026-11-27, step 9's kyoten half, question 2): `objectWorld` and `objectPrevious` add the
 // record's cell's offset from it to the record's translation, so a world with no cells reads its matrices as they are.
-fn string prelude(bool dfgRead, bool lightsRead) {
+//
+// Where the instances drawn have a colour of their own, `colored`, a record holds it in the 4 bytes after each of the
+// normal matrix's columns, which `mat3x3f` leaves unread, so the columns are then read one by one (`COLORED_NORMAL`).
+fn string prelude(bool dfgRead, bool lightsRead, bool colored) {
+    string normal = colored ? "normalX: vec3f, red: f32, normalY: vec3f, green: f32, normalZ: vec3f, blue: f32" : "normal: mat3x3f";
     string written = "struct Frame { viewProjection: mat4x4f, ambient: vec3f, directionalCount: u32, cameraPosition: vec3f, exposure: f32, cameraCell: vec3i, cellSize: f32, view: mat4x4f };\n"
         + "@group(0) @binding(0) var<uniform> frame: Frame;\n"
-        + "struct Object { world: mat4x4f, previous: mat4x4f, normal: mat3x3f, cell: vec3i, flags: u32 };\n"
+        + "struct Object { world: mat4x4f, previous: mat4x4f, " + normal + ", cell: vec3i, flags: u32 };\n"
         + "@group(0) @binding(1) var<storage, read> objects: array<Object>;\n"
         + "@group(0) @binding(5) var<storage, read> shown: array<u32>;\n"
         + "fn objectShift(i: u32) -> vec3f { return vec3f(objects[i].cell - frame.cameraCell) * frame.cellSize; }\n"
@@ -857,6 +864,9 @@ type resource NodeBuilder {
         if (set >= 0) { return this.laidOut.uv(set: cast<uint32>(set)); }
         return false;
     }
+    // Whether the instances this compile is for have a colour of their own, as three.js's materials ask of an object's
+    // `instanceColor` before they multiply by it.
+    public const fn bool hasInstanceColor() { return this.laidOut.instanceColor(); }
     // Which of the geometry's attributes the vertex stage takes beside the position, once `wgsl()` has run: what the
     // renderer binds for a pipeline of it.
     public const fn VertexLayout reads() {
@@ -1290,6 +1300,7 @@ type resource NodeBuilder {
         if (stageOf(where: where) != Scope::Vertex) {
             this.problem(words: "`" + text + "` is the vertex stage's alone: read it there, and hand the fragment stage what it needs through varying()");
         }
+        if (this.laidOut.instanceColor() && text == "objects[object].normal") { out = COLORED_NORMAL; return; }
         out = give text;
     }
     fn void paramText(ref string out, Shared<Expr> e, Scope where) {
@@ -1302,6 +1313,12 @@ type resource NodeBuilder {
         if (where == Scope::Function) {
             this.problem(words: "the vertex attribute `" + text + "` is read inside a shader function: hand it in as a parameter");
             out = give text; return;
+        }
+        // the instance's own colour is its record's, and white where it has none, as a vertex's
+        if (text == "instanceColor") {
+            if (!this.laidOut.instanceColor()) { out = "vec3f(1.0)"; return; }
+            if (stageOf(where: where) == Scope::Fragment) { isize at = this.varyingOf(e: copy e); out = "v.v${at}"; return; }
+            out = "vec3f(objects[object].red, objects[object].green, objects[object].blue)"; return;
         }
         // one the geometry does not have: a constant in either stage, as r187's `VertexColorNode` writes white,
         // its `normalLocal` vec3( 0, 1, 0 ) with a warning, and its `AttributeNode` zeros with a warning
@@ -1570,7 +1587,10 @@ type resource NodeBuilder {
             string typed = this.varyingSources[i].wgslType();
             string write = "  v.v${i} = " + value + ";\n";
             writes.writeStr(s: write);
-            string field = "  @location(${i}) v${i}: " + typed + ",\n";
+            // an instance's colour is one over each of its triangles, so nothing is interpolated and nothing rounded
+            bool one = this.varyingSources[i].exprKind() == ExprKind::Attribute && this.varyingSources[i].name() == "instanceColor";
+            string flat = one ? "@interpolate(flat) " : "";
+            string field = "  @location(${i}) " + flat + "v${i}: " + typed + ",\n";
             fields.writeStr(s: field);
         }
         string vertRest = vertRestOut.finish();
@@ -1622,7 +1642,7 @@ type resource NodeBuilder {
 
         // the module's head: what the renderer gives every material, the settings and the functions, in order
         Formatter head = Formatter.make();
-        string given = prelude(dfgRead: this.dfgRead, lightsRead: this.lightsRead);
+        string given = prelude(dfgRead: this.dfgRead, lightsRead: this.lightsRead, colored: this.laidOut.instanceColor());
         head.writeStr(s: given);
         if (this.declared.count() > 0) {
             head.writeStr(s: "struct Material {\n");

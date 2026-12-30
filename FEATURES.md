@@ -128,7 +128,7 @@ that kind needs.
 | Normals and tangents at runtime | `computeVertexNormals`, `computeMikkTSpaceTangents` | smooth normals ✓ · MikkTSpace tangents, by meshoptimizer's generator, from any texture coordinate set, a vertex split only where its triangles differ ✓ · made as a glTF loads for each mesh whose normal map needs them ✓ | built | level | tangents | with level |
 | Morph targets | `morphAttributes`, `morphTargetInfluences` | blended in compute · in the vertex shader | planned | viewer | morph-targets | — |
 | Skinning | `SkinnedMesh`, `Skeleton`, `Bone` | skinned in compute once a frame · in the vertex shader | planned | viewer | skinning | — |
-| Instancing | `InstancedMesh`; Godot's `MultiMesh` | automatic, by shared mesh and material ✓ · explicit | partial | level | instancing | 250.2 KB, the cube's |
+| Instancing | `InstancedMesh`; Godot's `MultiMesh` | automatic, by shared mesh and material ✓ · explicit, `InstancedMesh` ✓ · a colour for each instance ✓ | built | level | instancing | 250.2 KB, the cube's |
 | Batching many meshes | `BatchedMesh` | one multi-draw (mdi) · an indirect draw per mesh | planned | level | batching | — |
 | Render bundles | WebGPU's render bundles | recorded once for static draws | planned | level | render-bundles | — |
 | Culling | `frustumCulled` | two-phase occlusion on a depth pyramid in compute · frustum culling in compute · frustum culling on the CPU, each view by its own camera ✓ | partial | level | culling | 250.2 KB, the cube's |

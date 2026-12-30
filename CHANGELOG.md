@@ -5,6 +5,15 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: automatic instancing** (GFX-2; kyoten's rendering.md § Decided, 2026-12-29). The instances and meshes that
+  share a geometry and a material, mirrored alike, are one draw a pass, with nothing asked for and no frame changed: on
+  the reference machine's RTX 4090, 100,000 boxes in view take 1.0 ms of CPU a frame, where they took 59. The draws are
+  sorted by pipeline, then material, then geometry, so of surfaces at exactly one depth, which one shows may differ from
+  before: the last drawn, no longer the last made. `examples/instances` measures it.
+- **Changed: `RenderInfo.calls` counts the draws issued,** two for the instances of one geometry and material in view,
+  no longer two for each instance, and `RenderInfo.triangles` is an `int64`, since one draw may now hold any number.
+- **Changed: a material's vertex stage finds its record through `shown`,** a list in group 0 at binding 5, its instance
+  index a place in it. `shown` and `instance` join the names a shader function or a parameter may not take.
 - **Added: `GLTFDocument.lights()` and `cameras()`** (GFX-26; kyoten's components.md § Decided, 2026-12-28, question 54):
   each light's name, kind, colour, intensity, range and cone, and each camera's name and lens, with glTF's defaults, read
   with no GPU, as gltf-rs and glTF-Transform give them. `examples/inspect` prints them.

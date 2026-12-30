@@ -1,0 +1,778 @@
+// GFX-2's third part on the GPU: what shares a geometry and a material is drawn in one draw (FEATURES' instancing row;
+// kyoten's rendering.md § Decided, 2026-12-29, the owner's entries on merged draws and kept groups). A step a tick on the
+// device the check opened.
+//
+// - **One draw a pass for each group in view:** the instances that share a geometry, a material, a mirroring and a
+//   `whileCompiling`. `info().calls` counts the draws, and `objects`, `culled`, `skipped`, `general` and `standIn` count
+//   instances still. A group with nothing in view is not drawn.
+// - **Held to an oracle:** the same instances drawn twice, once sharing their geometries and materials and once with a
+//   copy for each, so nothing merges. The two frames are the same, byte for byte, through 24 rounds of random changes:
+//   instances made, dropped, placed, mirrored, given another geometry, material or way, and kept from culling. What
+//   the merged one drew is worked out here from what each instance was given.
+// - **Each view draws its own list,** and each renderer its own.
+// - **A geometry or a material changed in place** changes every instance that shares it, and its bounds are read again
+//   for each. One no instance draws any more is let go at once, before any render.
+// - **The order is the pipeline's, then the material's, each in the order first met,** so two surfaces at exactly one
+//   depth show the same one on every run.
+
+import {
+    std::collections::DynamicArray, std::memory::Shared, std::memory::Weak,
+    std::math::F32Vec3, std::math::F32Mat4, std::math::radians,
+    std::time::Instant, std::time::monotonicNow,
+    gpu::Device, gpu::Queue,
+    graphics::Color, graphics::Renderer, graphics::RenderInfo, graphics::RenderTarget, graphics::Scene, graphics::Mesh,
+    graphics::PerspectiveCamera, graphics::ToneMapping, graphics::BoxGeometry, graphics::BufferGeometry, graphics::BufferAttribute,
+    graphics::GeometryError, graphics::Geometry, graphics::Material, graphics::MeshBasicMaterial, graphics::MeshStandardMaterial,
+    graphics::PixelRead, graphics::PixelStatus, graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::View,
+    graphics::WhileCompiling, graphics::MemoryInfo,
+    gpuResolved, Verdicts, sameFrame,
+};
+export { InstancingRun, FramePair, Dice, moveTo, mirrorX, lookOf, shapeOf, viewOf, newTarget };
+
+comptime int64 SETTLE_MS = 20000;
+comptime uint32 WIDE = 64;
+comptime uint32 HIGH = 48;
+comptime uint32 RED = 0xcc3333;
+comptime uint32 BLUE = 0x3355cc;
+comptime uint32 GREEN = 0x33aa44;
+// A cell's edge in these scenes: small, so cells side by side are in one view.
+comptime float32 EDGE = 4.0;
+// The random rounds, and the changes before each.
+comptime isize ROUNDS = 24;
+comptime isize CHANGES = 7;
+
+fn F32Mat4 moveTo(float32 x, float32 y, float32 z) { return F32Mat4.translation(t: F32Vec3.of(x: x, y: y, z: z)); }
+fn F32Mat4 mirrorX() { return F32Mat4.scale(s: F32Vec3.of(x: -1.0, y: 1.0, z: 1.0)); }
+
+unsafe fn Shared<Material> painted(uint32 colour) {
+    Shared<MeshBasicMaterial> look = new MeshBasicMaterial.make();
+    look.colorMut() = Color.fromHex(hex: colour);
+    return look;
+}
+// Look `k`, made anew: three unlit colours and a lit one, whose shading reads the instance's normal matrix.
+unsafe fn Shared<Material> lookOf(isize k) {
+    if (k == 3) {
+        Shared<MeshStandardMaterial> lit = new MeshStandardMaterial.make();
+        lit.colorMut() = Color.fromHex(hex: 0xddaa55);
+        return lit;
+    }
+    return painted(colour: k == 0 ? RED : k == 1 ? BLUE : GREEN);
+}
+// Shape `k`, made anew: a unit box, a tall one and a flat one, each reaching no further than 0.8 from its middle.
+unsafe fn Shared<Geometry> shapeOf(isize k) {
+    Shared<BoxGeometry> box = new BoxGeometry.make(width: k == 0 ? 0.9 : k == 1 ? 0.4 : 1.1, height: k == 0 ? 0.9 : k == 1 ? 1.4 : 0.3, depth: 0.8);
+    return box;
+}
+
+unsafe fn Shared<RenderTarget> newTarget() {
+    Shared<RenderTarget> t = new RenderTarget.make(width: WIDE, height: HIGH);
+    return t;
+}
+// A view of `scene` at 50 degrees, from 0.1 to 100, into a target of its own, its camera at `world` in the origin's cell.
+unsafe fn Shared<View> viewOf(Shared<FlatRenderScene> scene, F32Mat4 world) {
+    Shared<View> v = new View.make(scene: give scene, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+    v.toneMappingMut() = ToneMapping::None;
+    v.targetMut() = Optional::Some(value: newTarget());
+    v.place(world: world, cell: Cell.origin());
+    return v;
+}
+
+fn BufferAttribute floats(DynamicArray<float32> values) {
+    Result<BufferAttribute, GeometryError> made = BufferAttribute.ofFloat32(array: give values, itemSize: 3);
+    match (give made) {
+        case Ok(value: a): { return give a; }
+        case Err(error: e): { panic(msg: e.message()); }
+    };
+}
+// One triangle's positions, `half` either side of the origin in x and y.
+fn BufferAttribute triangle(float32 half) {
+    DynamicArray<float32> p = DynamicArray.empty();
+    p.add(item: -half); p.add(item: -half); p.add(item: 0.0);
+    p.add(item: half); p.add(item: -half); p.add(item: 0.0);
+    p.add(item: 0.0); p.add(item: half); p.add(item: 0.0);
+    return floats(values: give p);
+}
+
+// A geometry of a program's own that hands over one of two buffers, a flipbook of two frames.
+type resource Flipbook implements Geometry {
+    BufferGeometry first;
+    BufferGeometry second;
+    bool turned = false;
+
+    public ctor make(float32 first, float32 second) {
+        this.first = BufferGeometry.make();
+        this.first.setAttribute(name: "position", attribute: triangle(half: first));
+        this.second = BufferGeometry.make();
+        this.second.setAttribute(name: "position", attribute: triangle(half: second));
+    }
+    public fn void turn() { this.turned = !this.turned; }
+    public const fn const ref BufferGeometry buffers() { if (this.turned) { return this.second; } return this.first; }
+    public fn ref BufferGeometry buffersMut() { if (this.turned) { return this.second; } return this.first; }
+}
+
+// A stream of numbers from 0 up to 1, the same on every run, as tests/src/culling.kama's.
+@generate(of)
+type value Dice {
+    public uint64 state;
+    public fn float32 next() {
+        this.state = (this.state * 1664525 + 1013904223) & 0xffffffff;
+        return cast<float32>(this.state >> 8) / 16777216.0;
+    }
+    public fn float32 between(float32 low, float32 high) { return low + (high - low) * this.next(); }
+    public fn isize below(isize count) { this.state = (this.state * 1664525 + 1013904223) & 0xffffffff; return cast<isize>(this.state >> 8) % count; }
+}
+
+// What an instance was given, as this file keeps it.
+@generate(of)
+type value Given {
+    public isize shape;
+    public isize look;
+    public bool mirrored;
+    public bool waits;     // `WhileCompiling::Wait` of its own
+    public bool inView;
+    public bool culled;    // its `frustumCulled`
+
+    public const fn bool drawn() { return this.inView || !this.culled; }
+    public const fn bool with(const ref Given other) {
+        return this.shape == other.shape && this.look == other.look && this.mirrored == other.mirrored && this.waits == other.waits;
+    }
+}
+
+// One scene of the two: `apart`, a geometry and a material made for each instance; else each made once and shared.
+type resource Crowd {
+    bool apart;
+    Shared<FlatRenderScene> scene;
+    DynamicArray<Instance> all;
+    DynamicArray<Shared<Geometry>> shapes;
+    DynamicArray<Shared<Material>> looks;
+
+    public unsafe ctor make(bool apart) {
+        this.apart = apart;
+        Shared<FlatRenderScene> made = new FlatRenderScene.make(cellSize: EDGE);
+        made.ambientIntensityMut() = 0.7;
+        this.scene = give made;
+        this.all = DynamicArray.empty();
+        this.shapes = DynamicArray.empty();
+        this.looks = DynamicArray.empty();
+        for (isize k = 0; k < 3; k = k + 1) { this.shapes.add(item: shapeOf(k: k)); }
+        for (isize k = 0; k < 4; k = k + 1) { this.looks.add(item: lookOf(k: k)); }
+    }
+    public unsafe fn Shared<Geometry> shape(isize k) { return this.apart ? shapeOf(k: k) : copy this.shapes[k]; }
+    public unsafe fn Shared<Material> look(isize k) { return this.apart ? lookOf(k: k) : copy this.looks[k]; }
+    public unsafe fn Shared<FlatRenderScene> flat() { return copy this.scene; }
+    public unsafe fn void add(isize shape, isize look, F32Mat4 world, Cell cell) {
+        Instance i = Instance.make(scene: copy this.scene, geometry: this.shape(k: shape), material: this.look(k: look));
+        i.place(world: world, cell: cell);
+        this.all.add(item: give i);
+    }
+    public const fn isize count() { return this.all.length(); }
+    public unsafe fn void remove(isize at) { Instance gone = this.all.remove(index: at); }
+    public unsafe fn void place(isize at, F32Mat4 world, Cell cell) { this.all[at].place(world: world, cell: cell); }
+    public unsafe fn void setShape(isize at, isize k) { this.all[at].setGeometry(geometry: this.shape(k: k)); }
+    public unsafe fn void setLook(isize at, isize k) { this.all[at].setMaterial(material: this.look(k: k)); }
+    public unsafe fn void setWait(isize at, bool on) {
+        Optional<WhileCompiling> way = on ? Optional::Some(value: WhileCompiling::Wait) : Optional::None;
+        this.all[at].setWhileCompiling(way: way);
+    }
+    public unsafe fn void setCulled(isize at, bool on) { this.all[at].setFrustumCulled(on: on); }
+}
+
+// Two frames being read, held to be the same once both are in.
+type resource FramePair {
+    string name;
+    PixelRead first;
+    PixelRead second;
+    DynamicArray<uint8> a;
+    DynamicArray<uint8> b;
+    isize least;     // the texels of something the frame must show
+    string failed = "";
+
+    public ctor make(string name, PixelRead first, PixelRead second, isize least) {
+        this.name = give name;
+        this.first = give first;
+        this.second = give second;
+        this.a = DynamicArray.empty();
+        this.b = DynamicArray.empty();
+        this.least = least;
+    }
+    static unsafe fn bool poll(ref PixelRead read, ref DynamicArray<uint8> into, ref string failed) {
+        if (into.length() > 0) { return true; }
+        PixelStatus s = read.poll();
+        match (give s) {
+            case Ready(image: img): {
+                borrow img.samples8() as px { for (isize j = 0; j < px.length(); j = j + 1) { into.add(item: px[j]); } }
+                return true;
+            }
+            case Failed(error: e): { failed = "a read failed: " + e.message(); return true; }
+            case Pending: { return false; }
+        };
+    }
+    public unsafe fn bool arrived() {
+        bool one = FramePair::poll(read: ref this.first, into: ref this.a, failed: ref this.failed);
+        bool two = FramePair::poll(read: ref this.second, into: ref this.b, failed: ref this.failed);
+        return one && two;
+    }
+    public const fn const ref string called() { return this.name; }
+    // "" when they are the same frame with enough in it.
+    public fn string why() {
+        if (!this.failed.isEmpty()) { return copy this.failed; }
+        isize lit = 0;
+        for (isize i = 0; i + 3 < this.a.length(); i = i + 4) { if (this.a[i] > 8 || this.a[i + 1] > 8 || this.a[i + 2] > 8) { lit = lit + 1; } }
+        isize wanted = this.least;
+        if (lit < wanted) { return "the frame shows ${lit} texels of its instances, where ${wanted} or more"; }
+        return sameFrame(a: this.a, b: this.b);
+    }
+    // The first frame's middle texel, for a frame held to what is on top there.
+    public const fn uint32 middle() { return FramePair::middleOf(px: this.a); }
+    static const fn uint32 middleOf(const ref DynamicArray<uint8> px) {
+        isize at = cast<isize>((HIGH / 2) * WIDE + WIDE / 2) * 4;
+        if (px.length() <= at + 2) { return 0; }
+        return (cast<uint32>(px[at]) << 16) | (cast<uint32>(px[at + 1]) << 8) | cast<uint32>(px[at + 2]);
+    }
+    // "" when the two show the same thing in the middle.
+    public const fn string middlesDiffer() {
+        if (!this.failed.isEmpty()) { return copy this.failed; }
+        uint32 one = FramePair::middleOf(px: this.a);
+        uint32 two = FramePair::middleOf(px: this.b);
+        if (one != 0 && one == two) { return ""; }
+        return "the middle texel is ${one}, where ${two}";
+    }
+}
+
+type resource InstancingRun {
+    int32 stage = 0;
+    Instant began = monotonicNow();
+    Verdicts found;
+    Device device;
+    Queue queue;
+    Renderer renderer;
+    DynamicArray<FramePair> pairs;
+    DynamicArray<FramePair> middles;   // held to one middle texel, not one frame
+    // the counts while pipelines compile
+    Optional<Renderer> lazy = Optional::None;
+    Optional<Crowd> waiting = Optional::None;
+    Optional<Shared<View>> eye = Optional::None;
+    string uneven = "";
+    bool sawSkipped = false;
+
+    public unsafe ctor make(Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.renderer = gpuResolved(device: copy device, queue: copy queue);
+        this.device = give device;
+        this.queue = give queue;
+        this.pairs = DynamicArray.empty();
+        this.middles = DynamicArray.empty();
+    }
+    public fn ref Verdicts verdicts() { return this.found; }
+
+    unsafe fn RenderInfo drawIn(ref Renderer r, Shared<View> v) {
+        DynamicArray<Shared<View>> one = DynamicArray.empty();
+        one.add(item: give v);
+        r.renderViews(views: ref one);
+        return r.info();
+    }
+    unsafe fn RenderInfo draw(Shared<View> v) {
+        DynamicArray<Shared<View>> one = DynamicArray.empty();
+        one.add(item: give v);
+        this.renderer.renderViews(views: ref one);
+        return this.renderer.info();
+    }
+    unsafe fn PixelRead readOf(Shared<View> v) {
+        Optional<Shared<RenderTarget>> named = v.target();
+        Shared<RenderTarget> t = match (give named) { case Some(value: x): give x; case None: { panic(msg: "each view here has a target"); } };
+        return this.renderer.readRenderTargetPixels(target: give t);
+    }
+    // `first` and `second` drawn, and their frames held to be the same: what the first one's render said.
+    unsafe fn RenderInfo bothDrawn(string name, Shared<View> first, Shared<View> second, isize least) {
+        RenderInfo said = this.draw(v: copy first);
+        PixelRead a = this.readOf(v: give first);
+        RenderInfo other = this.draw(v: copy second);
+        PixelRead b = this.readOf(v: give second);
+        this.pairs.add(item: FramePair.make(name: give name, first: give a, second: give b, least: least));
+        return said;
+    }
+    // "" when `said` drew `calls` draws of `triangles` triangles and left `culled` instances out.
+    fn string drew(const ref RenderInfo said, int32 calls, int64 triangles, int32 culled, string what) {
+        if (said.calls == calls && said.triangles == triangles && said.culled == culled) { return ""; }
+        return what + ": calls ${said.calls}, triangles ${said.triangles}, culled ${said.culled}, where ${calls}, ${triangles} and ${culled}; ";
+    }
+
+    // Fifty instances of one geometry and one material, one draw a pass; and what differs, a draw each.
+    unsafe fn void mergedCases() {
+        Crowd shared = Crowd.make(apart: false);
+        Crowd apart = Crowd.make(apart: true);
+        Dice dice = Dice.of(state: 7);
+        for (isize i = 0; i < 50; i = i + 1) {
+            F32Mat4 at = moveTo(x: dice.between(low: -4.0, high: 4.0), y: dice.between(low: -3.0, high: 3.0), z: dice.between(low: -14.0, high: -9.0))
+                         * F32Mat4.rotationY(rad: dice.between(low: 0.0, high: 6.0)) * F32Mat4.rotationX(rad: dice.between(low: 0.0, high: 6.0));
+            shared.add(shape: 0, look: 3, world: at, cell: Cell.origin());
+            apart.add(shape: 0, look: 3, world: at, cell: Cell.origin());
+        }
+        Shared<View> one = viewOf(scene: shared.flat(), world: F32Mat4.identity());
+        Shared<View> two = viewOf(scene: apart.flat(), world: F32Mat4.identity());
+        RenderInfo said = this.bothDrawn(name: "instancing: fifty instances of one geometry and one lit material, each turned its own way, are the frame fifty draws made",
+                                         first: copy one, second: copy two, least: 200);
+        string held = this.drew(said: said, calls: 2, triangles: 50 * 24, culled: 0, what: "shared");
+        if (said.objects != 50) { held = held + "objects ${said.objects}, where 50; "; }
+        RenderInfo each = this.draw(v: copy two);
+        held = held + this.drew(said: each, calls: 100, triangles: 50 * 24, culled: 0, what: "apart");
+        this.found.add(name: "instancing: fifty instances of one geometry and one material are one draw a pass, and fifty with their own are fifty", why: give held);
+
+        // two geometries by two materials, two of each: four groups; and a material equal in its values is another
+        Crowd mixed = Crowd.make(apart: false);
+        for (isize i = 0; i < 8; i = i + 1) {
+            mixed.add(shape: i % 2, look: (i / 2) % 2, world: moveTo(x: cast<float32>(i) - 3.5, y: 0.0, z: -10.0), cell: Cell.origin());
+        }
+        Shared<View> v = viewOf(scene: mixed.flat(), world: F32Mat4.identity());
+        string four = this.drew(said: this.draw(v: copy v), calls: 8, triangles: 8 * 24, culled: 0, what: "two by two");
+        Instance twin = Instance.make(scene: mixed.flat(), geometry: mixed.shape(k: 0), material: painted(colour: RED));
+        twin.place(world: moveTo(x: 0.0, y: 1.5, z: -10.0), cell: Cell.origin());
+        four = four + this.drew(said: this.draw(v: copy v), calls: 10, triangles: 9 * 24, culled: 0, what: "with a material of the same colour");
+        this.found.add(name: "instancing: what differs in its geometry or its material is a draw of its own, a material equal in its values too", why: give four);
+    }
+
+    // Each change that moves an instance from one group to another, and back.
+    unsafe fn void movedCases() {
+        Crowd c = Crowd.make(apart: false);
+        for (isize i = 0; i < 6; i = i + 1) { c.add(shape: 0, look: 0, world: moveTo(x: cast<float32>(i) - 2.5, y: 0.0, z: -10.0), cell: Cell.origin()); }
+        Shared<View> v = viewOf(scene: c.flat(), world: F32Mat4.identity());
+        string held = this.drew(said: this.draw(v: copy v), calls: 2, triangles: 6 * 24, culled: 0, what: "six alike");
+        c.setLook(at: 2, k: 1);
+        held = held + this.drew(said: this.draw(v: copy v), calls: 4, triangles: 6 * 24, culled: 0, what: "one given another material");
+        c.setLook(at: 2, k: 0);
+        held = held + this.drew(said: this.draw(v: copy v), calls: 2, triangles: 6 * 24, culled: 0, what: "...and its first again");
+        c.setShape(at: 0, k: 1);
+        held = held + this.drew(said: this.draw(v: copy v), calls: 4, triangles: 6 * 24, culled: 0, what: "one given another geometry");
+        c.setShape(at: 0, k: 0);
+        held = held + this.drew(said: this.draw(v: copy v), calls: 2, triangles: 6 * 24, culled: 0, what: "...and its first again");
+        c.place(at: 5, world: moveTo(x: 2.5, y: 0.0, z: -10.0) * mirrorX(), cell: Cell.origin());
+        held = held + this.drew(said: this.draw(v: copy v), calls: 4, triangles: 6 * 24, culled: 0, what: "one mirrored");
+        c.place(at: 5, world: moveTo(x: 2.5, y: 0.0, z: -10.0), cell: Cell.origin());
+        held = held + this.drew(said: this.draw(v: copy v), calls: 2, triangles: 6 * 24, culled: 0, what: "...and turned back");
+        c.setWait(at: 3, on: true);
+        held = held + this.drew(said: this.draw(v: copy v), calls: 4, triangles: 6 * 24, culled: 0, what: "one with a way of its own");
+        c.setWait(at: 3, on: false);
+        held = held + this.drew(said: this.draw(v: copy v), calls: 2, triangles: 6 * 24, culled: 0, what: "...and with none");
+        // moved out of its group and back between two renders
+        c.setLook(at: 1, k: 2);
+        c.setLook(at: 1, k: 0);
+        held = held + this.drew(said: this.draw(v: copy v), calls: 2, triangles: 6 * 24, culled: 0, what: "changed and changed back between renders");
+        this.found.add(name: "instancing: an instance given another material, geometry, mirroring or way is drawn in another draw, and back in its first with the first again", why: give held);
+
+        string gone = "";
+        c.remove(at: 0);
+        gone = gone + this.drew(said: this.draw(v: copy v), calls: 2, triangles: 5 * 24, culled: 0, what: "one dropped");
+        c.add(shape: 2, look: 1, world: moveTo(x: 0.0, y: 2.0, z: -10.0), cell: Cell.origin());
+        gone = gone + this.drew(said: this.draw(v: copy v), calls: 4, triangles: 6 * 24, culled: 0, what: "another made in its record");
+        while (c.count() > 0) { c.remove(at: c.count() - 1); }
+        gone = gone + this.drew(said: this.draw(v: copy v), calls: 0, triangles: 0, culled: 0, what: "none left");
+        c.add(shape: 0, look: 0, world: moveTo(x: 0.0, y: 0.0, z: -10.0), cell: Cell.origin());
+        gone = gone + this.drew(said: this.draw(v: copy v), calls: 2, triangles: 24, culled: 0, what: "one made again");
+        this.found.add(name: "instancing: an instance dropped leaves its draw, the last of a draw ends it, and one made in a dropped one's record is drawn as itself", why: give gone);
+
+        // one in view and one behind the camera, each a group of its own, then both
+        c.add(shape: 1, look: 1, world: moveTo(x: 0.0, y: 0.0, z: 20.0), cell: Cell.origin());
+        string unseen = this.drew(said: this.draw(v: copy v), calls: 2, triangles: 24, culled: 1, what: "one group behind the camera");
+        c.place(at: 1, world: moveTo(x: 1.0, y: 0.0, z: -10.0), cell: Cell.origin());
+        unseen = unseen + this.drew(said: this.draw(v: copy v), calls: 4, triangles: 48, culled: 0, what: "both in view");
+        this.found.add(name: "instancing: a draw with none of its instances in view is not made", why: give unseen);
+    }
+
+    // The same random changes made to both crowds, and what the shared one draws worked out from what each was given.
+    unsafe fn void randomCases() {
+        Crowd shared = Crowd.make(apart: false);
+        Crowd apart = Crowd.make(apart: true);
+        DynamicArray<Given> given = DynamicArray.empty();
+        Dice dice = Dice.of(state: 20261229);
+        Shared<View> one = viewOf(scene: shared.flat(), world: F32Mat4.identity());
+        Shared<View> two = viewOf(scene: apart.flat(), world: F32Mat4.identity());
+        string held = "";
+        for (isize round = 0; round < ROUNDS; round = round + 1) {
+            for (isize c = 0; c < CHANGES || given.length() < 20; c = c + 1) {
+                isize what = given.length() < 20 ? 0 : dice.below(count: 8);
+                isize at = given.length() > 0 ? dice.below(count: given.length()) : 0;
+                if (what == 0 || what == 4 || what == 7) {
+                    // made, or placed anew: in view, or behind the camera, turned any way, a third of them mirrored
+                    bool seen = dice.below(count: 5) > 0;
+                    bool mirrored = dice.below(count: 3) == 0;
+                    F32Mat4 world = moveTo(x: dice.between(low: -4.0, high: 4.0), y: dice.between(low: -3.0, high: 3.0), z: seen ? dice.between(low: -15.0, high: -9.0) : 30.0)
+                                    * F32Mat4.rotationY(rad: dice.between(low: 0.0, high: 6.0)) * F32Mat4.rotationZ(rad: dice.between(low: 0.0, high: 6.0));
+                    if (mirrored) { world = world * mirrorX(); }
+                    if (what == 0) {
+                        isize shape = dice.below(count: 3);
+                        isize look = dice.below(count: 4);
+                        shared.add(shape: shape, look: look, world: world, cell: Cell.origin());
+                        apart.add(shape: shape, look: look, world: world, cell: Cell.origin());
+                        given.add(item: Given.of(shape: shape, look: look, mirrored: mirrored, waits: false, inView: seen, culled: true));
+                    } else {
+                        shared.place(at: at, world: world, cell: Cell.origin());
+                        apart.place(at: at, world: world, cell: Cell.origin());
+                        given[at].mirrored = mirrored;
+                        given[at].inView = seen;
+                    }
+                } else if (what == 1) {
+                    shared.remove(at: at);
+                    apart.remove(at: at);
+                    Given gone = given.remove(index: at);
+                } else if (what == 2) {
+                    isize look = dice.below(count: 4);
+                    shared.setLook(at: at, k: look);
+                    apart.setLook(at: at, k: look);
+                    given[at].look = look;
+                } else if (what == 3) {
+                    isize shape = dice.below(count: 3);
+                    shared.setShape(at: at, k: shape);
+                    apart.setShape(at: at, k: shape);
+                    given[at].shape = shape;
+                } else if (what == 5) {
+                    bool on = !given[at].waits;
+                    shared.setWait(at: at, on: on);
+                    apart.setWait(at: at, on: on);
+                    given[at].waits = on;
+                } else {
+                    bool on = !given[at].culled;
+                    shared.setCulled(at: at, on: on);
+                    apart.setCulled(at: at, on: on);
+                    given[at].culled = on;
+                }
+            }
+            // each group with one drawn, counted at its first
+            int32 groups = 0;
+            int32 shown = 0;
+            for (isize i = 0; i < given.length(); i = i + 1) {
+                Given g = given[i];
+                if (!g.drawn()) { continue; }
+                shown = shown + 1;
+                bool first = true;
+                for (isize j = 0; j < i; j = j + 1) { if (given[j].drawn() && given[j].with(other: g)) { first = false; } }
+                if (first) { groups = groups + 1; }
+            }
+            RenderInfo said = this.bothDrawn(name: "instancing: round ${round} of random changes, the frame the same as with a copy for each", first: copy one, second: copy two, least: 100);
+            int32 out = cast<int32>(given.length()) - shown;
+            held = held + this.drew(said: said, calls: groups * 2, triangles: cast<int64>(shown) * 24, culled: out, what: "round ${round}");
+        }
+        this.found.add(name: "instancing: through ${ROUNDS} rounds of random changes, a draw a pass for each geometry, material, mirroring and way in view, and no other", why: give held);
+    }
+
+    // Two views of one scene, each its own instances; and two renderers of it, whichever draws first after a change.
+    unsafe fn void viewCases() {
+        Crowd shared = Crowd.make(apart: false);
+        Crowd apart = Crowd.make(apart: true);
+        // three by x = -20 and five by x = 20
+        for (isize i = 0; i < 8; i = i + 1) {
+            F32Mat4 at = moveTo(x: i < 3 ? cast<float32>(i) - 21.0 : cast<float32>(i) + 15.0, y: cast<float32>(i % 2), z: -8.0) * F32Mat4.rotationY(rad: 0.3 * cast<float32>(i));
+            shared.add(shape: 0, look: 1, world: at, cell: Cell.origin());
+            apart.add(shape: 0, look: 1, world: at, cell: Cell.origin());
+        }
+        DynamicArray<Shared<View>> two = DynamicArray.empty();
+        two.add(item: viewOf(scene: shared.flat(), world: moveTo(x: -20.0, y: 0.0, z: 0.0)));
+        two.add(item: viewOf(scene: shared.flat(), world: moveTo(x: 20.0, y: 0.0, z: 0.0)));
+        this.renderer.renderViews(views: ref two);
+        RenderInfo said = this.renderer.info();
+        this.found.add(name: "instancing: two views of one scene each draw their own instances, one draw a pass each",
+                       why: this.drew(said: said, calls: 4, triangles: 8 * 24, culled: 8, what: "both"));
+        for (isize k = 0; k < 2; k = k + 1) {
+            PixelRead a = this.readOf(v: copy two[k]);
+            Shared<View> alone = viewOf(scene: apart.flat(), world: moveTo(x: k == 0 ? -20.0 : 20.0, y: 0.0, z: 0.0));
+            RenderInfo other = this.draw(v: copy alone);
+            PixelRead b = this.readOf(v: give alone);
+            this.pairs.add(item: FramePair.make(name: "instancing: view ${k} of two, the frame of its own instances alone", first: give a, second: give b, least: 40));
+        }
+
+        // a second renderer, which meets the scene's changes first
+        Renderer second = gpuResolved(device: copy this.device, queue: copy this.queue);
+        Shared<View> v = viewOf(scene: shared.flat(), world: moveTo(x: 20.0, y: 0.0, z: 0.0));
+        string held = this.drew(said: this.drawIn(r: ref second, v: copy v), calls: 2, triangles: 5 * 24, culled: 3, what: "the second's first");
+        shared.setLook(at: 5, k: 0);
+        held = held + this.drew(said: this.drawIn(r: ref second, v: copy v), calls: 4, triangles: 5 * 24, culled: 3, what: "the second after a change");
+        held = held + this.drew(said: this.draw(v: copy v), calls: 4, triangles: 5 * 24, culled: 3, what: "the first after it");
+        shared.remove(at: 5);
+        held = held + this.drew(said: this.draw(v: copy v), calls: 2, triangles: 4 * 24, culled: 3, what: "the first after a drop");
+        held = held + this.drew(said: this.drawIn(r: ref second, v: copy v), calls: 2, triangles: 4 * 24, culled: 3, what: "the second after it");
+        this.found.add(name: "instancing: two renderers of one scene each draw it as it is, whichever draws first after a change", why: give held);
+    }
+
+    // Instances in cells apart, one draw; the camera in the origin's.
+    unsafe fn void cellCases() {
+        Crowd shared = Crowd.make(apart: false);
+        Crowd apart = Crowd.make(apart: true);
+        for (isize i = 0; i < 9; i = i + 1) {
+            Cell cell = Cell.of(x: cast<int32>(i % 3) - 1, y: 0, z: cast<int32>(i / 3) * -1 - 2);
+            F32Mat4 at = moveTo(x: 0.3 * cast<float32>(i % 2), y: cast<float32>(i % 3) - 1.0, z: 0.0) * F32Mat4.rotationY(rad: 0.5 * cast<float32>(i));
+            shared.add(shape: 0, look: 3, world: at, cell: cell);
+            apart.add(shape: 0, look: 3, world: at, cell: cell);
+        }
+        RenderInfo said = this.bothDrawn(name: "instancing: nine instances in nine cells, the frame the same as with a copy for each",
+                                         first: viewOf(scene: shared.flat(), world: F32Mat4.identity()),
+                                         second: viewOf(scene: apart.flat(), world: F32Mat4.identity()), least: 150);
+        this.found.add(name: "instancing: nine instances in nine cells are one draw a pass", why: this.drew(said: said, calls: 2, triangles: 9 * 24, culled: 0, what: "nine cells"));
+    }
+
+    // A material and a geometry changed in place: every instance that shares it, its bounds with it.
+    unsafe fn void placeCases() {
+        Shared<MeshBasicMaterial> look = new MeshBasicMaterial.make();
+        look.colorMut() = Color.fromHex(hex: RED);
+        Shared<MeshBasicMaterial> after = new MeshBasicMaterial.make();
+        after.colorMut() = Color.fromHex(hex: BLUE);
+        Shared<BufferGeometry> grown = new BufferGeometry.make();
+        grown.setAttribute(name: "position", attribute: triangle(half: 0.5));
+        Shared<BufferGeometry> large = new BufferGeometry.make();
+        large.setAttribute(name: "position", attribute: triangle(half: 2.0));
+        Shared<FlatRenderScene> first = new FlatRenderScene.make(cellSize: EDGE);
+        Shared<FlatRenderScene> second = new FlatRenderScene.make(cellSize: EDGE);
+        DynamicArray<Instance> all = DynamicArray.empty();
+        // at a depth of 10 the view reaches 6.2 across: the last two are outside it until the triangle grows
+        for (isize i = 0; i < 6; i = i + 1) {
+            float32 x = i < 4 ? cast<float32>(i) * 2.0 - 3.0 : i == 4 ? -7.4 : 7.4;
+            Instance a = Instance.make(scene: copy first, geometry: copy grown, material: copy look);
+            a.place(world: moveTo(x: x, y: 0.0, z: -10.0 - 0.1 * cast<float32>(i)), cell: Cell.origin());
+            Instance b = Instance.make(scene: copy second, geometry: copy large, material: copy after);
+            b.place(world: moveTo(x: x, y: 0.0, z: -10.0 - 0.1 * cast<float32>(i)), cell: Cell.origin());
+            all.add(item: give a);
+            all.add(item: give b);
+        }
+        Shared<View> v = viewOf(scene: copy first, world: F32Mat4.identity());
+        string held = this.drew(said: this.draw(v: copy v), calls: 2, triangles: 4 * 2, culled: 2, what: "small");
+        look.colorMut() = Color.fromHex(hex: BLUE);
+        grown.setAttribute(name: "position", attribute: triangle(half: 2.0));
+        RenderInfo said = this.bothDrawn(name: "instancing: a material's colour and a geometry's positions changed in place change every instance that shares them",
+                                         first: copy v, second: viewOf(scene: copy second, world: F32Mat4.identity()), least: 200);
+        held = held + this.drew(said: said, calls: 2, triangles: 6 * 2, culled: 0, what: "grown");
+        this.found.add(name: "instancing: a geometry's bounds grown in place are tested for every instance that shares it", why: give held);
+
+        // a program's own geometry that hands over other buffers from one render to the next
+        Shared<Flipbook> book = new Flipbook.make(first: 0.5, second: 2.0);
+        Shared<FlatRenderScene> flipped = new FlatRenderScene.make(cellSize: EDGE);
+        DynamicArray<Instance> pages = DynamicArray.empty();
+        for (isize i = 0; i < 6; i = i + 1) {
+            Instance a = Instance.make(scene: copy flipped, geometry: copy book, material: copy after);
+            a.place(world: moveTo(x: i < 4 ? cast<float32>(i) * 2.0 - 3.0 : i == 4 ? -7.4 : 7.4, y: 0.0, z: -10.0 - 0.1 * cast<float32>(i)), cell: Cell.origin());
+            pages.add(item: give a);
+        }
+        Shared<View> u = viewOf(scene: copy flipped, world: F32Mat4.identity());
+        string turning = this.drew(said: this.draw(v: copy u), calls: 2, triangles: 4 * 2, culled: 2, what: "its first");
+        book.turn();
+        RenderInfo now = this.bothDrawn(name: "instancing: a program's own geometry that hands over other buffers is drawn with them, the frame a scene of theirs makes",
+                                        first: copy u, second: viewOf(scene: copy second, world: F32Mat4.identity()), least: 200);
+        turning = turning + this.drew(said: now, calls: 2, triangles: 6 * 2, culled: 0, what: "its second");
+        book.turn();
+        turning = turning + this.drew(said: this.draw(v: copy u), calls: 2, triangles: 4 * 2, culled: 2, what: "its first again");
+        this.found.add(name: "instancing: ...in one draw a pass still, and tested by their bounds", why: give turning);
+
+        // one no instance draws any more, let go before any render
+        Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
+        Shared<MeshBasicMaterial> plain = new MeshBasicMaterial.make();
+        Weak<BoxGeometry> boxNow = box.downgrade();
+        Weak<MeshBasicMaterial> plainNow = plain.downgrade();
+        Shared<FlatRenderScene> third = new FlatRenderScene.make(cellSize: EDGE);
+        Instance only = Instance.make(scene: copy third, geometry: give box, material: give plain);
+        only.place(world: moveTo(x: 0.0, y: 0.0, z: -10.0), cell: Cell.origin());
+        Shared<View> w = viewOf(scene: copy third, world: F32Mat4.identity());
+        RenderInfo drawn = this.draw(v: copy w);
+        only.setGeometry(geometry: copy grown);
+        only.setMaterial(material: copy look);
+        Optional<Shared<BoxGeometry>> boxStill = boxNow.tryUpgrade();
+        Optional<Shared<MeshBasicMaterial>> plainStill = plainNow.tryUpgrade();
+        string kept = (boxStill.isSome() ? "its geometry is held; " : "") + (plainStill.isSome() ? "its material is held; " : "");
+        this.found.add(name: "instancing: a geometry and a material no instance draws any more are let go at once, before any render", why: give kept);
+    }
+
+    // `v`'s frame, whose middle shows look `look`, an unlit one alone in another scene.
+    unsafe fn void shows(string name, Shared<View> v, isize look) {
+        RenderInfo said = this.draw(v: copy v);
+        PixelRead a = this.readOf(v: give v);
+        Crowd alone = Crowd.make(apart: false);
+        alone.add(shape: 0, look: look, world: moveTo(x: 0.0, y: 0.0, z: -3.0), cell: Cell.origin());
+        Shared<View> w = viewOf(scene: alone.flat(), world: F32Mat4.identity());
+        RenderInfo other = this.draw(v: copy w);
+        this.middles.add(item: FramePair.make(name: give name, first: give a, second: this.readOf(v: give w), least: 40));
+    }
+
+    // Surfaces at exactly one depth: the last drawn shows, by pipeline and then by material, in the order first met.
+    unsafe fn void orderCases() {
+        F32Mat4 centre = moveTo(x: 0.0, y: 0.0, z: -3.0);
+        for (isize again = 0; again < 2; again = again + 1) {
+            // red met first, elsewhere; then blue and red at one place, red made last. Red is drawn first, so blue shows
+            Crowd c = Crowd.make(apart: false);
+            c.add(shape: 0, look: 0, world: moveTo(x: 1.1, y: 0.0, z: -3.5), cell: Cell.origin());
+            c.add(shape: 0, look: 1, world: centre, cell: Cell.origin());
+            c.add(shape: 0, look: 0, world: centre, cell: Cell.origin());
+            Shared<View> v = viewOf(scene: c.flat(), world: F32Mat4.identity());
+            RenderInfo said = this.draw(v: copy v);
+            PixelRead a = this.readOf(v: copy v);
+            RenderInfo more = this.draw(v: copy v);
+            PixelRead b = this.readOf(v: copy v);
+            this.pairs.add(item: FramePair.make(name: "instancing: two surfaces at one depth, the material first met drawn first, run ${again}", first: give a, second: give b, least: 40));
+        }
+        // a material's number is one for each group it draws: red met first, then blue, then red again on another shape,
+        // both of whose front faces are at one depth. Red's is still the first met, so blue is drawn last and shows
+        Crowd again = Crowd.make(apart: false);
+        again.add(shape: 0, look: 0, world: moveTo(x: 1.1, y: 0.0, z: -3.5), cell: Cell.origin());
+        again.add(shape: 0, look: 1, world: centre, cell: Cell.origin());
+        again.add(shape: 1, look: 0, world: centre, cell: Cell.origin());
+        // ...and is let go with the last group it draws: red met, dropped, blue met, then red, now the last met, shows
+        Crowd later = Crowd.make(apart: false);
+        later.add(shape: 0, look: 0, world: centre, cell: Cell.origin());
+        Shared<View> l = viewOf(scene: later.flat(), world: F32Mat4.identity());
+        RenderInfo first = this.draw(v: copy l);
+        later.remove(at: 0);
+        later.add(shape: 0, look: 1, world: centre, cell: Cell.origin());
+        RenderInfo second = this.draw(v: copy l);
+        later.add(shape: 0, look: 0, world: centre, cell: Cell.origin());
+        this.shows(name: "instancing: a material that draws two shapes keeps the place it was first met at", v: viewOf(scene: again.flat(), world: F32Mat4.identity()), look: 1);
+        this.shows(name: "instancing: a material no instance draws any more loses its place, and is met anew", v: give l, look: 0);
+        // a lit material met between two unlit ones, all at one place, by a renderer that has met none before: the lit
+        // one's pipeline was met second, so it is drawn last
+        Renderer fresh = gpuResolved(device: copy this.device, queue: copy this.queue);
+        Crowd c = Crowd.make(apart: false);
+        c.add(shape: 0, look: 0, world: centre, cell: Cell.origin());
+        c.add(shape: 0, look: 3, world: centre, cell: Cell.origin());
+        c.add(shape: 0, look: 1, world: centre, cell: Cell.origin());
+        Shared<View> v = viewOf(scene: c.flat(), world: F32Mat4.identity());
+        RenderInfo said = this.drawIn(r: ref fresh, v: copy v);
+        PixelRead a = this.readOf(v: copy v);
+        Crowd lit = Crowd.make(apart: false);
+        lit.add(shape: 0, look: 3, world: centre, cell: Cell.origin());
+        Shared<View> w = viewOf(scene: lit.flat(), world: F32Mat4.identity());
+        RenderInfo alone = this.drawIn(r: ref fresh, v: copy w);
+        PixelRead b = this.readOf(v: copy w);
+        this.pairs.add(item: FramePair.make(name: "instancing: three surfaces at one depth, drawn by pipeline and then by material, so the one whose pipeline was met last shows",
+                                            first: give a, second: give b, least: 40));
+    }
+
+    // A scene's meshes, which are its instances.
+    unsafe fn void meshCases() {
+        Shared<BoxGeometry> box = new BoxGeometry.make(width: 0.5, height: 0.5, depth: 0.5);
+        Shared<MeshBasicMaterial> look = new MeshBasicMaterial.make();
+        look.colorMut() = Color.fromHex(hex: GREEN);
+        Shared<Scene> s = new Scene.make();
+        DynamicArray<Shared<Mesh>> all = DynamicArray.empty();
+        for (isize i = 0; i < 40; i = i + 1) {
+            Shared<Mesh> m = new Mesh.make(geometry: copy box, material: copy look);
+            m.positionMut() = F32Vec3.of(x: cast<float32>(i % 8) - 3.5, y: cast<float32>(i / 8) - 2.0, z: -10.0);
+            s.add(object: copy m);
+            all.add(item: give m);
+        }
+        Shared<PerspectiveCamera> lens = new PerspectiveCamera.make(fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+        lens.toneMappingMut() = ToneMapping::None;
+        lens.targetMut() = Optional::Some(value: newTarget());
+        this.renderer.render(scene: copy s, camera: copy lens);
+        string held = this.drew(said: this.renderer.info(), calls: 2, triangles: 40 * 24, culled: 0, what: "forty");
+        s.remove(object: copy all[7]);
+        this.renderer.render(scene: copy s, camera: copy lens);
+        held = held + this.drew(said: this.renderer.info(), calls: 2, triangles: 39 * 24, culled: 0, what: "one taken out");
+        s.add(object: copy all[7]);
+        all[3].scaleMut() = F32Vec3.of(x: -1.0, y: 1.0, z: 1.0);
+        this.renderer.render(scene: copy s, camera: copy lens);
+        held = held + this.drew(said: this.renderer.info(), calls: 4, triangles: 40 * 24, culled: 0, what: "put back, another mirrored");
+        this.found.add(name: "instancing: a scene's meshes that share a geometry and a material are one draw a pass, with nothing asked for", why: give held);
+    }
+
+    // The view's list, grown by doubling as more is shown, and what it holds counted.
+    unsafe fn void listCases() {
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        Crowd c = Crowd.make(apart: false);
+        for (isize i = 0; i < 64; i = i + 1) { c.add(shape: 0, look: 0, world: moveTo(x: 0.05 * cast<float32>(i) - 1.6, y: 0.0, z: -10.0), cell: Cell.origin()); }
+        Shared<View> v = viewOf(scene: c.flat(), world: F32Mat4.identity());
+        string held = this.drew(said: this.drawIn(r: ref r, v: copy v), calls: 2, triangles: 64 * 24, culled: 0, what: "64");
+        MemoryInfo at64 = r.memory();
+        if (at64.storageAttributesSize != 64 * 192 + 4 * 32 + 64 * 4) { held = held + "at 64 the storage is ${at64.storageAttributesSize} B; "; }
+        for (isize i = 0; i < 136; i = i + 1) { c.add(shape: 0, look: 0, world: moveTo(x: 0.0, y: 0.0, z: i < 65 ? -10.0 : 30.0), cell: Cell.origin()); }
+        // 129 in view of 200: the records' room is 256, and so is the list's
+        held = held + this.drew(said: this.drawIn(r: ref r, v: copy v), calls: 2, triangles: 129 * 24, culled: 71, what: "129 of 200");
+        MemoryInfo at200 = r.memory();
+        if (at200.storageAttributesSize != 256 * 192 + 4 * 32 + 256 * 4) { held = held + "at 129 of 200 the storage is ${at200.storageAttributesSize} B; "; }
+        this.found.add(name: "instancing: a view's list has room for 64 instances and doubles until it holds what the view shows, counted in memory()", why: give held);
+    }
+
+    // Five instances of one material while its pipelines compile: each count says five, and the draws one a pass.
+    unsafe fn void beginCompiling(WhileCompiling way) {
+        Renderer r = gpuResolved(device: copy this.device, queue: copy this.queue);
+        r.whileCompilingMut() = way;
+        Crowd c = Crowd.make(apart: false);
+        for (isize i = 0; i < 5; i = i + 1) { c.add(shape: 0, look: 3, world: moveTo(x: cast<float32>(i) - 2.0, y: 0.0, z: -10.0), cell: Cell.origin()); }
+        this.eye = Optional::Some(value: viewOf(scene: c.flat(), world: F32Mat4.identity()));
+        this.waiting = Optional::Some(value: give c);
+        this.lazy = Optional::Some(value: give r);
+        this.uneven = "";
+        this.sawSkipped = false;
+        this.began = monotonicNow();
+    }
+    // One render of them: true once their own pipelines draw them, or it has waited long enough.
+    unsafe fn bool compiled(string name) {
+        Shared<View> v = match (this.eye) { case Some(value: x): copy x; case None: { panic(msg: "begun first"); } };
+        DynamicArray<Shared<View>> one = DynamicArray.empty();
+        one.add(item: give v);
+        RenderInfo said = match (this.lazy) {
+            case Some(value: r): { r.renderViews(views: ref one); := r.info(); }
+            case None: { panic(msg: "begun first"); }
+        };
+        int32 other = said.skipped + said.general + said.standIn;
+        bool whole = (other == 0 || other == 5) && (said.skipped == 0 || said.skipped == 5) && said.misses >= other;
+        int32 calls = said.skipped == 5 ? 0 : 2;
+        // the frame's own output pass may still be compiling, and then no view is drawn into its target but its passes are
+        if (!whole || said.calls != calls || said.triangles != cast<int64>(calls) * 60) {
+            if (this.uneven.isEmpty()) {
+                this.uneven = "skipped ${said.skipped}, general ${said.general}, standIn ${said.standIn}, misses ${said.misses}, calls ${said.calls}, triangles ${said.triangles}; ";
+            }
+        }
+        if (said.skipped == 5) { this.sawSkipped = true; }
+        bool late = this.began.elapsed().asMillis() > SETTLE_MS;
+        if (other > 0 && !late) { return false; }
+        if (late) { this.uneven = this.uneven + "still compiling after ${SETTLE_MS} ms; "; }
+        if (!this.sawSkipped) { this.uneven = this.uneven + "none was skipped at the first render; "; }
+        this.found.add(name: give name, why: copy this.uneven);
+        return true;
+    }
+
+    // One tick's step: true once every case has run.
+    public unsafe fn bool step() {
+        if (this.stage == 0) {
+            this.mergedCases();
+            this.movedCases();
+            this.randomCases();
+            this.viewCases();
+            this.cellCases();
+            this.placeCases();
+            this.orderCases();
+            this.meshCases();
+            this.listCases();
+            this.began = monotonicNow();
+            this.stage = 1;
+            return false;
+        }
+        if (this.stage == 1) {
+            bool all = true;
+            for (isize i = 0; i < this.pairs.length(); i = i + 1) { if (!this.pairs[i].arrived()) { all = false; } }
+            for (isize i = 0; i < this.middles.length(); i = i + 1) { if (!this.middles[i].arrived()) { all = false; } }
+            if (!all && this.began.elapsed().asMillis() < SETTLE_MS) { return false; }
+            uint32 blue = BLUE;
+            for (isize i = 0; i < this.pairs.length(); i = i + 1) {
+                string why = all ? this.pairs[i].why() : "its reads were still pending after ${SETTLE_MS} ms";
+                string name = copy this.pairs[i].called();
+                if (why.isEmpty() && name.contains(substring: "the material first met drawn first")) {
+                    uint32 middle = this.pairs[i].middle();
+                    if (middle != blue) { why = "the middle texel is ${middle}, not the blue ${blue}"; }
+                }
+                this.found.add(name: give name, why: give why);
+            }
+            this.pairs.clear();
+            for (isize i = 0; i < this.middles.length(); i = i + 1) {
+                string why = all ? this.middles[i].middlesDiffer() : "its reads were still pending after ${SETTLE_MS} ms";
+                string name = copy this.middles[i].called();
+                this.found.add(name: give name, why: give why);
+            }
+            this.middles.clear();
+            this.beginCompiling(way: WhileCompiling::General);
+            this.stage = 2;
+            return false;
+        }
+        if (this.stage == 2) {
+            if (!this.compiled(name: "instancing: five instances while their pipelines compile count five skipped or five drawn by the general form, one draw a pass")) { return false; }
+            this.beginCompiling(way: WhileCompiling::StandIn);
+            this.stage = 3;
+            return false;
+        }
+        return this.compiled(name: "instancing: ...and five skipped or five drawn by the stand-in, one draw a pass");
+    }
+}

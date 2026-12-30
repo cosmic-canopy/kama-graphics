@@ -1,0 +1,213 @@
+// What a flat scene draws together (kyoten's rendering.md § Decided, 2026-12-29, the owner's entries on kept groups and
+// merged draws): each group the records that share a geometry, a material, a mirroring and a way while its pipelines
+// compile, which one draw a pass draws. The groups are kept from frame to frame, as Unity's BatchRendererGroup and
+// Unreal's cached mesh draw commands are: a record leaves its group the moment what it shares changes, and joins its new
+// one at the next render, so a scene that changes nothing sorts and groups nothing. A group's records are listed in no
+// order of their own, the last taking the place of one that left, so leaving is one write however many there are.
+//
+// This file knows records by their numbers and what they share by where it is, and holds neither: the scene holds each
+// group's geometry and material while the group has a record, so an address is never another thing's meanwhile.
+
+import { std::collections::DynamicArray, std::collections::Map, gpu::Queue, gpu::Buffer };
+export { GroupKey, DrawGroups, ShownList, ShownRun };
+
+// What a group's records share: where its geometry's buffers and its material are, and whether they are mirrored and their way
+// while compiling, as one number.
+@generate(of, Equatable, Hashable)
+type value GroupKey {
+    public usize geometry;
+    public usize material;
+    public uint32 kind;
+}
+
+// A thing's number, and how many groups draw with it.
+@generate(of)
+type value Numbered {
+    public isize number;
+    public isize uses;
+}
+
+// The things a scene's groups draw with, its geometries or its materials, each numbered in the order it was first met:
+// what the draws are sorted by, since an address is another on every run. A number is let go with the last group that
+// draws with it, and never given again.
+type resource Numbering {
+    Map<usize, Numbered> held = Map.empty();
+    isize next = 0;
+
+    public ctor make() { }
+    // `thing`'s number, for one more group.
+    public unsafe fn isize take(usize thing) {
+        Numbered n = match (this.held.get(key: thing)) { case Some(value: v): v; case None: Numbered.of(number: -1, uses: 0); };
+        if (n.uses == 0) { n.number = this.next; this.next = this.next + 1; }
+        n.uses = n.uses + 1;
+        this.held.put(key: thing, value: n);
+        return n.number;
+    }
+    // One group fewer draws with `thing`.
+    public unsafe fn void leave(usize thing) {
+        Numbered n = match (this.held.get(key: thing)) { case Some(value: v): v; case None: { panic(msg: "a number is let go once for each group that took it"); } };
+        n.uses = n.uses - 1;
+        if (n.uses > 0) { this.held.put(key: thing, value: n); return; }
+        Optional<Numbered> gone = this.held.remove(key: thing);
+    }
+}
+
+type resource DrawGroups {
+    // each group's, by its place, one that ended leaving its place to the next made
+    DynamicArray<GroupKey> keys;
+    DynamicArray<DynamicArray<isize>> members;   // its records
+    DynamicArray<uint64> stamps;                 // a number no other group ever had, 0 where no group is
+    DynamicArray<isize> geometryNumbers;
+    DynamicArray<isize> materialNumbers;
+    DynamicArray<isize> free;
+    Map<GroupKey, isize> places = Map.empty();
+    // each record's
+    DynamicArray<isize> groupOf;                 // its group, -1 while in none
+    DynamicArray<isize> memberAt;                // its place among its group's records
+    DynamicArray<bool> astray;                   // in `strays`
+    DynamicArray<isize> strays;                  // the records to be put in a group at the next render
+    Numbering geometries;
+    Numbering materials;
+    uint64 made = 0;                             // the groups made so far
+    uint64 ends = 0;                             // how many have ended
+
+    public ctor make() {
+        this.keys = DynamicArray.empty();
+        this.members = DynamicArray.empty();
+        this.stamps = DynamicArray.empty();
+        this.geometryNumbers = DynamicArray.empty();
+        this.materialNumbers = DynamicArray.empty();
+        this.free = DynamicArray.empty();
+        this.groupOf = DynamicArray.empty();
+        this.memberAt = DynamicArray.empty();
+        this.astray = DynamicArray.empty();
+        this.strays = DynamicArray.empty();
+        this.geometries = Numbering.make();
+        this.materials = Numbering.make();
+    }
+
+    // How many places groups have, live or not, and whether one is in `group`.
+    public const fn isize count() { return this.keys.length(); }
+    public const fn bool live(isize group) { return this.stamps[group] != 0; }
+    public const fn GroupKey keyOf(isize group) { return this.keys[group]; }
+    public const fn uint64 stampOf(isize group) { return this.stamps[group]; }
+    public const fn isize geometryNumber(isize group) { return this.geometryNumbers[group]; }
+    public const fn isize materialNumber(isize group) { return this.materialNumbers[group]; }
+    // How many groups have ended: while it stays as it was, each group a renderer has met is still one.
+    public const fn uint64 ended() { return this.ends; }
+    // `group`'s records, by their numbers.
+    public const fn const ref DynamicArray<isize> recordsOf(isize group) { return this.members[group]; }
+    // The group record `slot` is in, -1 while it is in none.
+    public const fn isize groupAt(isize slot) { return this.groupOf[slot]; }
+
+    // `slot` to be put in a group at the next render, out of the one it is in: that group's place where it was its last,
+    // which ends it, else -1.
+    public unsafe fn isize leave(isize slot) {
+        while (this.groupOf.length() <= slot) { this.groupOf.add(item: -1); this.memberAt.add(item: 0); this.astray.add(item: false); }
+        isize ended = this.depart(slot: slot);
+        if (!this.astray[slot]) { this.astray[slot] = true; this.strays.add(item: slot); }
+        return ended;
+    }
+    // `slot` out of its group, for good or until it leaves again: as `leave` says.
+    public unsafe fn isize depart(isize slot) {
+        isize g = this.groupOf[slot];
+        if (g < 0) { return -1; }
+        isize at = this.memberAt[slot];
+        Optional<isize> last = this.members[g].pop();
+        isize moved = match (last) { case Some(value: s): s; case None: { panic(msg: "a group has a record while one is in it"); } };
+        if (moved != slot) { this.members[g][at] = moved; this.memberAt[moved] = at; }
+        this.groupOf[slot] = -1;
+        if (this.members[g].length() > 0) { return -1; }
+        GroupKey key = this.keys[g];
+        Optional<isize> gone = this.places.remove(key: key);
+        this.geometries.leave(thing: key.geometry);
+        this.materials.leave(thing: key.material);
+        this.members[g] = DynamicArray.empty();   // its room given back
+        this.stamps[g] = 0;
+        this.free.add(item: g);
+        this.ends = this.ends + 1;
+        return g;
+    }
+
+    // The records to be put in a group, the first that left first; `settled` once each was, or needs none.
+    public const fn const ref DynamicArray<isize> waiting() { return this.strays; }
+    public unsafe fn void settled() {
+        for (isize i = 0; i < this.strays.length(); i = i + 1) { this.astray[this.strays[i]] = false; }
+        this.strays.clear();
+    }
+    // The group of `key`, -1 where there is none, and one made for it.
+    public unsafe const fn isize find(const ref GroupKey key) {
+        return match (this.places.get(key: key)) { case Some(value: g): g; case None: -1; };
+    }
+    public unsafe fn isize begin(GroupKey key) {
+        isize g = match (this.free.pop()) { case Some(value: f): f; case None: -1; };
+        if (g < 0) {
+            this.keys.add(item: key);
+            this.members.add(item: DynamicArray.empty());
+            this.stamps.add(item: 0);
+            this.geometryNumbers.add(item: 0);
+            this.materialNumbers.add(item: 0);
+            g = this.keys.length() - 1;
+        }
+        this.made = this.made + 1;
+        this.keys[g] = key;
+        this.stamps[g] = this.made;
+        this.geometryNumbers[g] = this.geometries.take(thing: key.geometry);
+        this.materialNumbers[g] = this.materials.take(thing: key.material);
+        this.places.put(key: key, value: g);
+        return g;
+    }
+    // `slot`, in no group, put in `group`.
+    public unsafe fn void join(isize slot, isize group) {
+        this.groupOf[slot] = group;
+        this.memberAt[slot] = this.members[group].length();
+        this.members[group].add(item: slot);
+    }
+}
+
+// One draw's instances of what a view shows: the draw, by its place among the render's, and where its records' numbers
+// begin in the view's list and how many there are.
+@generate(of)
+type value ShownRun {
+    public isize draw;
+    public uint32 first;
+    public uint32 count;
+}
+
+// The numbers of the records a view shows, a u32 each, as its buffer holds them and the vertex stage reads them, each
+// draw's one after another, and the draws with any. Kept as the bytes they go up as, so they are written once.
+type resource ShownList {
+    DynamicArray<uint8> bytes;
+    isize count = 0;
+    DynamicArray<ShownRun> drawn;
+
+    public ctor make() { this.bytes = DynamicArray.empty(); this.drawn = DynamicArray.empty(); }
+    public const fn isize length() { return this.count; }
+    public const fn const ref DynamicArray<ShownRun> runs() { return this.drawn; }
+    // Emptied.
+    public unsafe fn void begin() { this.count = 0; this.drawn.clear(); }
+    // Room for `more` numbers after those it has, twice what it had at the least.
+    public unsafe fn void room(isize more) {
+        isize need = (this.count + more) * 4;
+        if (this.bytes.length() >= need) { return; }
+        isize twice = this.bytes.length() * 2;
+        isize to = need > twice ? need : twice;
+        this.bytes.reserve(n: to);
+        while (this.bytes.length() < to) { this.bytes.add(item: 0); }
+    }
+    // One more, `room` having been made for it.
+    public unsafe fn void add(isize record) {
+        if ((this.count + 1) * 4 > this.bytes.length()) { panic(msg: "room is made for each number before it is added"); }
+        UnsafePtr<uint32> words = cast<UnsafePtr<uint32>>(this.bytes.dataPtrMut());
+        words[this.count] = cast<uint32>(record);
+        this.count = this.count + 1;
+    }
+    // The numbers added since the list held `from` are `draw`'s: a run, where there are any.
+    public unsafe fn void endRun(isize draw, isize from) {
+        if (this.count > from) { this.drawn.add(item: ShownRun.of(draw: draw, first: cast<uint32>(from), count: cast<uint32>(this.count - from))); }
+    }
+    // Written into `buffer`, from its start; nothing where it is empty.
+    public unsafe fn void writeInto(ref Queue queue, const ref Buffer buffer) {
+        if (this.count > 0) { queue.writeBuffer(buffer: buffer, offset: 0, data: this.bytes.slice(from: 0, count: this.count * 4)); }
+    }
+}

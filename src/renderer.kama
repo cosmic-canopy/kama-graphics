@@ -12,9 +12,9 @@
 // changed and writes its meshes' records. Then two passes over the same draws (kyoten's rendering.md § Decided, area 3
 // and part 4): a depth prepass, the depth cleared to 0 since depth is reversed (GFX-1's question 1: near 1, far 0, the
 // test Greater), keeps each texel's nearest depth; and the shaded pass clears the colour to the clear colour and shades
-// each mesh where its depth equals the prepass's, so each texel is shaded once. Each mesh is one draw a pass, its record
-// the one its view's list of what it shows names at its instance index. Sorting draws and drawing a mesh and material in common as one instanced draw come with
-// automatic instancing (GFX-2). Both passes draw at the samples a texel of the renderer's anti-aliasing method
+// each mesh where its depth equals the prepass's, so each texel is shaded once. What shares a geometry and a material is one draw a
+// pass, each instance finding its record through its view's list of what it shows, and the draws are sorted by pipeline,
+// then material, then geometry (kyoten's rendering.md § Decided, 2026-12-29). Both passes draw at the samples a texel of the renderer's anti-aliasing method
 // (antialiasing.kama), and the scene's 16-bit float texture is made from them by the GPU's resolve, by the tone-mapped
 // resolve's own pass, or, at one sample, by drawing it; then the output pass writes an 8-bit target from it through the
 // camera's tone mapping. `info()` says what the last render did, as three.js's `renderer.info`.
@@ -37,7 +37,7 @@
 
 import {
     std::collections::DynamicArray, std::collections::FixedArray,
-    graphics::report::printLine, graphics::mipmaps::MipMaker, std::memory::replace, std::memory::Weak, std::memory::sameObject,
+    graphics::report::printLine, graphics::mipmaps::MipMaker, graphics::groups::DrawGroups, graphics::groups::ShownList, graphics::groups::ShownRun, std::collections::sortUnstable, std::memory::replace, std::memory::Weak, std::memory::sameObject,
     std::math::F32Mat4, std::math::F32Vec3, std::math::round,
     gpu::Device, gpu::Queue, gpu::GpuError, gpu::Texture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureFormat,
     gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::BufferRead, gpu::ReadStatus, gpu::BufferBinding,
@@ -61,7 +61,7 @@ import {
     gpu::SurfaceError, gpu::ConfigureError, gpu::PresentMode, gpu::AlphaMode as SurfaceAlpha,
     window::Window, window::NativeWindow, window::Size,
     image::Image, image::ImageError, image::PixelFormat, image::AlphaMode, image::ColorSpace, image::TextureOptions,
-    Color, RenderTarget, depthTexture, putMatrix, Scene, Walk, FlatRenderScene, ShownList, PerspectiveCamera, Geometry, BufferGeometry, VertexLayout, Material, MaterialSettings, NodeBuilder,
+    Color, RenderTarget, depthTexture, putMatrix, Scene, Walk, FlatRenderScene, PerspectiveCamera, Geometry, BufferGeometry, VertexLayout, Material, MaterialSettings, NodeBuilder,
     MeshStandardMaterial, Side, View, ViewClear, ViewDrawn, ViewRect, Cell, Background,
     dfgTable, ToneMapping, outputWgsl, readsTable, blenderAgxTable, blenderAgxSize, Antialiasing, samplesOf, resolveWgsl,
     Quality, scatterWgsl, scatterGroups, ScatterGroups, SCATTER_ROW,
@@ -193,43 +193,52 @@ fn RenderPipelineDescriptor generalDepthDescriptor(PipelineLayout layout, Shader
     return depthOnly;
 }
 
-// One pass's draws, the depth prepass's or the shaded pass's: each mesh `render` gathered, with its pipeline, which
-// `chosen` names so a run of draws with one pipeline binds it once (a general form's named below -1), its material's
-// group, its geometry's buffers, and its record's number by its instance index, its place in the view's list. Its
-// positions are bound at slot 0, then its normals and its colours where its pipeline reads them, then each texture
-// coordinate set it reads and its tangents where it reads them, each at the next slot, as `meshVertex` lays them out:
-// `rest` holds every draw's sets and tangents in turn, draw i's ending before `restEnd[i]`. It draws `visible`'s alone,
-// each a draw's index, and says how many draws it made.
+// One pass's draws, the depth prepass's or the shaded pass's: `shown`'s runs, each a draw of the instances of one group
+// `render` gathered that the view shows, whose records' numbers its list holds from the run's first. A draw has its
+// pipeline, which `chosen` names so a run of draws with one pipeline binds it once (a general form's named below -1),
+// its material's group, bound again only where `materials`, its material's number, is another, and its geometry's
+// buffers, bound again only where the pipeline or `geometries`, its geometry's number, is. Its positions are bound at
+// slot 0, then its normals and its colours where its pipeline reads them, then each texture coordinate set it reads and
+// its tangents where it reads them, each at the next slot, as `meshVertex` lays them out: `rest` holds every draw's sets
+// and tangents in turn, draw i's ending before `restEnd[i]`. How many draws it made.
 unsafe fn int32 drawEach(ref RenderPass pass, const ref DynamicArray<RenderPipeline> pipelines, const ref DynamicArray<isize> chosen,
-                        const ref DynamicArray<BindGroup> looks, const ref DynamicArray<Buffer> positions,
+                        const ref DynamicArray<BindGroup> looks, const ref DynamicArray<isize> materials, const ref DynamicArray<isize> geometries,
+                        const ref DynamicArray<Buffer> positions,
                         const ref DynamicArray<Optional<Buffer>> normals, const ref DynamicArray<Optional<Buffer>> colors,
                         const ref DynamicArray<Buffer> rest, const ref DynamicArray<isize> restEnd, const ref DynamicArray<Buffer> indices,
                         const ref DynamicArray<IndexFormat> formats, const ref DynamicArray<uint32> counts,
-                        const ref DynamicArray<isize> visible) {
+                        const ref DynamicArray<ShownRun> shown) {
     isize bound = -1;
-    for (isize k = 0; k < visible.length(); k = k + 1) {
-        isize i = visible[k];
-        if (chosen[i] != bound) { pass.setPipeline(pipeline: pipelines[i]); bound = chosen[i]; }
-        pass.setBindGroup(index: 1, group: looks[i]);
-        pass.setVertexBuffer(slot: 0, binding: BufferBinding.whole(buffer: copy positions[i]));
-        uint32 next = 1;
-        match (normals[i]) {
-            case Some(value: b): { pass.setVertexBuffer(slot: next, binding: BufferBinding.whole(buffer: copy b)); next = next + 1; }
-            case None: { }
-        };
-        match (colors[i]) {
-            case Some(value: b): { pass.setVertexBuffer(slot: next, binding: BufferBinding.whole(buffer: copy b)); next = next + 1; }
-            case None: { }
-        };
-        isize from = i == 0 ? 0 : restEnd[i - 1];
-        for (isize u = from; u < restEnd[i]; u = u + 1) {
-            pass.setVertexBuffer(slot: next, binding: BufferBinding.whole(buffer: copy rest[u]));
-            next = next + 1;
+    isize boundMaterial = -2;
+    isize boundGeometry = -1;
+    for (isize k = 0; k < shown.length(); k = k + 1) {
+        ShownRun run = shown[k];
+        isize i = run.draw;
+        bool samePipeline = chosen[i] == bound;
+        if (!samePipeline) { pass.setPipeline(pipeline: pipelines[i]); bound = chosen[i]; }
+        if (materials[i] != boundMaterial) { pass.setBindGroup(index: 1, group: looks[i]); boundMaterial = materials[i]; }
+        if (!samePipeline || geometries[i] != boundGeometry) {
+            boundGeometry = geometries[i];
+            pass.setVertexBuffer(slot: 0, binding: BufferBinding.whole(buffer: copy positions[i]));
+            uint32 next = 1;
+            match (normals[i]) {
+                case Some(value: b): { pass.setVertexBuffer(slot: next, binding: BufferBinding.whole(buffer: copy b)); next = next + 1; }
+                case None: { }
+            };
+            match (colors[i]) {
+                case Some(value: b): { pass.setVertexBuffer(slot: next, binding: BufferBinding.whole(buffer: copy b)); next = next + 1; }
+                case None: { }
+            };
+            isize from = i == 0 ? 0 : restEnd[i - 1];
+            for (isize u = from; u < restEnd[i]; u = u + 1) {
+                pass.setVertexBuffer(slot: next, binding: BufferBinding.whole(buffer: copy rest[u]));
+                next = next + 1;
+            }
+            pass.setIndexBuffer(binding: BufferBinding.whole(buffer: copy indices[i]), format: formats[i]);
         }
-        pass.setIndexBuffer(binding: BufferBinding.whole(buffer: copy indices[i]), format: formats[i]);
-        pass.drawIndexed(indexCount: counts[i], instanceCount: 1, firstIndex: 0, baseVertex: 0, firstInstance: cast<uint32>(k));
+        pass.drawIndexed(indexCount: counts[i], instanceCount: run.count, firstIndex: 0, baseVertex: 0, firstInstance: run.first);
     }
-    return cast<int32>(visible.length());
+    return cast<int32>(shown.length());
 }
 
 // The most misuses a renderer keeps until `takeErrors()` drains them, as @kama/gpu's channel keeps 64.
@@ -307,7 +316,7 @@ type resource RendererErrors {
 @generate(of)
 type value RenderInfo {
     public int32 calls;
-    public int32 triangles;
+    public int64 triangles;
     public int32 objects;
     public int32 matrices;
     public int32 records;
@@ -321,31 +330,56 @@ type value RenderInfo {
     public int32 culled;
 }
 
-// What a renderer kept of one flat scene's draws (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's draw path, each
-// instance keeping its draw): each record's pipeline entry, -1 for a material whose compile refused it, -2 for none
-// yet, with what it was found for, the record's draw version, its material's graph version and its textures' channels'
-// number (`MaterialGpu.channels`), the samples a texel and its geometry's vertex layout. It is found again only when
-// one of them changed, so a render that changes nothing copies no WGSL and compares none, where each render did for
-// every mesh. Each renderer keeps its own, so two drawing one scene never undo each other's, and the scene is held
-// weakly, so a scene dropped is let go.
+fn Ordering inTurn(isize a, isize b) { return a < b ? Ordering::Less : a > b ? Ordering::Greater : Ordering::Equal; }
+
+// One group's place in a scene's draws: its pipeline's entry, its material's number and its geometry's, then its own
+// place, so the draws are sorted by pipeline, then material, then geometry (kyoten's rendering.md § Decided,
+// 2026-11-11), each in the order first met, the same on every run.
+@generate(of)
+type value DrawOrder implements Comparable<This> {
+    public isize entry;
+    public isize material;
+    public isize geometry;
+    public isize group;
+
+    public const fn Ordering compareTo(const ref DrawOrder other) {
+        if (this.entry != other.entry) { return inTurn(a: this.entry, b: other.entry); }
+        if (this.material != other.material) { return inTurn(a: this.material, b: other.material); }
+        if (this.geometry != other.geometry) { return inTurn(a: this.geometry, b: other.geometry); }
+        return inTurn(a: this.group, b: other.group);
+    }
+}
+
+// What a renderer kept of one flat scene's draws (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's draw path, and
+// 2026-12-29, kept groups): each group's pipeline entry, -1 for a material whose compile refused it, -2 for none yet,
+// with what it was found for, the group's stamp, its material's graph version and its textures' channels' number
+// (`MaterialGpu.channels`), the samples a texel and its geometry's vertex layout; and the groups in the order they are
+// drawn. An entry is found again only when one of them changed, and the groups sorted again only when a group ended or
+// an entry changed, as each new one's does, so a render that changes nothing copies no WGSL, compares none and sorts nothing. Each
+// renderer keeps its own, so two drawing one scene never undo each other's, and the scene is held weakly, so a scene
+// dropped is let go.
 type resource KeptDraws {
     Weak<FlatRenderScene> scene;
     DynamicArray<isize> entries;
-    DynamicArray<uint64> versions;
+    DynamicArray<uint64> stamps;
     DynamicArray<uint32> graphs;
     DynamicArray<uint32> sets;
     DynamicArray<uint32> counts;
     DynamicArray<uint32> layouts;
+    DynamicArray<DrawOrder> order;   // the groups with an entry, as they are drawn...
+    uint64 orderedAt = 0;            // ...when this many of the scene's groups had ended...
+    bool ordered = false;            // ...and unless an entry changed since
     bool cellTold = false;   // its scene's cell size refused and reported, once
 
     public ctor make(Weak<FlatRenderScene> scene) {
         this.scene = give scene;
         this.entries = DynamicArray.empty();
-        this.versions = DynamicArray.empty();
+        this.stamps = DynamicArray.empty();
         this.graphs = DynamicArray.empty();
         this.sets = DynamicArray.empty();
         this.counts = DynamicArray.empty();
         this.layouts = DynamicArray.empty();
+        this.order = DynamicArray.empty();
     }
 
     // Whether its scene is still held by anyone.
@@ -361,29 +395,45 @@ type resource KeptDraws {
     // Whether its scene's cell size was refused and reported: a scene's is fixed when it is made, so once.
     public const fn bool cellRefused() { return this.cellTold; }
     public fn void refuseCell() { this.cellTold = true; }
-    // Record `slot`'s kept entry, when it was found for this version, graph, channels, count and layout, its renderer's
-    // number for the layout (`RendererGpu.layoutId`); else -2.
-    public const fn isize keptAt(isize slot, uint64 version, uint32 graph, uint32 channels, uint32 count, uint32 layout) {
-        if (slot >= this.entries.length()) { return -2; }
-        if (this.versions[slot] != version || this.graphs[slot] != graph || this.sets[slot] != channels
-            || this.counts[slot] != count || this.layouts[slot] != layout) { return -2; }
-        return this.entries[slot];
+    // `group`'s kept entry, when it was found for this stamp, graph, channels, count and layout, its renderer's number
+    // for the layout (`RendererGpu.layoutId`); else -2.
+    public const fn isize keptAt(isize group, uint64 stamp, uint32 graph, uint32 channels, uint32 count, uint32 layout) {
+        if (group >= this.entries.length()) { return -2; }
+        if (this.stamps[group] != stamp || this.graphs[group] != graph || this.sets[group] != channels
+            || this.counts[group] != count || this.layouts[group] != layout) { return -2; }
+        return this.entries[group];
     }
-    public fn void keep(isize slot, uint64 version, uint32 graph, uint32 channels, uint32 count, uint32 layout, isize entry) {
-        while (this.entries.length() <= slot) {
+    public fn void keep(isize group, uint64 stamp, uint32 graph, uint32 channels, uint32 count, uint32 layout, isize entry) {
+        while (this.entries.length() <= group) {
             this.entries.add(item: -2);
-            this.versions.add(item: 0);
+            this.stamps.add(item: 0);
             this.graphs.add(item: 0);
             this.sets.add(item: 0);
             this.counts.add(item: 0);
             this.layouts.add(item: 0);
         }
-        this.entries[slot] = entry;
-        this.versions[slot] = version;
-        this.graphs[slot] = graph;
-        this.sets[slot] = channels;
-        this.counts[slot] = count;
-        this.layouts[slot] = layout;
+        this.entries[group] = entry;
+        this.stamps[group] = stamp;
+        this.graphs[group] = graph;
+        this.sets[group] = channels;
+        this.counts[group] = count;
+        this.layouts[group] = layout;
+        this.ordered = false;
+    }
+    // The groups in the order they are drawn, `groups` being the scene's and each live one's entry kept: sorted again
+    // where it no longer holds.
+    public unsafe fn const ref DynamicArray<DrawOrder> inOrder(const ref DrawGroups groups) {
+        if (this.ordered && this.orderedAt == groups.ended()) { return this.order; }
+        this.order.clear();
+        for (isize g = 0; g < groups.count(); g = g + 1) {
+            if (!groups.live(group: g) || this.entries[g] < 0) { continue; }
+            this.order.add(item: DrawOrder.of(entry: this.entries[g], material: groups.materialNumber(group: g),
+                                              geometry: groups.geometryNumber(group: g), group: g));
+        }
+        sortUnstable(items: this.order.viewMut());
+        this.ordered = true;
+        this.orderedAt = groups.ended();
+        return this.order;
     }
 }
 
@@ -662,13 +712,15 @@ type resource FlatDrawn {
     DynamicArray<Buffer> indicesOf;
     DynamicArray<IndexFormat> formats;
     DynamicArray<uint32> counts;
-    DynamicArray<uint32> drawn;
+    DynamicArray<isize> groups;       // each draw's group in the scene...
+    DynamicArray<isize> materials;    // ...its material's number, -1 for the stand-in's...
+    DynamicArray<isize> geometries;   // ...and its geometry's
     int32 skipped = 0;
     int32 byGeneral = 0;
     int32 byStandIn = 0;
 
     friend Renderer[make, records, lights, ambient, directional, uploaded, scattered, lightsUp, backdrop, chosen, shadedWith, depthWith, looks, positionsOf,
-                    normalsOf, colorsOf, restOf, restEnd, indicesOf, formats, counts, drawn, skipped, byGeneral, byStandIn];
+                    normalsOf, colorsOf, restOf, restEnd, indicesOf, formats, counts, groups, materials, geometries, skipped, byGeneral, byStandIn];
 
     ctor make(Buffer records, Buffer lights, F32Vec3 ambient, uint32 directional, int32 uploaded, int32 scattered, int32 lightsUp,
               Background backdrop) {
@@ -692,7 +744,9 @@ type resource FlatDrawn {
         this.indicesOf = DynamicArray.empty();
         this.formats = DynamicArray.empty();
         this.counts = DynamicArray.empty();
-        this.drawn = DynamicArray.empty();
+        this.groups = DynamicArray.empty();
+        this.materials = DynamicArray.empty();
+        this.geometries = DynamicArray.empty();
     }
 }
 
@@ -1867,19 +1921,20 @@ type resource Renderer {
             this.askScatter(gpu: ref gpu);
             if (seen.length() == 1) { asked.add(item: copy gpu.scatter); }
             isize k = this.keptFor(gpu: ref gpu, flat: copy flat);
-            for (isize slot = 0; slot < flat.slots(); slot = slot + 1) {
-                if (!flat.live(slot: slot)) { continue; }
-                Shared<Material> material = flat.materialAt(slot: slot);
-                Shared<Geometry> geometry = flat.geometryAt(slot: slot);
+            flat.settle();
+            for (isize group = 0; group < flat.groups.count(); group = group + 1) {
+                if (!flat.groups.live(group: group)) { continue; }
+                Shared<Material> material = flat.groupMaterial(group: group);
+                Shared<Geometry> geometry = flat.groupGeometry(group: group);
                 isize e = -1;
                 borrow geometry.buffers() as built {
-                    e = this.drawEntry(gpu: ref gpu, k: k, slot: slot, version: flat.drawVersionAt(slot: slot),
-                                       mirrored: flat.mirroredAt(slot: slot), material: copy material, layout: built.vertexLayout(),
+                    e = this.drawEntry(gpu: ref gpu, k: k, group: group, stamp: flat.groups.stampOf(group: group),
+                                       mirrored: flat.groupMirrored(group: group), material: copy material, layout: built.vertexLayout(),
                                        count: perTexel);
                 }
                 if (e < 0) { continue; }
-                // the draw's way: its instance's, else the renderer's
-                WhileCompiling drawWay = match (flat.wayAt(slot: slot)) { case Some(value: w): w; case None: this.way; };
+                // the draw's way: its instances', else the renderer's
+                WhileCompiling drawWay = match (flat.groupWay(group: group)) { case Some(value: w): w; case None: this.way; };
                 if (drawWay == WhileCompiling::StandIn) {
                     bool wanted = false;
                     borrow geometry.buffers() as built {
@@ -2275,16 +2330,16 @@ type resource Renderer {
         return gpu.kept.length() - 1;
     }
 
-    // A record's pipeline entry, for its draw version, mirrored or not, with `material` at `count` samples a texel, its
+    // A group's pipeline entry, for its stamp, mirrored or not, with `material` at `count` samples a texel, its
     // geometry laid out as `layout`: the one kept while what it was found for holds; else its material compiled the
     // first time at its graph and its textures' channels for that layout, its entry found by its WGSL, and kept. -1
     // when the material's compile refused it, which never draws.
-    unsafe fn isize drawEntry(ref RendererGpu gpu, isize k, isize slot, uint64 version, bool mirrored, Shared<Material> material,
+    unsafe fn isize drawEntry(ref RendererGpu gpu, isize k, isize group, uint64 stamp, bool mirrored, Shared<Material> material,
                               const ref VertexLayout layout, uint32 count) {
         uint32 graph = material.graphVersion();
         uint32 channels = this.channelsOf(material: copy material);
         uint32 laid = gpu.layoutId(layout: layout);
-        isize held = gpu.kept[k].keptAt(slot: slot, version: version, graph: graph, channels: channels, count: count, layout: laid);
+        isize held = gpu.kept[k].keptAt(group: group, stamp: stamp, graph: graph, channels: channels, count: count, layout: laid);
         if (held != -2) { return held; }
         isize form = material.gpuMut().formAt(graph: graph, channels: channels, layout: layout);
         if (form < 0) {
@@ -2299,7 +2354,7 @@ type resource Renderer {
                                  side: material.state().side, mirrored: mirrored, count: count,
                                  textures: material.gpuMut().textures(form: form));
         }
-        gpu.kept[k].keep(slot: slot, version: version, graph: graph, channels: channels, count: count, layout: laid, entry: e);
+        gpu.kept[k].keep(group: group, stamp: stamp, graph: graph, channels: channels, count: count, layout: laid, entry: e);
         return e;
     }
 
@@ -2545,7 +2600,7 @@ type resource Renderer {
         int32 waited = 0;
         int32 misses = 0;
         int32 calls = 0;
-        int32 triangles = 0;
+        int64 triangles = 0;
         int32 culled = 0;
         int32 skipped = 0;
         int32 byGeneral = 0;
@@ -2782,7 +2837,7 @@ type resource Renderer {
             gpu.queue.writeBuffer(buffer: placeBuffer, offset: 0, data: placeBytes.view());
             // what of its scene this view shows: each instance not wholly outside one of its planes (kyoten's
             // rendering.md § Decided, 2026-12-28), found once, its records' numbers written, and drawn by both passes
-            int32 leftOut = viewed.inView(viewProjection: v.viewProjection(), cell: cameraCell, drawn: made[m].drawn, into: ref gpu.showing);
+            int32 leftOut = viewed.inView(viewProjection: v.viewProjection(), cell: cameraCell, drawn: made[m].groups, into: ref gpu.showing);
             Buffer shownBuffer = this.shownAt(gpu: ref gpu, i: drawnCount, numbers: gpu.showing.length());
             gpu.showing.writeInto(queue: ref gpu.queue, buffer: shownBuffer);
             drawnCount = drawnCount + 1;
@@ -2809,8 +2864,9 @@ type resource Renderer {
             RenderPass dp = give encoder.beginRenderPass(descriptor: give depthPass);
             dp.setBindGroup(index: 0, group: frameGroup);
             int32 depthDraws = drawEach(pass: ref dp, pipelines: made[m].depthWith, chosen: made[m].chosen, looks: made[m].looks,
+                     materials: made[m].materials, geometries: made[m].geometries,
                      positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, rest: made[m].restOf, restEnd: made[m].restEnd, indices: made[m].indicesOf,
-                     formats: made[m].formats, counts: made[m].counts, visible: viewed.inSight());
+                     formats: made[m].formats, counts: made[m].counts, shown: gpu.showing.runs());
             encoder = give dp.end();
             // the shaded pass, into the multisampled scene: cleared as the view's clear says, exposed, or under
             // `ViewClear::None` to nothing at all, so its output pass blends only what it draws; then each instance shaded
@@ -2840,12 +2896,14 @@ type resource Renderer {
             RenderPass rp = give encoder.beginRenderPass(descriptor: give pass);
             rp.setBindGroup(index: 0, group: frameGroup);
             int32 shadedDraws = drawEach(pass: ref rp, pipelines: made[m].shadedWith, chosen: made[m].chosen, looks: made[m].looks,
+                     materials: made[m].materials, geometries: made[m].geometries,
                      positions: made[m].positionsOf, normals: made[m].normalsOf, colors: made[m].colorsOf, rest: made[m].restOf, restEnd: made[m].restEnd, indices: made[m].indicesOf,
-                     formats: made[m].formats, counts: made[m].counts, visible: viewed.inSight());
+                     formats: made[m].formats, counts: made[m].counts, shown: gpu.showing.runs());
             // what it drew, for `info()`: the triangles of the instances it showed
-            int32 shownTriangles = 0;
-            borrow viewed.inSight() as shownNow {
-                for (isize q = 0; q < shownNow.length(); q = q + 1) { shownTriangles = shownTriangles + cast<int32>(made[m].counts[shownNow[q]] / 3); }
+            int64 shownTriangles = 0;
+            for (isize q = 0; q < gpu.showing.runs().length(); q = q + 1) {
+                ShownRun run = gpu.showing.runs()[q];
+                shownTriangles = shownTriangles + cast<int64>(made[m].counts[run.draw] / 3) * cast<int64>(run.count);
             }
             encoder = give rp.end();
             // the tone-mapped resolve (part 4's question 1, the ladder's best rung): one full-screen triangle writing
@@ -3143,26 +3201,33 @@ type resource Renderer {
         FlatDrawn d = FlatDrawn.make(records: give records, lights: give lights, ambient: flat.ambient(),
                                      directional: cast<uint32>(flat.directionalCount()), uploaded: uploaded, scattered: scattered,
                                      lightsUp: flat.lightsWritten(), backdrop: flat.backdropOf());
-        for (isize slot = 0; slot < flat.slots(); slot = slot + 1) {
-            if (!flat.live(slot: slot)) { continue; }
-            Shared<Material> material = flat.materialAt(slot: slot);
-            Shared<Geometry> geometry = flat.geometryAt(slot: slot);
-            isize e = -1;
+        // each group's pipelines found and its bounds as they are now, for each view's test; then its draw, in order
+        flat.settle();
+        for (isize group = 0; group < flat.groups.count(); group = group + 1) {
+            if (!flat.groups.live(group: group)) { continue; }
+            Shared<Geometry> geometry = flat.groupGeometry(group: group);
             borrow geometry.buffers() as built {
-                e = this.drawEntry(gpu: ref gpu, k: k, slot: slot, version: flat.drawVersionAt(slot: slot),
-                                   mirrored: flat.mirroredAt(slot: slot), material: copy material, layout: built.vertexLayout(),
-                                   count: perTexel);
-                // its bounds as they are now, for each view's test
-                flat.boundsFrom(slot: slot, version: built.boundsVersion(), box: built.boundingBox());
+                isize found = this.drawEntry(gpu: ref gpu, k: k, group: group, stamp: flat.groups.stampOf(group: group),
+                                             mirrored: flat.groupMirrored(group: group), material: flat.groupMaterial(group: group),
+                                             layout: built.vertexLayout(), count: perTexel);
+                flat.boundsFrom(group: group, version: built.boundsVersion(), box: built.boundingBox());
             }
-            if (e < 0) { continue; }
+        }
+        isize draws = gpu.kept[k].inOrder(groups: flat.groups).length();
+        for (isize n = 0; n < draws; n = n + 1) {
+            DrawOrder next = gpu.kept[k].inOrder(groups: flat.groups)[n];
+            isize group = next.group;
+            isize e = next.entry;
+            Shared<Material> material = flat.groupMaterial(group: group);
+            Shared<Geometry> geometry = flat.groupGeometry(group: group);
+            int32 size = cast<int32>(flat.groupSize(group: group));
             // its group: its settings, and its textures, each uploaded the first time and once it changed; a material
             // one of whose images is not uploaded draws nothing, as a refused one, nor one whose image is on its way
             GroupFound found = this.materialGroup(gpu: ref gpu, material: copy material, textures: gpu.textureCounts[e]);
             bool awaited = match (found) { case Awaited: true; case _: false; };
             Optional<BindGroup> own = match (give found) { case Ready(group: g): Optional::Some(value: give g); case _: Optional::None; };
             if (own.isNone() && !awaited) { continue; }
-            WhileCompiling drawWay = match (flat.wayAt(slot: slot)) { case Some(value: w): w; case None: this.way; };
+            WhileCompiling drawWay = match (flat.groupWay(group: group)) { case Some(value: w): w; case None: this.way; };
             waited = waited + this.provide(gpu: ref gpu, i: e, now: drawWay == WhileCompiling::Wait);
             // what the pipeline it is drawn by takes of its geometry: its own, which is its general form's too, their
             // vertex stage the same; or the stand-in's, general entry `byStandIn`
@@ -3177,7 +3242,7 @@ type resource Renderer {
                 if (drawWay == WhileCompiling::General && !(shadedSlot.ready() && depthSlot.ready())) {
                     this.provideGeneral(gpu: ref gpu, g: gpu.generalOf[e]);
                 }
-                d.skipped = d.skipped + 1;
+                d.skipped = d.skipped + size;
                 continue;
             }
             BindGroup look = match (give own) { case Some(value: g): give g; case None: { continue; } };
@@ -3201,7 +3266,7 @@ type resource Renderer {
                         d.chosen.add(item: -2 - g);
                         d.shadedWith.add(item: shadedGeneral.pipeline());
                         d.depthWith.add(item: depthGeneral.pipeline());
-                        d.byGeneral = d.byGeneral + 1;
+                        d.byGeneral = d.byGeneral + size;
                     }
                 }
                 if (drawWay == WhileCompiling::StandIn) {
@@ -3232,13 +3297,13 @@ type resource Renderer {
                                 d.shadedWith.add(item: shadedStandIn.pipeline());
                                 d.depthWith.add(item: depthStandIn.pipeline());
                                 byStandIn = s;
-                                d.byStandIn = d.byStandIn + 1;
+                                d.byStandIn = d.byStandIn + size;
                             }
                             case None: { }
                         };
                     }
                 }
-                if (!drawable) { d.skipped = d.skipped + 1; continue; }
+                if (!drawable) { d.skipped = d.skipped + size; continue; }
             }
             d.looks.add(item: give look);
             d.positionsOf.add(item: geometry.buffersMut().positionsOn(device: ref gpu.device, queue: ref gpu.queue, memory: ref gpu.memory));
@@ -3273,7 +3338,9 @@ type resource Renderer {
             d.formats.add(item: geometry.buffers().indexFormat());
             isize count = geometry.buffers().drawCount();
             d.counts.add(item: cast<uint32>(count));
-            d.drawn.add(item: cast<uint32>(slot));
+            d.groups.add(item: group);
+            d.materials.add(item: byStandIn >= 0 ? -1 : next.material);
+            d.geometries.add(item: next.geometry);
         }
         return d;
     }

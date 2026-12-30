@@ -171,8 +171,8 @@ a resource the program owns.
     device lacks one (below). The clip position is `@invariant` (§ The compiler), so both passes compute it bit for bit: naga and
     Tint write it as HLSL's `precise` and SPIR-V's `Invariant`, and a prepass and a shaded pass shade exactly the texels
     one pass does on every leg (kyoten's part 4 check 1);
-  - each mesh is one draw in each pass, of its geometry's triangles, with back faces not drawn (three.js's `FrontSide`),
-    its vertex shader reading its world matrix, moved by its cell's offset from the camera's (§ The flat scene), and its
+  - what shares a geometry and a material is one draw in each pass (§ The flat scene), of its geometry's triangles, with
+    back faces not drawn (three.js's `FrontSide`), its vertex shader reading its world matrix, moved by its cell's offset from the camera's (§ The flat scene), and its
     normal matrix from the scene's records by its number in the list of what the view shows, which each view writes
     into a buffer of its own, and each vertex's position and normal from the geometry's buffers;
   - a mirrored mesh, whose world matrix's 3x3 has a negative determinant (its record's mirrored flag, found when the
@@ -253,7 +253,8 @@ a resource the program owns.
   the GPU,** and is `Pending` until then, so a loading screen that renders while it polls is ready with no miss. On a
   renderer whose GPU never came it is `Ready` at once, having asked for nothing.
 - **`info()` says what the last render did,** as three.js's `renderer.info`: `calls` and `triangles`, every draw of the
-  scene's meshes the GPU was asked for, both passes' (a mesh is two calls, as three.js counts a shadow pass's draws),
+  scene's instances the GPU was asked for, both passes' (as three.js counts a shadow pass's draws): the instances of one
+  geometry and material in view are two calls, however many there are, and `triangles`, an `int64`, counts each one's;
   `objects` (the meshes and instances the scene holds a record for), `matrices` (the world matrices its walk made: 0
   when nothing in the scene changed), `records` (the records it uploaded: 0 when nothing moved, every record when the
   buffer was written whole, § The flat scene), `scattered` (of those, the records its compute pass placed: 0 when the
@@ -515,13 +516,28 @@ beside the tree's meshes, and its lights; a view draws any flat scene (§ Views)
   `modelPreviousWorldMatrix()` (§ Typed nodes).
 - **The mirrored flag is found when a matrix is written,** as Godot's `set_transform` finds it: the matrix's 3x3 has a
   negative determinant, so its triangles wind the other way.
-- **Each instance keeps its draw** (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's draw path): a renderer keeps,
-  for each flat scene it draws, each record's pipeline, found again only when what it was found for changed: the
-  record's draw version, which a new instance in it, another material or its mirror moves; its material's graph version;
-  the renderer's samples a texel; and its geometry's vertex layout (§ Geometry), which an attribute set or deleted
-  moves. A render that changes nothing copies no WGSL and compares none, where each render
-  did for every mesh. Each renderer keeps its own, so two drawing one scene keep theirs apart, and it holds the scene
-  weakly, so a scene dropped is let go.
+- **What shares a geometry and a material is one draw a pass,** with nothing asked for (kyoten's rendering.md § Decided,
+  2026-11-11 and 2026-12-29, GFX-2's third part): the instances whose geometry, material, mirroring and
+  `whileCompiling` are the same are a group, drawn by one instanced draw of those in view.
+  - **The groups are kept from frame to frame** (`src/groups`), as Unity's `BatchRendererGroup` and Unreal's cached mesh
+    draw commands are. An instance leaves its group the moment one of the four changes and joins its new one at the next
+    render, so a scene that only moves regroups nothing, and one that changes nothing sorts nothing. A geometry and a
+    material no instance draws any more are let go at once.
+  - **Records stay where they are:** each view writes the numbers of the records it shows into a buffer of its own, 4
+    bytes each, the instances of each draw one after another, and the vertex stage finds its record through it (§ The
+    compiler, `shown`). Both passes read one list. A view's buffer has room for 64 at first and doubles as it needs to.
+  - **A group is known by the buffers its geometry hands over and by its material,** not by their values: two materials
+    of one colour are two draws. A program's own `Geometry` that hands over other buffers from one render to the next is
+    drawn with them, its bounds with it.
+  - **The draws are sorted by pipeline, then material, then geometry,** each in the order the renderer or the scene first
+    met it, so it is the same on every run and each is bound once for the draws that share it. Of surfaces at exactly one
+    depth, the last drawn shows.
+- **Each group keeps its pipeline** (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's draw path): a renderer keeps,
+  for each flat scene it draws, each group's pipeline, found again only when what it was found for changed: the group,
+  one made in an ended one's place being another; its material's graph version; the renderer's samples a texel; and its
+  geometry's vertex layout (§ Geometry), which an attribute set or deleted moves. A render that changes nothing copies
+  no WGSL and compares none. Each renderer keeps its own, so two drawing one scene keep theirs apart, and it holds the
+  scene weakly, so a scene dropped is let go.
 - **`LightInstance`, a light in a flat scene, as an engine places one** (kyoten's rendering.md § Decided, 2026-12-03,
   GFX-21's part 3, questions 1 and 2, (A)): `LightInstance.make(scene:, kind:)`, an owned handle holding a slot in its
   scene's lights, freed when it is dropped, so a light is neither leaked nor freed twice; white, intensity 1, at the
@@ -650,7 +666,7 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     and Bevy upload what a scene holds, so turning the camera hitches on neither, and one still compiling is counted
     in `info()`'s `skipped` and `misses`, in view or not.
   - **`info()`'s `culled`** counts the instances the render's views left out, an instance two views left out twice.
-  - Frustum culling in a compute pass and occlusion culling are FEATURES' next rungs (GFX-7, GFX-11); this is the one
+  - Frustum culling in a compute pass and occlusion culling are FEATURES' next rungs (GFX-2, GFX-11); this is the one
     every device runs.
 - **The window** is configured and acquired once for every view that draws into it, and presented once; a window read is
   the frame after the last view.
@@ -3109,6 +3125,20 @@ Firefox's WebGPU does.
   three are one point. Then a glTF's (`glTF tangents:`): a list and a strip given none, one that gives its own, one with
   no normals, those whose material makes no normal map, `loadTextures()` off, and one geometry under maps of one set and
   of another.
+- **Automatic instancing, `instancing:`** (`tests/src/instancing.kama`; kyoten's rendering.md § Decided, 2026-12-29), on
+  each leg's GPU:
+  - 24 rounds of random changes made to two scenes alike, one sharing three geometries and four materials, one lit, and
+    one with a copy for each instance, so nothing merges: instances made, dropped, placed, mirrored, given another
+    geometry, material or way, and kept from culling. The two frames are the same, byte for byte, and the draws,
+    triangles and instances left out are those worked out from what each was given;
+  - fifty instances one draw a pass, and fifty with their own fifty; each change out of a group and back; one dropped, the
+    last of a draw, and one made in a dropped one's record; a group with none in view not drawn; nine cells in one draw;
+    a `Scene`'s meshes;
+  - two views, each its own instances, and two renderers of one scene, whichever draws first after a change;
+  - a material and a geometry changed in place, its bounds with it; a program's own geometry handing over other buffers;
+    and a geometry and a material let go before any render once nothing draws them;
+  - surfaces at one depth, by pipeline, then by material, in the order first met; a view's list grown, to the byte; and
+    the instances skipped, drawn by the general form or by the stand-in while their pipelines compile, each counted.
 - **GFX-21's third part, lights in a flat scene** (`tests/src/flatlights.kama`): with no GPU, a `LightInstance`'s
   defaults and what its writers hand back; on each leg's GPU, drawn through `renderViews(views:)`:
   - four boxes lit only by a flat scene's `LightInstance`s, each a program's own model showing what it reads (the lights'

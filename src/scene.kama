@@ -31,17 +31,17 @@
 
 import {
     std::collections::DynamicArray,
-    graphics::report::printLine,
+    graphics::report::printLine, graphics::groups::DrawGroups, graphics::groups::GroupKey, graphics::groups::ShownList,
     std::math::F32Vec2, std::math::F32Vec3, std::math::F32Vec4, std::math::F32Quat, std::math::F32Mat3, std::math::F32Mat4, std::math::sqrt, std::math::tan,
     std::math::abs,
     std::math::pow, std::math::log2, std::memory::sameObject, std::memory::replace,
     gpu::Device, gpu::Queue, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage,
-    Euler, EulerOrder, Geometry, Material, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
+    Euler, EulerOrder, Geometry, BufferGeometry, Material, MaterialGpu, RenderTarget, Renderer, Color, ToneMapping, WhileCompiling,
     MemoryKind, MemoryUse, GpuMemory, Box3,
 };
 export { putMatrix, Object3D, NodePart, Walk, Scene, Group, Mesh, PerspectiveCamera, DirectionalLight, LightAim, AmbientLight,
          ev100Sunlight, ev100Overcast, ev100Indoor, ev100Blender, ev100For, Cell, FlatRenderScene, Background, Instance, LightKind,
-         LightInstance, View, ViewClear, ViewDrawn, ViewRect, ShownList };
+         LightInstance, View, ViewClear, ViewDrawn, ViewRect };
 
 // An object's record, as WGSL's `Object` reads it (kyoten's rendering.md § Decided, 2026-11-27, GFX-21's settled
 // record): its world matrix within its cell, a mat4x4f at 0; the previous frame's, a mat4x4f at 64, for motion vectors;
@@ -260,6 +260,21 @@ fn float32 roundedUp(float64 x) {
     return r;
 }
 
+// A way while compiling as a number, 0 for none of its own: what a group's instances share.
+fn uint32 wayNumber(const ref Optional<WhileCompiling> way) {
+    uint32 number = 0;
+    match (way) {
+        case Some(value: w): { number = match (w) { case General: 1; case StandIn: 2; case Skip: 3; case Wait: 4; }; }
+        case None: { }
+    };
+    return number;
+}
+
+// What a group is known by of its geometry and its material: where the buffers a draw reads are, and where the GPU's
+// half of the material is, which is one for each material.
+unsafe fn usize whereBuffers(const ref BufferGeometry of) { return cast<usize>(addr(of: of)); }
+unsafe fn usize whereMaterial(const ref MaterialGpu of) { return cast<usize>(addr(of: of)); }
+
 // How far `middle` is from the farther of `least` and `most`, rounded outward: an axis of a box's reach, its middle
 // being a float32 and so not always halfway.
 fn float32 reachOf(float32 least, float32 most, float32 middle) {
@@ -323,33 +338,6 @@ type resource TableGpu {
     }
 }
 
-// The numbers of the records a view shows, a u32 each, as its buffer holds them and the vertex stage reads them
-// (kyoten's rendering.md § Decided, 2026-12-29). Kept as the bytes they go up as, so they are written once.
-type resource ShownList {
-    DynamicArray<uint8> bytes;
-    isize count = 0;
-    public ctor make() { this.bytes = DynamicArray.empty(); }
-    public const fn isize length() { return this.count; }
-    // Emptied, with room for `most` numbers.
-    public unsafe fn void begin(isize most) {
-        this.count = 0;
-        if (this.bytes.length() >= most * 4) { return; }
-        this.bytes.reserve(n: most * 4);
-        while (this.bytes.length() < most * 4) { this.bytes.add(item: 0); }
-    }
-    // One more, of no more than `begin` made room for.
-    public unsafe fn void add(uint32 record) {
-        if ((this.count + 1) * 4 > this.bytes.length()) { panic(msg: "a view showed more instances than its scene has"); }
-        UnsafePtr<uint32> words = cast<UnsafePtr<uint32>>(this.bytes.dataPtrMut());
-        words[this.count] = record;
-        this.count = this.count + 1;
-    }
-    // Written into `buffer`, from its start; nothing where it is empty.
-    public unsafe fn void writeInto(ref Queue queue, const ref Buffer buffer) {
-        if (this.count > 0) { queue.writeBuffer(buffer: buffer, offset: 0, data: this.bytes.slice(from: 0, count: this.count * 4)); }
-    }
-}
-
 // A flat container of instances, for drawing alone (kyoten's rendering.md § Decided, 2026-12-02, GFX-21's container,
 // (A)): each a geometry drawn with a material at a world matrix within a cell. Not a tree: an engine that already has
 // its world matrices keeps one and fills it directly, an `Instance` for each thing it draws, and a `Scene` holds one, its
@@ -368,9 +356,10 @@ type resource ShownList {
 //   no false motion.
 // - **The mirrored flag is found when a matrix is written,** not at each render: its 3x3 has a negative determinant, as
 //   three.js's `determinantAffine() < 0` and Godot's `set_transform` find it, so its triangles wind the other way.
-// - **Each instance keeps its draw** (GFX-21's settled draw path): a record's draw version changes only when what its
-//   pipeline is found from does, a new instance in it, another material, or its mirror, so a renderer finds its
-//   pipeline again only then, or when its material's graph or the renderer's samples changed, never each render.
+// - **What shares a geometry and a material is one draw** (kyoten's rendering.md § Decided, 2026-12-29): the scene keeps
+//   its instances in groups, by geometry, material, mirroring and way while compiling (src/groups). One changes group
+//   only when one of them changes, and a renderer finds a group's pipeline again only when it is another group, or when
+//   its material's graph or the renderer's samples changed, never each render.
 // - **The records reach the GPU as one storage buffer,** written whole when it is new, grown or another device's, and
 //   otherwise where they changed.
 // - **It holds its environment** (GFX-21's part 3, question 3, (A)): an ambient light, `ambientColor` and
@@ -385,16 +374,17 @@ type resource FlatRenderScene {
     DynamicArray<F32Mat3> normals;   // each world matrix's normal matrix, made when it is written
     DynamicArray<Cell> cells;
     DynamicArray<bool> flips;     // each world matrix mirrored, found when it is written
-    DynamicArray<uint64> drawVersions;   // each record's draw version: a new instance in it, another material, a mirror
     DynamicArray<Optional<Shared<Geometry>>> geometries;
     DynamicArray<Optional<Shared<Material>>> materials;
     DynamicArray<Optional<WhileCompiling>> ways;   // each instance's own way while its pipelines compile, None the renderer's
     DynamicArray<bool> culls;     // each instance left out of a view it is not in: on unless its program turns it off
     DynamicArray<SlotBox> boxes;  // each instance's box within its cell, lined up with the cell's axes: what a view tests
-    DynamicArray<SlotBox> shapes; // each instance's geometry's bounding box, in the geometry's own space, as last read
-    DynamicArray<uint32> boundsAt;   // the bounds version of its geometry each of `shapes` was read at
-    DynamicArray<bool> unread;    // each instance given a geometry since `shapes` was read
-    DynamicArray<isize> sight;    // the draws the last `inView` kept, by their index
+    DrawGroups groups;            // which instances are drawn together, and by a group's place in it, each group's:
+    DynamicArray<Optional<Shared<Geometry>>> groupGeometries;   // ...geometry and material, while it has an instance
+    DynamicArray<Optional<Shared<Material>>> groupMaterials;
+    DynamicArray<SlotBox> groupBoxes;   // ...its geometry's bounding box, in the geometry's own space, as last read...
+    DynamicArray<uint32> boundsAt;      // ...at this version of its bounds...
+    DynamicArray<bool> unread;          // ...unless it has not been read since the group was made
     DynamicArray<bool> shown;     // each record uploaded since its instance was made: until then it shows no motion
     DynamicArray<bool> marked;    // each record in `dirty`
     DynamicArray<bool> inMotion;  // each record in `moving`
@@ -420,8 +410,8 @@ type resource FlatRenderScene {
     friend Walk[placeAt, setGeometryAt, setMaterialAt, setWayAt, setCullAt];
     friend Scene[lights];
     friend LightInstance[lights];
-    friend Renderer[recordsOn, recordsWritten, recordsScattered, scatterFrom, slots, live, geometryAt, materialAt, mirroredAt, wayAt, drawVersionAt, lightsOn,
-                    lightsWritten, lightRefusals, directionalCount, ambient, backdropOf, boundsFrom, inView, inSight];
+    friend Renderer[recordsOn, recordsWritten, recordsScattered, scatterFrom, settle, groups, groupGeometry, groupMaterial, groupMirrored, groupWay, groupSize,
+                    lightsOn, lightsWritten, lightRefusals, directionalCount, ambient, backdropOf, boundsFrom, inView];
 
     public ctor make(float32 cellSize) {
         this.edge = cellSize;
@@ -430,16 +420,17 @@ type resource FlatRenderScene {
         this.normals = DynamicArray.empty();
         this.cells = DynamicArray.empty();
         this.flips = DynamicArray.empty();
-        this.drawVersions = DynamicArray.empty();
         this.geometries = DynamicArray.empty();
         this.materials = DynamicArray.empty();
         this.ways = DynamicArray.empty();
         this.culls = DynamicArray.empty();
         this.boxes = DynamicArray.empty();
-        this.shapes = DynamicArray.empty();
+        this.groups = DrawGroups.make();
+        this.groupGeometries = DynamicArray.empty();
+        this.groupMaterials = DynamicArray.empty();
+        this.groupBoxes = DynamicArray.empty();
         this.boundsAt = DynamicArray.empty();
         this.unread = DynamicArray.empty();
-        this.sight = DynamicArray.empty();
         this.shown = DynamicArray.empty();
         this.marked = DynamicArray.empty();
         this.inMotion = DynamicArray.empty();
@@ -479,15 +470,11 @@ type resource FlatRenderScene {
             this.normals.add(item: F32Mat3.identity());
             this.cells.add(item: Cell.origin());
             this.flips.add(item: false);
-            this.drawVersions.add(item: 0);
             this.geometries.add(item: Optional::None);
             this.materials.add(item: Optional::None);
             this.ways.add(item: Optional::None);
             this.culls.add(item: true);
             this.boxes.add(item: SlotBox.none());
-            this.shapes.add(item: SlotBox.none());
-            this.boundsAt.add(item: 0);
-            this.unread.add(item: true);
             this.shown.add(item: false);
             this.marked.add(item: false);
             this.inMotion.add(item: false);
@@ -499,7 +486,6 @@ type resource FlatRenderScene {
             this.normals[slot] = F32Mat3.identity();
             this.cells[slot] = Cell.origin();
             this.flips[slot] = false;
-            this.drawVersions[slot] = this.drawVersions[slot] + 1;
             this.shown[slot] = false;
             this.inMotion[slot] = false;
             this.movedAt[slot] = 0;
@@ -510,11 +496,12 @@ type resource FlatRenderScene {
         this.materials[slot] = give look;
         this.ways[slot] = Optional::None;
         this.culls[slot] = true;
-        this.unread[slot] = true;
+        this.regroup(slot: slot);
         this.mark(slot: slot);
         return slot;
     }
     unsafe fn void release(isize slot) {
+        this.ended(group: this.groups.depart(slot: slot));
         Optional<Shared<Geometry>> noShape = Optional::None;
         Optional<Shared<Material>> noLook = Optional::None;
         this.geometries[slot] = give noShape;
@@ -557,7 +544,7 @@ type resource FlatRenderScene {
         bool mirrored = turn.determinant() < 0.0;
         if (mirrored != this.flips[slot]) {
             this.flips[slot] = mirrored;
-            this.drawVersions[slot] = this.drawVersions[slot] + 1;
+            this.regroup(slot: slot);
         }
         this.rebox(slot: slot);
         this.mark(slot: slot);
@@ -568,9 +555,11 @@ type resource FlatRenderScene {
     // cell's axes the sum of what each of the box's three half-edges reaches along it, as Filament's
     // `rigidTransformAabb` and Godot's `transformed_aabb`. Worked in float64 and rounded outward, the reach grown by
     // what the middle lost to rounding, so it holds the geometry's box wherever the matrix puts it. Kept for each
-    // instance, so a view's test reads this array alone.
-    fn void rebox(isize slot) {
-        SlotBox shape = this.shapes[slot];
+    // instance, so a view's test reads this array alone. One in no group yet has it made as it joins one.
+    unsafe fn void rebox(isize slot) {
+        isize group = this.groups.groupAt(slot: slot);
+        if (group < 0) { return; }
+        SlotBox shape = this.groupBoxes[group];
         if (!shape.tested || !this.culls[slot]) { this.boxes[slot] = SlotBox.none(); return; }
         F32Mat4 m = this.worlds[slot];
         float64 sx = cast<float64>(shape.center.x);
@@ -595,20 +584,83 @@ type resource FlatRenderScene {
         this.boxes[slot] = SlotBox.of(center: middle, extent: reach, tested: true);
     }
 
-    // `slot`'s geometry's bounding box as it is at this render, `box` at its bounds' `version`: read again where the
-    // instance was given a geometry since, or the geometry's bounds moved, and its own box made again from it. The
-    // renderer hands it each instance's as it gathers a scene's draws, so a view tests what the geometry is now.
-    fn void boundsFrom(isize slot, uint32 version, Optional<Box3> box) {
-        if (!this.unread[slot] && this.boundsAt[slot] == version) { return; }
-        this.unread[slot] = false;
-        this.boundsAt[slot] = version;
-        this.shapes[slot] = shapeOf(box: box);
-        this.rebox(slot: slot);
+    // ---- its groups ----
+
+    // `slot` out of its group, to join another at the next render: what it shares with its group's others has changed.
+    unsafe fn void regroup(isize slot) { this.ended(group: this.groups.leave(slot: slot)); }
+    // `group`, which has just lost its last instance, or -1 for none: what it drew with is let go.
+    unsafe fn void ended(isize group) {
+        if (group < 0) { return; }
+        this.groupGeometries[group] = Optional::None;
+        this.groupMaterials[group] = Optional::None;
+    }
+    // Every instance made or changed since the last render put in its group, one made where there is none, and its box
+    // made: called by a renderer before it reads the groups.
+    unsafe fn void settle() {
+        // a geometry of the program's own that hands over other buffers than it did, a flipbook's next frame, is another
+        // to draw with: its group's instances join the one of what it hands over now
+        for (isize group = 0; group < this.groups.count(); group = group + 1) {
+            if (!this.groups.live(group: group)) { continue; }
+            Shared<Geometry> geometry = this.groupGeometry(group: group);
+            if (whereBuffers(of: geometry.buffers()) == this.groups.keyOf(group: group).geometry) { continue; }
+            while (this.groups.live(group: group)) { this.regroup(slot: this.groups.recordsOf(group: group)[0]); }
+        }
+        isize waiting = this.groups.waiting().length();
+        for (isize i = 0; i < waiting; i = i + 1) {
+            isize slot = this.groups.waiting()[i];
+            if (!this.live(slot: slot)) { continue; }
+            Shared<Geometry> geometry = this.geometryAt(slot: slot);
+            Shared<Material> material = this.materialAt(slot: slot);
+            GroupKey key = GroupKey.of(geometry: whereBuffers(of: geometry.buffers()), material: whereMaterial(of: material.gpuMut()),
+                                       kind: wayNumber(way: this.ways[slot]) * 2 + (this.flips[slot] ? 1 : 0));
+            isize group = this.groups.find(key: key);
+            if (group < 0) {
+                group = this.groups.begin(key: key);
+                if (group == this.groupBoxes.length()) {
+                    this.groupGeometries.add(item: Optional::None);
+                    this.groupMaterials.add(item: Optional::None);
+                    this.groupBoxes.add(item: SlotBox.none());
+                    this.boundsAt.add(item: 0);
+                    this.unread.add(item: true);
+                }
+                this.groupGeometries[group] = Optional::Some(value: give geometry);
+                this.groupMaterials[group] = Optional::Some(value: give material);
+                this.groupBoxes[group] = SlotBox.none();
+                this.unread[group] = true;
+            }
+            this.groups.join(slot: slot, group: group);
+            this.rebox(slot: slot);
+        }
+        this.groups.settled();
+    }
+    unsafe fn Shared<Geometry> groupGeometry(isize group) {
+        return match (this.groupGeometries[group]) { case Some(value: g): copy g; case None: { panic(msg: "a live group has its geometry"); } };
+    }
+    unsafe fn Shared<Material> groupMaterial(isize group) {
+        return match (this.groupMaterials[group]) { case Some(value: m): copy m; case None: { panic(msg: "a live group has its material"); } };
+    }
+    const fn isize groupSize(isize group) { return this.groups.recordsOf(group: group).length(); }
+    // What `group`'s instances share, read from its first: whether they are mirrored, as their records' flags say, and
+    // their way while their pipelines compile, `None` the renderer's.
+    const fn bool groupMirrored(isize group) { return this.flips[this.groups.recordsOf(group: group)[0]]; }
+    const fn Optional<WhileCompiling> groupWay(isize group) { return this.ways[this.groups.recordsOf(group: group)[0]]; }
+
+    // `group`'s geometry's bounding box as it is at this render, `box` at its bounds' `version`: read again where the
+    // group is new or the geometry's bounds moved, and each of its instances' own box made again from it. The renderer
+    // hands it each group's as it gathers a scene's draws, so a view tests what the geometry is now.
+    unsafe fn void boundsFrom(isize group, uint32 version, Optional<Box3> box) {
+        if (!this.unread[group] && this.boundsAt[group] == version) { return; }
+        this.unread[group] = false;
+        this.boundsAt[group] = version;
+        this.groupBoxes[group] = shapeOf(box: box);
+        isize size = this.groupSize(group: group);
+        for (isize i = 0; i < size; i = i + 1) { this.rebox(slot: this.groups.recordsOf(group: group)[i]); }
     }
 
-    // The draws a view shows of `drawn`, the instances a render gathered, each by its place in that list: `inSight()`
-    // after it, their records' numbers in that order in `into`, and how many it left out. An instance is left out where its box is wholly outside one of the view's
-    // planes (kyoten's rendering.md § Decided, 2026-12-28, the owner's entry on what a view tests):
+    // The instances a view shows of `drawn`, the groups a render gathered, in `into`: their records' numbers, a run of
+    // them for each group with any, named by its place in `drawn`. How many it left out. An instance is left out where
+    // its box is wholly outside one of the view's planes (kyoten's rendering.md § Decided, 2026-12-28, the owner's entry
+    // on what a view tests):
     // - the planes are `viewProjection`'s, a camera's in `cell`: its four sides, its near plane, and its far plane where
     //   it has one, depth being reversed, so nearer than near is z above w and farther than far is z below 0;
     // - the box is the one lined up with its cell's axes, kept for each instance, moved to the camera's cell, as
@@ -617,9 +669,8 @@ type resource FlatRenderScene {
     //   having lost an infinity to rounding, so the sum below is never below 0, a comparison with no number being false.
     // The geometry's own box turned by the matrix, tested after it on those that cross a plane, was measured and left
     // out (rendering.md's built entry): on 100,000 long boxes it left out 101 more and cost more than their draws.
-    unsafe fn int32 inView(const ref F32Mat4 viewProjection, Cell cell, const ref DynamicArray<uint32> drawn, ref ShownList into) {
-        this.sight.clear();
-        into.begin(most: drawn.length());
+    unsafe fn int32 inView(const ref F32Mat4 viewProjection, Cell cell, const ref DynamicArray<isize> drawn, ref ShownList into) {
+        into.begin();
         DynamicArray<ViewPlane> planes = DynamicArray.empty();
         planes.add(item: planeOf(m: viewProjection, r: 3, q: 0, sign: 1.0));    // left: w + x
         planes.add(item: planeOf(m: viewProjection, r: 3, q: 0, sign: -1.0));   // right: w - x
@@ -628,41 +679,48 @@ type resource FlatRenderScene {
         planes.add(item: planeOf(m: viewProjection, r: 3, q: 2, sign: -1.0));   // near: w - z
         // far: z, whose row with an infinite far plane is (0, 0, 0, near), which no point is outside
         planes.add(item: planeOf(m: viewProjection, r: 2, q: -1, sign: 0.0));
-        float64 cellEdge = cast<float64>(this.edge);
         int32 left = 0;
-        for (isize i = 0; i < drawn.length(); i = i + 1) {
-            isize slot = cast<isize>(drawn[i]);
-            SlotBox box = this.boxes[slot];
-            if (!box.tested) { this.sight.add(item: i); into.add(record: drawn[i]); continue; }
-            // from the instance's cell to the camera's
-            Cell at = this.cells[slot];
-            float64 ox = 0.0;
-            float64 oy = 0.0;
-            float64 oz = 0.0;
-            if (!at.equals(other: cell)) {
-                ox = cast<float64>(cast<int64>(at.x) - cast<int64>(cell.x)) * cellEdge;
-                oy = cast<float64>(cast<int64>(at.y) - cast<int64>(cell.y)) * cellEdge;
-                oz = cast<float64>(cast<int64>(at.z) - cast<int64>(cell.z)) * cellEdge;
+        for (isize d = 0; d < drawn.length(); d = d + 1) {
+            isize from = into.length();
+            borrow this.groups.recordsOf(group: drawn[d]) as records {
+                into.room(more: records.length());
+                for (isize i = 0; i < records.length(); i = i + 1) {
+                    if (this.outside(slot: records[i], cell: cell, planes: planes)) { left = left + 1; } else { into.add(record: records[i]); }
+                }
             }
-            float64 cx = cast<float64>(box.center.x) + ox;
-            float64 cy = cast<float64>(box.center.y) + oy;
-            float64 cz = cast<float64>(box.center.z) + oz;
-            float64 ex = cast<float64>(box.extent.x);
-            float64 ey = cast<float64>(box.extent.y);
-            float64 ez = cast<float64>(box.extent.z);
-            bool gone = false;
-            for (isize p = 0; p < planes.length(); p = p + 1) {
-                ViewPlane plane = planes[p];
-                float64 middle = plane.x * cx + plane.y * cy + plane.z * cz + plane.d;
-                float64 reach = plane.ax * ex + plane.ay * ey + plane.az * ez;
-                if (middle + reach < 0.0) { gone = true; break; }
-            }
-            if (gone) { left = left + 1; } else { this.sight.add(item: i); into.add(record: drawn[i]); }
+            into.endRun(draw: d, from: from);
         }
         return left;
     }
-    // The draws the last `inView` kept, each by its place in the list it was given.
-    const fn const ref DynamicArray<isize> inSight() { return this.sight; }
+    // Whether the instance in `slot` is wholly outside one of `planes`, a view's from `cell`.
+    const fn bool outside(isize slot, Cell cell, const ref DynamicArray<ViewPlane> planes) {
+        SlotBox box = this.boxes[slot];
+        if (!box.tested) { return false; }
+        // from the instance's cell to the camera's
+        Cell at = this.cells[slot];
+        float64 ox = 0.0;
+        float64 oy = 0.0;
+        float64 oz = 0.0;
+        if (!at.equals(other: cell)) {
+            float64 cellEdge = cast<float64>(this.edge);
+            ox = cast<float64>(cast<int64>(at.x) - cast<int64>(cell.x)) * cellEdge;
+            oy = cast<float64>(cast<int64>(at.y) - cast<int64>(cell.y)) * cellEdge;
+            oz = cast<float64>(cast<int64>(at.z) - cast<int64>(cell.z)) * cellEdge;
+        }
+        float64 cx = cast<float64>(box.center.x) + ox;
+        float64 cy = cast<float64>(box.center.y) + oy;
+        float64 cz = cast<float64>(box.center.z) + oz;
+        float64 ex = cast<float64>(box.extent.x);
+        float64 ey = cast<float64>(box.extent.y);
+        float64 ez = cast<float64>(box.extent.z);
+        for (isize p = 0; p < planes.length(); p = p + 1) {
+            ViewPlane plane = planes[p];
+            float64 middle = plane.x * cx + plane.y * cy + plane.z * cz + plane.d;
+            float64 reach = plane.ax * ex + plane.ay * ey + plane.az * ez;
+            if (middle + reach < 0.0) { return true; }
+        }
+        return false;
+    }
 
     unsafe fn void teleportAt(isize slot) {
         if (sameBits(a: this.befores[slot], b: this.worlds[slot])) { return; }
@@ -674,21 +732,26 @@ type resource FlatRenderScene {
             case Some(value: held): sameObject(a: copy held, b: copy geometry);
             case None: false;
         };
-        // another geometry's bounds are read at the next render
-        if (!same) { this.unread[slot] = true; }
+        if (same) { return; }
+        this.regroup(slot: slot);
         Optional<Shared<Geometry>> shape = Optional::Some(value: give geometry);
         this.geometries[slot] = give shape;
     }
-    fn void setMaterialAt(isize slot, Shared<Material> material) {
+    unsafe fn void setMaterialAt(isize slot, Shared<Material> material) {
         bool same = match (this.materials[slot]) {
             case Some(value: held): sameObject(a: copy held, b: copy material);
             case None: false;
         };
-        if (!same) { this.drawVersions[slot] = this.drawVersions[slot] + 1; }
+        if (same) { return; }
+        this.regroup(slot: slot);
         Optional<Shared<Material>> look = Optional::Some(value: give material);
         this.materials[slot] = give look;
     }
-    unsafe fn void setWayAt(isize slot, Optional<WhileCompiling> way) { this.ways[slot] = way; }
+    unsafe fn void setWayAt(isize slot, Optional<WhileCompiling> way) {
+        if (wayNumber(way: this.ways[slot]) == wayNumber(way: way)) { return; }
+        this.regroup(slot: slot);
+        this.ways[slot] = way;
+    }
     unsafe fn void setCullAt(isize slot, bool on) {
         if (this.culls[slot] == on) { return; }
         this.culls[slot] = on;
@@ -698,10 +761,6 @@ type resource FlatRenderScene {
     const fn F32Mat4 worldAt(isize slot) { return this.worlds[slot]; }
     const fn F32Mat4 previousAt(isize slot) { return this.befores[slot]; }
     const fn Cell cellAt(isize slot) { return this.cells[slot]; }
-    const fn isize slots() { return this.worlds.length(); }
-    const fn uint64 drawVersionAt(isize slot) { return this.drawVersions[slot]; }
-    // Whether the instance in `slot` is mirrored, as its record's flag says.
-    const fn bool mirroredAt(isize slot) { return this.flips[slot]; }
     // The way of the instance in `slot` while its pipelines compile: its own, or `None`, the renderer's.
     const fn Optional<WhileCompiling> wayAt(isize slot) { return this.ways[slot]; }
     const fn bool cullAt(isize slot) { return this.culls[slot]; }

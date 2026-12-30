@@ -17,7 +17,7 @@ import {
     gpu::Device, gpu::Queue,
     graphics::Renderer, graphics::RenderInfo, graphics::RenderTarget, graphics::Scene, graphics::Group, graphics::Mesh,
     graphics::InstancedMesh, graphics::PerspectiveCamera, graphics::ToneMapping, graphics::Geometry, graphics::Material,
-    graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::View, graphics::WhileCompiling, graphics::PixelRead,
+    graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::View, graphics::WhileCompiling, graphics::PixelRead, graphics::CompileRequest, graphics::CompileStatus,
     gpuResolved, Verdicts, FramePair, Dice, moveTo, mirrorX, lookOf, shapeOf, viewOf, newTarget,
 };
 export { InstancedMeshRun, instancedMeshCases };
@@ -92,6 +92,7 @@ type resource InstancedMeshRun {
     Renderer renderer;
     Shared<PerspectiveCamera> lens;
     DynamicArray<FramePair> pairs;
+    Optional<CompileRequest> warming = Optional::None;
 
     public unsafe ctor make(Device device, Queue queue) {
         this.found = Verdicts.make();
@@ -345,9 +346,24 @@ type resource InstancedMeshRun {
         this.found.add(name: "instanced mesh: through ${ROUNDS} rounds of random changes, the draws, triangles and instances left out of the same placed one by one", why: give held);
     }
 
+    // The renderer's scatter compiled, so `records` counts the records that changed: until it is, a render writes them
+    // whole. True once it is.
+    unsafe fn bool warmed() {
+        if (this.warming.isNone()) {
+            DynamicArray<Shared<View>> one = DynamicArray.empty();
+            one.add(item: viewOf(scene: new FlatRenderScene.make(cellSize: 1.0), world: F32Mat4.identity()));
+            this.warming = Optional::Some(value: this.renderer.compileViews(views: ref one));
+        }
+        return match (this.warming) {
+            case Some(value: r): match (r.poll()) { case Ready: true; case Pending: this.began.elapsed().asMillis() > SETTLE_MS; };
+            case None: false;
+        };
+    }
+
     // One tick's step: true once every case has run.
     public unsafe fn bool step() {
         if (this.stage == 0) {
+            if (!this.warmed()) { return false; }
             this.changeCases();
             this.ownCases();
             this.treeCases();

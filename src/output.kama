@@ -13,8 +13,9 @@ export { ToneMapping, outputWgsl, readsTable };
 // - `BlenderAgX`, the default: Blender's AgX view as Blender shows it on an sRGB display, its table made by the renderer
 //   (agx.kama) and sampled tetrahedrally, as OpenColorIO samples Blender's;
 // - `AgX`: three.js r187's AgX (`ToneMappingFunctions.js`, from Filament), which three.js programs know by the name;
+// - `Neutral`: Khronos's PBR Neutral, which shows a colour as it is painted and compresses its highlights alone;
 // - `None`: the scene as it is, each channel clamped to 0 to 1 by the target, as three.js's `NoToneMapping`.
-type enum ToneMapping { None, AgX, BlenderAgX }
+type enum ToneMapping { None, AgX, BlenderAgX, Neutral }
 
 // Whether the curve reads Blender's table, so its pass binds it.
 fn bool readsTable(ToneMapping curve) { return curve == ToneMapping::BlenderAgX; }
@@ -91,6 +92,23 @@ fn string blenderAgx() {
         + "}\n";
 }
 
+// Khronos's PBR Neutral (KhronosGroup/ToneMapping's `pbrNeutral.glsl`): the 4 % a surface reflects head on taken off,
+// so a painted colour comes out as painted, then what is brighter than 0.76 brought under 1, whiter the brighter it is.
+fn string pbrNeutral() {
+    return "fn pbrNeutral(colour: vec3f) -> vec3f {\n"
+        + "  const start = 0.8 - 0.04;\n"
+        + "  const desaturation = 0.15;\n"
+        + "  let least = min(colour.r, min(colour.g, colour.b));\n"
+        + "  let c = colour - select(0.04, least - 6.25 * least * least, least < 0.08);\n"
+        + "  let peak = max(c.r, max(c.g, c.b));\n"
+        + "  if (peak < start) { return c; }\n"
+        + "  const d = 1.0 - start;\n"
+        + "  let shown = 1.0 - d * d / (peak + d - start);\n"
+        + "  let whiter = 1.0 - 1.0 / (desaturation * (peak - shown) + 1.0);\n"
+        + "  return mix(c * (shown / peak), vec3f(shown), whiter);\n"
+        + "}\n";
+}
+
 // The output pass's WGSL for `curve`. It writes a view's rectangle of what it draws into, its scissor, each
 // texel read from the view's scene at the texel less the rectangle's corner, `place.origin` (kyoten's rendering.md §
 // Decided, 2026-12-03, GFX-21's part 2, its fourth question): the corner is 0 for a view over its whole target, whose
@@ -103,18 +121,17 @@ fn string outputWgsl(ToneMapping curve, bool blended, bool clamped) {
         case None: "";
         case AgX: r187Agx();
         case BlenderAgX: blenderAgx();
+        case Neutral: pbrNeutral();
     };
-    string mapped = match (curve) {
-        case None: "  return vec4f(scene.rgb, scene.a);\n";
-        case AgX: "  return vec4f(agx(scene.rgb), scene.a);\n";
-        case BlenderAgX: "  return vec4f(blenderAgx(scene.rgb), scene.a);\n";
+    // The curve applied to `colour`, the scene's own or, blended, over its alpha.
+    string curved = match (curve) {
+        case None: "colour";
+        case AgX: "agx(colour)";
+        case BlenderAgX: "blenderAgx(colour)";
+        case Neutral: "pbrNeutral(colour)";
     };
+    string mapped = "  let colour = scene.rgb;\n  return vec4f(" + curved + ", scene.a);\n";
     if (blended) {
-        string curved = match (curve) {
-            case None: "colour";
-            case AgX: "agx(colour)";
-            case BlenderAgX: "blenderAgx(colour)";
-        };
         string shown = clamped ? "clamp(" + curved + ", vec3f(0.0), vec3f(1.0))" : copy curved;
         mapped = "  let colour = select(vec3f(0.0), scene.rgb / scene.a, scene.a > 0.0);\n"
             + "  return vec4f(" + shown + " * scene.a, scene.a);\n";

@@ -8,11 +8,12 @@
 // - **the table a renderer makes** holds Blender's entries within a half float's rounding (`blenderAgxTable()`), each
 //   below copied from Blender's file;
 // - **`AgX`, three.js r187's,** shows each colour within a step of r187's formulas worked here in float64;
+// - **`Neutral`, Khronos's PBR Neutral,** shows each colour within a step of its formula worked here in float64;
 // - **`None`** shows each colour clamped and sRGB-encoded;
 // - **a camera drawing into a 16-bit float target ignores its tone mapping;**
-// - **the goldens** `tone-mapping-blender-agx`, `tone-mapping-agx` and `tone-mapping-none`: a box whose colour runs from
-//   red to blue across it and over about nine stops up it, through Blender's AgX, through r187's, and clamped with no
-//   curve (step 4 of part 6, one golden per method). r187's needs DXC natively, as Firefox
+// - **the goldens** `tone-mapping-blender-agx`, `tone-mapping-agx`, `tone-mapping-neutral` and `tone-mapping-none`: a box
+//   whose colour runs from red to blue across it and over about nine stops up it, through Blender's AgX, through r187's,
+//   through Neutral, and clamped with no curve (step 4 of part 6, one golden per method). r187's needs DXC natively, as Firefox
 //   compiles with it: under FXC, WARP's two legs round 2 of its 2,048 texels a step apart (kyoten's rendering.md §
 //   Decided, DXC).
 
@@ -136,6 +137,20 @@ fn Lin agxR187(Lin c) {
     Lin back = byColumns(a: 1.6605, b: -0.1246, c: -0.0182, d: -0.5876, e: 1.1329, f: -0.1006, g: -0.0728, h: -0.0083, i: 1.1187, v: linear2020);
     return Lin.of(r: unit(v: back.r), g: unit(v: back.g), b: unit(v: back.b));
 }
+// ---- Khronos's PBR Neutral, worked in float64 (KhronosGroup/ToneMapping's pbrNeutral.glsl)
+fn float64 lesser(float64 a, float64 b) { return a < b ? a : b; }
+fn float64 greater(float64 a, float64 b) { return a > b ? a : b; }
+fn Lin neutral(Lin c) {
+    float64 x = lesser(a: c.r, b: lesser(a: c.g, b: c.b));
+    float64 off = x < 0.08 ? x - 6.25 * x * x : 0.04;
+    float64 r = c.r - off; float64 g = c.g - off; float64 b = c.b - off;
+    float64 peak = greater(a: r, b: greater(a: g, b: b));
+    if (peak < 0.76) { return Lin.of(r: r, g: g, b: b); }
+    float64 top = 1.0 - 0.24 * 0.24 / (peak + 0.24 - 0.76);
+    float64 white = 1.0 - 1.0 / (0.15 * (peak - top) + 1.0);
+    float64 scale = top / peak * (1.0 - white);
+    return Lin.of(r: r * scale + top * white, g: g * scale + top * white, b: b * scale + top * white);
+}
 // sRGB's curve to 8 bits of a linear value from 0 to 1.
 fn int32 shown(float64 linear) {
     float64 c = unit(v: linear);
@@ -189,7 +204,7 @@ comptime uint32 RAMP_HIGH = 32;
 type enum Job { Swatch(isize index, ToneMapping curve), Ignored, Golden(ToneMapping curve) }
 
 fn string curveName(ToneMapping curve) {
-    return match (curve) { case None: "None"; case AgX: "AgX"; case BlenderAgX: "BlenderAgX"; };
+    return match (curve) { case None: "None"; case AgX: "AgX"; case BlenderAgX: "BlenderAgX"; case Neutral: "Neutral"; };
 }
 
 type resource ToneMapRun {
@@ -210,6 +225,7 @@ type resource ToneMapRun {
     // What each curve's swatches said: one verdict a curve, every swatch that missed named in it.
     string blenderWhy = "";
     string r187Why = "";
+    string neutralWhy = "";
     string noneWhy = "";
     string ignoredWhy = "";
     DynamicArray<uint8> frame = DynamicArray.empty();
@@ -225,11 +241,13 @@ type resource ToneMapRun {
         for (isize i = 0; i < this.colours.length(); i = i + 1) {
             this.jobs.add(item: Job::Swatch(index: i, curve: ToneMapping::BlenderAgX));
             this.jobs.add(item: Job::Swatch(index: i, curve: ToneMapping::AgX));
+            this.jobs.add(item: Job::Swatch(index: i, curve: ToneMapping::Neutral));
             this.jobs.add(item: Job::Swatch(index: i, curve: ToneMapping::None));
         }
         this.jobs.add(item: Job::Ignored);
         this.jobs.add(item: Job::Golden(curve: ToneMapping::BlenderAgX));
         this.jobs.add(item: Job::Golden(curve: ToneMapping::AgX));
+        this.jobs.add(item: Job::Golden(curve: ToneMapping::Neutral));
         this.jobs.add(item: Job::Golden(curve: ToneMapping::None));
     }
 
@@ -328,6 +346,10 @@ type resource ToneMapRun {
                     Lin want = agxR187(c: Lin.of(r: cast<float64>(w.r), g: cast<float64>(w.g), b: cast<float64>(w.b)));
                     wr = shown(linear: want.r); wg = shown(linear: want.g); wb = shown(linear: want.b);
                 }
+                if (c == ToneMapping::Neutral) {
+                    Lin want = neutral(c: Lin.of(r: cast<float64>(w.r), g: cast<float64>(w.g), b: cast<float64>(w.b)));
+                    wr = shown(linear: want.r); wg = shown(linear: want.g); wb = shown(linear: want.b);
+                }
                 if (c == ToneMapping::None) {
                     wr = shown(linear: cast<float64>(w.r)); wg = shown(linear: cast<float64>(w.g)); wb = shown(linear: cast<float64>(w.b));
                 }
@@ -335,6 +357,7 @@ type resource ToneMapRun {
                     string miss = "swatch ${i} shows ${r} ${g} ${b}, not ${wr} ${wg} ${wb}; ";
                     if (c == ToneMapping::BlenderAgX) { this.blenderWhy = this.blenderWhy + miss; }
                     if (c == ToneMapping::AgX) { this.r187Why = this.r187Why + miss; }
+                    if (c == ToneMapping::Neutral) { this.neutralWhy = this.neutralWhy + miss; }
                     if (c == ToneMapping::None) { this.noneWhy = this.noneWhy + miss; }
                 }
             }
@@ -345,8 +368,12 @@ type resource ToneMapRun {
                     + halfWithin(got: img.samples16()[at + 1], want: cast<float64>(w.g), what: "green");
             }
             case Golden(curve: c): {
-                string test = c == ToneMapping::BlenderAgX ? "tone-mapping-blender-agx"
-                            : (c == ToneMapping::AgX ? "tone-mapping-agx" : "tone-mapping-none");
+                string test = match (c) {
+                    case BlenderAgX: "tone-mapping-blender-agx";
+                    case AgX: "tone-mapping-agx";
+                    case Neutral: "tone-mapping-neutral";
+                    case None: "tone-mapping-none";
+                };
                 this.frame = DynamicArray.empty();
                 borrow img.samples8() as px {
                     for (isize k = 0; k < px.length(); k = k + 1) { this.frame.add(item: px[k]); }
@@ -382,6 +409,7 @@ type resource ToneMapRun {
         this.found.add(name: "BlenderAgX, the default, shows each swatch as Blender 5.3 shows it on an sRGB display, within a step",
                        why: copy this.blenderWhy);
         this.found.add(name: "AgX shows each swatch within a step of three.js r187's AgX worked in float64", why: copy this.r187Why);
+        this.found.add(name: "Neutral shows each swatch within a step of Khronos's PBR Neutral worked in float64", why: copy this.neutralWhy);
         this.found.add(name: "None shows each swatch clamped and sRGB-encoded", why: copy this.noneWhy);
         this.found.add(name: "a camera drawing into a 16-bit float target ignores its tone mapping: the scene, linear", why: copy this.ignoredWhy);
         this.renderer = Optional::None;

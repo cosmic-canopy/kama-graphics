@@ -1479,6 +1479,10 @@ WGSL's reserved words beyond its keywords are refused by the GPU's own compile, 
     rounding. Interpolating, rather than computing the formulas at each texel, is what Blender shows: between entries the
     two part by up to 22 steps on saturated colours with a channel near zero;
   - **`AgX`:** three.js r187's (`agxToneMapping`, from Filament), its exposure the scene's;
+  - **`Neutral`:** Khronos's PBR Neutral, which shows a colour as it is painted: the 4 % a surface reflects head on is
+    taken off, what is under 0.76 is then left as it is, and what is brighter is brought under 1, whiter the brighter it
+    is. A pale surface in strong light goes white sooner than under Blender's AgX, and a strong colour keeps its strength
+    longer;
   - **`None`:** the scene as it is, each channel clamped, as three.js's `NoToneMapping`.
 
 ## Reading a target back
@@ -2740,11 +2744,11 @@ Firefox's WebGPU does.
   - eighteen swatches, from black to 1,000, the primaries, skin, sky and gold, through each curve: `BlenderAgX` within a
     step of what Blender 5.3 shows, worked from its own table interpolated tetrahedrally (a blue, a deep cyan and a sea
     green sit between entries, where the formulas part from it by 10 to 22 steps); `AgX` within a step of r187's formulas
-    worked in float64; `None` clamped and sRGB-encoded;
+    worked in float64; `Neutral` within a step of Khronos's formula worked in float64; `None` clamped and sRGB-encoded;
   - a camera drawing into a 16-bit float target ignoring its tone mapping;
-  - `tone-mapping-blender-agx/<gpu>.png`, `tone-mapping-agx/<gpu>.png` and, since part 6's step 4,
-    `tone-mapping-none/<gpu>.png`: a box running red to blue across it and over
-    about nine stops up it, through Blender's AgX and through r187's. Natively on Windows the legs compile with DXC, as
+  - `tone-mapping-blender-agx/<gpu>.png`, `tone-mapping-agx/<gpu>.png`, `tone-mapping-neutral/<gpu>.png` and, since
+    part 6's step 4, `tone-mapping-none/<gpu>.png`: a box running red to blue across it and over about nine stops up
+    it, through Blender's AgX, r187's, Neutral, and clamped with no curve. Natively on Windows the legs compile with DXC, as
     Firefox does (`tools/legs.sh` puts `@kama/gpu`'s `dxcompiler.dll` on the PATH): under FXC, WARP's two legs round 2
     of r187's 2,048 texels a step apart (kyoten's rendering.md § Decided, DXC).
 

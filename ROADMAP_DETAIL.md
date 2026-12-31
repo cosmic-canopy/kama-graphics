@@ -112,17 +112,6 @@ model is held twice on the CPU and once on the GPU. A geometry keeps its arrays 
   first, and one drawn again on a second device draws nothing and says so once; kyoten's platform turns it off for a
   model's meshes.
 
-<a id="neutral"></a>
-## GFX-28: Khronos's PBR Neutral as a tone curve
-
-**What drives it:** the owner compared the FPS demo under five curves and keeps Neutral as a choice (kyoten's
-`docs/design/rendering.md` § Decided, 2026-12-30): Blender's AgX stays the default until there are more environments to
-judge by (kyoten's KYR-104).
-
-- **What it builds:** `ToneMapping::Neutral`, Khronos's `pbrNeutral.glsl` (KhronosGroup/ToneMapping, Apache-2.0), credited.
-- **Done:** each of the tone mapping test's swatches within a step of the formula worked in float64, its golden on WARP
-  and SwiftShader, and the cube's web code measured.
-
 <a id="viewer"></a>
 ## GFX-3: a product viewer
 

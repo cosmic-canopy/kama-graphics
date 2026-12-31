@@ -73,6 +73,12 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
 THE SOFTWARE.
 ```
 
+## Khronos's PBR Neutral
+
+`src/output.kama`'s `Neutral` is Khronos's PBR Neutral tone mapper, written in WGSL from its `PBR_Neutral/pbrNeutral.glsl`
+(<https://github.com/KhronosGroup/ToneMapping>), under the Apache License, Version 2.0, whose text is this package's
+`LICENSE-APACHE`: Copyright 2024 The Khronos Group, Inc. Changed here: it is WGSL, with names of the library's own.
+
 ## Blender's AgX: EaryChow's AgX, Troy Sobotka's AgX and colour-science
 
 `src/agx.kama` makes the table Blender 5.3 shows its AgX view through on an sRGB display (`AgX_Base_sRGB.cube`), from the

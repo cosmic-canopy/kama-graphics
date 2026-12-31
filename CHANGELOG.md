@@ -5,6 +5,9 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Added: `ToneMapping::Neutral`,** Khronos's PBR Neutral (GFX-28; kyoten's rendering.md § Decided, 2026-12-30): a camera
+  shows a colour as it is painted, and compresses its highlights alone. Blender's AgX stays the default. A program's own
+  `match` over `ToneMapping` needs an arm for it.
 - **Added: an image's file kept until it is drawn** (GFX-27; kyoten's rendering.md § Decided, 2026-12-30, question 61).
   `TextureSource.ofFile(file:, workers:)` takes a PNG's, a JPEG's or a KTX2's bytes, decoded for the first renderer that
   draws it, `file()` reading them back until then, and `GLTFLoader.decodeImages()` off makes every map of a file one,

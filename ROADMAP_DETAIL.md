@@ -61,7 +61,7 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
   (kyoten's rendering.md § Decided, 2026-12-28, that entry's built one). Automatic instancing, `InstancedMesh` and a
   colour for each instance are built (2026-12-29). What they left on the CPU was what moves, each record packed a byte
   at a time: a scene keeps its records as the GPU reads them since 2026-12-30, so nothing is packed (kyoten's
-  rendering.md § Decided, that entry).
+  rendering.md § Decided, that entry). GPU time per pass is built (2026-12-31).
 - **Questions for when it comes up:**
   - meshoptimizer's decoder as vendored C;
   - a flat scene past 699,050 records: they are bound whole, WebGPU's default `maxStorageBufferBindingSize`, 128 MiB,

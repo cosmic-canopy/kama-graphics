@@ -16,12 +16,16 @@
 //
 // A line a view: the draws issued, the instances left out and the triangles; `frame`, the CPU's milliseconds in
 // `renderViews`, the least of the frames timed and then the middle one; and natively `done`, until the GPU has finished
-// the frame too, since nothing else says what it took until @kama/gpu has timestamps (its GPU-6). A browser cannot wait
-// for its GPU, so a page leaves `done` out.
+// the frame too, which a page cannot wait for. Then `gpu`, what the GPU says the frame took (`Renderer.gpuTimes()`), and
+// of it the depth prepass and the shaded pass: the middle frame of those timed and then their mean, and never the least.
+// Chrome rounds a page's times to 100 microseconds unless it runs with `--enable-unsafe-webgpu`, where the mean alone says
+// anything of a shorter pass; and natively on Vulkan wgpu before 31 can read a pass as almost no time, which the middle
+// one leaves out and the mean does not. A line says `gpu` nothing where the adapter has no timestamps.
 //
-// `instances --count N` draws N of each instead of 10,000 and 100,000, `--frames N` times N frames instead of 40, and
-// `--scene <name>` draws one scene alone. Its exit status is 1 where it drew nothing it could time or the renderer
-// reported a misuse, which is all the gate holds: no time is a limit. Run it on a machine doing nothing else.
+// `instances --count N` draws N of each instead of 10,000 and 100,000, `--frames N` times N frames instead of 40,
+// `--scene <name>` draws one scene alone, and `--untimed yes` leaves the GPU's times out, for what asking costs. Its exit
+// status is 1 where it drew nothing it could time or the renderer reported a misuse, which is all the gate holds: no time
+// is a limit. Run it on a machine doing nothing else.
 
 import {
     core::println,
@@ -33,11 +37,11 @@ import {
     std::memory::Owned, std::memory::replace,
     std::time::Instant as Moment, std::time::monotonicNow,
     gpu::Instance as Gpu, gpu::AdapterOptions, gpu::AdapterRequest, gpu::AdapterStatus, gpu::AdapterInfo, gpu::PowerPreference,
-    gpu::DeviceOptions, gpu::Device, gpu::Queue, gpu::DeviceRequest, gpu::DeviceStatus, gpu::GpuError,
+    gpu::DeviceOptions, gpu::Feature, gpu::Device, gpu::Queue, gpu::DeviceRequest, gpu::DeviceStatus, gpu::GpuError,
     graphics::Color, graphics::Renderer, graphics::RendererErrors, graphics::RenderInfo, graphics::RenderTarget,
     graphics::ToneMapping, graphics::BoxGeometry, graphics::Geometry, graphics::Material, graphics::MeshBasicMaterial,
     graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::View, graphics::WhileCompiling,
-    graphics::Scene, graphics::InstancedMesh, graphics::PerspectiveCamera,
+    graphics::Scene, graphics::InstancedMesh, graphics::PerspectiveCamera, graphics::GpuTimes, graphics::GpuPass, graphics::GpuPassTime,
 };
 
 comptime isize WARM = 3;              // the frames drawn before any is timed
@@ -45,6 +49,7 @@ comptime isize APART_MOST = 10000;    // the most instances `apart` draws
 comptime isize SHAPES = 100;          // `mix`'s boxes...
 comptime isize LOOKS = 10;            // ...and its materials
 comptime int64 SETTLE_MS = 30000;     // the most it waits for the GPU
+comptime int64 LAST_MS = 2000;        // ...and for the times of a view's last frame
 
 // What follows `flag` in the program's arguments: "" when it is not given, `flag` itself when nothing follows it.
 unsafe fn string argumentAfter(const ref string flag) {
@@ -115,6 +120,23 @@ fn string inMs(int64 nanos) {
     int64 whole = hundredths / 100;
     int64 rest = hundredths % 100;
     return rest < 10 ? "${whole}.0${rest}" : "${whole}.${rest}";
+}
+
+// ...to three, for the GPU's: the middle of `values`, in order, and their mean.
+fn string middleAndMean(const ref DynamicArray<int64> values) {
+    isize n = values.length();
+    if (n == 0) { return "-"; }
+    int64 sum = 0;
+    for (isize i = 0; i < n; i = i + 1) { sum = sum + values[i]; }
+    string middle = inUs(nanos: values[n / 2]);
+    string mean = inUs(nanos: sum / cast<int64>(n));
+    return middle + "/" + mean;
+}
+fn string inUs(int64 nanos) {
+    int64 all = (nanos + 500) / 1000;
+    int64 whole = all / 1000;
+    int64 rest = all % 1000;
+    return "${whole}." + (rest < 10 ? "00" : rest < 100 ? "0" : "") + "${rest}";
 }
 
 // `values` in order, the least first.
@@ -256,6 +278,14 @@ type resource Bench implements App {
     DynamicArray<int64> cpu;
     DynamicArray<int64> done;
     DynamicArray<int64> placing;
+    bool untimed;                // the GPU's times are left out
+    DynamicArray<int64> onGpu;   // what the GPU says each frame took
+    DynamicArray<int64> depths;  // ...its depth prepass
+    DynamicArray<int64> scenes;  // ...and its shaded pass
+    uint64 firstTimed = 0;       // the first render timed of the view, by its number
+    uint64 lastRead = 0;         // the newest whose times were read
+    bool drawn = false;          // the view's frames are all drawn, its last one's times awaited
+    Moment drawnAt = monotonicNow();
     Optional<Gpu> gpu = Optional::None;
     Optional<AdapterRequest> adapterAsked = Optional::None;
     Optional<DeviceRequest> deviceAsked = Optional::None;
@@ -272,6 +302,10 @@ type resource Bench implements App {
         this.cpu = DynamicArray.empty();
         this.done = DynamicArray.empty();
         this.placing = DynamicArray.empty();
+        this.untimed = !argumentAfter(flag: "--untimed").isEmpty();
+        this.onGpu = DynamicArray.empty();
+        this.depths = DynamicArray.empty();
+        this.scenes = DynamicArray.empty();
     }
 
     unsafe fn void fail(string words) {
@@ -302,6 +336,8 @@ type resource Bench implements App {
                 string arch = info.architecture();
                 println(s: "instances: adapter '${name}' '${more}' '${arch}'");
                 DeviceOptions options = DeviceOptions.defaults();
+                if (a.features().has(feature: Feature::TimestampQuery)) { options.features = options.features.with(feature: Feature::TimestampQuery); }
+                else { println(s: "instances: the adapter has no timestamps, so no line says what the GPU took"); }
                 this.deviceAsked = Optional::Some(value: a.requestDevice(options: options));
                 this.stage = 1;
             }
@@ -317,6 +353,7 @@ type resource Bench implements App {
                 Renderer r = Renderer.withDevice(device: copy d, queue: give q);
                 r.whileCompilingMut() = WhileCompiling::Wait;
                 r.clearColorMut() = Color.fromHex(hex: 0x000000);
+                r.trackTimestampMut() = !this.untimed && r.supportsTimestamp();
                 this.renderer = Optional::Some(value: give r);
                 this.device = Optional::Some(value: give d);
                 this.stage = 2;
@@ -349,7 +386,29 @@ type resource Bench implements App {
         return false;
     }
 
+    // The newest frame's times, where they are of a frame timed and not read before.
+    unsafe fn void readTimes() {
+        Optional<GpuTimes> newest = match (this.renderer) { case Some(value: r): r.gpuTimes(); case None: Optional::None; };
+        match (newest) {
+            case Some(value: t): {
+                if (t.render() <= this.lastRead || t.render() < this.firstTimed) { return; }
+                this.lastRead = t.render();
+                this.onGpu.add(item: t.nanos());
+                for (isize i = 0; i < t.passes().length(); i = i + 1) {
+                    GpuPassTime p = t.passes()[i];
+                    match (p.pass) {
+                        case Depth: { this.depths.add(item: p.nanos); }
+                        case Scene: { this.scenes.add(item: p.nanos); }
+                        case _: { }
+                    };
+                }
+            }
+            case None: { }
+        };
+    }
+
     unsafe fn void frame() {
+        if (this.drawn) { this.lastTimes(); return; }
         if (this.crowd.isNone() && !this.nextCrowd()) { this.totals(); return; }
         Optional<Crowd> held = replace(place: this.crowd, with: Optional::None);
         Crowd c = match (give held) { case Some(value: v): give v; case None: { this.fail(words: "no scene to draw"); return; } };
@@ -366,9 +425,25 @@ type resource Bench implements App {
         int64 took = from.elapsed().asNanos();
         if (waitsForTheGpu()) { match (this.device) { case Some(value: d): { d.poll(wait: true); } case None: { } }; }
         int64 finished = from.elapsed().asNanos();
-        if (this.atFrame >= WARM) { this.cpu.add(item: took); this.done.add(item: finished); }
+        if (this.atFrame == WARM) { this.firstTimed = said.render; }
+        if (this.atFrame >= WARM) { this.cpu.add(item: took); this.done.add(item: finished); this.readTimes(); }
         this.atFrame = this.atFrame + 1;
-        if (this.atFrame < WARM + this.frames) { this.crowd = Optional::Some(value: give c); return; }
+        this.crowd = Optional::Some(value: give c);
+        if (this.atFrame < WARM + this.frames) { return; }
+        this.drawn = true;
+        this.drawnAt = monotonicNow();
+        this.lastTimes();
+    }
+
+    // The view's line, once its last frame's times are read, or will not come; then the next view.
+    unsafe fn void lastTimes() {
+        this.readTimes();
+        RenderInfo said = match (this.renderer) { case Some(value: r): r.info(); case None: { this.fail(words: "no renderer"); return; } };
+        bool timed = match (this.renderer) { case Some(value: r): r.trackTimestamp(); case None: false; };
+        if (timed && this.lastRead < said.render && this.drawnAt.elapsed().asMillis() < LAST_MS) { return; }
+        this.drawn = false;
+        Optional<Crowd> held = replace(place: this.crowd, with: Optional::None);
+        Crowd c = match (give held) { case Some(value: v): give v; case None: { this.fail(words: "no scene to draw"); return; } };
         this.line(c: c, said: said);
         this.atFrame = 0;
         this.atView = this.atView + 1;
@@ -381,6 +456,9 @@ type resource Bench implements App {
         inOrder(values: ref this.cpu);
         inOrder(values: ref this.done);
         inOrder(values: ref this.placing);
+        inOrder(values: ref this.onGpu);
+        inOrder(values: ref this.depths);
+        inOrder(values: ref this.scenes);
         isize middle = this.cpu.length() / 2;
         string name = nameOf(f: c.fieldOf());
         string seen = this.atView == 0 ? "all" : this.atView == 1 ? "a sixth" : "none";
@@ -389,11 +467,21 @@ type resource Bench implements App {
         text = text + inMs(nanos: this.cpu[0]) + "/" + inMs(nanos: this.cpu[middle]) + " ms";
         if (waitsForTheGpu()) { text = text + ", done " + inMs(nanos: this.done[0]) + "/" + inMs(nanos: this.done[middle]) + " ms"; }
         if (this.placing.length() > 0) { text = text + ", placing " + inMs(nanos: this.placing[0]) + "/" + inMs(nanos: this.placing[middle]) + " ms"; }
+        if (this.onGpu.length() > 0) {
+            string whole = middleAndMean(values: this.onGpu);
+            string depth = middleAndMean(values: this.depths);
+            string scene = middleAndMean(values: this.scenes);
+            isize read = this.onGpu.length();
+            text = text + ", gpu " + whole + " ms (depth " + depth + ", scene " + scene + ") of ${read} frames";
+        }
         println(s: give text);
         this.lines = this.lines + 1;
         this.cpu.clear();
         this.done.clear();
         this.placing.clear();
+        this.onGpu.clear();
+        this.depths.clear();
+        this.scenes.clear();
     }
 
     unsafe fn void totals() {

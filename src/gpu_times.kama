@@ -1,0 +1,288 @@
+// What a frame cost the GPU, pass by pass (kyoten's rendering.md § Decided, 2026-12-31, the owner's two answers): the
+// newest frame the GPU has finished, with its render's number, each of its passes in the order they ran. A program turns
+// it on with `Renderer.trackTimestampMut()` and reads it with `Renderer.gpuTimes()`.
+//
+// The GPU runs behind the program: a frame's times are written as it runs, resolved into a buffer by the frame's own last
+// commands, and mapped once it has finished, a number of frames later that nobody promises. So each frame timed is copied
+// into a buffer of its own, taken again once it was read, as PlayCanvas and Bevy do, and the newest one read is kept.
+
+import {
+    std::collections::DynamicArray, std::memory::replace,
+    gpu::Device, gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::BufferRead, gpu::ReadStatus,
+    gpu::CommandEncoder, gpu::RenderPassDescriptor, gpu::ComputePassDescriptor,
+    gpu::QuerySet, gpu::QuerySetDescriptor, gpu::QueryType, gpu::PassTimestampWrites,
+    MemoryKind, MemoryUse, GpuMemory,
+};
+export { GpuPass, GpuPassTime, GpuTimes, PassTimer, turnOff };
+
+// A pass of a frame. `Scatter`: a flat scene's changed records placed in its buffer by a compute pass. A view's own:
+// `Depth`, its depth prepass; `Scene`, its shaded pass; `Resolve`, the tone-mapped resolve; `Output`, its output pass. The
+// window's: `Window`, its frame filled where no view drew, and `WindowRead`, a window read's pass onto it. A later pass
+// joins the list, so a program's `match` on it has a `case _:`.
+@nonExhaustive
+type enum GpuPass { Scatter, Depth, Scene, Resolve, Output, Window, WindowRead }
+
+// One pass of a frame and what it took: `view`, the place of the view it drew in the list handed to `renderViews`, 0 for
+// `render(scene:, camera:)`'s one, and -1 for a pass that is no one view's; and its nanoseconds.
+@generate(of)
+type value GpuPassTime {
+    public GpuPass pass;
+    public int32 view;
+    public int64 nanos;
+}
+
+// Whether a query holds a time: 0 is one never written since its set was made, as Metal leaves a pass with nothing in it,
+// and every bit set is Metal's `MTLCounterErrorValue`, a sample it could not take. The third way a pass goes unwritten,
+// its set used again and both its queries still holding the frame before's, `fromTicks` finds.
+fn bool written(uint64 tick) { return tick != 0 && tick != 0xffffffffffffffff; }
+
+// ...and the most an int64 holds for more: a time is whatever the GPU wrote, and none may end the program.
+fn int64 whole(uint64 nanos) {
+    Optional<int64> fits = try cast<int64>(nanos);
+    return match (fits) { case Some(value: n): n; case None: 9223372036854775807; };
+}
+
+// A frame's times.
+type resource GpuTimes implements Copyable<This>(bare: copy) {
+    uint64 number;
+    int64 span = 0;
+    DynamicArray<GpuPassTime> list;
+
+    // Render `render`'s, from what its passes wrote: `passes`, in the order they ran, their `nanos` still to be said;
+    // `ticks`, the nanoseconds each began and ended at, two a pass; and `before`, what the same queries held after the
+    // frame timed before it. A program "must handle arbitrary timestamp results" (WebGPU's § Timestamp Query), so a pass
+    // that ends before it began took 0, and one that wrote no time took 0 and is no part of the frame's (`written`).
+    public ctor fromTicks(uint64 render, DynamicArray<GpuPassTime> passes, const ref DynamicArray<uint64> ticks, const ref DynamicArray<uint64> before) {
+        this.number = render;
+        this.list = give passes;
+        bool any = false;
+        uint64 first = 0;
+        uint64 last = 0;
+        for (isize i = 0; i < this.list.length(); i = i + 1) {
+            isize at = i * 2;
+            this.list[i].nanos = 0;
+            if (at + 1 >= ticks.length()) { continue; }
+            uint64 from = ticks[at];
+            uint64 to = ticks[at + 1];
+            bool kept = at + 1 < before.length() && before[at] == from && before[at + 1] == to;
+            if (kept || !written(tick: from) || !written(tick: to)) { continue; }
+            if (to > from) { this.list[i].nanos = whole(nanos: to - from); }
+            uint64 low = to > from ? from : to;
+            uint64 high = to > from ? to : from;
+            if (!any || low < first) { first = low; }
+            if (!any || high > last) { last = high; }
+            any = true;
+        }
+        this.span = whole(nanos: last - first);
+    }
+    public ctor copy(ref GpuTimes source) {
+        this.number = source.number;
+        this.span = source.span;
+        this.list = copy source.list;
+    }
+
+    // The render it is of, as `info().render` numbers them.
+    public const fn uint64 render() { return this.number; }
+    // What the frame took, in nanoseconds: from its first pass's beginning to its last one's end. Never the passes' sum,
+    // which passes that overlap, as a phone's or a Mac's GPU runs them, would count twice.
+    public const fn int64 nanos() { return this.span; }
+    // Its passes, in the order they ran.
+    public const fn const ref DynamicArray<GpuPassTime> passes() { return this.list; }
+}
+
+// The passes a set of queries times, two queries each: its results are 512 bytes, a multiple of the 256 each set's must
+// begin at in the buffer they are resolved into. Small, since natively making a set writes each of its queries once: about
+// 2 ms for 64, and 100 ms for the 4,096 WebGPU allows. A frame of more passes takes more sets, kept for the next.
+comptime isize PASSES = 32;
+comptime uint64 SET_BYTES = 512;
+
+// A buffer a frame's times are read back through, and counted.
+type resource TimesBuffer {
+    Buffer buffer;
+    MemoryUse counted;
+    uint64 bytes;
+
+    friend PassTimer[buffer, bytes, make];
+
+    ctor make(Buffer buffer, MemoryUse counted, uint64 bytes) {
+        this.buffer = give buffer;
+        this.counted = give counted;
+        this.bytes = bytes;
+    }
+}
+
+// A frame's times on their way: its map under way, let go before its buffer is.
+type resource TimesRead {
+    BufferRead read;
+    TimesBuffer from;
+    uint64 render;
+    DynamicArray<GpuPassTime> passes;
+
+    friend PassTimer[read, from, render, passes, make, over];
+
+    ctor make(BufferRead read, TimesBuffer from, uint64 render, DynamicArray<GpuPassTime> passes) {
+        this.read = give read;
+        this.from = give from;
+        this.render = render;
+        this.passes = give passes;
+    }
+
+    // It is read: its buffer, unmapped, for another frame.
+    give fn TimesBuffer over() { return give this.from; }
+}
+
+// What times a renderer's frames: the sets its passes write, the buffer they are resolved into, those they are read back
+// through and the newest frame read. Nothing at all while it is off.
+type resource PassTimer {
+    bool can;                                          // its device has timestamps
+    bool on = false;                                   // the frame being recorded is timed
+    DynamicArray<QuerySet> sets;
+    DynamicArray<GpuPassTime> passes;                  // ...its passes so far
+    Optional<TimesBuffer> resolved = Optional::None;   // one for every frame, each resolving its own before it copies them out
+    Optional<TimesBuffer> filled = Optional::None;     // the frame being recorded's, its copy recorded and not yet submitted
+    DynamicArray<TimesRead> reads;                     // the frames on their way, the oldest first
+    DynamicArray<TimesBuffer> idle;                    // buffers read, for the next frames
+    DynamicArray<uint64> before;                       // what each query held after the last frame read
+    Optional<GpuTimes> newest = Optional::None;
+
+    friend turnOff[used];
+
+    public ctor make(bool can) {
+        this.can = can;
+        this.sets = DynamicArray.empty();
+        this.passes = DynamicArray.empty();
+        this.reads = DynamicArray.empty();
+        this.idle = DynamicArray.empty();
+        this.before = DynamicArray.empty();
+    }
+
+    public const fn bool able() { return this.can; }
+
+    // Time the frame about to be recorded.
+    public fn void begin() {
+        this.on = true;
+        this.passes.clear();
+    }
+
+    // Whether it holds anything, or would time a pass.
+    const fn bool used() { return this.on || this.sets.length() > 0; }
+    // The sets of queries it has made, for its case: a set is in no count of `memory()`.
+    public const fn isize setsMade() { return this.sets.length(); }
+
+    // Time the pass `described` begins, the frame's next, of the view at `view` in its list or of none, -1.
+    public unsafe fn void render(ref Device device, ref RenderPassDescriptor described, GpuPass pass, isize view) {
+        if (this.on) { described.timestampWrites(writes: this.next(device: ref device, pass: pass, view: view)); }
+    }
+    public unsafe fn void compute(ref Device device, ref ComputePassDescriptor described, GpuPass pass, isize view) {
+        if (this.on) { described.timestampWrites(writes: this.next(device: ref device, pass: pass, view: view)); }
+    }
+
+    unsafe fn PassTimestampWrites next(ref Device device, GpuPass pass, isize view) {
+        isize at = this.passes.length();
+        this.passes.add(item: GpuPassTime.of(pass: pass, view: cast<int32>(view), nanos: 0));
+        if (at / PASSES == this.sets.length()) {
+            QuerySetDescriptor described = QuerySetDescriptor.make(kind: QueryType::Timestamp, count: cast<uint32>(PASSES * 2));
+            described.label(text: "when a frame's passes began and ended");
+            this.sets.add(item: device.createQuerySet(descriptor: give described));
+        }
+        uint32 query = cast<uint32>(at % PASSES * 2);
+        return PassTimestampWrites.both(querySet: copy this.sets[at / PASSES], beginningOfPassWriteIndex: query, endOfPassWriteIndex: query + 1);
+    }
+
+    // The frame's last commands: its times resolved, then copied into a buffer of its own.
+    public unsafe fn void copyOut(ref Device device, ref CommandEncoder encoder, ref GpuMemory memory) {
+        isize count = this.passes.length();
+        if (count == 0) { return; }
+        isize used = (count + PASSES - 1) / PASSES;
+        uint64 bytes = cast<uint64>(used) * SET_BYTES;
+        bool fits = match (this.resolved) { case Some(value: r): r.bytes >= bytes; case None: false; };
+        if (!fits) {
+            this.resolved = Optional::Some(value: this.made(device: ref device, memory: ref memory, bytes: bytes, usage: BufferUsage::QueryResolve | BufferUsage::CopySrc));
+        }
+        TimesBuffer into = this.taken(device: ref device, memory: ref memory, bytes: bytes);
+        match (this.resolved) {
+            case Some(value: r): {
+                for (isize s = 0; s < used; s = s + 1) {
+                    isize left = count - s * PASSES;
+                    uint32 queries = cast<uint32>((left < PASSES ? left : PASSES) * 2);
+                    encoder.resolveQuerySet(querySet: this.sets[s], firstQuery: 0, queryCount: queries, destination: r.buffer, destinationOffset: cast<uint64>(s) * SET_BYTES);
+                }
+                encoder.copyBufferToBuffer(source: r.buffer, sourceOffset: 0, destination: into.buffer, destinationOffset: 0, size: bytes);
+            }
+            case None: { }
+        };
+        this.filled = Optional::Some(value: give into);
+    }
+
+    // The frame is submitted, as render `render`: its times are asked for.
+    public unsafe fn void submitted(uint64 render) {
+        Optional<TimesBuffer> taken = replace(place: ref this.filled, with: Optional::None);
+        match (give taken) {
+            case Some(value: from): {
+                BufferRead read = from.buffer.mapRead(offset: 0, size: cast<uint64>(this.passes.length()) * 16);
+                this.reads.add(item: TimesRead.make(read: give read, from: give from, render: render, passes: copy this.passes));
+            }
+            case None: { }
+        };
+    }
+
+    // Read each frame whose times have come, the oldest first, waiting for none.
+    public unsafe fn void settle(ref Device device) {
+        if (this.reads.length() == 0) { return; }
+        device.poll(wait: false);
+        while (this.reads.length() > 0) {
+            ReadStatus now = this.reads[0].read.poll();
+            bool came = false;
+            match (now) {
+                case Pending: { return; }
+                case Ready: { came = true; }
+                case Failed(error: e): { }   // a device lost: this frame has no times
+            };
+            TimesRead one = this.reads.remove(index: 0);
+            if (came) {
+                DynamicArray<uint64> ticks = ticksIn(bytes: one.read.bytes());
+                this.newest = Optional::Some(value: GpuTimes.fromTicks(render: one.render, passes: copy one.passes, ticks: ticks, before: this.before));
+                for (isize i = 0; i < ticks.length(); i = i + 1) {
+                    if (i < this.before.length()) { this.before[i] = ticks[i]; } else { this.before.add(item: ticks[i]); }
+                }
+            }
+            this.idle.add(item: give one.over());
+        }
+    }
+
+    // The newest frame read.
+    public const fn Optional<GpuTimes> latest() { return match (this.newest) { case Some(value: t): Optional::Some(value: copy t); case None: Optional::None; }; }
+
+    // A buffer of `bytes` or more to read a frame back through: one read already, those too small let go, or one made.
+    unsafe fn TimesBuffer taken(ref Device device, ref GpuMemory memory, uint64 bytes) {
+        while (this.idle.length() > 0) {
+            TimesBuffer one = this.idle.remove(index: this.idle.length() - 1);
+            if (one.bytes >= bytes) { return one; }
+        }
+        return this.made(device: ref device, memory: ref memory, bytes: bytes, usage: BufferUsage::MapRead | BufferUsage::CopyDst);
+    }
+
+    unsafe fn TimesBuffer made(ref Device device, ref GpuMemory memory, uint64 bytes, BufferUsage usage) {
+        BufferDescriptor described = BufferDescriptor.make(size: bytes, usage: usage);
+        described.label(text: "a frame's times");
+        Buffer buffer = device.createBuffer(descriptor: give described);
+        MemoryUse counted = memory.buffer(kind: MemoryKind::Readback, buffer: buffer);
+        return TimesBuffer.make(buffer: give buffer, counted: give counted, bytes: bytes);
+    }
+}
+
+// Time no more, and let all of it go: the newest frame, and those on their way, which never come back.
+unsafe fn void turnOff(ref PassTimer timer) {
+    if (timer.used()) { PassTimer gone = replace(place: ref timer, with: PassTimer.make(can: timer.able())); }
+}
+
+// Each of a buffer's times, a little-endian uint64.
+fn DynamicArray<uint64> ticksIn(DynamicArray<uint8> bytes) {
+    DynamicArray<uint64> ticks = DynamicArray.empty();
+    for (isize at = 0; at + 7 < bytes.length(); at = at + 8) {
+        uint64 one = 0;
+        for (isize b = 7; b >= 0; b = b - 1) { one = (one << 8) | cast<uint64>(bytes[at + b]); }
+        ticks.add(item: one);
+    }
+    return ticks;
+}

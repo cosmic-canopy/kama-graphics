@@ -253,7 +253,8 @@ a resource the program owns.
   for. **A compile asked before a renderer made with a window has its GPU is asked for by the first render that finds
   the GPU,** and is `Pending` until then, so a loading screen that renders while it polls is ready with no miss. On a
   renderer whose GPU never came it is `Ready` at once, having asked for nothing.
-- **`info()` says what the last render did,** as three.js's `renderer.info`: `calls` and `triangles`, every draw of the
+- **`info()` says what the last render did,** as three.js's `renderer.info`: `render`, its number, one more at each
+  render, 0 while the GPU has not answered, which a frame's GPU times are matched by (below); `calls` and `triangles`, every draw of the
   scene's instances the GPU was asked for, both passes' (as three.js counts a shadow pass's draws): the instances of one
   geometry and material in view are two calls, however many there are, and `triangles`, an `int64`, counts each one's;
   `objects` (the meshes and instances the scene holds a record for), `matrices` (the world matrices its walk made: 0
@@ -285,6 +286,33 @@ a resource the program owns.
     let go as its refusal is found.
   - What two renderers of one device both draw is uploaded once, and counted by the one that uploaded it.
   - r187's `indirectStorageAttributes` joins when the library makes one.
+- **`gpuTimes()` says what a frame cost the GPU, pass by pass** (`src/gpu_times.kama`; kyoten's rendering.md § Decided,
+  2026-12-31, the owner's two answers), once `trackTimestampMut()` is set, three.js's `trackTimestamp`, off by default
+  and set at any time. It is an `Optional<GpuTimes>`: the newest frame the GPU has finished, none until one has, some
+  frames behind `info()`, how many nobody promises. It waits for nothing and takes nothing away, so any number of
+  readers see it; a frame is skipped where a newer one finished before the read.
+  - **`render()` is that frame's number,** `info()`'s `render`, so a time is matched to the counts of its own frame.
+  - **`passes()` is each of its passes in the order they ran,** a `GpuPassTime` each: `pass`, a `GpuPass`; `view`, the
+    view's place in the list handed to `renderViews`, 0 for `render(scene:, camera:)`'s one, and -1 for a pass that is
+    no one view's; and `nanos`, its nanoseconds. The passes are `Scatter`, a flat scene's changed records placed; a
+    view's `Depth`, `Scene`, `Resolve` under the tone-mapped resolve, and `Output`; `Window`, the window filled where no
+    view drew; and `WindowRead`, a window read's pass onto the window. A `match` on it has a `case _:`, since later
+    passes join. `clear(target:)` is no render, and is not timed.
+  - **`nanos()` is the frame's,** from its first pass's beginning to its last one's end, never the passes' sum, which
+    passes that overlap would count twice.
+  - **A time is what the GPU wrote,** and WebGPU promises little of one: a pass that ends before it began took 0; one
+    that wrote no time took 0 and is no part of the frame's. In a player's Chrome each is rounded to 100
+    microseconds, so a shorter pass is read there over many frames (`--enable-unsafe-webgpu`, which the pinned Chrome for
+    Testing runs with, lifts that); and natively on Vulkan wgpu before 31 can read a pass as almost no time, so a
+    measurement takes the middle of many frames, never one alone or the least. A GPU with little to do lowers its
+    clock, so a frame held to a display's rate reads longer than the same one drawn flat out.
+  - **It costs what it uses:** nothing while it is off, no query and no buffer. On, two queries a pass, in sets of 64
+    made as a frame first needs them, and a buffer for each frame on its way, used again, in `memory()`'s
+    `readbackBuffers`. Turned off there is no time to read at once, all of it is let go, and a frame on its way never
+    comes back. No pixel changes.
+  - **`supportsTimestamp()` says whether its device can,** false until its GPU has answered: a renderer that asks for
+    its own GPU asks for timestamps wherever its adapter has them, and one made `withDevice` has them where its device
+    was given `Feature::TimestampQuery`. Turned on where it cannot, that is reported once (§ Misuse).
 - **A renderer makes three.js r187's DFG table once** (part 3's third part, question 2): `dfgTable()`, 16 x 16 texels of
   two half floats, a surface's specular scale and bias, written as they are into an RG16Float texture and read through a
   linear sampler that clamps to the edge, as r187's. Each frame binds them in group 0 (§ The compiler). The table is
@@ -387,6 +415,10 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
 - **A `LightInstance` placed with a matrix whose Z column is zero or not finite lights nothing** (§ The flat scene): its
   direction is the zero vector, and the renderer records the error, of kind `GraphicsErrorKind::Light`, at its next
   render, once until it is placed again.
+
+- **A renderer told to time its passes on a device given no timestamps times none** (§ The renderer), and draws every
+  frame as before, recorded once, of kind `GraphicsErrorKind::Device`, at the render that finds it, and again only once
+  it was turned off and on.
 
 ## Render targets
 
@@ -2469,9 +2501,10 @@ prints a line for each view.
 - **A line** gives the draws, the instances culled, the triangles and the misses; `frame`, the CPU's milliseconds in
   `renderViews`, the least and the middle one; and natively `done`, until the GPU has finished too, and for `moving`
   `placing`, its `place` calls. `node`'s are placed in `frame`, by its scene's walk. A page has no `done`, since a
-  browser cannot wait for its GPU.
+  browser cannot wait for its GPU. Then, on a page too, `gpu`, what the GPU says the frame took (§ The renderer,
+  `gpuTimes()`), and of it the depth prepass and the shaded pass, each the middle frame's and the frames' mean.
 - **`instances --count N`** draws N of each in place of 10,000 and 100,000, `--frames N` times N frames in place of 40,
-  and `--scene <name>` draws one scene alone. It exits 1 where it timed nothing or a misuse was reported.
+  `--scene <name>` draws one scene alone, and `--untimed yes` leaves the GPU's times out. It exits 1 where it timed nothing or a misuse was reported.
 - **The gate** builds it natively, debug and release, and runs it at 60 instances, held to every view timed and no
   misuse, and to no time.
 
@@ -3227,6 +3260,25 @@ Firefox's WebGPU does.
     `InstancedMesh`'s; and five drawn by the general form, the frame their own pipelines draw;
   - the draws: those with a colour one, those with none another; a colour set, set again to what it was, and taken away,
     each uploading its record alone or nothing; and one made in a coloured one's record.
+- **GPU time per pass, `gpu-timing:`** (`tests/src/gpu_times.kama`; kyoten's rendering.md § Decided, 2026-12-31). With no
+  GPU, a frame's times worked out from what its passes wrote: each pass's and the frame's; passes that overlap, that
+  come out of turn and that end before they begin; those that wrote no time, by a 0, by Metal's value for a sample it
+  could not take, or by holding the frame before's; and a time past what an `int64` holds. On each leg's GPU, on a
+  device given timestamps:
+  - off by default, no frame timed and no buffer held; on, the frame a render drew, by its number, its passes in order
+    under each way of anti-aliasing, over a 16-bit float target and with a record scattered; each view's under its place
+    in the list, two views drawn the other way round; 32 passes, as many as one set of queries holds, and 120; and the
+    sets used again;
+  - natively, each pass's time its own: of 40 views the one with the most to draw the longest, in the first set and in
+    the last; a pass whose times nobody wrote, as Metal leaves out an empty one, no part of its frame; and of three
+    frames finished the newest read;
+  - 200 boxes of 3,072 triangles longer than 10 of 12, over 12 frames of each; a second read the same; a render that
+    draws nothing leaving the last frame's; numbers that never go back; and the buffers used again;
+  - turned off, no time at once and nothing held, after a render with no pass to time too, a frame on its way never
+    coming back; the same frame byte for byte timed or not; and a renderer dropped with a frame on its way;
+  - on a device given none, one report each time it is turned on, no times, no query asked of it, and every draw made;
+  - and in the window, the renderer's own device asked for timestamps, and the window's fill and the read's pass timed.
+  An adapter with no timestamps runs those with no GPU and those on a device given none, and says so.
 - **GFX-21's third part, lights in a flat scene** (`tests/src/flatlights.kama`): with no GPU, a `LightInstance`'s
   defaults and what its writers hand back; on each leg's GPU, drawn through `renderViews(views:)`:
   - four boxes lit only by a flat scene's `LightInstance`s, each a program's own model showing what it reads (the lights'

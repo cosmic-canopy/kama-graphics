@@ -1,0 +1,849 @@
+// What a frame cost the GPU, pass by pass, `Renderer.gpuTimes()` (kyoten's rendering.md § Decided, 2026-12-31). With no
+// GPU: what a frame's times are, read from what its passes wrote, those WebGPU lets be odd among them. Then, a step a
+// tick, on a device of its own given timestamps, every pipeline made during its render:
+// - off by default, nothing timed and nothing held; on, the frame a render drew, by its number, each of its passes in the
+//   order it ran, under each way of anti-aliasing, into a 16-bit float target, and with a record scattered before them;
+// - each view's passes under its place in the list, whatever order the views are drawn in; and more passes than one set of
+//   queries holds, the sets kept, and each pass's time its own, wherever it is;
+// - more work takes longer; of several frames finished the newest is read; reading takes nothing away; a render that draws nothing leaves the last frame's;
+// - turned off there is no time at once, nothing is held, and a frame still on its way never comes back;
+// - the buffers a frame is read through are used again; no pixel is changed; and a renderer dropped with a frame on its way;
+// - and on the check's own device, which was given no timestamps, one report, no times, and the same frame.
+
+import {
+    core::println, std::collections::DynamicArray, std::memory::Shared, std::memory::replace,
+    std::math::F32Vec2, std::math::F32Vec3, std::math::F32Mat4, std::math::radians, std::time::Instant as Moment, std::time::monotonicNow,
+    gpu::Device, gpu::Queue, gpu::DeviceErrors, gpu::GpuError, gpu::RenderPassDescriptor,
+    gpu::ComputePassDescriptor, gpu::ComputePass, gpu::CommandEncoder, gpu::CommandBuffer,
+    graphics::Renderer, graphics::RenderInfo, graphics::RendererErrors, graphics::GraphicsErrorKind, graphics::RenderTarget, graphics::TargetFormat,
+    graphics::Antialiasing, graphics::ToneMapping, graphics::Color, graphics::BoxGeometry, graphics::Geometry, graphics::Material,
+    graphics::MeshBasicMaterial, graphics::FlatRenderScene, graphics::Instance, graphics::Cell, graphics::View, graphics::ViewRect,
+    graphics::MemoryInfo, graphics::PixelRead, graphics::PixelStatus, graphics::GpuTimes, graphics::GpuPass, graphics::GpuPassTime, graphics::PassTimer, graphics::MemoryCounts, graphics::GpuMemory,
+    gpuResolved, GpuOpen, Verdicts, sameFrame,
+};
+export { gpuTimesCases, GpuTimesRun, passNames };
+
+comptime int64 SETTLE_MS = 10000;
+comptime isize BOXES = 10;       // the small scene's boxes, one of them under the scatter's share
+comptime isize MANY = 40;        // the views of a frame of 120 passes, where a set of queries holds 32
+comptime isize FRAMES = 12;      // the frames of each scene whose times are added up
+comptime isize OWN = 5;          // the frames each pass's own time is the middle of
+comptime isize IDLE = 20;        // the ticks a time that must not come is waited for
+
+fn string passName(GpuPass p) {
+    return match (p) {
+        case Scatter: "scatter"; case Depth: "depth"; case Scene: "scene"; case Resolve: "resolve"; case Output: "output";
+        case Window: "window"; case WindowRead: "window read"; case _: "another";
+    };
+}
+
+// A frame's passes in order, each with its view: "depth 0, scene 0, output 0".
+fn string passNames(const ref GpuTimes times) {
+    string s = "";
+    for (isize i = 0; i < times.passes().length(); i = i + 1) {
+        GpuPassTime p = times.passes()[i];
+        string name = passName(p: p.pass);
+        s = s + (i == 0 ? "" : ", ") + name + " ${p.view}";
+    }
+    return s;
+}
+
+// ...and all of it: "7: depth 0 5, scene 0 10; 20".
+fn string wholeOf(const ref GpuTimes times) {
+    uint64 render = times.render();
+    string s = "${render}:";
+    for (isize i = 0; i < times.passes().length(); i = i + 1) {
+        GpuPassTime p = times.passes()[i];
+        string name = passName(p: p.pass);
+        s = s + (i == 0 ? " " : ", ") + name + " ${p.view} ${p.nanos}";
+    }
+    int64 all = times.nanos();
+    return s + "; ${all}";
+}
+
+fn string expect(const ref string got, const ref string want) { return got == want ? "" : "it says '" + got + "', not '" + want + "'"; }
+
+// Render 7's times, from `ticks`: a scatter, then a view's depth, scene and output, as many as `ticks` has two of; and
+// `before`, what the same queries held the frame before.
+fn string timedAfter(DynamicArray<uint64> before, DynamicArray<uint64> ticks) {
+    InlineArray<GpuPass>#(4) order = [GpuPass::Scatter, GpuPass::Depth, GpuPass::Scene, GpuPass::Output];
+    DynamicArray<GpuPassTime> passes = DynamicArray.empty();
+    for (isize i = 0; i < ticks.length() / 2; i = i + 1) { passes.add(item: GpuPassTime.of(pass: order[i], view: i == 0 ? -1 : 0, nanos: 99)); }
+    GpuTimes t = GpuTimes.fromTicks(render: 7, passes: give passes, ticks: ticks, before: before);
+    return wholeOf(times: t);
+}
+
+// ...of queries never used before.
+fn string fromTicks(DynamicArray<uint64> ticks) { return timedAfter(before: DynamicArray.empty(), ticks: give ticks); }
+
+fn DynamicArray<uint64> four(uint64 from, uint64 to, uint64 then, uint64 until) {
+    DynamicArray<uint64> ticks = DynamicArray.empty();
+    ticks.add(item: from); ticks.add(item: to); ticks.add(item: then); ticks.add(item: until);
+    return ticks;
+}
+// ...of two passes, each beginning and ending at these.
+fn string two(uint64 from, uint64 to, uint64 then, uint64 until) { return fromTicks(ticks: four(from: from, to: to, then: then, until: until)); }
+
+fn void gpuTimesCases(ref Verdicts found) {
+    DynamicArray<uint64> all = DynamicArray.empty();
+    InlineArray<uint64>#(8) eight = [1000, 1005, 1010, 1030, 1030, 1130, 1140, 1142];
+    for (isize i = 0; i < 8; i = i + 1) { all.add(item: eight[i]); }
+    found.add(name: "gpu-timing: each pass takes from its beginning to its end, and the frame from its first's beginning to its last's end",
+              why: expect(got: fromTicks(ticks: give all),
+                          want: "7: scatter -1 5, depth 0 20, scene 0 100, output 0 2; 142"));
+    found.add(name: "gpu-timing: passes that overlap are not counted twice: the frame is shorter than their sum",
+              why: expect(got: two(from: 1000, to: 1100, then: 1010, until: 1200), want: "7: scatter -1 100, depth 0 190; 200"));
+    found.add(name: "gpu-timing: a pass that ended first or began first out of turn is still within the frame",
+              why: expect(got: two(from: 1050, to: 1300, then: 1000, until: 1200), want: "7: scatter -1 250, depth 0 200; 300"));
+    found.add(name: "gpu-timing: a pass that ends before it began took 0, and both its times are within the frame",
+              why: expect(got: two(from: 1000, to: 1010, then: 1040, until: 1030), want: "7: scatter -1 10, depth 0 0; 40")
+                   + expect(got: two(from: 1040, to: 1030, then: 1050, until: 1060), want: "7: scatter -1 0, depth 0 10; 30"));
+    found.add(name: "gpu-timing: a pass that was never written took 0 and is no part of the frame, wherever it is",
+              why: expect(got: two(from: 0, to: 0, then: 1010, until: 1030), want: "7: scatter -1 0, depth 0 20; 20")
+                   + expect(got: two(from: 1010, to: 1030, then: 0, until: 0), want: "7: scatter -1 20, depth 0 0; 20"));
+    found.add(name: "gpu-timing: ...nor one with one of its two times never written",
+              why: expect(got: two(from: 0, to: 1500, then: 1010, until: 1030), want: "7: scatter -1 0, depth 0 20; 20")
+                   + expect(got: two(from: 1500, to: 0, then: 1010, until: 1030), want: "7: scatter -1 0, depth 0 20; 20"));
+    // Metal's `MTLCounterErrorValue`, "a sentinel value ... that indicates the entry's data is invalid": every bit of it set
+    found.add(name: "gpu-timing: ...nor one with a time of every bit set, a sample Metal could not take",
+              why: expect(got: two(from: 1000, to: 18446744073709551615, then: 1010, until: 1030), want: "7: scatter -1 0, depth 0 20; 20")
+                   + expect(got: two(from: 18446744073709551615, to: 1040, then: 1010, until: 1030), want: "7: scatter -1 0, depth 0 20; 20"));
+    // a set's queries are used again each frame, and one that is not written keeps what it held
+    found.add(name: "gpu-timing: ...nor one whose two times are the frame before's, its queries used again and not written",
+              why: expect(got: timedAfter(before: four(from: 500, to: 510, then: 510, until: 600), ticks: four(from: 500, to: 510, then: 1010, until: 1030)),
+                          want: "7: scatter -1 0, depth 0 20; 20")
+                   + expect(got: timedAfter(before: four(from: 500, to: 510, then: 510, until: 600), ticks: four(from: 1000, to: 1010, then: 510, until: 600)),
+                            want: "7: scatter -1 10, depth 0 0; 10"));
+    // a page's times are rounded, so two frames' may share one of a pass's times and not the other
+    found.add(name: "gpu-timing: a pass that shares one time with the frame before was written",
+              why: expect(got: timedAfter(before: four(from: 100, to: 100, then: 200, until: 300), ticks: four(from: 100, to: 200, then: 300, until: 300)),
+                          want: "7: scatter -1 100, depth 0 0; 200"));
+    found.add(name: "gpu-timing: a frame none of whose passes was written took 0",
+              why: expect(got: two(from: 0, to: 0, then: 0, until: 0), want: "7: scatter -1 0, depth 0 0; 0"));
+    DynamicArray<uint64> far = DynamicArray.empty();
+    far.add(item: 1); far.add(item: 18446744073709551614);
+    found.add(name: "gpu-timing: a time past every clock's ends no program: a pass, and a frame, of more nanoseconds than an int64 holds is the most it holds",
+              why: expect(got: fromTicks(ticks: give far), want: "7: scatter -1 9223372036854775807; 9223372036854775807"));
+    DynamicArray<GpuPassTime> passes = DynamicArray.empty();
+    passes.add(item: GpuPassTime.of(pass: GpuPass::Depth, view: 0, nanos: 0));
+    passes.add(item: GpuPassTime.of(pass: GpuPass::Scene, view: 0, nanos: 0));
+    DynamicArray<uint64> few = DynamicArray.empty();
+    few.add(item: 1000); few.add(item: 1010);
+    DynamicArray<uint64> none = DynamicArray.empty();
+    GpuTimes cut = GpuTimes.fromTicks(render: 8, passes: give passes, ticks: few, before: none);
+    found.add(name: "gpu-timing: a pass whose times were not handed over is one never written", why: expect(got: wholeOf(times: cut), want: "8: depth 0 10, scene 0 0; 10"));
+    GpuTimes again = copy cut;
+    found.add(name: "gpu-timing: a copy is the same frame's", why: expect(got: wholeOf(times: again), want: wholeOf(times: cut)));
+}
+
+fn F32Mat4 moveTo(float32 x, float32 y, float32 z) { return F32Mat4.translation(t: F32Vec3.of(x: x, y: y, z: z)); }
+
+// `count` boxes of `fine` segments a side in a row, before a camera at z = 9.
+unsafe fn DynamicArray<Instance> row(Shared<FlatRenderScene> scene, isize count, int32 fine) {
+    Shared<BoxGeometry> box = new BoxGeometry.withSegments(width: 0.5, height: 0.5, depth: 0.5, widthSegments: fine, heightSegments: fine, depthSegments: fine);
+    Shared<MeshBasicMaterial> look = new MeshBasicMaterial.make();
+    look.colorMut() = Color.fromHex(hex: 0x3366cc);
+    DynamicArray<Instance> all = DynamicArray.empty();
+    for (isize i = 0; i < count; i = i + 1) {
+        Instance made = Instance.make(scene: copy scene, geometry: copy box, material: copy look);
+        made.place(world: moveTo(x: cast<float32>(i % 10) * 0.7 - 3.2, y: 0.0, z: 0.0 - cast<float32>(i / 10) * 0.1), cell: Cell.origin());
+        all.add(item: give made);
+    }
+    return all;
+}
+
+unsafe fn Shared<View> viewOf(Shared<FlatRenderScene> scene, Shared<RenderTarget> target) {
+    Shared<View> v = new View.make(scene: give scene, fovRad: radians(deg: 50.0), near: 0.1, far: 100.0);
+    v.toneMappingMut() = ToneMapping::None;
+    v.targetMut() = Optional::Some(value: give target);
+    v.place(world: moveTo(x: 0.0, y: 0.0, z: 9.0), cell: Cell.origin());
+    return v;
+}
+
+unsafe fn Shared<RenderTarget> squareOf(uint32 edge) {
+    Shared<RenderTarget> t = new RenderTarget.make(width: edge, height: edge);
+    return t;
+}
+
+unsafe fn bool pollInto(ref Optional<PixelRead> read, ref DynamicArray<uint8> into, ref string why) {
+    PixelStatus s = match (read) { case Some(value: r): r.poll(); case None: PixelStatus::Failed(error: GpuError::Taken); };
+    bool done = true;
+    match (give s) {
+        case Ready(image: img): { borrow img.samples8() as px { for (isize i = 0; i < px.length(); i = i + 1) { into.add(item: px[i]); } } }
+        case Failed(error: e): { why = "a read failed: " + e.message(); }
+        case Pending: { done = false; }
+    };
+    return done;
+}
+
+// What `device` reported since it was last asked, "" for nothing.
+unsafe fn string errorsOf(ref Device device) {
+    DeviceErrors errors = device.takeErrors();
+    string words = "";
+    for (isize i = 0; i < errors.reports().length(); i = i + 1) { words = words + errors.reports()[i].message() + "; "; }
+    return words;
+}
+
+type resource GpuTimesRun {
+    int32 stage = 0;
+    isize ticks = 0;
+    isize round = 0;
+    Moment began = monotonicNow();
+    Verdicts found;
+    Device plain;             // the check's, given no timestamps
+    Queue plainQueue;
+    GpuOpen opening;
+    Optional<Device> timed = Optional::None;
+    Optional<Queue> timedQueue = Optional::None;
+    Optional<Renderer> renderer = Optional::None;
+    Optional<GpuTimes> got = Optional::None;   // the newest frame's, as last read
+    Shared<FlatRenderScene> small;
+    DynamicArray<Instance> boxes;
+    Shared<FlatRenderScene> heavy;
+    DynamicArray<Instance> crowd;
+    Shared<RenderTarget> into;
+    uint64 marked = 0;        // a render's number
+    MemoryInfo held = MemoryInfo.none();
+    isize behind = 0;         // the most buffers a frame at a time held
+    int64 light = 0;          // the small scene's nanoseconds, added up
+    int64 laden = 0;          // ...and the heavy one's
+    DynamicArray<int64> each;  // each pass's nanoseconds, a frame's after another's
+    Optional<PassTimer> alone = Optional::None;   // the timer driven with no renderer
+    Optional<PixelRead> reading = Optional::None;
+    DynamicArray<uint8> before;
+    DynamicArray<uint8> after;
+    string why = "";
+
+    public unsafe ctor make(string gpu, Device device, Queue queue) {
+        this.found = Verdicts.make();
+        this.plain = give device;
+        this.plainQueue = give queue;
+        this.opening = GpuOpen.timing(gpu: give gpu);
+        Shared<FlatRenderScene> few = new FlatRenderScene.make(cellSize: 64.0);
+        this.boxes = row(scene: copy few, count: BOXES, fine: 1);
+        this.small = give few;
+        Shared<FlatRenderScene> lots = new FlatRenderScene.make(cellSize: 64.0);
+        this.crowd = row(scene: copy lots, count: 200, fine: 16);
+        this.heavy = give lots;
+        this.into = squareOf(edge: 64);
+        this.before = DynamicArray.empty();
+        this.after = DynamicArray.empty();
+        this.each = DynamicArray.empty();
+    }
+
+    public fn ref Verdicts verdicts() { return this.found; }
+    // Whether this leg's adapter has timestamps, for the window's renderer, which asks for its own.
+    public const fn bool offered() { return this.opening.hasTimestamps(); }
+
+    unsafe fn void next(int32 to) { this.stage = to; this.ticks = 0; this.round = 0; this.began = monotonicNow(); }
+
+    unsafe fn RenderInfo draw(DynamicArray<Shared<View>> views) {
+        return match (this.renderer) {
+            case Some(value: r): { r.renderViews(views: ref views); := r.info(); }
+            case None: { panic(msg: "the run's renderer is made once its device is open"); }
+        };
+    }
+    unsafe fn RenderInfo drawOne(Shared<View> view) {
+        DynamicArray<Shared<View>> views = DynamicArray.empty();
+        views.add(item: give view);
+        return this.draw(views: give views);
+    }
+    // One view of the small scene, over the whole of the run's target.
+    unsafe fn RenderInfo drawSmall() { return this.drawOne(view: viewOf(scene: copy this.small, target: copy this.into)); }
+
+    unsafe fn void track(bool on) { match (this.renderer) { case Some(value: r): { r.trackTimestampMut() = on; } case None: { } }; }
+    unsafe fn MemoryInfo memoryNow() { return match (this.renderer) { case Some(value: r): r.memory(); case None: MemoryInfo.none(); }; }
+    unsafe fn uint64 lastRender() { return match (this.renderer) { case Some(value: r): r.info().render; case None: 0; }; }
+    unsafe fn void read() { this.got = match (this.renderer) { case Some(value: r): r.gpuTimes(); case None: Optional::None; }; }
+
+    // The number of the frame last read, 0 for none.
+    const fn uint64 gotRender() { return match (this.got) { case Some(value: t): t.render(); case None: 0; }; }
+    const fn string gotPasses() { return match (this.got) { case Some(value: t): passNames(times: t); case None: "none"; }; }
+    const fn int64 gotNanos() { return match (this.got) { case Some(value: t): t.nanos(); case None: 0; }; }
+
+    // The last render's times read, or the wait over: false while they are on their way.
+    unsafe fn bool settled() {
+        this.read();
+        return this.gotRender() == this.lastRender() || this.began.elapsed().asMillis() >= SETTLE_MS;
+    }
+
+    // "" where the last render's times came and its passes are `want`, none longer than the frame.
+    unsafe fn string timedAs(string want) {
+        uint64 number = this.lastRender();
+        uint64 came = this.gotRender();
+        if (came != number || number == 0) { return "the last render is ${number}, and the newest timed is ${came}"; }
+        string s = expect(got: this.gotPasses(), want: want);
+        match (this.got) {
+            case Some(value: t): {
+                int64 all = t.nanos();
+                for (isize i = 0; i < t.passes().length(); i = i + 1) {
+                    int64 one = t.passes()[i].nanos;
+                    if (one < 0 || one > all) { s = s + "; pass ${i} took ${one} of ${all} nanoseconds"; }
+                }
+            }
+            case None: { }
+        };
+        return s;
+    }
+
+    unsafe fn void open() {
+        if (!this.opening.step()) { return; }
+        this.timed = this.opening.takeDevice();
+        this.timedQueue = this.opening.takeQueue();
+        for (isize i = 0; i < this.opening.verdicts().count(); i = i + 1) {
+            this.found.add(name: this.opening.verdicts().nameAt(at: i), why: this.opening.verdicts().whyAt(at: i));
+        }
+        if (this.timed.isNone() || this.timedQueue.isNone()) {
+            this.found.add(name: "gpu-timing: a device of their own", why: "none was opened");
+            this.next(to: 90);
+            return;
+        }
+        if (!this.opening.hasTimestamps()) {
+            println(s: "skip the timed GPU time cases: the adapter offers no timestamp queries");
+            this.next(to: 90);
+            return;
+        }
+        Renderer r = this.fresh();
+        this.found.add(name: "gpu-timing: a renderer on a device given timestamps can time its passes", why: r.supportsTimestamp() ? "" : "it says it cannot");
+        this.found.add(name: "gpu-timing: off by default", why: r.trackTimestamp() ? "it is on" : "");
+        this.renderer = Optional::Some(value: give r);
+        // the timer alone: its sets of queries are in no count a program sees
+        PassTimer timer = PassTimer.make(can: true);
+        match (this.timed) {
+            case Some(value: d): {
+                for (isize f = 0; f < 3; f = f + 1) {
+                    timer.begin();
+                    for (isize i = 0; i < 40; i = i + 1) {
+                        RenderPassDescriptor pass = RenderPassDescriptor.make();
+                        timer.render(device: ref d, described: ref pass, pass: GpuPass::Depth, view: i);
+                    }
+                }
+            }
+            case None: { }
+        };
+        isize sets = timer.setsMade();
+        this.found.add(name: "gpu-timing: three frames of 40 passes make two sets of queries, used again each frame", why: sets == 2 ? "" : "${sets} sets");
+        this.next(to: 1);
+    }
+
+    unsafe fn Renderer fresh() {
+        Device d = match (this.timed) { case Some(value: x): copy x; case None: { panic(msg: "opened first"); } };
+        Queue q = match (this.timedQueue) { case Some(value: x): copy x; case None: { panic(msg: "opened first"); } };
+        Renderer r = gpuResolved(device: give d, queue: give q);
+        r.printErrorsMut() = false;
+        return r;
+    }
+
+    // Off: two renders, and no time after them.
+    unsafe fn void offStep() {
+        if (this.ticks == 0) {
+            uint64 none = this.lastRender();
+            uint64 first = this.drawSmall().render;
+            uint64 second = this.drawSmall().render;
+            this.found.add(name: "gpu-timing: info() says a render's number, one more each render, 0 before the first",
+                           why: none == 0 && first == 1 && second == 2 ? "" : "it said ${none}, ${first} and ${second}");
+        }
+        this.ticks = this.ticks + 1;
+        this.read();
+        if (this.got.isNone() && this.ticks < IDLE) { return; }
+        int32 buffers = this.memoryNow().readbackBuffers;
+        this.found.add(name: "gpu-timing: off, no frame is timed and no buffer is held for one",
+                       why: this.got.isNone() && buffers == 0 ? "" : "it says " + this.gotPasses() + ", holding ${buffers} buffers");
+        // on for a render with no pass to time, so with no query made, then off: the next frame is not timed either
+        this.track(on: true);
+        RenderInfo nothing = this.drawNothing();
+        this.track(on: false);
+        RenderInfo untimed = this.drawSmall();
+        int32 still = this.memoryNow().readbackBuffers;
+        this.found.add(name: "gpu-timing: turned off after a render with no pass to time, the next frame holds no buffer", why: still == 0 ? "" : "holding ${still} buffers");
+        this.track(on: true);
+        RenderInfo said = this.drawSmall();
+        this.next(to: 2);
+    }
+
+    unsafe fn void onStep() {
+        if (!this.settled()) { return; }
+        this.found.add(name: "gpu-timing: on, a render's frame is timed: its depth prepass, its shaded pass and its output pass, in turn, by its number",
+                       why: this.timedAs(want: "depth 0, scene 0, output 0"));
+        string whole = match (this.got) { case Some(value: t): wholeOf(times: t); case None: "none"; };
+        this.read();
+        string second = match (this.got) { case Some(value: t): wholeOf(times: t); case None: "none"; };
+        this.found.add(name: "gpu-timing: reading takes nothing away: the next read says the same", why: expect(got: second, want: whole));
+        MemoryInfo m = this.memoryNow();
+        this.found.add(name: "gpu-timing: a frame timed holds two buffers of one set's times, 512 bytes each, counted as read back",
+                       why: m.readbackBuffers == 2 && m.readbackBuffersSize == 1024 ? "" : "${m.readbackBuffers} buffers of ${m.readbackBuffersSize} B");
+        this.method(to: Antialiasing::Msaa4ToneMapped);
+        this.next(to: 3);
+    }
+
+    unsafe fn void method(Antialiasing to) {
+        match (this.renderer) { case Some(value: r): { r.antialiasingMut() = to; } case None: { } };
+        RenderInfo said = this.drawSmall();
+    }
+
+    unsafe fn void toneMappedStep() {
+        if (!this.settled()) { return; }
+        this.found.add(name: "gpu-timing: the tone-mapped resolve is a pass between the scene's and the output pass",
+                       why: this.timedAs(want: "depth 0, scene 0, resolve 0, output 0"));
+        this.method(to: Antialiasing::None);
+        this.next(to: 4);
+    }
+
+    unsafe fn void aliasedStep() {
+        if (!this.settled()) { return; }
+        this.found.add(name: "gpu-timing: with no anti-aliasing there is none", why: this.timedAs(want: "depth 0, scene 0, output 0"));
+        match (this.renderer) { case Some(value: r): { r.antialiasingMut() = Antialiasing::Msaa4; } case None: { } };
+        Shared<RenderTarget> linear = new RenderTarget.withFormat(width: 64, height: 64, format: TargetFormat::Rgba16Float);
+        RenderInfo said = this.drawOne(view: viewOf(scene: copy this.small, target: give linear));
+        this.next(to: 5);
+    }
+
+    // A 16-bit float target, which has no output pass; then a box moved each tick until its record is scattered.
+    unsafe fn void floatStep() {
+        if (this.round == 0) {
+            if (!this.settled()) { return; }
+            this.found.add(name: "gpu-timing: a view over the whole of a 16-bit float target has no output pass", why: this.timedAs(want: "depth 0, scene 0"));
+            this.round = 1;
+            this.began = monotonicNow();
+        }
+        this.ticks = this.ticks + 1;
+        this.boxes[3].place(world: moveTo(x: 0.0, y: 0.01 * cast<float32>(this.ticks), z: 1.0), cell: Cell.origin());
+        RenderInfo said = this.drawSmall();
+        if (said.scattered == 0 && this.began.elapsed().asMillis() < SETTLE_MS) { return; }
+        this.next(to: 6);
+    }
+
+    unsafe fn void scatterStep() {
+        if (!this.settled()) { return; }
+        this.found.add(name: "gpu-timing: a scene's changed records scattered are a pass before its views', and no view's",
+                       why: this.timedAs(want: "scatter -1, depth 0, scene 0, output 0"));
+        // two views, the second drawn first
+        Shared<View> later = viewOf(scene: copy this.small, target: copy this.into);
+        later.orderMut() = 1;
+        this.boxes[3].place(world: moveTo(x: -1.1, y: 0.0, z: 0.0), cell: Cell.origin());
+        RenderInfo still = this.drawSmall();
+        RenderInfo rest = this.drawSmall();
+        DynamicArray<Shared<View>> both = DynamicArray.empty();
+        both.add(item: give later);
+        both.add(item: viewOf(scene: copy this.small, target: squareOf(edge: 64)));
+        RenderInfo said = this.draw(views: give both);
+        this.next(to: 7);
+    }
+
+    unsafe fn void orderStep() {
+        if (!this.settled()) { return; }
+        this.found.add(name: "gpu-timing: each view's passes are under its place in the list, in the order the views were drawn",
+                       why: this.timedAs(want: "depth 1, scene 1, output 1, depth 0, scene 0, output 0"));
+        // 16 views of two passes each, as many as one set of queries holds
+        Shared<RenderTarget> linear = new RenderTarget.withFormat(width: 64, height: 64, format: TargetFormat::Rgba16Float);
+        DynamicArray<Shared<View>> even = DynamicArray.empty();
+        for (isize i = 0; i < 16; i = i + 1) { even.add(item: viewOf(scene: copy this.small, target: copy linear)); }
+        RenderInfo said = this.draw(views: give even);
+        this.next(to: 17);
+    }
+
+    unsafe fn void evenStep() {
+        if (!this.settled()) { return; }
+        string want = "";
+        for (isize i = 0; i < 16; i = i + 1) { want = want + (i == 0 ? "" : ", ") + "depth ${i}, scene ${i}"; }
+        this.found.add(name: "gpu-timing: a frame of 32 passes, all that one set of queries holds, is timed whole", why: this.timedAs(want: give want));
+        DynamicArray<Shared<View>> many = DynamicArray.empty();
+        for (isize i = 0; i < MANY; i = i + 1) { many.add(item: viewOf(scene: copy this.small, target: copy this.into)); }
+        RenderInfo said = this.draw(views: give many);
+        this.next(to: 8);
+    }
+
+    // The 40 views again, one of them of the heavy scene: over some frames, the longest passes are its own, where they are
+    // in the first set and where they are in the last. Natively alone, since Chrome rounds a page's times past either.
+    unsafe fn void ownStep() {
+        isize heavyAt = this.round == 0 ? 3 : 33;
+        if (this.ticks > 0) {
+            if (!this.settled()) { return; }
+            match (this.got) {
+                case Some(value: t): { for (isize i = 0; i < t.passes().length(); i = i + 1) { this.each.add(item: t.passes()[i].nanos); } }
+                case None: { }
+            };
+        }
+        if (this.ticks == OWN || !timesExactly()) {
+            string own = "";
+            isize passes = MANY * 3;
+            if (this.each.length() != passes * OWN) { isize n = this.each.length(); own = "${n} times came"; }
+            else {
+                // each pass's middle one, so a pass the machine held up once is no longer than it is
+                for (isize k = 0; k < 2; k = k + 1) {
+                    isize longest = k;
+                    for (isize i = k; i < passes; i = i + 3) { if (this.middleOf(pass: i, of: passes) > this.middleOf(pass: longest, of: passes)) { longest = i; } }
+                    if (longest / 3 != heavyAt) { isize was = longest / 3; own = own + (k == 0 ? "depth" : "scene") + "'s longest is view ${was}'s; "; }
+                }
+                if (this.middleOf(pass: passes - 1, of: passes) <= 0) { own = own + "the last pass took no time"; }
+            }
+            if (!timesExactly()) { own = ""; }
+            this.found.add(name: "gpu-timing: each pass's time is its own: of 40 views the one with the most to draw, view ${heavyAt}, has the longest depth prepass and the longest shaded pass, and the last pass a time (natively)", why: give own);
+            this.each.clear();
+            this.ticks = 0;
+            this.round = this.round + 1;
+            if (this.round == 2) { this.next(to: 19); }
+            return;
+        }
+        DynamicArray<Shared<View>> many = DynamicArray.empty();
+        for (isize i = 0; i < MANY; i = i + 1) { many.add(item: viewOf(scene: i == heavyAt ? copy this.heavy : copy this.small, target: copy this.into)); }
+        RenderInfo said = this.draw(views: give many);
+        this.ticks = this.ticks + 1;
+        this.began = monotonicNow();
+    }
+
+    // The timer driven alone, two passes a frame, the second frame's second never begun: a pass whose times nobody wrote,
+    // as a GPU that leaves out an empty one, its queries still holding the frame before's.
+    unsafe fn void unwrittenStep() {
+        if (this.ticks == 0) { this.alone = Optional::Some(value: PassTimer.make(can: true)); }
+        if (this.ticks > 0) {
+            this.readAlone();
+            if (this.gotRender() != cast<uint64>(this.ticks) && this.began.elapsed().asMillis() < SETTLE_MS) { return; }
+        }
+        if (this.ticks == 2) {
+            string says = "no frame came";
+            match (this.got) {
+                case Some(value: t): {
+                    int64 all = t.nanos();
+                    int64 first = t.passes()[0].nanos;
+                    int64 second = t.passes()[1].nanos;
+                    says = t.render() == 2 && second == 0 && all == first ? "" : "the frame took ${all}, its first pass ${first} and its second ${second}";
+                }
+                case None: { }
+            };
+            this.found.add(name: "gpu-timing: a pass nobody wrote the times of took 0 and is no part of its frame, though its queries hold the frame before's", why: give says);
+            // three frames on their way at once, all finished before the first is read: a renderer reads what has come as it
+            // renders, so only the timer alone holds three for sure, and only a native program can wait for its GPU
+            if (timesExactly()) {
+                for (uint64 n = 3; n < 6; n = n + 1) { this.aloneFrame(render: n, begun: 2); }
+                match (this.timed) { case Some(value: d): { d.poll(wait: true); } case None: { } };
+                this.readAlone();
+                uint64 newest = this.gotRender();
+                this.found.add(name: "gpu-timing: of three frames finished, one read gives the newest", why: newest == 5 ? "" : "it gave render ${newest}, not 5");
+            }
+            this.alone = Optional::None;
+            this.next(to: 10);
+            return;
+        }
+        this.ticks = this.ticks + 1;
+        this.began = monotonicNow();
+        this.aloneFrame(render: cast<uint64>(this.ticks), begun: this.ticks == 2 ? 1 : 2);
+    }
+
+    unsafe fn void readAlone() {
+        this.got = match (this.alone) {
+            case Some(value: t): { match (this.timed) { case Some(value: d): { t.settle(device: ref d); } case None: { } }; := t.latest(); }
+            case None: Optional::None;
+        };
+    }
+
+    // A frame of two passes the timer is told of, the first `begun` of them begun.
+    unsafe fn void aloneFrame(uint64 render, isize begun) {
+        Shared<MemoryCounts> counts = new MemoryCounts.make();
+        GpuMemory memory = GpuMemory.make(counts: give counts);
+        match (this.alone) {
+            case Some(value: t): {
+                match (this.timed) {
+                    case Some(value: d): {
+                        t.begin();
+                        CommandEncoder encoder = d.createCommandEncoder();
+                        for (isize i = 0; i < 2; i = i + 1) {
+                            ComputePassDescriptor pass = ComputePassDescriptor.make();
+                            t.compute(device: ref d, described: ref pass, pass: GpuPass::Scatter, view: -1);
+                            if (i >= begun) { ComputePassDescriptor never = give pass; continue; }
+                            ComputePass running = give encoder.beginComputePass(descriptor: give pass);
+                            encoder = give running.end();
+                        }
+                        t.copyOut(device: ref d, encoder: ref encoder, memory: ref memory);
+                        CommandBuffer commands = give encoder.finish();
+                        match (this.timedQueue) { case Some(value: q): { q.submit(commands: give commands); } case None: { CommandBuffer unsent = give commands; } };
+                        t.submitted(render: render);
+                    }
+                    case None: { }
+                };
+            }
+            case None: { }
+        };
+    }
+
+    // The middle of pass `pass`'s times over the frames, each of `of` passes.
+    const fn int64 middleOf(isize pass, isize of) {
+        for (isize f = 0; f < OWN; f = f + 1) {
+            int64 one = this.each[f * of + pass];
+            isize below = 0;
+            isize same = 0;
+            for (isize g = 0; g < OWN; g = g + 1) {
+                int64 other = this.each[g * of + pass];
+                if (other < one) { below = below + 1; }
+                if (other == one) { same = same + 1; }
+            }
+            if (below <= OWN / 2 && below + same > OWN / 2) { return one; }
+        }
+        return 0;
+    }
+
+    unsafe fn void manyStep() {
+        if (!this.settled()) { return; }
+        string want = "";
+        for (isize i = 0; i < MANY; i = i + 1) { want = want + (i == 0 ? "" : ", ") + "depth ${i}, scene ${i}, output ${i}"; }
+        this.found.add(name: "gpu-timing: a frame of 120 passes, past what three sets of queries hold, is timed whole", why: this.timedAs(want: give want));
+        // each set's passes took something; a page's times are rounded, to 100 microseconds in Chrome
+        string idle = "";
+        match (this.got) {
+            case Some(value: t): {
+                for (isize s = 0; s < 4 && t.passes().length() == MANY * 3; s = s + 1) {
+                    int64 sum = 0;
+                    for (isize i = s * 32; i < (s + 1) * 32 && i < t.passes().length(); i = i + 1) { sum = sum + t.passes()[i].nanos; }
+                    if (sum <= 0) { idle = idle + " ${s}"; }
+                }
+            }
+            case None: { idle = " all"; }
+        };
+        if (timesExactly()) { this.found.add(name: "gpu-timing: ...each set's own passes among them", why: idle.isEmpty() ? "" : "no pass took any time in sets" + idle); }
+        MemoryInfo m = this.memoryNow();
+        this.found.add(name: "gpu-timing: ...through two buffers of four sets' times, the smaller let go",
+                       why: m.readbackBuffers == 2 && m.readbackBuffersSize == 4096 ? "" : "${m.readbackBuffers} buffers of ${m.readbackBuffersSize} B");
+        RenderInfo said = this.drawSmall();
+        this.next(to: 9);
+    }
+
+    unsafe fn void fewAgainStep() {
+        if (!this.settled()) { return; }
+        MemoryInfo m = this.memoryNow();
+        string says = this.timedAs(want: "depth 0, scene 0, output 0");
+        if (m.readbackBuffers != 2 || m.readbackBuffersSize != 4096) { says = says + "${m.readbackBuffers} buffers of ${m.readbackBuffersSize} B"; }
+        this.found.add(name: "gpu-timing: a frame of 3 after it is timed as before, through the same two buffers", why: give says);
+        this.next(to: 18);
+    }
+
+    // The small scene and the heavy one in turn, a frame each a round, added up: one frame alone may be read wrong (wgpu before
+    // 31, on Vulkan), or rounded.
+    unsafe fn void workStep() {
+        if (this.ticks > 0) {
+            if (!this.settled()) { return; }
+            if (this.round % 2 == 0) { this.light = this.light + this.gotNanos(); } else { this.laden = this.laden + this.gotNanos(); }
+            this.round = this.round + 1;
+        }
+        if (this.round == FRAMES * 2) {
+            this.found.add(name: "gpu-timing: 200 boxes of 3,072 triangles take the GPU longer than 10 of 12",
+                           why: this.laden > this.light ? "" : "${this.laden} nanoseconds over ${FRAMES} frames, and ${this.light}");
+            this.next(to: 11);
+            return;
+        }
+        this.ticks = this.ticks + 1;
+        this.began = monotonicNow();
+        RenderInfo said = this.drawOne(view: viewOf(scene: this.round % 2 == 0 ? copy this.small : copy this.heavy, target: copy this.into));
+    }
+
+    // A render whose one view draws nothing, its rectangle none of the target.
+    unsafe fn RenderInfo drawNothing() {
+        Shared<View> bad = viewOf(scene: copy this.small, target: copy this.into);
+        bad.rectangleMut() = ViewRect.of(at: F32Vec2.zero(), span: F32Vec2.of(x: 0.0, y: 1.0));
+        return this.drawOne(view: give bad);
+    }
+
+    // A render whose one view draws nothing has no pass to time.
+    unsafe fn void nothingStep() {
+        if (this.ticks == 0) {
+            this.marked = this.lastRender();
+            RenderInfo said = this.drawNothing();
+        }
+        this.ticks = this.ticks + 1;
+        this.read();
+        if (this.ticks < IDLE) { return; }
+        uint64 now = this.lastRender();
+        uint64 came = this.gotRender();
+        this.found.add(name: "gpu-timing: a render that draws nothing has no times, and leaves the last frame's",
+                       why: now == this.marked + 1 && came == this.marked ? "" : "render ${now} after ${this.marked}, and the newest timed is ${came}");
+        // a frame on its way as it is turned off
+        RenderInfo said = this.drawSmall();
+        this.track(on: false);
+        this.read();
+        MemoryInfo m = this.memoryNow();
+        this.found.add(name: "gpu-timing: turned off, there is no time to read at once, and nothing is held",
+                       why: this.got.isNone() && m.readbackBuffers == 0 && m.readbackBuffersSize == 0 ? "" : "it says " + this.gotPasses() + ", holding ${m.readbackBuffers} buffers");
+        this.track(on: true);
+        this.next(to: 12);
+    }
+
+    unsafe fn void neverBackStep() {
+        this.ticks = this.ticks + 1;
+        this.read();
+        if (this.got.isNone() && this.ticks < IDLE) { return; }
+        if (this.round == 0) {
+            this.found.add(name: "gpu-timing: a frame on its way as it was turned off never comes back, turned on again",
+                           why: this.got.isNone() ? "" : "it says " + this.gotPasses());
+            // ...and one turned off and on again by renders alone, with no read between
+            RenderInfo onTheWay = this.drawSmall();
+            this.track(on: false);
+            RenderInfo untimed = this.drawSmall();
+            this.track(on: true);
+            this.round = 1;
+            this.ticks = 0;
+            return;
+        }
+        this.found.add(name: "gpu-timing: ...nor one a render found turned off", why: this.got.isNone() ? "" : "it says " + this.gotPasses());
+        RenderInfo said = this.drawSmall();
+        this.next(to: 13);
+    }
+
+    unsafe fn void onAgainStep() {
+        if (!this.settled()) { return; }
+        this.found.add(name: "gpu-timing: turned on again, the next render's frame is timed", why: this.timedAs(want: "depth 0, scene 0, output 0"));
+        this.next(to: 20);
+    }
+
+    // A frame a tick timed and never read.
+    unsafe fn void unreadStep() {
+        RenderInfo said = this.drawSmall();
+        this.ticks = this.ticks + 1;
+        if (this.ticks < 40) { return; }
+        int32 buffers = this.memoryNow().readbackBuffers;
+        this.found.add(name: "gpu-timing: 40 frames, one a tick, timed and never read hold fewer buffers than frames, each render reading those that came", why: buffers < 40 ? "" : "${buffers} buffers");
+        this.read();
+        this.marked = this.gotRender();
+        this.why = "";
+        this.next(to: 14);
+    }
+
+    // A frame a tick, read each tick: numbers that only grow, through buffers used again.
+    unsafe fn void steadyStep() {
+        if (this.ticks < 40) {
+            RenderInfo said = this.drawSmall();
+            this.read();
+            uint64 came = this.gotRender();
+            if (came < this.marked) { this.why = this.why + "${came} after ${this.marked}; "; }
+            this.marked = came;
+            isize now = cast<isize>(this.memoryNow().readbackBuffers);
+            if (now > this.behind) { this.behind = now; }
+            this.ticks = this.ticks + 1;
+            this.began = monotonicNow();
+            return;
+        }
+        if (this.round == 0) {
+            if (!this.settled()) { return; }
+            this.found.add(name: "gpu-timing: read every tick, the newest frame is never an older one than the last read", why: copy this.why);
+            this.found.add(name: "gpu-timing: 40 frames, one a tick, are read back through fewer buffers than frames", why: this.behind < 40 ? "" : "${this.behind} buffers");
+            this.held = this.memoryNow();
+        }
+        if (this.round > 0 && !this.settled()) { return; }
+        this.round = this.round + 1;
+        this.began = monotonicNow();
+        if (this.round <= 5) { RenderInfo said = this.drawSmall(); return; }
+        MemoryInfo m = this.memoryNow();
+        this.found.add(name: "gpu-timing: ...and five more, each read before the next, hold what those did", why: m == this.held ? "" : "${m.readbackBuffers} buffers, not ${this.held.readbackBuffers}");
+        this.readTarget();
+        this.next(to: 15);
+    }
+
+    unsafe fn void readTarget() {
+        match (this.renderer) { case Some(value: r): { this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy this.into)); } case None: { } };
+        this.why = "";
+    }
+
+    // The frame drawn with its passes timed, then with them not.
+    unsafe fn void pixelsStep() {
+        if (this.round == 0) {
+            if (!pollInto(read: ref this.reading, into: ref this.before, why: ref this.why) && this.began.elapsed().asMillis() < SETTLE_MS) { return; }
+            this.reading = Optional::None;   // the first read's buffer, which `memory()` counts too
+            this.track(on: false);
+            RenderInfo said = this.drawSmall();
+            int32 kept = this.memoryNow().readbackBuffers;
+            this.found.add(name: "gpu-timing: a render that finds it turned off lets every buffer go, those read already among them", why: kept == 0 ? "" : "${kept} buffers are held");
+            this.readTarget();
+            this.round = 1;
+            this.began = monotonicNow();
+            return;
+        }
+        if (!pollInto(read: ref this.reading, into: ref this.after, why: ref this.why) && this.began.elapsed().asMillis() < SETTLE_MS) { return; }
+        this.found.add(name: "gpu-timing: a frame is the same byte for byte whether its passes are timed or not", why: this.why + sameFrame(a: this.before, b: this.after));
+        // a renderer dropped with a frame on its way, and another on its device
+        this.track(on: true);
+        RenderInfo last = this.drawSmall();
+        this.renderer = Optional::Some(value: this.fresh());
+        this.track(on: true);
+        RenderInfo said = this.drawSmall();
+        this.next(to: 16);
+    }
+
+    unsafe fn void droppedStep() {
+        if (!this.settled()) { return; }
+        this.found.add(name: "gpu-timing: a renderer dropped with a frame on its way leaves the next on its device to time its own",
+                       why: this.timedAs(want: "depth 0, scene 0, output 0"));
+        string words = match (this.timed) { case Some(value: d): errorsOf(device: ref d); case None: "no device"; };
+        this.found.add(name: "gpu-timing: the device reported nothing in all of it", why: give words);
+        this.next(to: 90);
+    }
+
+    // The check's own device, given no timestamps.
+    unsafe fn void withoutStep() {
+        if (this.ticks == 0) {
+            Renderer r = gpuResolved(device: copy this.plain, queue: copy this.plainQueue);
+            r.printErrorsMut() = false;
+            this.found.add(name: "gpu-timing: a renderer on a device given no timestamps says it cannot time its passes", why: r.supportsTimestamp() ? "it says it can" : "");
+            this.renderer = Optional::Some(value: give r);
+            string earlier = errorsOf(device: ref this.plain);
+            this.track(on: true);
+            RenderInfo first = this.drawSmall();
+            RenderInfo second = this.drawSmall();
+            this.found.add(name: "gpu-timing: ...turned on there, it is reported once, as Device, and each frame drawn as before",
+                           why: this.reported(want: 1) + (first.calls == 2 && second.calls == 2 ? "" : "calls ${first.calls} and ${second.calls}"));
+            this.track(on: false);
+            RenderInfo off = this.drawSmall();
+            string quiet = this.reported(want: 0);
+            this.track(on: true);
+            RenderInfo on = this.drawSmall();
+            this.found.add(name: "gpu-timing: ...once more each time it is turned on, and never while it is off", why: quiet + this.reported(want: 1));
+        }
+        this.ticks = this.ticks + 1;
+        this.read();
+        if (this.got.isNone() && this.ticks < IDLE) { return; }
+        int32 buffers = this.memoryNow().readbackBuffers;
+        this.found.add(name: "gpu-timing: ...and there is no time to read", why: this.got.isNone() && buffers == 0 ? "" : "it says " + this.gotPasses() + ", holding ${buffers} buffers");
+        this.found.add(name: "gpu-timing: ...and its device reported nothing, no query asked of it", why: errorsOf(device: ref this.plain));
+        this.next(to: 100);
+    }
+
+    unsafe fn string reported(int32 want) {
+        RendererErrors e = match (this.renderer) { case Some(value: r): r.takeErrors(); case None: { panic(msg: "made first"); } };
+        isize n = e.reports().length();
+        if (n != cast<isize>(want)) { return "${n} reports, not ${want}; "; }
+        for (isize i = 0; i < n; i = i + 1) {
+            bool device = match (e.reports()[i].kind()) { case Device: true; case _: false; };
+            string words = e.reports()[i].message();
+            if (!device || !words.contains(substring: "timestamp")) { return "it says: " + words; }
+        }
+        return "";
+    }
+
+    // One tick's step: true once every case has run.
+    public unsafe fn bool step() {
+        if (this.stage == 0) { this.open(); }
+        else if (this.stage == 1) { this.offStep(); }
+        else if (this.stage == 2) { this.onStep(); }
+        else if (this.stage == 3) { this.toneMappedStep(); }
+        else if (this.stage == 4) { this.aliasedStep(); }
+        else if (this.stage == 5) { this.floatStep(); }
+        else if (this.stage == 6) { this.scatterStep(); }
+        else if (this.stage == 7) { this.orderStep(); }
+        else if (this.stage == 8) { this.manyStep(); }
+        else if (this.stage == 9) { this.fewAgainStep(); }
+        else if (this.stage == 10) { this.workStep(); }
+        else if (this.stage == 11) { this.nothingStep(); }
+        else if (this.stage == 12) { this.neverBackStep(); }
+        else if (this.stage == 13) { this.onAgainStep(); }
+        else if (this.stage == 14) { this.steadyStep(); }
+        else if (this.stage == 15) { this.pixelsStep(); }
+        else if (this.stage == 16) { this.droppedStep(); }
+        else if (this.stage == 17) { this.evenStep(); }
+        else if (this.stage == 18) { this.ownStep(); }
+        else if (this.stage == 19) { this.unwrittenStep(); }
+        else if (this.stage == 20) { this.unreadStep(); }
+        else if (this.stage == 90) { this.withoutStep(); }
+        return this.stage >= 100;
+    }
+}
+
+// Whether a time is to the nanosecond, as natively, or rounded, as a page's are.
+@compileFor(ARCH_WASM32) fn bool timesExactly() { return false; }
+@compileFor(!ARCH_WASM32) fn bool timesExactly() { return true; }

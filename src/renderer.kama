@@ -40,7 +40,7 @@ import {
     std::collections::DynamicArray, std::collections::FixedArray,
     graphics::report::printLine, graphics::mipmaps::MipMaker, graphics::groups::DrawGroups, graphics::groups::ShownList, graphics::groups::ShownRun, std::collections::sortUnstable, std::memory::replace, std::memory::Weak, std::memory::sameObject,
     std::math::F32Mat4, std::math::F32Vec3, std::math::round,
-    gpu::Device, gpu::Queue, gpu::GpuError, gpu::Texture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureFormat,
+    gpu::Feature, gpu::Device, gpu::Queue, gpu::GpuError, gpu::Texture, gpu::TextureView, gpu::TextureViewDescriptor, gpu::TextureFormat,
     gpu::Buffer, gpu::BufferDescriptor, gpu::BufferUsage, gpu::BufferRead, gpu::ReadStatus, gpu::BufferBinding,
     gpu::CommandEncoder, gpu::CommandBuffer, gpu::RenderPass, gpu::RenderPassDescriptor, gpu::ColorAttachment,
     gpu::LoadOp, gpu::StoreOp,
@@ -67,7 +67,7 @@ import {
     dfgTable, ToneMapping, outputWgsl, readsTable, blenderAgxTable, blenderAgxSize, Antialiasing, samplesOf, resolveWgsl,
     Quality, scatterWgsl, scatterGroups, ScatterGroups, SCATTER_ROW,
     Texture as MapTexture, Wrapping, MagnificationTextureFilter, compressionOf, compressedIn,
-    MemoryInfo, MemoryKind, MemoryCounts, MemoryUse, GpuMemory, textureBytes,
+    MemoryInfo, MemoryKind, MemoryCounts, MemoryUse, GpuMemory, textureBytes, GpuPass, GpuTimes, PassTimer, turnOff,
 };
 export {
     Renderer, RendererOptions, RenderInfo, PixelRead, PixelStatus, GraphicsErrorKind, GraphicsErrorReport, RendererErrors,
@@ -264,7 +264,8 @@ comptime uint64 FRAME_BYTES = 176;
 // device refused a pipeline of the renderer's own, a fault below the program: the output pass's, which is then left out,
 // or the tone-mapped resolve's, when the GPU resolves instead, or the window read's pass onto the window, when a window
 // read fails. `Device`: a renderer made with a window got no GPU, its adapter or its device refused, so it draws
-// nothing. `Window`: the window refused something: a renderer made with a window has no surface on it, or the adapter
+// nothing; or one was told to time its passes on a device given no timestamps, so it times none, reported once each time
+// it is turned on. `Window`: the window refused something: a renderer made with a window has no surface on it, or the adapter
 // cannot draw into it; its surface refused its configuration or gave no frame; or it does not offer the present mode
 // the renderer asks for, which then presents with Fifo. `View`: a view drew nothing, its rectangle holding a number that
 // is not finite or a span not above 0, or its flat scene's cell size not a finite number above 0. A later misuse joins
@@ -303,8 +304,9 @@ type resource RendererErrors {
     public const fn bool isEmpty() { return this.items.length() == 0 && this.overflow == 0; }
 }
 
-// What the last render did, as three.js's `renderer.info`: its draw calls and triangles, the meshes its scene holds a
-// record for, and the world matrices its walk made (none, when nothing in the scene changed). Then what its pipelines
+// What the last render did, as three.js's `renderer.info`: `render`, its number, one more at each, 0 while the GPU has not
+// answered, by which a frame's GPU times are matched to it (gpu_times.kama); its draw calls and triangles, the meshes its
+// scene holds a record for, and the world matrices its walk made (none, when nothing in the scene changed). Then what its pipelines
 // compiling cost it (part 5): `misses`, what it drew other than as asked, each mesh skipped or drawn by its material's
 // general form or by the stand-in while its own pipelines compile, each skipped while an image its material samples is on
 // its way, and each frame pass not run as asked (the GPU resolving while the tone-mapped resolve compiles, the output
@@ -316,6 +318,7 @@ type resource RendererErrors {
 // out as out of view, each view's counted: one it would have skipped or drawn another way is counted there, never here.
 @generate(of)
 type value RenderInfo {
+    public uint64 render;
     public int32 calls;
     public int64 triangles;
     public int32 objects;
@@ -1007,7 +1010,8 @@ type resource RendererGpu {
     DynamicArray<KeptDraws> kept;     // what it kept of each flat scene's draws
     DynamicArray<Buffer> origins;     // where each view's output pass reads its scene from, a render's first view's first
     DynamicArray<PooledSet> pool;     // the textures of views over part of a target
-    uint64 renders = 0;               // the renders drawn, which a pooled set's last use is counted in
+    uint64 renders = 0;               // the renders drawn, which a pooled set's last use is counted in, and `info().render`
+    PassTimer timer;                  // what each frame's passes took, while they are timed (gpu_times.kama)
     DynamicArray<VertexLayout> layoutsMet;   // each layout a geometry it drew had, once: its place is the layout's
                                              // number here, which this renderer's caches of draws key on (`layoutId`)
 
@@ -1016,11 +1020,12 @@ type resource RendererGpu {
                     generalStandIn, outputLayout, outputPipelineLayout, tableLayout, tablePipelineLayout, agxTableView,
                     outputCurves, outputFormats, outputBlended, outputs, resolveLayout, resolvePipelineLayout, resolving,
                     windowTarget, blitLayout, blitPipelineLayout, blitFormats, blits, scatterLayout, scatterPipelineLayout,
-                    scatter, kept, origins, pool, renders, layoutId, layoutsMet, takes];
+                    scatter, kept, origins, pool, renders, timer, layoutId, layoutsMet, takes];
 
     unsafe ctor make(Device device, Queue queue, Shared<MemoryCounts> counts) {
         this.memory = GpuMemory.make(counts: give counts);
         this.use = this.memory.nothing();
+        this.timer = PassTimer.make(can: device.features().has(feature: Feature::TimestampQuery));
         BindGroupLayoutDescriptor g0 = BindGroupLayoutDescriptor.make();
         // the frame, read by both stages: the camera by the vertex stage, the ambient light, the count and the camera's
         // position by a lit one, or by any stage a material reads them in
@@ -1266,7 +1271,7 @@ type resource Renderer {
     Shared<MemoryCounts> counts;   // what it holds on the GPU (memory.kama)
     Color clearTo = Color.fromHex(hex: 0x000000);
     float32 alpha = 1.0;
-    RenderInfo last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0, standIn: 0,
+    RenderInfo last = RenderInfo.of(render: 0, calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0, standIn: 0,
                                     waited: 0, culled: 0);
     // How a render anti-aliases (antialiasing.kama; kyoten's rendering.md § Decided, part 4's question 1 and the owner's
     // (A) of 2026-11-18): 4x MSAA by default, the one count above 1 WebGPU guarantees on every device, resolved by the
@@ -1285,6 +1290,8 @@ type resource Renderer {
     // What a draw under `WhileCompiling::StandIn` is drawn with (kyoten's rendering.md § Decided, GFX-1's part 5, step 3's
     // question 2): the library's lit grey by default, which a program replaces.
     Shared<Material> standing;
+    bool tracking = false;                      // trackTimestamp
+    bool timesTold = false;                     // ...turned on where its device has no timestamps, reported once
     bool printing = true;                       // printErrors
     DynamicArray<GraphicsErrorReport> errors = DynamicArray.empty();   // the misuses refused since the last takeErrors, at most KEPT
     int64 overflow = 0;                         // those past KEPT, counted
@@ -1396,6 +1403,9 @@ type resource Renderer {
                     };
                     DeviceOptions device = this.requested.device;
                     device.features = compressedIn(offered: a.features(), wanted: device.features);
+                    // timestamps, so its frames' passes can be timed whenever the program asks: they cost a device nothing
+                    // until a pass writes one
+                    if (a.features().has(feature: Feature::TimestampQuery)) { device.features = device.features.with(feature: Feature::TimestampQuery); }
                     this.deviceAsked = Optional::Some(value: a.requestDevice(options: device));
                 }
                 case Failed(error: e): {
@@ -1752,7 +1762,7 @@ type resource Renderer {
             case None: {
                 Shared<Scene> unused = give scene;
                 Shared<PerspectiveCamera> unseen = give camera;
-                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0,
+                this.last = RenderInfo.of(render: 0, calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0,
                                           standIn: 0, waited: 0, culled: 0);
             }
         };
@@ -1794,7 +1804,7 @@ type resource Renderer {
                     Shared<View> v = copy views[i];
                     v.wasDrawn(what: ViewDrawn.nothing());
                 }
-                this.last = RenderInfo.of(calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0,
+                this.last = RenderInfo.of(render: 0, calls: 0, triangles: 0, objects: 0, matrices: 0, records: 0, scattered: 0, lights: 0, misses: 0, skipped: 0, general: 0,
                                           standIn: 0, waited: 0, culled: 0);
             }
         };
@@ -2114,6 +2124,32 @@ type resource Renderer {
     // What it holds on the GPU now, by kind (memory.kama), as three.js r187's `info.memory`: the same after a hundred
     // renders of an unchanged scene, so a leak, or a level's load, is seen. Nothing while its GPU has not answered.
     public const fn MemoryInfo memory() { return this.counts.now(); }
+
+    // Whether each frame's passes are timed on the GPU (gpu_times.kama; kyoten's rendering.md § Decided, 2026-12-31): off by
+    // default, under three.js's name. A property pair, as `clearColor`; a change takes effect at the next render, and turned
+    // off there is no time to read at once. Where the device has no timestamps (`supportsTimestamp()`) it is reported once,
+    // at a render, and every frame is drawn as before.
+    public const fn bool trackTimestamp() { return this.tracking; }
+    public fn ref bool trackTimestampMut() { return this.tracking; }
+
+    // Whether its device can time a pass: false until its GPU has answered. A renderer that asks for its own GPU asks for
+    // timestamps wherever its adapter has them; one made `withDevice` has them where its device was given
+    // `Feature::TimestampQuery`.
+    public const fn bool supportsTimestamp() { return match (this.gpu) { case Some(value: g): g.timer.able(); case None: false; }; }
+
+    // What the newest timed frame the GPU has finished took, pass by pass: none until one has. It is some frames behind
+    // `info()`, how many nobody promises, and its `render()` says which frame it is. Reading takes nothing away, so any
+    // number of readers see it, and a frame is skipped where a newer one finished before the read. It waits for nothing.
+    public unsafe fn Optional<GpuTimes> gpuTimes() {
+        return match (this.gpu) {
+            case Some(value: g): {
+                if (!this.tracking) { turnOff(timer: ref g.timer); }
+                g.timer.settle(device: ref g.device);
+                := g.timer.latest();
+            }
+            case None: Optional::None;
+        };
+    }
 
     // Which GPU it draws with (kyoten's rendering.md § Decided, GFX-1's part 6, step 2's question): its device's adapter,
     // `@kama/gpu`'s `Device.adapterInfo()`, WebGPU's `GPUDevice.adapterInfo`. None until its GPU has answered, so a
@@ -2562,11 +2598,27 @@ type resource Renderer {
         return gpu.shown[i].list();
     }
 
+    // Time this render's passes where the program asks, once those of the frames before that have come are read.
+    unsafe fn void timeFrame(ref RendererGpu gpu) {
+        if (!this.tracking) {
+            turnOff(timer: ref gpu.timer);
+            this.timesTold = false;
+        } else if (gpu.timer.able()) {
+            gpu.timer.settle(device: ref gpu.device);
+            gpu.timer.begin();
+        } else if (!this.timesTold) {
+            this.timesTold = true;
+            this.refuse(kind: GraphicsErrorKind::Device,
+                        message: "no frame's passes are timed: the renderer's device was given no timestamps (Feature::TimestampQuery), or its GPU has none");
+        }
+    }
+
     // Draw `views` on the GPU's half (see `renderViews`), in one command buffer: `matrices`, the world matrices a scene's
     // walk made first, and `fromCamera`, whether they are one camera's view of a scene, whose refusal names the camera.
     unsafe fn void drawViews(ref RendererGpu gpu, ref DynamicArray<Shared<View>> views, int32 matrices, bool fromCamera) {
         this.settleAll(gpu: ref gpu);
         gpu.renders = gpu.renders + 1;
+        this.timeFrame(gpu: ref gpu);
         DynamicArray<isize> sorted = inOrder(views: views);
         // each flat scene the views name, once, in the order they first name it; what this render made of it, once a view
         // drawing it is reached; and each view's, in the list's order. Every view says it drew nothing until it draws.
@@ -2864,6 +2916,7 @@ type resource Renderer {
             depthPass.depthStencil(attachment: DepthStencilAttachment.clearingDepth(view: depth.createView(descriptor: TextureViewDescriptor.make()),
                                                                                    value: 0.0));
             depthPass.label(text: "a scene's depth");
+            gpu.timer.render(device: ref gpu.device, described: ref depthPass, pass: GpuPass::Depth, view: i);
             RenderPass dp = give encoder.beginRenderPass(descriptor: give depthPass);
             dp.setBindGroup(index: 0, group: frameGroup);
             int32 depthDraws = drawEach(pass: ref dp, pipelines: made[m].depthWith, chosen: made[m].chosen, looks: made[m].looks,
@@ -2896,6 +2949,7 @@ type resource Renderer {
             tested.depth(access: DepthAccess::ReadOnly);
             pass.depthStencil(attachment: give tested);
             pass.label(text: "a scene");
+            gpu.timer.render(device: ref gpu.device, described: ref pass, pass: GpuPass::Scene, view: i);
             RenderPass rp = give encoder.beginRenderPass(descriptor: give pass);
             rp.setBindGroup(index: 0, group: frameGroup);
             int32 shadedDraws = drawEach(pass: ref rp, pipelines: made[m].shadedWith, chosen: made[m].chosen, looks: made[m].looks,
@@ -2922,6 +2976,7 @@ type resource Renderer {
                 resolvePass.color(attachment: ColorAttachment.clearing(view: sceneTexture.createView(descriptor: TextureViewDescriptor.make()),
                                                                 color: GpuColor.of(r: 0.0, g: 0.0, b: 0.0, a: 0.0)));
                 resolvePass.label(text: "the tone-mapped resolve");
+                gpu.timer.render(device: ref gpu.device, described: ref resolvePass, pass: GpuPass::Resolve, view: i);
                 RenderPass tp = give encoder.beginRenderPass(descriptor: give resolvePass);
                 tp.setPipeline(pipeline: gpu.resolving.pipeline());
                 tp.setBindGroup(index: 0, group: resolveGroup);
@@ -2956,6 +3011,7 @@ type resource Renderer {
                 outputPass.color(attachment: ColorAttachment.make(view: copy drawnInto, load: opening ? LoadOp::Clear(color: this.clearing()) : LoadOp::Load,
                                                                   store: StoreOp::Store));
                 outputPass.label(text: "the output pass");
+                gpu.timer.render(device: ref gpu.device, described: ref outputPass, pass: GpuPass::Output, view: i);
                 RenderPass op = give encoder.beginRenderPass(descriptor: give outputPass);
                 Shared<PipelineSlot> outputSlot = copy gpu.outputs[o];
                 op.setPipeline(pipeline: outputSlot.pipeline());
@@ -2999,6 +3055,7 @@ type resource Renderer {
             RenderPassDescriptor filling = RenderPassDescriptor.make();
             filling.color(attachment: ColorAttachment.clearing(view: give windowInto, color: this.clearing()));
             filling.label(text: "the window, where no view drew");
+            gpu.timer.render(device: ref gpu.device, described: ref filling, pass: GpuPass::Window, view: -1);
             RenderPass fp = give encoder.beginRenderPass(descriptor: give filling);
             encoder = give fp.end();
             pending = Optional::Some(value: give encoder);
@@ -3029,6 +3086,7 @@ type resource Renderer {
             RenderPassDescriptor blitPass = RenderPassDescriptor.make();
             blitPass.color(attachment: ColorAttachment.clearing(view: give onto, color: GpuColor.of(r: 0.0, g: 0.0, b: 0.0, a: 1.0)));
             blitPass.label(text: "the window read's pass onto the window");
+            gpu.timer.render(device: ref gpu.device, described: ref blitPass, pass: GpuPass::WindowRead, view: -1);
             RenderPass wp = give encoder.beginRenderPass(descriptor: give blitPass);
             Shared<PipelineSlot> blitSlot = copy gpu.blits[b];
             wp.setPipeline(pipeline: blitSlot.pipeline());
@@ -3040,8 +3098,10 @@ type resource Renderer {
         match (give pending) {
             case Some(value: e): {
                 CommandEncoder encoder = give e;
+                gpu.timer.copyOut(device: ref gpu.device, encoder: ref encoder, memory: ref gpu.memory);
                 CommandBuffer commands = give encoder.finish();
                 gpu.queue.submit(commands: give commands);
+                gpu.timer.submitted(render: gpu.renders);
             }
             case None: { }
         };
@@ -3075,7 +3135,7 @@ type resource Renderer {
             placed = placed + made[j].scattered;
             lightsUp = lightsUp + made[j].lightsUp;
         }
-        this.last = RenderInfo.of(calls: calls, triangles: triangles, objects: objects, matrices: matrices, records: uploaded, scattered: placed, lights: lightsUp,
+        this.last = RenderInfo.of(render: gpu.renders, calls: calls, triangles: triangles, objects: objects, matrices: matrices, records: uploaded, scattered: placed, lights: lightsUp,
                                   misses: misses + skipped + byGeneral + byStandIn, skipped: skipped, general: byGeneral,
                                   standIn: byStandIn, waited: waited, culled: culled);
         this.reportRefusals(gpu: ref gpu);
@@ -3191,6 +3251,7 @@ type resource Renderer {
             };
             ComputePassDescriptor described = ComputePassDescriptor.make();
             described.label(text: "a scene's changed records scattered");
+            gpu.timer.compute(device: ref gpu.device, described: ref described, pass: GpuPass::Scatter, view: -1);
             ComputePass pass = give encoder.beginComputePass(descriptor: give described);
             pass.setPipeline(pipeline: gpu.scatter.computePipeline());
             pass.setBindGroup(index: 0, group: group);

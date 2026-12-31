@@ -305,7 +305,8 @@ a resource the program owns.
     microseconds, so a shorter pass is read there over many frames (`--enable-unsafe-webgpu`, which the pinned Chrome for
     Testing runs with, lifts that); and natively on Vulkan wgpu before 31 can read a pass as almost no time, so a
     measurement takes the middle of many frames, never one alone or the least. A GPU with little to do lowers its
-    clock, so a frame held to a display's rate reads longer than the same one drawn flat out.
+    clock, so a frame held to a display's rate reads longer than the same one drawn flat out: a page is timed over a few
+    hundred frames, where 40 can read a light scene at several times what it takes natively.
   - **It costs what it uses:** nothing while it is off, no query and no buffer. On, two queries a pass, in sets of 64
     made as a frame first needs them, and a buffer for each frame on its way, used again, in `memory()`'s
     `readbackBuffers`. Turned off there is no time to read at once, all of it is let go, and a frame on its way never

@@ -207,6 +207,8 @@ type resource GpuTimesRun {
     isize behind = 0;         // the most buffers a frame at a time held
     int64 light = 0;          // the small scene's nanoseconds, added up
     int64 laden = 0;          // ...and the heavy one's
+    bool raced;               // `--raced-times` (tests/src/main.kama)
+    isize unwritten = 0;      // ...the passes of those frames that took no time
     DynamicArray<int64> each;  // each pass's nanoseconds, a frame's after another's
     Optional<PassTimer> alone = Optional::None;   // the timer driven with no renderer
     Optional<PixelRead> reading = Optional::None;
@@ -214,7 +216,8 @@ type resource GpuTimesRun {
     DynamicArray<uint8> after;
     string why = "";
 
-    public unsafe ctor make(string gpu, Device device, Queue queue) {
+    public unsafe ctor make(string gpu, bool raced, Device device, Queue queue) {
+        this.raced = raced;
         this.found = Verdicts.make();
         this.plain = give device;
         this.plainQueue = give queue;
@@ -260,6 +263,16 @@ type resource GpuTimesRun {
     const fn uint64 gotRender() { return match (this.got) { case Some(value: t): t.render(); case None: 0; }; }
     const fn string gotPasses() { return match (this.got) { case Some(value: t): passNames(times: t); case None: "none"; }; }
     const fn int64 gotNanos() { return match (this.got) { case Some(value: t): t.nanos(); case None: 0; }; }
+
+    // ...its passes that took no time.
+    const fn isize gotUnwritten() {
+        isize n = 0;
+        match (this.got) {
+            case Some(value: t): { for (isize i = 0; i < t.passes().length(); i = i + 1) { if (t.passes()[i].nanos == 0) { n = n + 1; } } }
+            case None: { }
+        };
+        return n;
+    }
 
     // The last render's times read, or the wait over: false while they are on their way.
     unsafe fn bool settled() {
@@ -617,16 +630,22 @@ type resource GpuTimesRun {
     }
 
     // The small scene and the heavy one in turn, a frame each a round, added up: one frame alone may be read wrong (wgpu before
-    // 31, on Vulkan), or rounded.
+    // 31, on Vulkan), or rounded. Firefox on a Mac may read any of them wrong (`--raced-times`), so there it is held to that.
     unsafe fn void workStep() {
         if (this.ticks > 0) {
             if (!this.settled()) { return; }
             if (this.round % 2 == 0) { this.light = this.light + this.gotNanos(); } else { this.laden = this.laden + this.gotNanos(); }
+            this.unwritten = this.unwritten + this.gotUnwritten();
             this.round = this.round + 1;
         }
         if (this.round == FRAMES * 2) {
-            this.found.add(name: "gpu-timing: 200 boxes of 3,072 triangles take the GPU longer than 10 of 12",
-                           why: this.laden > this.light ? "" : "${this.laden} nanoseconds over ${FRAMES} frames, and ${this.light}");
+            if (this.raced) {
+                this.found.add(name: "gpu-timing: --raced-times: this browser reads a pass's times before the GPU has written them, so a pass of 24 frames took none",
+                               why: this.unwritten > 0 ? "" : "every pass took a time: the browser waits for them now, and the flag goes");
+            } else {
+                this.found.add(name: "gpu-timing: 200 boxes of 3,072 triangles take the GPU longer than 10 of 12",
+                               why: this.laden > this.light ? "" : "${this.laden} nanoseconds over ${FRAMES} frames, and ${this.light}");
+            }
             this.next(to: 11);
             return;
         }

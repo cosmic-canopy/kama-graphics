@@ -314,6 +314,9 @@ a resource the program owns.
   - **`supportsTimestamp()` says whether its device can,** false until its GPU has answered: a renderer that asks for
     its own GPU asks for timestamps wherever its adapter has them, and one made `withDevice` has them where its device
     was given `Feature::TimestampQuery`. Turned on where it cannot, that is reported once (§ Misuse).
+  - **Natively a Mac has none:** `@kama/gpu` 0.1.2 offers no timestamps there, since wgpu reads them before the GPU has
+    written them (its #11237; `@kama/gpu`'s GPU-22 offers them again). Chrome on a Mac has them and they are right.
+    Firefox's WebGPU is wgpu's too, so on a Mac it offers them and a pass can take 0 or a wrong time.
 - **A renderer makes three.js r187's DFG table once** (part 3's third part, question 2): `dfgTable()`, 16 x 16 texels of
   two half floats, a surface's specular scale and bias, written as they are into an RG16Float texture and read through a
   linear sampler that clamps to the edge, as r187's. Each frame binds them in group 0 (§ The compiler). The table is
@@ -3273,8 +3276,9 @@ Firefox's WebGPU does.
   - natively, each pass's time its own: of 40 views the one with the most to draw the longest, in the first set and in
     the last; a pass whose times nobody wrote, as Metal leaves out an empty one, no part of its frame; and of three
     frames finished the newest read;
-  - 200 boxes of 3,072 triangles longer than 10 of 12, over 12 frames of each; a second read the same; a render that
-    draws nothing leaving the last frame's; numbers that never go back; and the buffers used again;
+  - 200 boxes of 3,072 triangles longer than 10 of 12, over 12 frames of each, but in Firefox on macOS, held instead to a
+    pass read without a time (`--raced-times`, tools/legs.sh); a second read the same; a render that draws nothing
+    leaving the last frame's; numbers that never go back; and the buffers used again;
   - turned off, no time at once and nothing held, after a render with no pass to time too, a frame on its way never
     coming back; the same frame byte for byte timed or not; and a renderer dropped with a frame on its way;
   - on a device given none, one report each time it is turned on, no times, no query asked of it, and every draw made;

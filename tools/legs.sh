@@ -136,6 +136,13 @@ runFlip() {
     esac
 }
 
+# What a browser's leg says of its GPU times (tests/src/main.kama's --raced-times), "" for nothing: on macOS Firefox, whose
+# WebGPU is wgpu's, reads a pass's timestamps before the GPU has written them (wgpu's #11237), as @kama/gpu's gate tells
+# its own tests there.
+runRaced() {
+    if [ "$(browserKind "$1")" = firefox ] && [ "$(uname -s)" = Darwin ]; then echo --raced-times; fi
+}
+
 # Whether a browser's leg offers WebGPU no fallback adapter, so a run on it asked for WARP opens no device: Edge and an
 # installed Chrome, on their own GPU, and Firefox on macOS, as Metal offers none natively. Firefox falls back to WARP on
 # Windows and to Mesa's lavapipe on Linux (kyoten's rendering.md § Decided, 2026-12-13: with NVIDIA's Vulkan driver
@@ -196,9 +203,12 @@ runNative() {
 }
 
 runKama() {
-    local browser="$1" gpu="$2" log="$3" mode="${4:-debug}" args=() flags=() f build=""
+    local browser="$1" gpu="$2" log="$3" mode="${4:-debug}" args=() flags=() f build="" raced
     while IFS= read -r f; do [ -n "$f" ] && flags+=("$f"); done < <(browserFlags "$browser")
-    [ -n "$gpu" ] && args=(-- --golden "$gpu")
+    raced="$(runRaced "$browser")"
+    [ -n "$gpu$raced" ] && args=(--)
+    [ -n "$gpu" ] && args+=(--golden "$gpu")
+    [ -n "$raced" ] && args+=("$raced")
     [ "$mode" = release ] && build="--release"
     KAMA_BROWSER="$browser" boundedFor "$(runBound "$mode")" "$KAMA" run tests/kama.json $build --target WASM --headless ${flags[@]+"${flags[@]}"} \
         ${args[@]+"${args[@]}"} < /dev/null 2>&1 | tr -d '\r' | tee "$log"

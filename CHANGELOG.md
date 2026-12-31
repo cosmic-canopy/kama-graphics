@@ -8,8 +8,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - **Added: GPU time per pass** (GFX-2; kyoten's rendering.md § Decided, 2026-12-31): `Renderer.trackTimestampMut()`,
   three.js's name, off by default, and `gpuTimes()`, the newest frame the GPU has finished: its render's number, each
   of its passes in order with its view and its nanoseconds, and the whole frame's. A renderer that asks for its own GPU
-  asks for timestamps where its adapter has them, and `supportsTimestamp()` says so. `examples/instances` prints what
-  the GPU took, on a page too.
+  asks for timestamps where its adapter has them, and `supportsTimestamp()` says so: natively a Mac has none until wgpu
+  reads them right (`@kama/gpu` 0.1.2). `examples/instances` prints what the GPU took, on a page too.
 - **Changed: `RenderInfo` gains `render`,** the render's number, first of its fields. A program that makes one with
   `RenderInfo.of(…)` names the new field.
 - **Changed: `@kama/gpu` `^0.1.2`,** whose query sets time the passes.

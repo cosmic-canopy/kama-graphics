@@ -381,6 +381,10 @@ if command -v node >/dev/null 2>&1; then
     gateCase "on Windows, Firefox falls back to WARP" fallback "$(fallbackOn MINGW64_NT-10.0 "$ffPath")"
     gateCase "on Linux, Firefox falls back to Mesa's lavapipe" fallback "$(fallbackOn Linux "$ffPath")"
     gateCase "on macOS, Firefox offers no fallback adapter" none "$(fallbackOn Darwin "$ffPath")"
+    racedOn() { local sys="$1" browser="$2"; (uname() { echo "$sys"; }; echo "says $(runRaced "$browser")"); }
+    gateCase "on macOS, Firefox's leg says it races a pass's timestamps" "says --raced-times" "$(racedOn Darwin "$ffPath")"
+    gateCase "on Linux, Firefox's says nothing of them" "says " "$(racedOn Linux "$ffPath")"
+    gateCase "on macOS, the pinned Chrome for Testing's says nothing of them" "says " "$(racedOn Darwin "$cftPath")"
     gateCase "on Linux, the pinned Chrome for Testing falls back to SwiftShader" fallback "$(fallbackOn Linux "$cftPath")"
     gateCase "Edge, on its own GPU, offers no fallback adapter" none \
         "$(fallbackOn MINGW64_NT-10.0 "C:/Program Files (x86)/Microsoft/Edge/Application/msedge.exe")"

@@ -81,8 +81,8 @@ formulas of the script that made Blender's table: EaryChow's AgX_LUT_Gen (<https
 commit `ab7415e`, 2023-09-07), "based on original AgX by Troy Sobotka" (<https://github.com/sobotka/AgX>,
 <https://github.com/sobotka/SB2383-Configuration-Generation>), its sigmoid Troy Sobotka's `sigmoid.py`, and Blender's
 lower guard rails "modified from script shared by Sakari Kapanen". Its code is the library's own, written from those
-formulas; the matrices and the curve's parameters are theirs. The generator states no licence: its author has been
-asked for one, and the library is not published before the answer. `src/output.kama` reads the table with the constants
+formulas; the matrices and the curve's parameters are theirs. None of those repositories states a licence (read on
+2026-12-30), so each is credited here for its method. `src/output.kama` reads the table with the constants
 Blender's `release/datafiles/colormanagement/config.ocio` states (its E-Gamut matrix and lg2 allocation).
 
 The formulas call colour-science's functions (<https://www.colour-science.org>, `log_encoding_Log2`,

@@ -5,7 +5,7 @@ tested. What comes next is [ROADMAP.md](ROADMAP.md), every feature it will have 
 decided design and the library's departures from kama's are [AGENTS.graphics.md](AGENTS.graphics.md), and its history
 is the git log and [CHANGELOG.md](CHANGELOG.md).
 
-**Where it stands** (0.2.0, kama 0.9.1232): GFX-1's six parts, GFX-21's first three, the flat scene, views, and lights
+**Where it stands** (0.3.0, kama 0.9.1523): GFX-1's six parts, GFX-21's first three, the flat scene, views, and lights
 and the environment as data, GFX-24 to GFX-26, and GFX-2's loader and its textures: a glTF model drawn, its PNG, JPEG
 and KTX2 images decoded off the frame (§ Textures, § Loaders). A `Renderer` draws a scene of boxes, a program's own
 geometry or a glTF model's through a perspective camera into a window or a render target, with reversed depth, and reads

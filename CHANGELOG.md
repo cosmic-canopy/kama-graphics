@@ -28,7 +28,7 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reads them right (`@kama/gpu` 0.1.2). `examples/instances` prints what the GPU took, on a page too.
 - **Changed: `RenderInfo` gains `render`,** the render's number, first of its fields. A program that makes one with
   `RenderInfo.of(…)` names the new field.
-- **Changed: `@kama/gpu` `^0.1.2`,** whose query sets time the passes.
+- **Changed: `@kama/gpu` `^0.1.3`:** 0.1.2's query sets time the passes, and 0.1.3 builds on kama 0.9.1523.
 - **Added: `ToneMapping::Neutral`,** Khronos's PBR Neutral (GFX-28; kyoten's rendering.md § Decided, 2026-12-30): a camera
   shows a colour as it is painted, and compresses its highlights alone. Blender's AgX stays the default. A program's own
   `match` over `ToneMapping` needs an arm for it.

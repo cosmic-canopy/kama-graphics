@@ -28,6 +28,7 @@ comptime isize BOXES = 10;       // the small scene's boxes, one of them under t
 comptime isize MANY = 40;        // the views of a frame of 120 passes, where a set of queries holds 32
 comptime isize FRAMES = 12;      // the frames of each scene whose times are added up
 comptime isize OWN = 5;          // the frames each pass's own time is the middle of
+comptime uint64 AHEAD = 8;       // the frames a stage that draws one a tick lets the GPU be behind by, as a window's own would
 comptime isize IDLE = 20;        // the ticks a time that must not come is waited for
 
 fn string passName(GpuPass p) {
@@ -712,11 +713,21 @@ type resource GpuTimesRun {
         this.next(to: 20);
     }
 
-    // A frame a tick timed and never read.
+    // A frame a tick timed and never read. Every AHEAD of them the GPU is waited for, by a read of the target, since a
+    // timed frame holds a buffer until the GPU has finished it: one drawing in software, as CI's Windows leg's does, falls
+    // behind a program that shows its frames on no window, and then 40 frames are 40 buffers by right.
     unsafe fn void unreadStep() {
+        if (this.reading.isSome()) {
+            if (!pollInto(read: ref this.reading, into: ref this.before, why: ref this.why) && this.began.elapsed().asMillis() < SETTLE_MS) { return; }
+            this.reading = Optional::None;
+            this.before.clear();
+        }
         RenderInfo said = this.drawSmall();
         this.ticks = this.ticks + 1;
-        if (this.ticks < 40) { return; }
+        if (this.ticks < 40) {
+            if (cast<uint64>(this.ticks) % AHEAD == 0) { this.readTarget(); this.began = monotonicNow(); }
+            return;
+        }
         int32 buffers = this.memoryNow().readbackBuffers;
         this.found.add(name: "gpu-timing: 40 frames, one a tick, timed and never read hold fewer buffers than frames, each render reading those that came", why: buffers < 40 ? "" : "${buffers} buffers");
         this.read();
@@ -725,9 +736,12 @@ type resource GpuTimesRun {
         this.next(to: 14);
     }
 
-    // A frame a tick, read each tick: numbers that only grow, through buffers used again.
+    // A frame a tick, read each tick: numbers that only grow, through buffers used again. None is drawn while the GPU is
+    // AHEAD frames behind (`unreadStep`).
     unsafe fn void steadyStep() {
         if (this.ticks < 40) {
+            this.read();
+            if (this.lastRender() - this.gotRender() >= AHEAD && this.began.elapsed().asMillis() < SETTLE_MS) { return; }
             RenderInfo said = this.drawSmall();
             this.read();
             uint64 came = this.gotRender();

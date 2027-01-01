@@ -203,9 +203,11 @@ type resource GLTFPrimitive {
         this.m = mode;
     }
 
-    public unsafe const fn Shared<BufferGeometry> geometry() { return copy this.geo; }
+    public unsafe const fn Shared<const BufferGeometry> geometry() { return copy this.geo; }
+    public unsafe fn Shared<BufferGeometry> geometryMut() { return copy this.geo; }
     unsafe fn void takeGeometry(Shared<BufferGeometry> geometry) { this.geo = geometry; }
-    public unsafe const fn GLTFMaterial material() { return copy this.look; }
+    public const fn const ref GLTFMaterial material() { return this.look; }
+    public unsafe fn GLTFMaterial materialMut() { return copy this.look; }
     public const fn GLTFMode mode() { return this.m; }
 }
 
@@ -218,7 +220,10 @@ type enum GLTFMaterial {
     Basic(Shared<MeshBasicMaterial> material);
 
     // The material it draws with, the object itself, as a `Mesh` holds it.
-    public unsafe const fn Shared<Material> material() {
+    public unsafe const fn Shared<const Material> material() {
+        return match (this) { case Standard(material: m): copy m; case Basic(material: m): copy m; };
+    }
+    public unsafe fn Shared<Material> materialMut() {
         return match (this) { case Standard(material: m): copy m; case Basic(material: m): copy m; };
     }
 }
@@ -229,7 +234,6 @@ type resource GLTFMesh {
     DynamicArray<GLTFPrimitive> prims;
 
     friend GLTFParser[holding];
-    friend BuiltMeshes[primitivesHeld];
 
     ctor holding(string name, DynamicArray<GLTFPrimitive> primitives) {
         this.n = give name;
@@ -238,7 +242,7 @@ type resource GLTFMesh {
 
     public const fn string name() { return copy this.n; }
     public const fn const ref DynamicArray<GLTFPrimitive> primitives() { return this.prims; }
-    fn ref DynamicArray<GLTFPrimitive> primitivesHeld() { return this.prims; }
+    public fn ref DynamicArray<GLTFPrimitive> primitivesMut() { return this.prims; }
 }
 
 // A rule of glTF's a file the loader read breaks, and reads as three.js r187 reads it, named as glTF-Validator names it
@@ -2633,7 +2637,7 @@ type resource BuiltMeshes {
     Optional<GLTFMaterial> fallback;
 
     friend GLTFParser[holding, materialListMut, geometryAt, takeGeometry];
-    friend GLTF[meshList, materialList, defaultOne];
+    friend GLTF[meshList, meshListMut, materialList, materialListMut, defaultOne, defaultOneMut];
     friend scenesOf[meshList, objectOf];
 
     ctor holding(DynamicArray<GLTFMesh> meshes, DynamicArray<GLTFMaterial> materials, Optional<GLTFMaterial> fallback) {
@@ -2643,17 +2647,18 @@ type resource BuiltMeshes {
     }
 
     const fn const ref DynamicArray<GLTFMesh> meshList() { return this.meshes; }
+    fn ref DynamicArray<GLTFMesh> meshListMut() { return this.meshes; }
     // Primitive `primitive` of mesh `mesh`'s geometry, to be written, and another in its place.
-    unsafe fn Shared<BufferGeometry> geometryAt(isize mesh, isize primitive) { return this.meshes[mesh].primitivesHeld()[primitive].geometry(); }
+    unsafe fn Shared<BufferGeometry> geometryAt(isize mesh, isize primitive) { return this.meshes[mesh].primitivesMut()[primitive].geometryMut(); }
     unsafe fn void takeGeometry(isize mesh, isize primitive, Shared<BufferGeometry> geometry) {
-        this.meshes[mesh].primitivesHeld()[primitive].takeGeometry(geometry: give geometry);
+        this.meshes[mesh].primitivesMut()[primitive].takeGeometry(geometry: give geometry);
     }
 
     // Primitive `primitive` of mesh `mesh`'s object, as r187's `loadMesh` makes it: a `Mesh` of its geometry and material
     // where it is drawn as triangles, and a `Group` standing in for three.js's `Points`, `LineSegments`, `LineLoop` or
     // `Line`, which the renderer does not draw yet, so its node is still placed and named and its children still held.
     unsafe fn Shared<Object3D> objectOf(isize mesh, isize primitive) {
-        bool triangles = match (this.meshes[mesh].primitivesHeld()[primitive].mode()) {
+        bool triangles = match (this.meshes[mesh].primitivesMut()[primitive].mode()) {
             case Points: false;
             case Lines: false;
             case LineLoop: false;
@@ -2663,8 +2668,8 @@ type resource BuiltMeshes {
             case TriangleFan: true;
         };
         if (triangles) {
-            Shared<Mesh> made = new Mesh.make(geometry: this.meshes[mesh].primitivesHeld()[primitive].geometry(),
-                                              material: this.meshes[mesh].primitivesHeld()[primitive].material().material());
+            Shared<Mesh> made = new Mesh.make(geometry: this.meshes[mesh].primitivesMut()[primitive].geometryMut(),
+                                              material: this.meshes[mesh].primitivesMut()[primitive].materialMut().materialMut());
             return made;
         }
         Shared<Group> standing = new Group.make();
@@ -2673,7 +2678,8 @@ type resource BuiltMeshes {
     const fn const ref DynamicArray<GLTFMaterial> materialList() { return this.materials; }
     // Its materials, to be written: the loader sets each one's maps once its textures are made.
     fn ref DynamicArray<GLTFMaterial> materialListMut() { return this.materials; }
-    unsafe const fn Optional<GLTFMaterial> defaultOne() { return copy this.fallback; }
+    const fn const ref Optional<GLTFMaterial> defaultOne() { return this.fallback; }
+    fn ref Optional<GLTFMaterial> defaultOneMut() { return this.fallback; }
 }
 
 // The largest value an index of this type holds, which glTF reserves for primitive restart: of an index `setIndex` took,
@@ -2910,9 +2916,8 @@ type resource GLTFParser {
     // through it (`MapTransform`), its texCoord the channel in place of the map's. An image that does not decode is
     // IMAGE_DATA_INVALID at it, once, added to `out`, and the load goes on, as r187's and Godot's do (the owner,
     // kyoten's rendering.md § Decided, 2026-12-22); one still on its way, a JPEG on the web, makes its map all the
-    // same, and is added to `coming`. It writes the materials, so it takes the meshes by `ref` and is no `const fn`:
-    // since kama 0.9.1156 (KR-531) a handle copied out of a `const` place is read-only, and a map set through one is
-    // refused.
+    // same, and is added to `coming`. It writes the materials, so it takes the meshes by `ref` and is no `const fn`: a
+    // handle read through a `const` place is read-only, and a map set through one is refused.
     unsafe fn DynamicArray<DrawnMaps> textureMaps(const ref DynamicArray<string> types, const ref ImageReading how,
                                                   ref Optional<Shared<Workers>> workers,
                                                   ref BuiltMeshes meshes,
@@ -5862,7 +5867,8 @@ type resource BuiltScenes {
     DynamicArray<Shared<DirectionalLight>> suns;
 
     friend scenesOf[holding];
-    friend GLTF[chosenScene, every, nodeOf, meshOf, primitiveOf, cameraOf, lightOf, cameraList, sunList];
+    friend GLTF[chosenScene, chosenSceneMut, every, everyMut, nodeOf, meshOf, primitiveOf, cameraOf, lightOf, cameraList,
+                cameraListMut, sunList, sunListMut];
 
     ctor holding(DynamicArray<Shared<Group>> all, Optional<isize> chosen, Origins origins,
                  DynamicArray<Shared<PerspectiveCamera>> cameras, DynamicArray<Shared<DirectionalLight>> suns) {
@@ -5873,15 +5879,24 @@ type resource BuiltScenes {
         this.suns = give suns;
     }
 
-    const fn Optional<Shared<Group>> chosenScene() {
+    const fn Optional<Shared<const Group>> chosenScene() {
+        return match (this.chosen) {
+            case Some(value: i): Optional::Some(value: copy this.all[i]);
+            case None: Optional::None;
+        };
+    }
+    fn Optional<Shared<Group>> chosenSceneMut() {
         return match (this.chosen) {
             case Some(value: i): Optional::Some(value: copy this.all[i]);
             case None: Optional::None;
         };
     }
     const fn const ref DynamicArray<Shared<Group>> every() { return this.all; }
-    unsafe const fn DynamicArray<Shared<PerspectiveCamera>> cameraList() { return copy this.cams; }
-    unsafe const fn DynamicArray<Shared<DirectionalLight>> sunList() { return copy this.suns; }
+    fn ref DynamicArray<Shared<Group>> everyMut() { return this.all; }
+    const fn const ref DynamicArray<Shared<PerspectiveCamera>> cameraList() { return this.cams; }
+    fn ref DynamicArray<Shared<PerspectiveCamera>> cameraListMut() { return this.cams; }
+    const fn const ref DynamicArray<Shared<DirectionalLight>> sunList() { return this.suns; }
+    fn ref DynamicArray<Shared<DirectionalLight>> sunListMut() { return this.suns; }
     // Where `object` is among the objects built, or -1.
     const fn isize slotOf(const Shared<Object3D> object) {
         for (isize i = 0; i < this.o.objects.length(); i = i + 1) {
@@ -6320,10 +6335,12 @@ type resource GLTF {
 
     // The scene the file's `scene` names, or with none its first, as three.js's `gltf.scene`; None for a file with no
     // scenes.
-    public const fn Optional<Shared<Group>> scene() { return this.s.chosenScene(); }
-    // Every scene, in the file's order, as three.js's `gltf.scenes`: each the file's own `Group`, so a program draws or
-    // changes it, handed back by value, as `cameras()` hands back its cameras.
-    public unsafe const fn DynamicArray<Shared<Group>> scenes() { return copy this.s.every(); }
+    public const fn Optional<Shared<const Group>> scene() { return this.s.chosenScene(); }
+    public fn Optional<Shared<Group>> sceneMut() { return this.s.chosenSceneMut(); }
+    // Every scene, in the file's order, as three.js's `gltf.scenes`: each the file's own `Group`, which a program draws or
+    // changes through `scenesMut()`'s, as it does a camera through `camerasMut()`'s.
+    public const fn const ref DynamicArray<Shared<Group>> scenes() { return this.s.every(); }
+    public unsafe fn DynamicArray<Shared<Group>> scenesMut() { return copy this.s.everyMut(); }
     // The glTF node `object` was built from, as three.js's `parser.associations` give it, in every scene: None for a
     // scene's own `Group` or an object the file did not make. three.js keeps the last scene's alone, and none for a
     // node it cloned into a second scene. A search of the objects built, as kama has no key by a handle's identity.
@@ -6338,13 +6355,16 @@ type resource GLTF {
     // The file's meshes, mesh i at i, each its primitives with their geometries and materials, as Bevy's `Gltf.meshes`
     // and Godot's `GLTFState.get_meshes()` give them (kyoten's rendering.md § Decided, 2026-12-16).
     public const fn const ref DynamicArray<GLTFMesh> meshes() { return this.ms.meshList(); }
+    public fn ref DynamicArray<GLTFMesh> meshesMut() { return this.ms.meshListMut(); }
     // The file's materials, material i at i, each the object every primitive naming it draws, as Bevy's
     // `Gltf.materials` and three.js's `parser.getDependency( 'material', i )` give them.
-    // Handed back by value, as `cameras()`, so each is the file's own, a program's to change.
-    public unsafe const fn DynamicArray<GLTFMaterial> materials() { return copy this.ms.materialList(); }
+    // `materialsMut()` hands back a list of its own, as `camerasMut()`, each the file's own material, a program's to change.
+    public const fn const ref DynamicArray<GLTFMaterial> materials() { return this.ms.materialList(); }
+    public unsafe fn DynamicArray<GLTFMaterial> materialsMut() { return copy this.ms.materialListMut(); }
     // glTF's default material, which every primitive naming no material draws, as r187's `createDefaultMaterial` and
     // glTFast's `GetDefaultMaterial()`; None when every primitive names one.
-    public unsafe const fn Optional<GLTFMaterial> defaultMaterial() { return this.ms.defaultOne(); }
+    public const fn const ref Optional<GLTFMaterial> defaultMaterial() { return this.ms.defaultOne(); }
+    public unsafe fn Optional<GLTFMaterial> defaultMaterialMut() { return copy this.ms.defaultOneMut(); }
 
     // Each camera the file's scenes hold that the library draws, a `PerspectiveCamera`: one for each node that uses a
     // camera, and in each scene that holds the node, in the order the scenes are walked, each node before its children,
@@ -6352,10 +6372,12 @@ type resource GLTF {
     // § Decided, 2026-12-16). Each is the scene's own object, so a program draws through one or changes it, and
     // `cameraIndexOf` says which of the file's cameras it is. three.js's `gltf.cameras` holds one camera for each of the
     // file's, which for a camera two nodes use is a copy in no scene. Empty where `GLTFLoader.loadCameras()` was off.
-    public unsafe const fn DynamicArray<Shared<PerspectiveCamera>> cameras() { return this.s.cameraList(); }
+    public const fn const ref DynamicArray<Shared<PerspectiveCamera>> cameras() { return this.s.cameraList(); }
+    public unsafe fn DynamicArray<Shared<PerspectiveCamera>> camerasMut() { return copy this.s.cameraListMut(); }
     // Each directional light the file's scenes hold, a `DirectionalLight` along its own -Z, listed as `cameras()` lists
     // cameras; three.js lists none. Empty where `GLTFLoader.loadLights()` was off.
-    public unsafe const fn DynamicArray<Shared<DirectionalLight>> directionalLights() { return this.s.sunList(); }
+    public const fn const ref DynamicArray<Shared<DirectionalLight>> directionalLights() { return this.s.sunList(); }
+    public unsafe fn DynamicArray<Shared<DirectionalLight>> directionalLightsMut() { return copy this.s.sunListMut(); }
     // The file's camera `object` was built from, in every scene: a camera, or the `Group` standing in for one the
     // library does not draw yet; None for any other object.
     public const fn Optional<isize> cameraIndexOf(const Shared<Object3D> object) { return this.s.cameraOf(object: object); }

@@ -5,6 +5,22 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Changed: a getter hands back a read-only handle, and its `Mut` twin the writable one** (kyoten's KYR-107), as kama's
+  `const` rules have it (its KR-532): what is read through a `const` place is read-only. `geometry()`, `material()`,
+  `target()`, `child()`, `getObjectByName()`, a view's `scene()`, `standIn()`, every material's maps, a texture's
+  `source()`, and a loaded file's `scene()`, `scenes()`, `cameras()`, `directionalLights()`, `materials()`,
+  `defaultMaterial()` and each primitive's `geometry()` and `material()` now give a `Shared<const T>`, or a list or an
+  `Optional` of them. **A program that wrote through one writes through its twin,** `mesh.materialMut()` for
+  `mesh.material()`, and one that reads names its local `Shared<const T>`. The twins that were missing are added:
+  `childMut`, `getObjectByNameMut`, `View.sceneMut`, `Texture.sourceMut`, and a loaded file's `sceneMut`, `scenesMut`,
+  `camerasMut`, `directionalLightsMut`, `materialsMut`, `defaultMaterialMut`, `meshesMut`, `primitivesMut`,
+  `geometryMut` and `materialMut`. Take a twin's handle once and keep it: `mapMut()` marks its material changed at each
+  call, which compiles its nodes again, while a write through a handle kept compiles nothing (SPEC § Using it).
+- **Changed: a loaded file's `scenes()`, `cameras()`, `directionalLights()` and `materials()` lend their lists** in place
+  of making one at each call, and `defaultMaterial()` its `Optional`; `copy` one to keep it.
+- **Changed: it needs kama 0.9.1523, `@kama/window` 0.1.1, `@kama/image` 0.1.5 and `@kama/gpu` 0.1.3,** each built on
+  it. `UnsafeConstPtr<T>` is spelled `UnsafePtr<const T>` there and `ConstView<T>` `View<const T>`, and no compiler
+  reads both spellings.
 - **Added: GPU time per pass** (GFX-2; kyoten's rendering.md § Decided, 2026-12-31): `Renderer.trackTimestampMut()`,
   three.js's name, off by default, and `gpuTimes()`, the newest frame the GPU has finished: its render's number, each
   of its passes in order with its view and its nanoseconds, and the whole frame's. A renderer that asks for its own GPU

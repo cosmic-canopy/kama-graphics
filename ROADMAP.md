@@ -11,7 +11,7 @@ decided design are [AGENTS.graphics.md](AGENTS.graphics.md), and the history is 
 > **`GFX-<n>` is a permanent id, not a position.** It is assigned once, from the counter below, which the same edit
 > bumps; it is never reused or renumbered, and a shipped row's id retires with it.
 
-**Next id: GFX-30**
+**Next id: GFX-31**
 
 **Several machines work this list,** as kama's and kyoten's (the owner, 2026-12-08: "claiming tasks before
 pushing. We have been doing that on kama"). A row one of them is building starts with *Claimed: <machine>,
@@ -27,6 +27,7 @@ programs ask, each technique a ladder of methods, best first.
 | id | item | why |
 |---|---|---|
 | GFX-2 | *Claimed: Linux box, 2026-12-13, its first part, the loader core, 2026-12-19, its second, textures and images, and 2026-12-29, its third, the scale.* **A level**: glTF with KTX2 textures, about 10⁴ draws by automatic instancing, frustum culling, and GPU time per pass | [detail](ROADMAP_DETAIL.md#level) |
+| GFX-30 | *Claimed: Linux box, 2027-01-01, its first part, ambient light.* **Everyday three.js**: what most programs use first, and the feature map lacked or left unscheduled: ambient light that reflects, `visible` and the node helpers, every shape, several materials a mesh, blending, geometry changed in place, and the shader functions and slots | [detail](ROADMAP_DETAIL.md#everyday) |
 | GFX-22 | **Frames in flight bounded with no window**: natively, drawing with no surface waits for the oldest frame past `framesInFlight`, 2 by default, as a surface bounds them with one; on `@kama/gpu`'s `onSubmittedWorkDone`, brought forward from its GPU-8 | [detail](ROADMAP_DETAIL.md#frames-in-flight) |
 | GFX-23 | **A geometry's arrays let go once uploaded**, a geometry's switch as a texture source's `keepsImageMut()` is, so a program that reads, changes and uploads them no more holds them on the GPU alone, as Bevy's render-only usage and Filament's `releaseSourceData()`; kyoten's KYR-93 | [detail](ROADMAP_DETAIL.md#arrays-let-go) |
 

@@ -70,6 +70,27 @@ session, natively on the AMD Radeon 880M, release): 10,000 instances of one box 
     across bindings.
 - **Done:** the level renders at about 10⁴ draws on the reference machines, and the loader's corpus matches its goldens.
 
+<a id="everyday"></a>
+## GFX-30: everyday three.js
+
+**What drives it:** the audit against three.js r188 that kyoten's owner asked for (kyoten's research/graphics.md § 13) and
+their answers (kyoten's rendering.md § Decided, 2027-01-01). A program moved from three.js reaches for these first, and
+none waited on a slice. It comes before GFX-2's culling in compute and before GFX-3.
+
+- **What it builds,** in this order, each part shipped alone:
+  - ambient light reflected by the standard material and its occlusion as r188 has them, the goldens it moves reviewed;
+  - `visible`, and the rest of three.js's node helpers;
+  - every shape three.js has, each held to r188's vertices;
+  - several materials a mesh, drawn by the geometry's groups;
+  - a material's blending and depth state, with GFX-2's transparency;
+  - WGSL's functions as typed nodes, the time, a condition and a discard, and the position, opacity and output slots;
+  - a geometry changed in place, and the geometry tools;
+  - what is left of the cube's rows and no slice has: ACES and Reinhard, SMAA and FXAA, bump and object-space normal maps.
+- **Questions for when it comes up:** what `traverse` and `clone` are in kama, where a method cannot hand back the
+  `Shared` that holds its object (kyoten's KY-58, kama's KR-395); and what `userData` holds, with no untyped value.
+- **Done:** `examples/gallery` draws every shape natively and on the web, moving by `time`, one of several materials and
+  one blended, each shape's golden matched.
+
 <a id="frames-in-flight"></a>
 ## GFX-22: frames in flight bounded with no window
 

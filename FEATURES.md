@@ -71,6 +71,7 @@ that kind needs.
 |---|---|---|
 | cube | a lit, spinning cube on the web and natively | shipped |
 | level | a level loaded from glTF, about 10⁴ draws a frame | GFX-2 |
+| gallery | every shape, moving, blended and of several materials, what any program uses first | GFX-30 |
 | viewer | a product viewer, as faithful to glTF as it can be | GFX-3 |
 | shooter | a shooter's level: lights, shadows, post-processing, particles and a HUD | GFX-4 |
 | headset | stereo on a standalone headset, natively first | GFX-5 |
@@ -88,8 +89,11 @@ that kind needs.
 | Renderer on the web and natively | `WebGPURenderer` | WebGPU in the browser · wgpu-native natively | built | cube | cube | 189.0 KB, the cube's |
 | Headless rendering and readback | `readRenderTargetPixelsAsync` | an offscreen target read back | built | cube | readback | 189.0 KB, the cube's |
 | Scene graph | `Scene`, `Group`, `Object3D` | nodes held through `Shared`, a `Weak` parent, over the flat core | built | cube | scene-graph | 189.0 KB, the cube's |
+| Visible or not | `visible` | a node and all below it left out of every view | planned | gallery | visible | — |
+| Scene graph helpers | `parent`, `traverse`, `attach`, `clear`, `removeFromParent`, `clone`, `userData`, `up`, `translateX`, `localToWorld`, `worldToLocal`, `getWorldPosition` | — | planned | gallery | scene-graph-helpers | — |
 | Flat core for engines | Godot's `RenderingServer` | packed instances in one storage buffer, under the scene graph ✓ · driven by an engine directly, a `FlatRenderScene` of `Instance`s in cells, each with its previous matrix ✓ · views as data, each a camera in a cell with its own rectangle, order and clear ✓ · lights and the environment as data ✓ · the changed records scattered by compute, the whole buffer above a measured share ✓ | built | cube | flat-core | 189.0 KB, the cube's |
 | Render targets | `RenderTarget`, MRT | one color target with depth, 8-bit sRGB or 16-bit float ✓ · several at once (MRT) | partial | cube | render-target | 189.0 KB, the cube's |
+| Targets resized and textures copied | `RenderTarget.setSize`, `copyFramebufferToTexture`, `copyTextureToTexture`; a texture written in part | — | planned | asked | texture-copies | — |
 | Size and pixel ratio | `setSize`, `setPixelRatio` | from `@kama/window`'s window or canvas | built | cube | resize | 189.0 KB, the cube's |
 | Depth precision | `reverseDepthBuffer`, `logarithmicDepthBuffer` | reversed Z with float depth, the only one (decided 2026-11-14: 5 cm resolved at 5 km, where the standard convention fails) | built | cube | depth-precision | 189.0 KB, the cube's |
 | Quality presets and method ladders | three.js's `hasFeature`; Unreal's scalability settings; Unity's quality levels | presets per machine, and a technique set directly | built | cube | presets | 189.0 KB, the cube's |
@@ -99,7 +103,8 @@ that kind needs.
 | GPU memory, by kind | `renderer.info.memory` | counted by the library as it makes and lets go each buffer, texture and program, each at the bytes it asked for ✓ | built | cube | memory | 255.2 KB, the cube's |
 | Stats overlay | `Stats` | frame and GPU time drawn over the view | planned | level | stats | — |
 | Device loss, recovered | WebGPU's `device.lost` | every GPU object rebuilt from its asset | planned | viewer | device-loss | — |
-| Visibility layers and render order | `visible`, `layers`, `renderOrder` | masks per view | planned | editor | visibility-layers | — |
+| Visibility layers and render order | `layers`, `renderOrder` | masks per view | planned | editor | visibility-layers | — |
+| One material over a whole scene | `scene.overrideMaterial` | — | planned | editor | override-material | — |
 | Several views at once | `setViewport`, `setScissor` | a view per camera and rectangle, of a flat scene ✓ · several views of a scene graph | partial | editor | viewports | 189.0 KB, the cube's |
 | Shader hot reload | — | a changed WGSL or graph recompiled off the frame | planned | editor | shader-reload | — |
 | Camera-relative rendering | Unreal's Large World Coordinates | positions relative to the camera on the GPU | planned | outdoor | camera-relative | — |
@@ -110,6 +115,7 @@ that kind needs.
 |---|---|---|---|---|---|---|
 | Perspective camera | `PerspectiveCamera` | — | built | cube | camera-perspective | 189.0 KB, the cube's |
 | Orthographic camera | `OrthographicCamera` | — | planned | dataviz | camera-ortho | — |
+| Zoom, focal length and view offset | `zoom`, `setFocalLength`, `filmGauge`, `setViewOffset` | — | planned | viewer | camera-lens | — |
 | Stereo cameras | `ArrayCamera`, WebXR's cameras | multiview (mv) · a pass per eye | planned | headset | camera-stereo | — |
 | Cube camera | `CubeCamera` | six faces into a cube target | planned | interior | cube-camera | — |
 | Orbit and map controls | `OrbitControls`, `MapControls` | on `@kama/window`'s pointer and keys | planned | viewer | controls-orbit | — |
@@ -122,8 +128,12 @@ that kind needs.
 | Feature | Known as | Methods, best first (needs) | Status | Example | Test | Budget |
 |---|---|---|---|---|---|---|
 | Buffer geometry | `BufferGeometry`, attributes, index, groups | the index and groups of the library's shapes ✓ · a program's own attributes, each in its type, int8 to float32, normalized or not, its index and groups, its positions, normals and colours drawn, a material compiled for each layout ✓ · a strip or a fan made triangles, as three.js's `toTrianglesDrawMode` ✓ · every attribute drawn in its own format | partial | cube | geometry-buffer | 189.0 KB, the cube's |
-| Primitive shapes | `BoxGeometry`, `SphereGeometry`, `PlaneGeometry`, `CylinderGeometry`, `ConeGeometry`, `TorusGeometry`, `TorusKnotGeometry`, `CapsuleGeometry`, `CircleGeometry`, `RingGeometry`, the polyhedra | the box, with segments ✓ · the other shapes | partial | cube | geometry-primitives | 189.0 KB, the cube's |
+| Several materials a mesh | an array of materials over `geometry.groups`; glTF's primitives | a draw for each group, by its material | planned | gallery | mesh-materials | — |
+| Geometry changed in place | `setXYZ`, `addUpdateRange`, `setDrawRange` | the changed range written alone · the whole attribute written again | planned | gallery | geometry-update | — |
+| Geometry tools | `translate`, `scale`, `center`, `applyMatrix4`; `mergeGeometries`, `mergeVertices` | — | planned | gallery | geometry-tools | — |
+| Primitive shapes | `BoxGeometry`, `SphereGeometry`, `PlaneGeometry`, `CylinderGeometry`, `ConeGeometry`, `TorusGeometry`, `TorusKnotGeometry`, `CapsuleGeometry`, `CircleGeometry`, `RingGeometry`, the polyhedra | the box, with segments ✓ · the other shapes, for `gallery` | partial | cube | geometry-primitives | 189.0 KB, the cube's |
 | Shapes, extrusions, lathes and tubes | `Shape`, `ShapeGeometry`, `ExtrudeGeometry`, `LatheGeometry`, `TubeGeometry` | — | planned | dataviz | geometry-shapes | — |
+| Curves | `Curve`, `CatmullRomCurve3`, `CubicBezierCurve3`, `CurvePath` | — | planned | dataviz | curves | — |
 | Bounds | `Box3`, `Sphere`, `computeBoundingBox` | a geometry's box and sphere, kept right by the library as its positions change ✓ · a program's own box ✓ | built | level | bounds | 255.2 KB, the cube's |
 | Normals and tangents at runtime | `computeVertexNormals`, `computeMikkTSpaceTangents` | smooth normals ✓ · MikkTSpace tangents, by meshoptimizer's generator, from any texture coordinate set, a vertex split only where its triangles differ ✓ · made as a glTF loads for each mesh whose normal map needs them ✓ | built | level | tangents | with level |
 | Morph targets | `morphAttributes`, `morphTargetInfluences` | blended in compute · in the vertex shader | planned | viewer | morph-targets | — |
@@ -139,6 +149,7 @@ that kind needs.
 | Thick lines | `Line2`, `LineSegments2`, `LineMaterial` | a screen-space quad per segment | planned | dataviz | lines-thick | — |
 | Points | `Points`, `PointsMaterial` | instanced quads, with size attenuation | planned | dataviz | points | — |
 | Massive point clouds | Potree-style octrees | streamed octree levels of detail | planned | asked | point-cloud-lod | — |
+| Gaussian splats | `GaussianSplat`; glTF's `KHR_gaussian_splatting` | sorted in compute · sorted on the CPU | planned | asked | gaussian-splats | — |
 | Sprites | `Sprite`, `SpriteMaterial` | camera-facing quads | planned | shooter | sprites | — |
 | Nine-slice sprites | Unity's sliced sprites; Godot's `NinePatchRect`; Android's nine-patch; CSS's `border-image` | nine quads, the corners kept and the edges and centre stretched or tiled, snapped to whole pixels · one quad sliced in the shader | planned | asked | sprites-nine-slice | — |
 | Decals | `DecalGeometry`; the engines' decal projectors | clustered decals · projected decal meshes | planned | shooter | decals | — |
@@ -154,7 +165,10 @@ that kind needs.
 | Material values without recompiling | Unreal's Material Instances | values in the material's buffer, one pipeline for every value | built | cube | material-values | 189.0 KB, the cube's |
 | Node materials | three.js's TSL and node materials; Unity's Shader Graph; Unreal's material graph; Godot's visual shaders | graphs over the standard slots, compiled to WGSL, built from kama | built | cube | nodes | 189.0 KB, the cube's |
 | Slot overrides and WGSL | `colorNode`, `roughnessNode`; Bevy's `ExtendedMaterial` | a node expression ✓ · WGSL for a slot or a stage | partial | viewer | nodes-override | 189.0 KB, the cube's |
+| Shader functions | TSL's `sin`, `floor`, `fract`, `step`, `smoothstep`, `clamp`, `length`, `select`, `Discard`, `time` and the rest | WGSL's built-in functions, typed · the time, a condition and a discard | planned | gallery | shader-functions | — |
+| Position, opacity and output slots | `positionNode`, `opacityNode`, `outputNode` | a node expression | planned | gallery | nodes-slots | — |
 | Physical material | `MeshPhysicalMaterial`; glTF's `KHR_materials_*` | clearcoat, sheen, transmission, iridescence, anisotropy, dispersion, specular, IOR, volume, retroreflection | planned | viewer | material-physical | — |
+| Diffuse roughness | glTF's `KHR_materials_diffuse_roughness`; three.js r188's `diffuseRoughness` | — | planned | viewer | diffuse-roughness | — |
 | Specular-glossiness | glTF's archived `KHR_materials_pbrSpecularGlossiness`; Godot's and glTFast's importers | converted to metal-roughness as it loads, as Godot's importer converts it | planned | viewer | material-specgloss | — |
 | Shadow catcher | `ShadowMaterial` | — | planned | viewer | material-shadow | — |
 | Unlit material | `MeshBasicMaterial`; glTF's `KHR_materials_unlit` | `MeshBasicMaterial`, its colour, map and occlusion map drawn unlit · glTF's `KHR_materials_unlit`, a glTF material drawn unlit, `GLTFMaterial::Basic`, as three.js r187's loader makes it | built | editor | material-unlit | with editor |
@@ -162,11 +176,12 @@ that kind needs.
 | Lambert and Phong materials | `MeshLambertMaterial`, `MeshPhongMaterial` | — | planned | headset | material-classic | — |
 | Toon material and outlines | `MeshToonMaterial`, `OutlineEffect` | outlines in screen space · inverted hulls | planned | asked | material-toon | — |
 | Alpha: opaque, mask and blend | `transparent`, `alphaTest`, `alphaToCoverage`; glTF's `alphaMode` | alpha to coverage under MSAA · alpha test | planned | level | alpha | — |
+| Blending and depth state | `blending`, `depthTest`, `depthWrite`, `depthFunc`, `colorWrite`, `polygonOffset` | — | planned | gallery | blending | — |
 | Order-independent transparency | three.js's and Bevy's OIT | weighted blended · sorted per object | planned | asked | oit | — |
 | Transmission and refraction | `transmission`, `thickness`; glTF's `KHR_materials_transmission`, `KHR_materials_volume`, `KHR_materials_diffuse_transmission` | ray traced (rt) · screen space, from the opaque pass · diffuse transmission through a thin surface | planned | viewer | transmission | — |
 | Sides, flat shading and vertex colors | `side`, `flatShading`, `vertexColors` | a material's side, culled as three.js r187's and the normal turned to the camera ✓ · vertex colors, the material's colour times the geometry's, off by default ✓ · flat shading, each face lit by its own normal, worked out while it is drawn, and always over a geometry with no normals ✓ | built | level | material-flags | 189.0 KB, the cube's |
 | Texture maps | `map`, `metalnessMap`, `roughnessMap`, `aoMap`, `emissiveMap`, a texture's `channel`; glTF's base color, metallic-roughness, occlusion and emissive textures and their `texCoord` | the base colour map, `map`, sampled at the geometry's `uv` by its texture's own sampler, uploaded the first time it is drawn ✓ · an image still on its way, its mesh drawn once it is in ✓ · each map at its own texture's `channel`, any texture coordinate set, as r187's ✓ · glTF's maps on any `texCoord`, one image and sampler on two sets two textures over one source ✓ · glTF's base color texture of a PNG or a JPEG, as three.js r187's loader makes it ✓ · the roughness and metalness maps, `roughnessMap`'s green and `metalnessMap`'s blue times their settings, as r187's ✓ · glTF's metallic-roughness texture as both, in no colour space, an image it shares with a base color map a texture of its own ✓ · the emissive map, `emissiveMap`'s colour times `emissive` and `emissiveIntensity`, as r187's ✓ · glTF's emissive texture, in sRGB ✓ · the occlusion map, `aoMap`'s red less 1, times `aoMapIntensity`, plus 1, the indirect light's alone, as r187's, on the standard and the basic material ✓ · glTF's occlusion texture, in no colour space, one texture with a metallic-roughness map of its image, its `strength` the intensity ✓ · a texture's transform, `offset`, `repeat`, `center`, `rotation`, `matrixAutoUpdate` and `matrix`, every library map drawn through it, as r187's ✓ | built | level | texture-maps | 255.2 KB, the cube's |
-| Normal and bump maps | `normalMap`, `normalScale`, `bumpMap` | a tangent-space normal map on the geometry's tangents, in MikkTSpace's frame, as glTF says ✓ · with no tangents, by how its coordinates change across the screen, as three.js r187's ✓ · turned with its texture's transform ✓ · glTF's normal texture and its `scale` ✓ · object-space normal maps and bump maps | partial | level | normal-maps | 255.2 KB, the cube's |
+| Normal and bump maps | `normalMap`, `normalScale`, `bumpMap`; glTF's `EXT_materials_bump` | a tangent-space normal map on the geometry's tangents, in MikkTSpace's frame, as glTF says ✓ · with no tangents, by how its coordinates change across the screen, as three.js r187's ✓ · turned with its texture's transform ✓ · glTF's normal texture and its `scale` ✓ · object-space normal maps and bump maps | partial | level | normal-maps | 255.2 KB, the cube's |
 | Displacement | `displacementMap`; Unreal's Nanite tessellation | virtualized displacement (a64) · parallax occlusion mapping · vertex displacement | planned | asked | displacement | — |
 | Layered materials | Unreal's Substrate | layers and slabs over the standard model | planned | character | material-layered | — |
 | Subsurface scattering | Unity HDRP's and Unreal's subsurface profiles | ray traced (rt) · screen space (Burley) · wrapped diffuse | planned | character | subsurface | — |
@@ -182,6 +197,7 @@ that kind needs.
 | Color spaces | `colorSpace`, `SRGBColorSpace` | sRGB textures read linear and filtered in linear light, by an sRGB format for bytes and made linear as they are uploaded for 16 bits; data textures as they are ✓ | built | level | color-space | 255.2 KB, the cube's |
 | Depth textures | `DepthTexture` | — | planned | shooter | depth-textures | — |
 | Images | `TextureLoader`, `ImageBitmapLoader` | the browser's decoder on the web · a decoder natively | planned | level | images | — |
+| WebP and AVIF images | glTF's `EXT_texture_webp` and `EXT_texture_avif` | the browser's decoder on the web · a decoder natively | planned | asked | images-webp-avif | — |
 | Compressed textures | `KTX2Loader`, `CompressedTexture`, Basis Universal | glTF's KTX2s, of ETC1S and UASTC, transcoded to ASTC, BC7 or ETC2 as the device takes them, else RGBA8, for a loader told of its renderer or by the first that draws it, on the web in a Web Worker, its own mip levels uploaded as they are ✓ · cube maps, arrays, 3D and HDR textures, and KTX2s of a plain format | partial | level | ktx2 | 255.2 KB, the cube's |
 | Mipmaps at runtime | `generateMipmaps` | made on the GPU, a render pass a level, each a linear sample of the level above through the texture's own format, so an sRGB texture's in linear light ✓ | built | level | mipmaps | 255.2 KB, the cube's |
 | Samplers | `minFilter`, `magFilter`, `anisotropy`, `wrapS` | a sampler made from a texture's settings, its wrapping, its filters and the filter between its mip levels, and its anisotropy where all three filters are linear, shared by every texture of the same settings ✓ | built | level | samplers | 255.2 KB, the cube's |
@@ -325,7 +341,7 @@ library.
 | Feature | Known as | Methods, best first (needs) | Status | Example | Test | Budget |
 |---|---|---|---|---|---|---|
 | glTF 2.0 | `GLTFLoader`, `GLTFDocument` | the document, `.gltf` and `.glb`, and its buffers ✓ · the document read alone, with no GPU: the files it names, its nodes and its scenes, its lights and its cameras ✓ · its accessors, strided and sparse, each in its own type ✓ · its images decoded on threads the program hands in ✓ · meshes, nodes, scenes, materials, cameras and punctual lights · skins and clips | partial | level | gltf | with level |
-| glTF's geometry extensions | `KHR_mesh_quantization`, `EXT_meshopt_compression`, `EXT_mesh_gpu_instancing`, `KHR_texture_basisu` | `KHR_texture_basisu`'s KTX2 drawn before the texture's own image, and a file requiring it read ✓ · the other three | partial | level | gltf-geometry | with level |
+| glTF's geometry extensions | `KHR_mesh_quantization`, `EXT_meshopt_compression`, `KHR_meshopt_compression`, `EXT_mesh_gpu_instancing`, `KHR_texture_basisu` | `KHR_texture_basisu`'s KTX2 drawn before the texture's own image, and a file requiring it read ✓ · the other three | partial | level | gltf-geometry | with level |
 | glTF's material extensions | `KHR_materials_*`, `KHR_texture_transform`, `KHR_materials_variants` | `KHR_texture_transform` on each map the loader draws, as three.js r187's `extendTexture` sets it, and a file requiring it read ✓ · the other material extensions and `KHR_materials_variants`, `KHR_materials_unlit` and `KHR_materials_emissive_strength` built under their own rows | partial | viewer | gltf-materials | with viewer |
 | HDR and EXR images | three.js's Radiance HDR loader, `EXRLoader` | — | planned | viewer | hdr-images | — |
 | Draco | `DRACOLoader`; glTF's `KHR_draco_mesh_compression` | — | planned | asked | draco | — |

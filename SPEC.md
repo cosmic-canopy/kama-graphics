@@ -2567,12 +2567,13 @@ prints a line for each view.
 - **the gate's last word on itself:** it runs itself once more under `tee` and fails a run that printed a `FAIL` line,
   whatever its status said, so a check that prints FAIL and forgets the status cannot pass. A passing gate prints none.
 
-It is 715 cases natively and 716 in Firefox and in Chrome for Testing, each leg that names a software GPU, and 691 in
-Edge, whose leg names none: a web leg reads the page's canvas and holds that it offers `Fifo` alone, where natively a
-mode the surface offers is taken. Natively the window run opens a system window, so it needs a display. On macOS the
-window run holds a renderer on it reporting once, as `Window`, that it has no surface yet, and leaves the cases after it
-to GPU-11, saying so. Natively on Windows the legs run with `@kama/gpu`'s `dxcompiler.dll` on the PATH
-(`tools/legs.sh`), so Direct3D 12 compiles with DXC, as Firefox's WebGPU does.
+Natively on Linux it is 2,278 cases on an RTX 4090 and 2,276 on lavapipe, which offers every present mode; 2,275 in
+Firefox and 2,316 in Chrome for Testing there (2027-01-01): a leg that names a software GPU compares its goldens too, a
+web leg reads the page's canvas and holds that it offers `Fifo` alone, and natively a mode the surface offers is taken.
+Natively the window run opens a system window, so it needs a display. On macOS the window run holds a renderer on it
+reporting once, as `Window`, that it has no surface yet, and leaves the cases after it to GPU-11, saying so. Natively on
+Windows the legs run with `@kama/gpu`'s `dxcompiler.dll` on the PATH (`tools/legs.sh`), so Direct3D 12 compiles with
+DXC, as Firefox's WebGPU does.
 
 - **The goldens** (kyoten's rendering.md § Decided, GFX-1's part 1, questions 2 and 3):
   - Each leg names its software GPU: `--golden warp` natively on Windows and in Firefox there, whose fallback adapter

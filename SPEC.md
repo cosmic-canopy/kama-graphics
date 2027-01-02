@@ -14,7 +14,7 @@ target on Linux and macOS, which have no surface until `@kama/window` answers th
 Edge, Chrome for Testing and Firefox. `examples/cube`, a lit cube spun in a window, draws from one source on both legs,
 its last frame held to its golden on each software GPU byte for byte, and on the GPU natively and in Edge by FLIP. Its
 web code as a player gets it is held by a ratchet (`examples/cube/web-size.json`). A box is lit by directional and
-ambient lights through three.js r187's physical model (`MeshStandardMaterial`), or drawn unlit (`MeshBasicMaterial`). A
+ambient lights through three.js r188's physical model (`MeshStandardMaterial`), or drawn unlit (`MeshBasicMaterial`). A
 material's shader is typed nodes compiled to WGSL at run time. A misuse the types cannot refuse is refused and reported,
 never ending the program. Every frame in the tests is held to its software GPU's golden.
 
@@ -527,7 +527,8 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
     Its defaults are three.js r187's: `color()` white, `intensity()` 1, its position (0, 1, 0) and its aim
     `AtPoint` the origin, so it shines straight down.
   - **`AmbientLight`** lights every surface alike: `color()` white and `intensity()` 1 by default. Where it is changes
-    nothing, and a scene's ambient lights are summed.
+    nothing, and a scene's ambient lights are summed. A `MeshStandardMaterial` diffuses it and reflects it, as three.js
+    r188's does, so a metal under it alone shows its colour, where r187's is black.
   - `colorMut()`, `intensityMut()` and `aimMut()` mark the light changed, as a transform's write does.
 - **Each light in a scene owns a slot in the scene's lights table,** written when the light, a parent, its colour, its
   intensity or its aim changed, and given up when it leaves the scene, as a mesh's record is.
@@ -1035,9 +1036,10 @@ and Bevy's camera are kept, and draws every view of a frame in one render.
     - `emissiveNode()`/`emissiveNodeMut()`, a `Vec3Node`, in place of emissive × emissiveIntensity × its `emissiveMap`;
     - `normalNode()`/`normalNodeMut()`, a `Vec3Node`, the normal it is lit by, in place of its `normalMap`, in world
       space and of length 1, where three.js's is in view space, since this renderer lights in world space.
-  - **It is lit by three.js r187's physical model,** `PhysicalLightingModel` (§ Typed nodes), at its normal map's normal
+  - **It is lit by three.js r188's physical model,** `PhysicalLightingModel` (§ Typed nodes), at its normal map's normal
     or its `normalNode`, else the surface's, in world space, its occlusion handed to the model's `indirect`, so it
-    darkens the ambient light alone and never a directional light's, plus its emissive, opaque: as r187's
+    darkens the ambient light alone, a light surface less than a dark one, and never a directional light's, plus its
+    emissive, opaque: as r188's
     `MeshStandardNodeMaterial`. With no light it draws its emissive alone, as three.js's does with none.
 
 ## Textures
@@ -1263,12 +1265,21 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
   attribute read in the fragment stage passes through a varying by itself. Two reads of a value written alike, every part
   of it, such as two calls of `normalWorld()`, share one varying, since a stage passes few; two `lit()` sums whose terms
   differ are two.
-- **Three.js r187's physically based lighting** (kyoten's rendering.md § Decided, part 3's third part; its sources under
-  three.js's MIT notice, THIRD-PARTY-NOTICES.md):
-  - its BSDFs, typed functions under r187's names: `brdfLambert(diffuseColor:)` (`BRDF_Lambert`), `fSchlick(f0:, f90:,
+- **Three.js r188's physically based lighting** (kyoten's rendering.md § Decided, part 3's third part, and 2027-01-01 for
+  the ambient light; its sources under three.js's MIT notice, THIRD-PARTY-NOTICES.md), the direct light's the same in
+  r187:
+  - its BSDFs, typed functions under three.js's names: `brdfLambert(diffuseColor:)` (`BRDF_Lambert`), `fSchlick(f0:, f90:,
     dotVH:)` (`F_Schlick`, Epic's spherical-Gaussian form), `vGgxSmithCorrelated(alpha:, dotNL:, dotNV:)`
     (`V_GGX_SmithCorrelated`, at least r187's `EPSILON`, 1e-6, below its fraction), `dGgx(alpha:, dotNH:)` (`D_GGX`) and
     `brdfGgx(lightDirection:, viewDirection:, normal:, f0:, f90:, roughness:)` (`BRDF_GGX`, its roughness at least 0.045);
+  - `environmentBrdfMultiScattering(specularColor:, specularF90:, scaleBias:)` (`EnvironmentBRDF_MultiScattering`): how much
+    of the light around it a surface's specular lobe reflects, scattered once and many times, `scaleBias` being `dfg`'s.
+    **The average reflectance its bounces are multiplied by is held at 1,** which r188's is not: the same up to a colour of
+    1, and past it a rough metal reflects the light times its colour, where r188's reflects 15 times the light at 1.5,
+    without end at 1.55, and less than none at 2;
+  - `reflectedDirection(normal:, toCamera:, roughness:)`, the way a surface's specular lobe looks, which a model asks
+    `IndirectInputs.radiance` along: the view mirrored about the normal, leaning to it by the roughness to the fourth, of
+    length 1, as r188's model and its `EnvironmentNode` have it;
   - `getRoughness(roughness:)` (`getRoughness`): at least 0.045, the geometry's own roughness added, and at most 1;
   - `getGeometryRoughness()` (`getGeometryRoughness`): how far the vertices' normal turns within a pixel, the largest change
     of it in view space, on any axis, from the pixel to the next across or down, so a highlight narrower than a pixel is
@@ -1282,9 +1293,15 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
     - `direct`: the light's irradiance at its angle, Lambert's diffuse less what the dielectric's Fresnel (F0 0.04)
       reflects, and GGX's specular with F0 mixed from 0.04 toward the colour by metalness, compensated for the energy
       multiple scattering loses;
-    - `indirect`: the ambient irradiance through Lambert, less what the specular lobe reflects, singly and multiply
-      scattered, times the occlusion it is handed, as r187's `ambientOcclusion` step. Its indirect specular is the
-      environment's, and none is lit yet, so r187's specular occlusion of it comes with environment maps.
+    - `indirect`, diffused: the ambient irradiance through Lambert, less what the dielectric's specular lobe reflects,
+      singly and multiply scattered;
+    - `indirect`, reflected: the radiance along the mirrored view, leaning to the normal as the surface is rougher, times
+      what a dielectric's lobe and a metal's reflect, mixed by the metalness. An environment's image joins it there;
+    - its occlusion, where the material gives one: the diffused part's through r188's `multiBounceOcclusion` by the colour
+      it diffuses, and the reflected part's own, `computeSpecularOcclusion` by its angle and roughness, through the same
+      by its colour at normal incidence, so a light surface darkens less. Two things differ from r188: **an occlusion below
+      0,** which an `aoMapIntensity` above 1 makes, is raised to no power, since WGSL defines none of a negative number;
+      and where the material gives no occlusion the arithmetic is not written, r188's coming to between 1 and 1.0001.
 
     It lights in world space, where the lights are; r187 lights in view space, and the two agree but for rounding. A
     program's own material lights with it too. In the fragment stage alone, since it reads the DFG table.
@@ -1304,10 +1321,16 @@ What a material's shader is written in (kyoten's rendering.md § Decided, GFX-1'
   - `direct(lightDirection:, lightColor:)`, what ONE directional light gives: its direction, towards the light and of
     length 1 in world space, and its linear colour × intensity;
   - `indirect(inputs:)`, what the indirect light gives, from one `IndirectInputs` (kyoten's rendering.md § Decided,
-    2026-12-25, "One typed input"), as r187's lighting context hands each model its indirect inputs: `irradiance()`, the
-    scene's ambient lights' sum, and `occlusion()`, how much of the indirect light reaches the surface, 1 unless the
-    material sets `occlusionMut()`. Each later indirect input, an environment's radiance, a light map's irradiance,
-    joins the type, so a model that does not read one is unchanged. `IndirectInputs.make()` makes one.
+    2026-12-25, "One typed input"), as r188's lighting context hands each model its indirect inputs:
+    - `irradiance()`, the scene's ambient lights' sum;
+    - `radiance(direction:, roughness:)`, the light arriving along `direction`, away from the surface and of length 1 in
+      world space, spread as a surface of `roughness` sees it: what a surface reflects, as r188's
+      `radianceAt( direction, roughness )`. An ambient light's is its irradiance over π, whatever the two are;
+    - `occlusion()`, how much of the indirect light reaches the surface, 1 unless the material sets `occlusionMut()`, and
+      `occluded()`, whether it has.
+
+    Each later indirect input, a light map's irradiance, joins the type, and an environment's image joins `radiance()`, so
+    a model that does not read one is unchanged. `IndirectInputs.make()` makes one.
 
   `lit(model:, inputs:)` is the light leaving the surface under the scene's lights, as r187's `LightsNode` sums it: the
   direct and indirect diffuse parts, plus the direct and indirect specular parts, the direct ones summed over the
@@ -2567,8 +2590,8 @@ prints a line for each view.
 - **the gate's last word on itself:** it runs itself once more under `tee` and fails a run that printed a `FAIL` line,
   whatever its status said, so a check that prints FAIL and forgets the status cannot pass. A passing gate prints none.
 
-Natively on Linux it is 2,278 cases on an RTX 4090 and 2,276 on lavapipe, which offers every present mode; 2,275 in
-Firefox and 2,316 in Chrome for Testing there (2027-01-01): a leg that names a software GPU compares its goldens too, a
+Natively on Linux it is 2,293 cases on an RTX 4090 and 2,291 on lavapipe, which offers every present mode; 2,290 in
+Firefox and 2,331 in Chrome for Testing there (2027-01-01): a leg that names a software GPU compares its goldens too, a
 web leg reads the page's canvas and holds that it offers `Fifo` alone, and natively a mode the surface offers is taken.
 Natively the window run opens a system window, so it needs a display. On macOS the window run holds a renderer on it
 reporting once, as `Window`, that it has no surface yet, and leaves the cases after it to GPU-11, saying so. Natively on
@@ -2755,21 +2778,28 @@ DXC, as Firefox's WebGPU does.
   Then a program's own material that counts its compiles: once at its first draw, not on an unchanged frame, once more
   after its `graphVersion()` moves, and not for a setting's change. No WebGPU error.
 - **Part 3's third part, step 3, with no GPU** (`tests/src/physical.kama`):
-  - a standard material's WGSL holding each of r187's functions once under its name, the DFG table's read and the
-    camera's position before the loop over the lights, and `BRDF_GGX` inside it;
+  - a standard material's WGSL holding each of three.js's functions once under its name, the DFG table's read and the
+    camera's position before the loop over the lights, and `BRDF_GGX` inside it; the occlusion's two functions in a
+    material that gives an occlusion alone;
+  - the float64 reference the drawn cases are held to against what three.js r188 itself drew under an ambient light, 13
+    surfaces, turned, coloured, metal and occluded, within 0.0002 (kyoten's `.scratch/audit-r188/ambient-188.html`);
   - the physical model lit in the vertex stage, refused in the DFG table's words;
   - the three new slots unset by default, and each set or cleared moving `graphVersion()` and not `version()`.
 - **Part 3's third part, step 3, on each leg's GPU** (`tests/src/physical.kama`):
   - a program's own material showing `cameraPosition()`, in either stage: the camera's position, then moved, then under a
     moved parent, each centre texel within a step; the camera moved compiling nothing;
   - a program's own material drawing `fSchlick` at a grazing `dotVH` of 0.3, with an F90 of 0.5, within a step;
-  - a box drawn by `MeshStandardMaterial` under r187's physical model, seen from a camera off the axis, its centre texel
-    held within a step to r187's formulas worked in float64 from the exact ray through it, the DFG table read as
+  - a box drawn by `MeshStandardMaterial` under r188's physical model, seen from a camera off the axis, its centre texel
+    held within a step to r188's formulas worked in float64 from the exact ray through it, the DFG table read as
     `dfg.kama` reads it: one sun on a dielectric of roughness 0.5; the same as a metal; two suns and an ambient light at
     roughness 0.2, half metal; the three slots set, a roughness of 1.5 among them, capped at 1; the slots cleared with an
     emissive; and an ambient light alone on the default material;
-  - the ambient's indirect diffuse on a program's material, (lit − r187's float64 value) × 128 + 0.5, within a step of
-    mid-grey: its multiple scattering, about 0.2 % of it, is held so. No WebGPU error;
+  - an ambient light alone on a program's material, (lit − r188's float64 value) × 128 + 0.5, within a step of mid-grey,
+    so a term of a thousandth is many steps: a white dielectric, a grey metal and an occluded half metal. No WebGPU error;
+  - an ambient light alone on a wide box, its centre texel within a step: a metal facing the camera; turned 65 degrees, a
+    smoother metal, a quarter metal and a dark dielectric; a smooth metal turned and occluded, and a dielectric occluded.
+    Then where r188 gives no number or no end: an occlusion below 0 beside a sun, and a rough metal of a colour past 1;
+  - a program's own material drawing `reflectedDirection` at a roughness of 0.8, within a step;
   - how rough a surface's turning normals make it, on a square whose vertices' normals turn across it, each centre texel
     within a step of the change worked in float64 from the exact rays through it and the texels beside it: along the
     view's x, turning either way, and its y, by a camera rolled about its view, so the world's axes say otherwise; along
@@ -2785,7 +2815,7 @@ DXC, as Firefox's WebGPU does.
     smooth dielectric and a metal.
 
   On every leg, hardware included, each face the camera sees well is held at the texel its centre falls in, within a
-  step of r187's formulas worked in float64 along the exact ray through that texel (`physical.kama`'s reference, at any
+  step of r188's formulas worked in float64 along the exact ray through that texel (`physical.kama`'s reference, at any
   point, normal and eye). WARP draws the same bytes natively and in Firefox. SwiftShader's frames differ from WARP's in
   4, 32 and 380 texels. No WebGPU error.
 - **Part 4's step 3, tone mapping, on each leg's GPU** (`tests/src/tonemap.kama`), one renderer making Blender's table

@@ -45,7 +45,9 @@ SOFTWARE.
 floats, the scale and bias of a surface's specular reflectance), copied as it is. The direct light reads it as
 three.js's does. `src/physical.kama` ports r187's physical lighting: its `src/nodes/functions/PhysicalLightingModel.js`,
 the BSDFs in `src/nodes/functions/BSDF/` (`BRDF_Lambert`, `F_Schlick`, `V_GGX_SmithCorrelated`, `D_GGX`, `BRDF_GGX`) and
-`src/nodes/functions/material/getRoughness.js`. `src/output.kama`'s `AgX` is r187's AgX tone mapping, its
+`src/nodes/functions/material/getRoughness.js`. Its ambient light is r188's: `EnvironmentBRDF_MultiScattering`, in
+`src/nodes/functions/BSDF/EnvironmentBRDF.js`, and `multiBounceOcclusion` and the specular occlusion in
+`PhysicalLightingModel.js`, under the same licence, its text the same. `src/output.kama`'s `AgX` is r187's AgX tone mapping, its
 `src/nodes/display/ToneMappingFunctions.js` (`agxToneMapping`, `agxDefaultContrastApprox` and its Rec.2020 matrices),
 under the same licence. The text below is three.js r187's `LICENSE`, verbatim.
 

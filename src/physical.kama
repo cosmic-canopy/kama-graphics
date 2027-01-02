@@ -1,23 +1,26 @@
 // three.js r187's physically based lighting, as its `MeshStandardMaterial` lights a surface (its
 // `nodes/functions/PhysicalLightingModel.js`, `nodes/functions/BSDF/` and `nodes/functions/material/getRoughness.js`, MIT,
 // © 2010-2026 three.js authors; THIRD-PARTY-NOTICES.md): kyoten's rendering.md § Decided, GFX-1's part 3, the lights'
-// questions and the `LightingModel` contract.
+// questions and the `LightingModel` contract. The ambient light, reflected and occluded, is r188's (2027-01-01); the rest
+// is the same in both.
 //
-// Its BSDFs are typed functions, each written into a material's WGSL once, under r187's names: `BRDF_Lambert`,
-// `F_Schlick`, `V_GGX_SmithCorrelated`, `D_GGX`, `BRDF_GGX` and `getRoughness`, with `DFGLUT` (nodes.kama). The model
-// is a `LightingModel`, so the compiler writes its `direct` once, inside the loop over the scene's directional lights, and
-// what depends on no light, the view direction and the DFG table's read among it, once before the loop.
+// Its BSDFs are typed functions, each written into a material's WGSL once, under three.js's names: `BRDF_Lambert`,
+// `F_Schlick`, `V_GGX_SmithCorrelated`, `D_GGX`, `BRDF_GGX`, `EnvironmentBRDF_MultiScattering` and `getRoughness`, with
+// `DFGLUT` (nodes.kama), and `multiBounceOcclusion` and `computeSpecularOcclusion` in a material that is occluded. The
+// model is a `LightingModel`, so the compiler writes its `direct` once, inside the loop over the scene's directional
+// lights, and what depends on no light, the view direction and the DFG table's read among it, once before the loop.
 //
 // It lights in world space, where the scene's lights are (the lights' question 1); r187 lights in view space. The two
 // agree but for rounding. What r187's standard material does not use is not here: clearcoat, sheen, iridescence,
-// anisotropy, transmission, a diffuse roughness, and the environment's light, which comes with environment maps.
+// anisotropy, transmission, retroreflection, a diffuse roughness, and an environment's image, which comes with
+// environment maps.
 
 import {
     std::memory::Shared,
     Vec2Node, Vec3Node, FloatNode, ShaderFunction, param, called, constant, vec3, dot, normalize, max, min, mix, saturate,
-    abs, sqrt, exp2, dfg, dFdx, dFdy, cameraPosition, cameraViewMatrix, positionWorld, normalWorld, bySurface, vec4, Vec4Node, ReflectedLight, IndirectInputs, LightingModel,
+    abs, sqrt, exp2, pow, dfg, dFdx, dFdy, cameraPosition, cameraViewMatrix, positionWorld, normalWorld, bySurface, vec4, Vec4Node, ReflectedLight, IndirectInputs, LightingModel,
 };
-export { brdfLambert, fSchlick, vGgxSmithCorrelated, dGgx, brdfGgx, getRoughness, getGeometryRoughness, PhysicalLightingModel };
+export { brdfLambert, fSchlick, vGgxSmithCorrelated, dGgx, brdfGgx, environmentBrdfMultiScattering, reflectedDirection, getRoughness, getGeometryRoughness, PhysicalLightingModel };
 
 comptime float32 RECIPROCAL_PI = 0.3183098861837907;
 // r187's `EPSILON` (nodes/math/MathNode.js), which keeps the visibility term finite at grazing angles
@@ -93,6 +96,60 @@ fn Vec3Node brdfGgx(Vec3Node lightDirection, Vec3Node viewDirection, Vec3Node no
     return called(function: f, body: fresnel * visibility * distribution);
 }
 
+// r188's `EnvironmentBRDF_MultiScattering`: how much of the light around it a surface's specular lobe reflects,
+// scattered once and many times (Fdez-Agüera 2019), from its reflectance at normal incidence and at grazing and the DFG
+// table's scale and bias at its roughness and angle. The average reflectance, which each bounce is multiplied by, is
+// held at 1, the most a surface reflects. r188 does not hold it: on a rough metal the sum of its bounces has no end at
+// a colour of 1.55, reflects 15 times the light at 1.5 and less than none at 2. Up to a colour of 1 the two are the
+// same.
+fn Vec3Node environmentBrdfMultiScattering(Vec3Node specularColor, FloatNode specularF90, Vec2Node scaleBias) {
+    Shared<ShaderFunction> f = new ShaderFunction.make(name: "EnvironmentBRDF_MultiScattering");
+    Vec3Node at0 = param(function: f, name: "specularColor", value: specularColor);
+    FloatNode at90 = param(function: f, name: "specularF90", value: specularF90);
+    Vec2Node fab = param(function: f, name: "dfg", value: scaleBias);
+    Vec3Node once = at0 * fab.x() + at90 * fab.y();
+    FloatNode lost = 1.0 - (fab.x() + fab.y());
+    Vec3Node average = min(a: at0 + (1.0 - at0) * 0.047619, b: splat(v: 1.0));
+    Vec3Node many = once * average / (1.0 - lost * average);
+    return called(function: f, body: once + many * lost);
+}
+
+// The way a surface's specular lobe looks, which a lighting model asks `IndirectInputs.radiance` along: the view mirrored
+// about `normal`, leaning to the normal as the surface is rougher, by its roughness to the fourth, as r188's model and its
+// `EnvironmentNode` have it. `toCamera` and `normal` are of length 1, and so is what comes back.
+fn Vec3Node reflectedDirection(Vec3Node normal, Vec3Node toCamera, FloatNode roughness) {
+    Vec3Node mirrored = normal * (2.0 * dot(a: normal, b: toCamera)) - toCamera;
+    FloatNode squared = roughness * roughness;
+    return normalize(v: mix(from: mirrored, to: normal, by: squared * squared));
+}
+
+// r188's `multiBounceOcclusion` (Jimenez et al. 2016, "Practical Realtime Strategies for Accurate Indirect Occlusion"):
+// how much of the light around it reaches a crevice that sees `visibility` of it, in a surface reflecting `albedo`. A
+// light surface bounces light back into its crevices, so it darkens less.
+fn Vec3Node multiBounceOcclusion(FloatNode visibility, Vec3Node albedo) {
+    Shared<ShaderFunction> f = new ShaderFunction.make(name: "multiBounceOcclusion");
+    FloatNode v = param(function: f, name: "visibility", value: visibility);
+    Vec3Node c = param(function: f, name: "albedo", value: albedo);
+    Vec3Node cubed = c * 2.0404 - 0.3324;
+    Vec3Node squared = c * -4.7951 + 0.6417;
+    Vec3Node plain = c * 2.7552 + 0.6903;
+    Vec3Node bounced = ((v * cubed + squared) * v + plain) * v;
+    return called(function: f, body: max(a: bounced, b: vec3(x: v, y: v, z: v)));
+}
+
+// r188's `computeSpecularOcclusion`: how much of the light a surface reflects reaches it where `occlusion` of the light
+// around it does, by its angle and its roughness, a smooth surface seeing one direction and a rough one many. The number
+// raised to a power is held at 0 or more, which r188 does not do: an `aoMapIntensity` above 1 takes an occlusion below 0,
+// and WGSL defines no power of a negative number.
+fn FloatNode computeSpecularOcclusion(FloatNode occlusion, FloatNode dotNV, FloatNode roughness) {
+    Shared<ShaderFunction> f = new ShaderFunction.make(name: "computeSpecularOcclusion");
+    FloatNode ao = param(function: f, name: "ambientOcclusion", value: occlusion);
+    FloatNode nv = param(function: f, name: "dotNV", value: dotNV);
+    FloatNode r = param(function: f, name: "roughness", value: roughness);
+    FloatNode seen = pow(x: max(a: nv + ao, b: constant(value: 0.0)), power: exp2(x: r * -16.0 - 1.0));
+    return called(function: f, body: saturate(x: ao - (1.0 - seen)));
+}
+
 // r187's `getGeometryRoughness`: how rough a pixel makes a surface whose normal turns within it, the largest change of
 // its vertices' normal in view space, on any axis, from the pixel to the next across or down the screen. A highlight
 // narrower than a pixel would flicker as the surface or the camera moves; one spread as wide as the pixel does not. 0
@@ -118,43 +175,44 @@ fn FloatNode getRoughness(FloatNode roughness) {
 
 // How light reaches a physically based surface, as three.js r187's `PhysicalLightingModel` lights its
 // `MeshStandardMaterial`: glTF's metal-roughness model, a Lambert diffuse and a GGX specular, with the energy GGX loses to
-// multiple scattering put back (Turquin's compensation for the direct light, Fdez-Agüera's for the ambient), both read
-// from the DFG table (nodes.kama, `dfg`). A program's own material lights with it too.
+// multiple scattering put back (Turquin's compensation for the direct light, Fdez-Agüera's for the light around it), both
+// read from the DFG table (nodes.kama, `dfg`). A program's own material lights with it too.
 //
 // `diffuseColor` is the surface's colour, linear; `roughness` its perceptual roughness, from 0, a mirror, to 1, which the
 // model passes through `getRoughness` as r187's material does; `metalness` from 0, a dielectric, to 1, a metal;
 // `normal` its normal in world space, of length 1. The view direction is the camera's (`cameraPosition()`).
 //
-// The ambient light reaches it as r187's does: its irradiance through Lambert's reflectance, less what the specular lobe
-// reflects. A scene's environment, its indirect specular, comes with environment maps.
+// The ambient light reaches it as r188's does: its irradiance through Lambert's reflectance, less what the specular lobe
+// reflects, and its radiance, the same from every side, reflected by that lobe, so a metal shows it. Each part is
+// occluded as r188 occludes it, by the material's occlusion and the surface's own colour.
 type resource PhysicalLightingModel implements LightingModel {
+    Vec3Node baseColor;             // the colour: what a metal reflects at normal incidence
+    FloatNode metal;                // the metalness
     Vec3Node diffuseContribution;   // the colour × (1 − metalness): what a metal does not diffuse
     Vec3Node specularColorBlended;  // the reflectance at normal incidence, 0.04 mixed toward the colour by metalness
     FloatNode surfaceRoughness;     // through getRoughness
     Vec3Node surfaceNormal;
     Vec3Node toCamera;              // towards the camera, of length 1
+    FloatNode facing;               // r188's dotNV, the cosine between the normal and the way to the camera
+    Vec2Node scaleBias;             // the DFG table's at the roughness and that cosine, r188's `dfg`
     Vec3Node compensation;          // r187's multiScatteringCompensation: the direct specular's lost energy put back
-    Vec3Node scattered;             // r187's singleScatteringDielectric + multiScatteringDielectric
+    Vec3Node scattered;             // r188's totalScatteringDielectric: how much of the light around it a dielectric reflects
 
     public ctor make(Vec3Node diffuseColor, FloatNode roughness, FloatNode metalness, Vec3Node normal) {
         FloatNode r = getRoughness(roughness: roughness);
         Vec3Node v = normalize(v: cameraPosition() - positionWorld());
         FloatNode dotNV = saturate(x: dot(a: normal, b: v));
         Vec2Node fab = dfg(roughness: r, dotNV: dotNV);
-        FloatNode scale = fab.x();
-        FloatNode bias = fab.y();
         // r187's `start()`: the single-scattering lobe's energy in a white furnace (F0 = F90 = 1), and the compensation
         // for what multiple scattering loses, tinted by F0 ("Practical Multiple Scattering Compensation", equation 16)
-        FloatNode ess = scale + bias;
+        FloatNode ess = fab.x() + fab.y();
         Vec3Node blended = mix(from: splat(v: 0.04), to: diffuseColor, by: metalness);
         this.compensation = blended * (1.0 / ess - 1.0) + 1.0;
-        // r187's `computeMultiscattering` for the dielectric's F0, 0.04, with F90 1 (Fdez-Agüera 2019)
-        Vec3Node fr = splat(v: 0.04);
-        Vec3Node fssEss = fr * scale + bias;
-        FloatNode ems = 1.0 - ess;
-        Vec3Node favg = fr + (1.0 - fr) * 0.047619;
-        Vec3Node fms = fssEss * favg / (1.0 - ems * favg);
-        this.scattered = fssEss + fms * ems;
+        this.scattered = environmentBrdfMultiScattering(specularColor: splat(v: 0.04), specularF90: constant(value: 1.0), scaleBias: fab);
+        this.baseColor = diffuseColor;
+        this.metal = metalness;
+        this.facing = dotNV;
+        this.scaleBias = fab;
         this.diffuseContribution = diffuseColor * (1.0 - metalness);
         this.specularColorBlended = blended;
         this.surfaceRoughness = r;
@@ -177,14 +235,22 @@ type resource PhysicalLightingModel implements LightingModel {
                                  specular: irradiance * specular * this.compensation);
     }
 
-    // r187's `indirectDiffuse`: the ambient irradiance through Lambert, less what the specular lobe reflects, singly and
-    // multiply scattered, then its `ambientOcclusion`, which multiplies it by the material's occlusion. Its indirect
-    // specular is the environment's, which no scene has yet, so r187's specular occlusion of it comes with environment
-    // maps (kyoten's rendering.md § Decided, 2026-12-25).
+    // r188's `indirectDiffuse`, `indirectSpecular` and `ambientOcclusion`. Diffused: the irradiance through Lambert,
+    // less what the specular lobe reflects. Reflected: the radiance along the mirrored view, leaning to the normal as
+    // the surface is rougher, by what a dielectric's lobe and a metal's reflect, mixed by the metalness. Where the
+    // material gives an occlusion, each is multiplied by `multiBounceOcclusion`, the reflected part's of its own
+    // occlusion. Where it gives none that arithmetic is left out; r188's then comes to between 1 and 1.0001.
     public fn ReflectedLight indirect(IndirectInputs inputs) {
-        Vec3Node irradiance = inputs.irradiance();
-        return ReflectedLight.of(diffuse: irradiance * brdfLambert(diffuseColor: this.diffuseContribution) * (1.0 - this.scattered)
-                                          * inputs.occlusion(),
-                                 specular: splat(v: 0.0));
+        Vec3Node along = reflectedDirection(normal: this.surfaceNormal, toCamera: this.toCamera, roughness: this.surfaceRoughness);
+        Vec3Node metallic = environmentBrdfMultiScattering(specularColor: this.baseColor, specularF90: constant(value: 1.0),
+                                                           scaleBias: this.scaleBias);
+        Vec3Node diffuse = inputs.irradiance() * brdfLambert(diffuseColor: this.diffuseContribution) * (1.0 - this.scattered);
+        Vec3Node specular = inputs.radiance(direction: along, roughness: this.surfaceRoughness)
+                          * mix(from: this.scattered, to: metallic, by: this.metal);
+        if (!inputs.occluded()) { return ReflectedLight.of(diffuse: diffuse, specular: specular); }
+        FloatNode occlusion = inputs.occlusion();
+        FloatNode reflected = computeSpecularOcclusion(occlusion: occlusion, dotNV: this.facing, roughness: this.surfaceRoughness);
+        return ReflectedLight.of(diffuse: diffuse * multiBounceOcclusion(visibility: occlusion, albedo: this.diffuseContribution),
+                                 specular: specular * multiBounceOcclusion(visibility: reflected, albedo: this.specularColorBlended));
     }
 }

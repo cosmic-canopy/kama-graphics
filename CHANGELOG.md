@@ -5,6 +5,14 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+- **Changed: a `MeshStandardMaterial` reflects the ambient light, as three.js r188's does** (GFX-30; kyoten's rendering.md
+  § Decided, 2027-01-01). A metal under an `AmbientLight` alone, or a flat scene's ambient light, was black, as r187's
+  is, and now shows its colour; every other surface is a little brighter, a dark one the most. Its `aoMap` and `aoNode`
+  darken a light surface less than a dark one, and what it reflects by its angle and roughness. **Every scene with an
+  ambient light looks different:** lower its intensity for a scene balanced by eye. `MeshBasicMaterial` is unchanged.
+- **Added: `IndirectInputs.radiance(direction:, roughness:)`,** the light a program's own lighting model reflects, and
+  `occluded()`, whether its material gives an occlusion; and `environmentBrdfMultiScattering` and
+  `reflectedDirection` for its own nodes.
 - **Changed: a getter hands back a read-only handle, and its `Mut` twin the writable one** (kyoten's KYR-107), as kama's
   `const` rules have it (its KR-532): what is read through a `const` place is read-only. `geometry()`, `material()`,
   `target()`, `child()`, `getObjectByName()`, a view's `scene()`, `standIn()`, every material's maps, a texture's

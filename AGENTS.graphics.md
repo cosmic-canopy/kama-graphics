@@ -141,7 +141,8 @@ three.js's DFG table through a texture node; a directional light points at a wor
 - the DFG table and the texture-sample node, on `@kama/gpu`'s `writeTexture`;
 - the lights as scene nodes and their buffer, and, as the owner decided at the step's start, a `LightingModel` contract
   that the compiler writes once inside a loop over the lights;
-- three.js r187's physical model on it, lighting `MeshStandardMaterial`, with its three slots;
+- three.js r187's physical model on it, lighting `MeshStandardMaterial`, with its three slots (its ambient light r188's
+  since 2027-01-01, GFX-30);
 - the lit goldens, one for each feature the part built, named as FEATURES.md names its test.
 
 **Part 4, the frame, is built** (2026-11-18): the depth prepass, 4x MSAA, the 16-bit float target and AgX. Its three

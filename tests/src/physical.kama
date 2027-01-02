@@ -7,11 +7,11 @@
 // into the target's range, and the camera is moved, then put under a moved parent, each frame's centre held to the
 // position's colour worked here. Moving the camera compiles nothing.
 //
-// Then the model, three.js r187's `PhysicalLightingModel` on the `LightingModel` contract, and `MeshStandardMaterial` lit
+// Then the model, three.js r188's `PhysicalLightingModel` on the `LightingModel` contract, and `MeshStandardMaterial` lit
 // by it, with its three slots, `colorNode`, `roughnessNode` and `metalnessNode`. With no GPU: the WGSL a standard
-// material compiles to, each of r187's functions once, what depends on no light before the loop over the lights and the
+// material compiles to, each of r188's functions once, what depends on no light before the loop over the lights and the
 // specular term inside it; a model lit in the vertex stage refused, since the DFG table is sampled; and each slot moving
-// `graphVersion()` alone. On the GPU: a box lit by suns and an ambient light, its centre texel held to r187's formulas
+// `graphVersion()` alone. On the GPU: a box lit by suns and an ambient light, its centre texel held to r188's formulas
 // worked here in float64, from the exact ray through that texel, the DFG table read as the GPU reads it (dfg.kama's
 // `sampledAt`), within one step of the 8-bit target, at several roughnesses and metalnesses, and with the slots set.
 //
@@ -30,6 +30,7 @@ import {
     graphics::FloatNode, graphics::vec3, graphics::vec4, graphics::constant, graphics::varying, graphics::cameraPosition,
     graphics::normalWorld, graphics::lit, graphics::IndirectInputs, graphics::PhysicalLightingModel, graphics::MeshStandardMaterial,
     graphics::DirectionalLight, graphics::AmbientLight, graphics::dfgTable, graphics::fSchlick, graphics::getGeometryRoughness,
+    graphics::reflectedDirection,
     graphics::cameraViewMatrix, graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError, graphics::VertexLayout,
     gpuResolved, Verdicts, encoded, sampledAt,
 };
@@ -42,6 +43,8 @@ comptime uint32 BACKDROP = 0x336699;
 comptime float64 PI64 = 3.141592653589793;
 // An eighth of a turn, which lays the square's turning along the camera's own right, or, the other way, its up.
 comptime float64 ROLLED = 0.7853981633974483;
+// How far a box is turned from the camera where a surface is seen aslant, 65 degrees.
+comptime float64 TILTED = 1.1344640137963142;
 // The glinting square's sun: faint, so a highlight as narrow as these is not past white.
 comptime float32 GLINT = 0.02;
 
@@ -195,7 +198,52 @@ type resource VertexPhysical implements Material {
     }
 }
 
+// What three.js r188 itself drew (three@0.188.0 in Chrome for Testing 157 on an RTX 4090, a float target's centre
+// texel, 2027-01-01; kyoten's .scratch/audit-r188/ambient-188.html): a plane under an `AmbientLight` alone. A row is
+// the surface's linear colour, its metalness and roughness, its occlusion or -1 for none, the cosine of its tilt from
+// the camera, the light's linear colour, and the light leaving it.
+comptime isize R188_ROWS = 13;
+fn InlineArray<float64>#(R188_ROWS * 13) drawnByR188() {
+    return [
+        0.8, 0.8, 0.8, 1.0, 0.5, -1.0, 1.0, 1.0, 1.0, 1.0, 0.250041, 0.250041, 0.250041,
+        0.8, 0.8, 0.8, 0.5, 0.5, -1.0, 1.0, 1.0, 1.0, 1.0, 0.253516, 0.253516, 0.253516,
+        0.8, 0.8, 0.8, 0.0, 1.0, -1.0, 1.0, 1.0, 1.0, 1.0, 0.255584, 0.255584, 0.255584,
+        0.05, 0.05, 0.05, 0.0, 0.5, -1.0, 1.0, 1.0, 1.0, 1.0, 0.02705, 0.02705, 0.02705,
+        0.8, 0.8, 0.8, 0.0, 1.0, (128.0 / 255.0 - 1.0) * 1.0 + 1.0, 1.0, 1.0, 1.0, 1.0, 0.206194, 0.206194, 0.206194,
+        0.05, 0.05, 0.05, 0.0, 1.0, (128.0 / 255.0 - 1.0) * 1.0 + 1.0, 1.0, 1.0, 1.0, 1.0, 0.010221, 0.010221, 0.010221,
+        0.9, 0.5, 0.1, 1.0, 0.2, -1.0, 0.5, 1.0, 0.5, 0.25, 0.287406, 0.082026, 0.010312,
+        0.9, 0.5, 0.1, 0.25, 0.6, -1.0, 0.3, 1.0, 0.5, 0.25, 0.28697, 0.082808, 0.012379,
+        0.9, 0.5, 0.1, 1.0, 1.0, -1.0, 0.3, 1.0, 1.0, 1.0, 0.268664, 0.120586, 0.022629,
+        0.9, 0.5, 0.1, 1.0, 0.2, (64.0 / 255.0 - 1.0) * 1.0 + 1.0, 1.0, 1.0, 1.0, 1.0, 0.17395, 0.069204, 0.008365,
+        0.9, 0.5, 0.1, 1.0, 0.8, (64.0 / 255.0 - 1.0) * 0.75 + 1.0, 0.5, 1.0, 1.0, 1.0, 0.219668, 0.078234, 0.010222,
+        0.9, 0.5, 0.1, 0.5, 0.4, (200.0 / 255.0 - 1.0) * 1.0 + 1.0, 0.3, 1.0, 1.0, 1.0, 0.250008, 0.143504, 0.050124,
+        0.9, 0.5, 0.1, 0.0, 0.7, (64.0 / 255.0 - 1.0) * 0.75 + 1.0, 0.5, 1.0, 1.0, 1.0, 0.228458, 0.101339, 0.019059
+    ];
+}
+
 unsafe fn void physicalCases(ref Verdicts found) {
+    {
+        DynamicArray<uint16> table = dfgTable();
+        InlineArray<float64>#(R188_ROWS * 13) drawn = drawnByR188();
+        string why = "";
+        for (isize i = 0; i < R188_ROWS; i = i + 1) {
+            isize at = i * 13;
+            Lighting l = Lighting.make();
+            l.linearSurface(r: drawn[at], g: drawn[at + 1], b: drawn[at + 2], roughness: drawn[at + 4], metalness: drawn[at + 3]);
+            if (drawn[at + 5] >= 0.0) { l.occluded(to: drawn[at + 5]); }
+            l.linearAmbient(r: drawn[at + 7], g: drawn[at + 8], b: drawn[at + 9]);
+            float64 nv = drawn[at + 6];
+            for (isize c = 0; c < 3; c = c + 1) {
+                float64 ours = l.seen(table: table, c: c, nx: 0.0, ny: 0.0, nz: 1.0, px: 0.0, py: 0.0, pz: 0.0,
+                                      ex: squareRoot(x: 1.0 - nv * nv), ey: 0.0, ez: nv);
+                float64 theirs = drawn[at + 10 + c];
+                float64 apart = ours > theirs ? ours - theirs : theirs - ours;
+                if (apart > 0.0002) { why = why + " row ${i}'s channel ${c} is ${ours}, where r188 drew ${theirs};"; }
+            }
+        }
+        found.add(name: "the reference the ambient light is held to gives what three.js r188 drew, ${R188_ROWS} surfaces of them, turned, coloured, metal and occluded, within 0.0002",
+                  why: give why);
+    }
     {
         MeshStandardMaterial m = MeshStandardMaterial.make();
         MaterialSettings s = MaterialSettings.make();
@@ -215,13 +263,35 @@ unsafe fn void physicalCases(ref Verdicts found) {
         named.add(item: "BRDF_GGX");
         named.add(item: "getRoughness");
         named.add(item: "DFGLUT");
+        named.add(item: "EnvironmentBRDF_MultiScattering");
         for (isize i = 0; i < named.length(); i = i + 1) {
             string declared = "fn " + named[i] + "(";
             isize n = occurrences(hay: wgsl, needle: declared);
             if (n != 1) { why = why + " `" + declared + "` is written ${n} time(s);"; }
         }
-        found.add(name: "PhysicalLightingModel: a standard material's WGSL holds each of r187's functions once, under its name: BRDF_Lambert, F_Schlick, V_GGX_SmithCorrelated, D_GGX, BRDF_GGX, getRoughness and DFGLUT",
+        found.add(name: "PhysicalLightingModel: a standard material's WGSL holds each of r188's functions once, under its name: BRDF_Lambert, F_Schlick, V_GGX_SmithCorrelated, D_GGX, BRDF_GGX, getRoughness, DFGLUT and EnvironmentBRDF_MultiScattering",
                   why: give why);
+        // the occlusion's two functions, only in a material that is occluded
+        {
+            MeshStandardMaterial creviced = MeshStandardMaterial.make();
+            creviced.aoNodeMut() = Optional::Some(value: constant(value: 0.5));
+            MaterialSettings cs = MaterialSettings.make();
+            creviced.settings(into: ref cs);
+            NodeBuilder cb = NodeBuilder.make(settings: cs);
+            creviced.shade(builder: ref cb);
+            string shaded = cb.wgsl();
+            string off = "";
+            DynamicArray<string> both = DynamicArray.empty();
+            both.add(item: "fn multiBounceOcclusion(");
+            both.add(item: "fn computeSpecularOcclusion(");
+            for (isize i = 0; i < both.length(); i = i + 1) {
+                isize plain = occurrences(hay: wgsl, needle: both[i]);
+                isize with = occurrences(hay: shaded, needle: both[i]);
+                if (plain != 0 || with != 1) { off = off + " `" + both[i] + "` is written ${plain} time(s) with no occlusion and ${with} with one;"; }
+            }
+            found.add(name: "PhysicalLightingModel: a material that gives an occlusion holds r188's multiBounceOcclusion and computeSpecularOcclusion once each, and one that gives none holds neither",
+                      why: give off);
+        }
         // what the surface's turning normals add is measured once, before the loop, and only where its vertices' normals shade it
         {
             isize stage = firstAfter(hay: wgsl, needle: "@fragment fn fs(", from: 0);
@@ -345,26 +415,52 @@ type resource ShowSchlick implements Material {
     }
 }
 
-// A program's own material lit by the physical model, white, roughness 1, a dielectric, showing (lit − `want`) × 128 +
-// 0.5: r187's multiple scattering in the ambient's indirect diffuse is about 0.2 % of it, below the 8-bit target's step,
-// and amplified it is many. With the ambient light alone the DFG table is read at its corner texel, roughness 1 and
-// the view's angle near 0, where every filter weight gives the texel itself, so nothing inexact is amplified.
+// A program's own material showing `reflectedDirection` × 0.5 + 0.5: a view of (0.48, 0.6, 0.64) about a normal of
+// (0.6, 0, 0.8), at a roughness of 0.8, whose lean to the normal, 0.8 to the fourth, is neither none nor whole.
+type resource ShowReflected implements Material {
+    public const fn MaterialState state() { return MaterialState.defaults(); }
+    MaterialGpu cache;
+    public ctor make() { this.cache = MaterialGpu.make(); }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return 0; }
+    public const fn uint32 graphVersion() { return 0; }
+    public fn void settings(ref MaterialSettings into) { }
+    public fn void shade(ref NodeBuilder builder) {
+        Vec3Node normal = vec3(x: constant(value: 0.6), y: constant(value: 0.0), z: constant(value: 0.8));
+        Vec3Node view = vec3(x: constant(value: 0.48), y: constant(value: 0.6), z: constant(value: 0.64));
+        Vec3Node along = reflectedDirection(normal: normal, toCamera: view, roughness: constant(value: 0.8));
+        builder.fragmentColor(node: vec4(xyz: along * 0.5 + 0.5, w: constant(value: 1.0)));
+    }
+}
+
+// A program's own material lit by the physical model, a grey of `colour`, roughness 1 and `metalness`, its occlusion
+// `occlusion` where it has one, showing (lit − `want`) × 128 + 0.5: a term of a thousandth, below the 8-bit target's
+// step, is many steps amplified. With the ambient light alone the DFG table is read at its corner texel, roughness 1
+// and the view's angle near 0, where every filter weight gives the texel itself, so nothing inexact is amplified.
 type resource AmplifiedAmbient implements Material {
     public const fn MaterialState state() { return MaterialState.defaults(); }
     MaterialGpu cache;
     float32 expected;
-    public ctor make(float32 want) {
+    float32 colour;
+    float32 metalness;
+    Optional<float32> occlusion;
+    public ctor make(float32 want, float32 colour, float32 metalness, Optional<float32> occlusion) {
         this.cache = MaterialGpu.make();
         this.expected = want;
+        this.colour = colour;
+        this.metalness = metalness;
+        this.occlusion = occlusion;
     }
     public fn ref MaterialGpu gpuMut() { return this.cache; }
     public const fn uint32 version() { return 0; }
     public const fn uint32 graphVersion() { return 0; }
     public fn void settings(ref MaterialSettings into) { }
     public fn void shade(ref NodeBuilder builder) {
-        PhysicalLightingModel model = PhysicalLightingModel.make(diffuseColor: vec3Of(v: 1.0), roughness: constant(value: 1.0),
-                                                                 metalness: constant(value: 0.0), normal: normalWorld());
-        Vec3Node light = lit(model: ref model, inputs: IndirectInputs.make());
+        PhysicalLightingModel model = PhysicalLightingModel.make(diffuseColor: vec3Of(v: this.colour), roughness: constant(value: 1.0),
+                                                                 metalness: constant(value: this.metalness), normal: normalWorld());
+        IndirectInputs inputs = IndirectInputs.make();
+        match (this.occlusion) { case Some(value: o): { inputs.occlusionMut() = constant(value: o); } case None: { } };
+        Vec3Node light = lit(model: ref model, inputs: give inputs);
         Vec3Node shown = (light - vec3Of(v: this.expected)) * 128.0 + 0.5;
         builder.fragmentColor(node: vec4(xyz: shown, w: constant(value: 1.0)));
     }
@@ -378,11 +474,23 @@ fn uint32 schlickShown() {
                     b: 2.0 * (0.4 * (1.0 - w) + 0.5 * w));
 }
 
+// What `ShowReflected` draws, worked in float64: the view mirrored is 2 (n · v) n − v, and it leans to n by 0.8 to the
+// fourth.
+fn uint32 reflectedShown() {
+    float64 nv = 0.6 * 0.48 + 0.8 * 0.64;
+    float64 lean = power(x: 0.8, y: 4.0);
+    float64 x = (2.0 * nv * 0.6 - 0.48) * (1.0 - lean) + 0.6 * lean;
+    float64 y = -0.6 * (1.0 - lean);
+    float64 z = (2.0 * nv * 0.8 - 0.64) * (1.0 - lean) + 0.8 * lean;
+    float64 size = squareRoot(x: x * x + y * y + z * z);
+    return storedAs(r: x / size * 0.5 + 0.5, g: y / size * 0.5 + 0.5, b: z / size * 0.5 + 0.5);
+}
+
 fn Vec3Node vec3Of(float32 v) {
     return vec3(x: constant(value: v), y: constant(value: v), z: constant(value: v));
 }
 
-// ---- r187's physical lighting, in float64 ----
+// ---- r188's physical lighting, in float64 ----
 
 fn float64 clamped(float64 x) { return x < 0.0 ? 0.0 : (x > 1.0 ? 1.0 : x); }
 fn float64 dGgxRef(float64 alpha, float64 nh) {
@@ -400,6 +508,32 @@ fn float64 vGgxRef(float64 alpha, float64 nl, float64 nv) {
 // F_Schlick's weight on f90 at `vh`
 fn float64 fresnelWeight(float64 vh) { return power(x: 2.0, y: (vh * -5.55473 - 6.98316) * vh); }
 
+// r188's `EnvironmentBRDF_MultiScattering` at F90 1: what an even light gives a surface whose reflectance at normal
+// incidence is `f0`, scattered once and many times, from the DFG table's `scale` and `bias`. The average reflectance is
+// held at 1, which r188 does not do: past 1 its series of bounces grows without end, and turns negative.
+fn float64 scatteredRef(float64 f0, float64 scale, float64 bias) {
+    float64 once = f0 * scale + bias;
+    float64 lost = 1.0 - (scale + bias);
+    float64 average = f0 + (1.0 - f0) * 0.047619;
+    if (average > 1.0) { average = 1.0; }
+    return once + once * average / (1.0 - lost * average) * lost;
+}
+// r188's `multiBounceOcclusion` (Jimenez et al. 2016): how much of an even light reaches a crevice that sees `seen` of
+// it, in a surface that reflects `albedo`.
+fn float64 bouncedRef(float64 seen, float64 albedo) {
+    float64 a = albedo * 2.0404 - 0.3324;
+    float64 b = albedo * -4.7951 + 0.6417;
+    float64 c = albedo * 2.7552 + 0.6903;
+    float64 more = ((seen * a + b) * seen + c) * seen;
+    return more > seen ? more : seen;
+}
+// r188's `computeSpecularOcclusion`, its power's raised held at 0 or more.
+fn float64 specularOcclusionRef(float64 occlusion, float64 nv, float64 roughness) {
+    float64 raised = nv + occlusion;
+    if (raised < 0.0) { raised = 0.0; }
+    return clamped(x: occlusion - (1.0 - power(x: raised, y: power(x: 2.0, y: roughness * -16.0 - 1.0))));
+}
+
 // A lit box's centre, as the reference works it: the surface and its lights, and what one channel shows.
 type resource Lighting {
     DynamicArray<float64> colour;     // linear r, g, b
@@ -408,6 +542,7 @@ type resource Lighting {
     DynamicArray<float64> suns;       // six a light: towards it (x, y, z), of length 1; its linear colour × intensity
     float64 rough = 1.0;
     float64 metal = 0.0;
+    Optional<float64> crevice = Optional::None;    // how much of the ambient light reaches it, where it is occluded
 
     public ctor make() {
         this.colour = DynamicArray.empty();
@@ -431,6 +566,8 @@ type resource Lighting {
         this.rough = roughness;
         this.metal = metalness;
     }
+    public fn void occluded(float64 to) { this.crevice = Optional::Some(value: to); }
+    public fn void linearAmbient(float64 r, float64 g, float64 b) { this.ambient[0] = r; this.ambient[1] = g; this.ambient[2] = b; }
     public fn void emissive(uint32 hex) {
         Color c = Color.fromHex(hex: hex);
         this.glow[0] = cast<float64>(c.linearR());
@@ -462,9 +599,9 @@ type resource Lighting {
         this.ambient[2] = this.ambient[2] + cast<float64>(c.linearB() * intensity);
     }
 
-    // What channel `c` shows on the box's front face, normal +Z, seen along the ray through the target's centre texel from
-    // a camera at (x, y, 4) looking down -Z, whatever its x and y, as r187 lights it: its direct diffuse and specular from each sun, its ambient's indirect diffuse,
-    // and the emissive.
+    // What channel `c` shows on the box's front face, normal +Z, seen along the ray through the target's centre texel
+    // from a camera at (x, y, 4) looking down -Z, whatever its x and y, as r188 lights it: its direct diffuse and
+    // specular from each sun, its ambient light diffused and reflected, and the emissive.
     public const fn float64 channel(const ref DynamicArray<uint16> table, isize c) {
         // the ray through texel (WIDE / 2, HIGH / 2)'s centre, in a 50-degree camera, meets the face z = 0.5 at p
         float64 fovHalf = tan(x: 25.0 * PI64 / 180.0);
@@ -478,8 +615,8 @@ type resource Lighting {
     }
 
     // What channel `c` shows at the point (px, py, pz) of a surface whose normal (nx, ny, nz) is of length 1, seen from an
-    // eye at (ex, ey, ez), as r187 lights it: its direct diffuse and specular from each sun, its ambient's indirect
-    // diffuse, and the emissive.
+    // eye at (ex, ey, ez), as r188 lights it: its direct diffuse and specular from each sun, its ambient light
+    // diffused and reflected, and the emissive.
     public const fn float64 seen(const ref DynamicArray<uint16> table, isize c, float64 nx, float64 ny, float64 nz,
                                  float64 px, float64 py, float64 pz, float64 ex, float64 ey, float64 ez) {
         // towards the eye from p, of length 1
@@ -498,11 +635,7 @@ type resource Lighting {
         float64 col = this.colour[c];
         float64 blended = 0.04 + (col - 0.04) * this.metal;
         float64 compensation = blended * (1.0 / ess - 1.0) + 1.0;
-        float64 fssEss = 0.04 * scale + bias;
-        float64 ems = 1.0 - ess;
-        float64 favg = 0.04 + (1.0 - 0.04) * 0.047619;
-        float64 fms = fssEss * favg / (1.0 - ems * favg);
-        float64 scattered = fssEss + fms * ems;
+        float64 scattered = scatteredRef(f0: 0.04, scale: scale, bias: bias);
         float64 lambert = col * (1.0 - this.metal) / PI64;
         float64 alpha = r * r;
         float64 total = 0.0;
@@ -529,8 +662,35 @@ type resource Lighting {
             float64 specular = reflected * vGgxRef(alpha: alpha, nl: nl, nv: nv) * dGgxRef(alpha: alpha, nh: nh);
             total = total + irradiance * lambert * (1.0 - dielectric) + irradiance * specular * compensation;
         }
-        total = total + this.ambient[c] * lambert * (1.0 - scattered);
+        // the ambient light: diffused, less what the specular lobe reflects, and reflected, the same from every side, each
+        // occluded as its own colour bounces light back
+        float64 diffused = lambert * (1.0 - scattered);
+        float64 reflected = (scattered * (1.0 - this.metal) + scatteredRef(f0: col, scale: scale, bias: bias) * this.metal) / PI64;
+        match (this.crevice) {
+            case Some(value: o): {
+                diffused = diffused * bouncedRef(seen: o, albedo: col * (1.0 - this.metal));
+                reflected = reflected * bouncedRef(seen: specularOcclusionRef(occlusion: o, nv: nv, roughness: r), albedo: blended);
+            }
+            case None: { }
+        };
+        total = total + this.ambient[c] * (diffused + reflected);
         return total + this.glow[c];
+    }
+    // What channel `c` shows on a wide box turned by `rad` about its Y axis, where the same ray meets the face that was its
+    // front.
+    public const fn float64 turnedChannel(const ref DynamicArray<uint16> table, isize c, float64 rad) {
+        float64 fovHalf = tan(x: 25.0 * PI64 / 180.0);
+        float64 aspect = cast<float64>(WIDE) / cast<float64>(HIGH);
+        float64 dx = ((cast<float64>(WIDE / 2) + 0.5) / cast<float64>(WIDE) * 2.0 - 1.0) * fovHalf * aspect;
+        float64 dy = (1.0 - (cast<float64>(HIGH / 2) + 0.5) / cast<float64>(HIGH) * 2.0) * fovHalf;
+        float64 nx = sin(x: rad);
+        float64 nz = cos(x: rad);
+        float64 t = (0.5 - nz * 4.0) / (nx * dx - nz);
+        return this.seen(table: table, c: c, nx: nx, ny: 0.0, nz: nz, px: t * dx, py: t * dy, pz: 4.0 - t, ex: 0.0, ey: 0.0, ez: 4.0);
+    }
+    public const fn uint32 storedTurned(const ref DynamicArray<uint16> table, float64 rad) {
+        return storedAs(r: this.turnedChannel(table: table, c: 0, rad: rad), g: this.turnedChannel(table: table, c: 1, rad: rad),
+                        b: this.turnedChannel(table: table, c: 2, rad: rad));
     }
     public const fn uint32 stored(const ref DynamicArray<uint16> table) {
         return storedAs(r: this.channel(table: table, c: 0), g: this.channel(table: table, c: 1), b: this.channel(table: table, c: 2));
@@ -577,6 +737,7 @@ type resource PhysicalRun {
     Optional<Shared<MeshStandardMaterial>> standard = Optional::None;
     Optional<Shared<Scene>> litScene = Optional::None;
     Lighting expected;
+    uint32 wanted = 0;
     DynamicArray<uint16> table;
     Optional<PixelRead> reading = Optional::None;
     DynamicArray<uint8> frame;
@@ -717,6 +878,55 @@ type resource PhysicalRun {
         lights.sun(x: to[0], y: to[1], z: to[2], hex: 0xffffff, intensity: GLINT);
         float64 c = lights.seen(table: this.table, c: 0, nx: n[0], ny: n[1], nz: n[2], px: at[0], py: at[1], pz: 0.5, ex: 0.3, ey: 0.2, ez: 4.0);
         return storedAs(r: c, g: c, b: c);
+    }
+
+    // A box 3 wide, so the centre ray meets its front face however it is turned here, turned by `rad` about its Y axis
+    // under an ambient light of a warm white alone, or under a faint sun beside it, drawn, and what it should show
+    // worked for `ambientHeld`.
+    unsafe fn void ambientOn(float32 r, float32 g, float32 b, float32 roughness, float32 metalness, Optional<float32> occlusion,
+                             float64 rad, bool sun) {
+        Shared<MeshStandardMaterial> m = new MeshStandardMaterial.make();
+        m.colorNodeMut() = Optional::Some(value: vec3(x: constant(value: r), y: constant(value: g), z: constant(value: b)));
+        m.roughnessMut() = roughness;
+        m.metalnessMut() = metalness;
+        Lighting l = Lighting.make();
+        l.linearSurface(r: cast<float64>(r), g: cast<float64>(g), b: cast<float64>(b), roughness: cast<float64>(roughness),
+                        metalness: cast<float64>(metalness));
+        match (occlusion) {
+            case Some(value: o): { m.aoNodeMut() = Optional::Some(value: constant(value: o)); l.occluded(to: cast<float64>(o)); }
+            case None: { }
+        };
+        Shared<Scene> s = new Scene.make();
+        Shared<Mesh> cube = new Mesh.make(geometry: new BoxGeometry.make(width: 3.0, height: 1.0, depth: 1.0), material: m);
+        cube.quaternionMut() = F32Quat.fromAxisAngle(axis: F32Vec3.of(x: 0.0, y: 1.0, z: 0.0), rad: cast<float32>(rad));
+        s.add(object: cube);
+        Shared<AmbientLight> glow = new AmbientLight.make();
+        glow.colorMut() = Color.fromHex(hex: 0xffe0c0);
+        glow.intensityMut() = 1.5;
+        s.add(object: glow);
+        l.ambientLight(hex: 0xffe0c0, intensity: 1.5);
+        if (sun) {
+            Shared<DirectionalLight> faint = new DirectionalLight.make();
+            faint.positionMut() = F32Vec3.of(x: 1.0, y: 2.0, z: 3.0);
+            s.add(object: faint);
+            l.sun(x: 1.0, y: 2.0, z: 3.0, hex: 0xffffff, intensity: 1.0);
+        }
+        this.wanted = l.storedTurned(table: this.table, rad: rad);
+        this.draw(s: give s);
+    }
+    unsafe fn void ambientHeld(string name) { this.found.add(name: give name, why: this.centreIs(want: this.wanted)); }
+    // The default box in `AmplifiedAmbient` of a grey of `colour` under an ambient light of 1 alone, drawn.
+    unsafe fn void amplifiedOn(float32 colour, float32 metalness, Optional<float32> occlusion) {
+        Lighting alone = Lighting.make();
+        alone.linearSurface(r: cast<float64>(colour), g: cast<float64>(colour), b: cast<float64>(colour), roughness: 1.0, metalness: cast<float64>(metalness));
+        alone.linearAmbient(r: 1.0, g: 1.0, b: 1.0);
+        match (occlusion) { case Some(value: o): { alone.occluded(to: cast<float64>(o)); } case None: { } };
+        float32 reference = cast<float32>(alone.channel(table: this.table, c: 0));
+        Shared<Scene> s = new Scene.make();
+        s.add(object: new Mesh.make(geometry: new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0),
+                                    material: new AmplifiedAmbient.make(want: reference, colour: colour, metalness: metalness, occlusion: occlusion)));
+        s.add(object: new AmbientLight.make());
+        this.draw(s: give s);
     }
 
     // A scene of one unit box drawn with `look`, the run's scene from then on.
@@ -860,7 +1070,7 @@ type resource PhysicalRun {
         } else if (this.stage == 7) {
             if (!this.settled()) { return false; }
             uint32 want = this.expected.stored(table: this.table);
-            this.found.add(name: "MeshStandardMaterial: two suns and an ambient light, roughness 0.2, half metal: each sun's terms summed, and the ambient's indirect diffuse less what the specular lobe reflects, within a step",
+            this.found.add(name: "MeshStandardMaterial: two suns and an ambient light, roughness 0.2, half metal: each sun's terms summed, and the ambient light diffused and reflected, within a step",
                            why: this.centreIs(want: want));
             Shared<MeshStandardMaterial> m = this.theStandard();
             m.colorNodeMut() = Optional::Some(value: vec3(x: constant(value: 0.2), y: constant(value: 0.5), z: constant(value: 0.8)));
@@ -907,15 +1117,15 @@ type resource PhysicalRun {
         } else if (this.stage == 10) {
             if (!this.settled()) { return false; }
             uint32 want = this.expected.stored(table: this.table);
-            this.found.add(name: "MeshStandardMaterial: an ambient light alone gives r187's indirect diffuse, its irradiance through Lambert less what the specular lobe reflects, singly and multiply, within a step",
+            this.found.add(name: "MeshStandardMaterial: an ambient light alone on a white dielectric gives r188's, its irradiance through Lambert less what the specular lobe reflects, and what the lobe reflects, within a step",
                            why: this.centreIs(want: want));
-            // the same lighting at intensity 1, amplified: what the model gives less r187's float64 value, × 128
+            // the same lighting at intensity 1, amplified: what the model gives less r188's float64 value, × 128
             Lighting alone = Lighting.make();
             alone.ambientLight(hex: 0xffffff, intensity: 1.0);
             float32 reference = cast<float32>(alone.channel(table: this.table, c: 0));
             Shared<Scene> s = new Scene.make();
             Shared<BoxGeometry> box = new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0);
-            Shared<AmplifiedAmbient> amplified = new AmplifiedAmbient.make(want: reference);
+            Shared<AmplifiedAmbient> amplified = new AmplifiedAmbient.make(want: reference, colour: 1.0, metalness: 0.0, occlusion: Optional::None);
             Shared<Mesh> cube = new Mesh.make(geometry: box, material: amplified);
             s.add(object: cube);
             Shared<AmbientLight> glow = new AmbientLight.make();
@@ -924,7 +1134,7 @@ type resource PhysicalRun {
             this.next(to: 12);
         } else if (this.stage == 12) {
             if (!this.settled()) { return false; }
-            this.found.add(name: "PhysicalLightingModel: the ambient's indirect diffuse matches r187's in float64 to 1/128 of a step, its multiple scattering among it",
+            this.found.add(name: "PhysicalLightingModel: a white dielectric under an ambient light alone matches r188's formulas in float64 to 1/128 of a step, their multiple scattering among them",
                            why: this.centreIs(want: storedAs(r: 0.5, g: 0.5, b: 0.5)));
             this.roll(rad: ROLLED);
             this.draw(s: this.squareWith(turning: Turning::Outward, look: new ShowView.make(point: true, flat: false)));
@@ -983,6 +1193,75 @@ type resource PhysicalRun {
             if (!this.settled()) { return false; }
             this.found.add(name: "getGeometryRoughness: normals turning inward across the screen, as a hollow's: their change along the view's x, whatever its sign",
                            why: this.roughnessIs(turning: Turning::Inward, roll: ROLLED));
+            // ambient light alone from here on, the camera at (0, 0, 4) looking down -Z
+            Shared<PerspectiveCamera> cam = this.theCamera();
+            cam.positionMut() = F32Vec3.of(x: 0.0, y: 0.0, z: 4.0);
+            cam.quaternionMut() = F32Quat.identity();
+            this.ambientOn(r: 0.9, g: 0.5, b: 0.1, roughness: 0.5, metalness: 1.0, occlusion: Optional::None, rad: 0.0, sun: false);
+            this.next(to: 21);
+        } else if (this.stage == 21) {
+            if (!this.settled()) { return false; }
+            this.ambientHeld(name: "MeshStandardMaterial: a metal under an ambient light alone reflects it, as three.js r188's, where r187's is black, within a step");
+            this.ambientOn(r: 0.9, g: 0.5, b: 0.1, roughness: 0.2, metalness: 1.0, occlusion: Optional::None, rad: TILTED, sun: false);
+            this.next(to: 22);
+        } else if (this.stage == 22) {
+            if (!this.settled()) { return false; }
+            this.ambientHeld(name: "MeshStandardMaterial: a smoother metal turned 65 degrees from the camera reflects the ambient light as its angle and roughness say, within a step");
+            this.ambientOn(r: 0.9, g: 0.5, b: 0.1, roughness: 0.6, metalness: 0.25, occlusion: Optional::None, rad: TILTED, sun: false);
+            this.next(to: 23);
+        } else if (this.stage == 23) {
+            if (!this.settled()) { return false; }
+            this.ambientHeld(name: "MeshStandardMaterial: a quarter metal, turned, reflects the dielectric's and the metal's light mixed by its metalness, and diffuses what is left, within a step");
+            this.ambientOn(r: 0.02, g: 0.05, b: 0.1, roughness: 0.3, metalness: 0.0, occlusion: Optional::None, rad: TILTED, sun: false);
+            this.next(to: 24);
+        } else if (this.stage == 24) {
+            if (!this.settled()) { return false; }
+            this.ambientHeld(name: "MeshStandardMaterial: a dark dielectric, turned, shows the ambient light it reflects over the little it diffuses, within a step");
+            this.ambientOn(r: 0.9, g: 0.5, b: 0.1, roughness: 0.05, metalness: 1.0, occlusion: Optional::Some(value: 0.3), rad: TILTED, sun: false);
+            this.next(to: 25);
+        } else if (this.stage == 25) {
+            if (!this.settled()) { return false; }
+            this.ambientHeld(name: "MeshStandardMaterial: a smooth metal, turned and occluded, reflects the ambient light by r188's specular occlusion, its angle and roughness among it, each channel darkened less the brighter its colour, within a step");
+            this.ambientOn(r: 0.9, g: 0.5, b: 0.1, roughness: 0.7, metalness: 0.0, occlusion: Optional::Some(value: 0.3), rad: 0.0, sun: false);
+            this.next(to: 26);
+        } else if (this.stage == 26) {
+            if (!this.settled()) { return false; }
+            this.ambientHeld(name: "MeshStandardMaterial: an occluded dielectric diffuses the ambient light by r188's multiBounceOcclusion, each channel darkened less the brighter its colour, within a step");
+            this.amplifiedOn(colour: 0.5, metalness: 1.0, occlusion: Optional::None);
+            this.next(to: 27);
+        } else if (this.stage == 27) {
+            if (!this.settled()) { return false; }
+            this.found.add(name: "PhysicalLightingModel: a grey metal under an ambient light alone matches r188's formulas in float64 to 1/128 of a step",
+                           why: this.centreIs(want: storedAs(r: 0.5, g: 0.5, b: 0.5)));
+            this.amplifiedOn(colour: 0.5, metalness: 0.5, occlusion: Optional::Some(value: 0.4));
+            this.next(to: 28);
+        } else if (this.stage == 28) {
+            if (!this.settled()) { return false; }
+            this.found.add(name: "PhysicalLightingModel: an occluded half metal matches r188's formulas in float64 to 1/128 of a step, both its occlusions among them",
+                           why: this.centreIs(want: storedAs(r: 0.5, g: 0.5, b: 0.5)));
+            // an aoMapIntensity above 1 takes the occlusion below 0, where r188 raises a number below 0 to a power
+            this.ambientOn(r: 0.9, g: 0.5, b: 0.1, roughness: 0.5, metalness: 1.0, occlusion: Optional::Some(value: -1.5), rad: 0.0, sun: true);
+            this.next(to: 29);
+        } else if (this.stage == 29) {
+            if (!this.settled()) { return false; }
+            this.ambientHeld(name: "MeshStandardMaterial: an occlusion below 0 leaves a metal its sun's light and none of the ambient light's, never a number WGSL does not define");
+            // a colour past 1, where r188's series of bounces has no end
+            this.ambientOn(r: 1.5, g: 2.0, b: 0.5, roughness: 1.0, metalness: 1.0, occlusion: Optional::None, rad: 0.0, sun: false);
+            this.next(to: 30);
+        } else if (this.stage == 30) {
+            if (!this.settled()) { return false; }
+            this.ambientHeld(name: "MeshStandardMaterial: a rough metal of a colour past 1 reflects the ambient light times its colour, where r188's reflects 15 times it at 1.5 and less than none at 2, within a step");
+            Shared<Scene> s = new Scene.make();
+            Shared<BoxGeometry> box = new BoxGeometry.make(width: 3.0, height: 1.0, depth: 1.0);
+            Shared<ShowReflected> look = new ShowReflected.make();
+            Shared<Mesh> cube = new Mesh.make(geometry: box, material: look);
+            s.add(object: cube);
+            this.draw(s: give s);
+            this.next(to: 31);
+        } else if (this.stage == 31) {
+            if (!this.settled()) { return false; }
+            this.found.add(name: "reflectedDirection(): the view mirrored about the normal, leaning to it by the roughness to the fourth, of length 1, within a step",
+                           why: this.centreIs(want: reflectedShown()));
             DeviceErrors errs = this.device.takeErrors();
             isize nerr = errs.reports().length();
             string firstError = nerr > 0 ? errs.reports()[0].message() : "";

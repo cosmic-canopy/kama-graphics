@@ -10,7 +10,8 @@
 #   - Firefox off Windows: WARP is Direct3D 12's, and Firefox has offered no other fallback adapter, so it runs on the
 #     machine's GPU there, held by FLIP as Edge and Chrome are;
 #   - natively on macOS, where Metal has none;
-#   - natively on Linux, until lavapipe is measured.
+#   - natively on Linux: Mesa's lavapipe, which a hosted runner draws with, is whatever Mesa the system has, so a byte of
+#     its frames may move with the system's update. Its frames are held by FLIP, as a GPU's are.
 #
 # It needs kama ($KAMA, else `kama` on PATH, else ../kama's build) and, natively, wgpu-native's SDK: $KAMA_WGPU_DIR, else
 # this package's third_party/wgpu/<platform>, else @kama/gpu's beside it (../kama-gpu, a checkout of its repository).
@@ -102,11 +103,11 @@ runGolden() {
 }
 
 # The software golden a leg on a player's GPU holds examples/cube's frame to by FLIP (GFX-1's part 6, step 3; kyoten's
-# rendering.md § Decided, 2026-11-20): natively on Windows, WARP's, at the same 640 x 400; a Chromium on its own GPU
+# rendering.md § Decided, 2026-11-20): natively on Windows and Linux, WARP's, at the same 640 x 400; a Chromium on its own GPU
 # (Edge, an installed Chrome, Firefox off Windows), at Chrome for Testing's scale of 1.5, SwiftShader's, the web's, so
-# every web leg on every operating system can be held to it. "" for a leg with none: natively off Windows until its
-# software GPU's golden is measured (lavapipe on Linux), and every leg already on a software GPU.
-nativeFlip() { nativeGolden; }
+# every web leg on every operating system can be held to it. "" for a leg with none: natively on macOS, whose
+# window has no surface yet, and a browser's leg already on a software GPU.
+nativeFlip() { if [ "$(uname -s)" != Darwin ]; then echo warp; fi; }
 
 # The architecture a software GPU's frame is drawn on, as a golden's name carries it: "" on x86-64, whose goldens are
 # named for their GPU alone, having been written there first; arm64 on arm64, which Linux's uname calls aarch64; and any

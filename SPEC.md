@@ -2533,11 +2533,12 @@ prints a line for each view.
 - then `tests/`, one program, built debug and release and run natively, and built for the web and run under `kama run`
   in Edge, Firefox and the pinned Chrome for Testing, each started as `tools/browsers.mjs` says;
 - and `examples/cube` for 60 frames, built debug and release: natively on the GPU, held against WARP's golden by FLIP on
-  Windows, and with the leg's `--golden`; and in each browser beside the tests, with the leg's `--golden` where it names
-  one, and in Edge and in Firefox off Windows, each on its GPU, held against SwiftShader's golden by FLIP. Natively off
-  Win32 a window has no surface yet (`@kama/window`'s WIN-12, `@kama/gpu`'s GPU-11), so there the run is held to saying
-  so in `@kama/gpu`'s words, until GPU-11 turns the hold red. Each run is held to its last frame read back,
-  as its golden, within FLIP's limits or as drawn, to 60 frames with no misuse reported, and to the build it says it is;
+  Windows and Linux, and with the leg's `--golden`; and in each browser beside the tests, with the leg's `--golden`
+  where it names one, and in Edge and in Firefox off Windows, each on its GPU, held against SwiftShader's golden by
+  FLIP. Natively on macOS a window has no surface yet (`@kama/window`'s WIN-12, `@kama/gpu`'s GPU-11), so there the run
+  is held to saying so in `@kama/gpu`'s words, until GPU-11 turns the hold red. Each run is held to its last frame read
+  back, as its golden, within FLIP's limits or as drawn, to 60 frames with no misuse reported, and to the build it says
+  it is;
   its release build's JS to Closure. A leg that holds the cube to no golden fails. Natively the cube naming SwiftShader
   on WARP fails on its adapter and compares and prints no frame; a run a frame short of its golden fails it by its
   texels and prints the frame, which holds the comparison itself; and the cube on the GPU stopped 30 degrees short of
@@ -2561,17 +2562,17 @@ prints a line for each view.
   (`tools/browsers.mjs`, kyoten's); held on 11 crafted cases, as is `tools/fetch-browsers.sh` filling the folder
   `tools/browsers.mjs` reads;
 - **every failure a `FAIL` line,** a crashed run's or a refused build's included, each naming what failed, held on 5
-  crafted cases; the cube's hold off Win32 on 2; and the golden each browser's leg names on each system on 6;
+  crafted cases; the cube's hold on macOS on 2; the golden each browser's leg names on each system on 6, and each native
+  leg on 3;
 - **the gate's last word on itself:** it runs itself once more under `tee` and fails a run that printed a `FAIL` line,
   whatever its status said, so a check that prints FAIL and forgets the status cannot pass. A passing gate prints none.
 
-It is 715 cases natively and 716 in Firefox and in Chrome for Testing, each leg that names a software GPU, and 691
-in Edge, whose leg names none: a web leg reads the page's canvas and holds that it offers `Fifo` alone, where natively a
-mode the surface offers is taken. Natively the window run opens a system window, so it needs a display. Off Win32 the
-window run holds a renderer on it reporting once, as `Window`, that it has no surface yet, and leaves the cases after
-it to GPU-11, saying so. Natively on Windows the
-legs run with `@kama/gpu`'s `dxcompiler.dll` on the PATH (`tools/legs.sh`), so Direct3D 12 compiles with DXC, as
-Firefox's WebGPU does.
+It is 715 cases natively and 716 in Firefox and in Chrome for Testing, each leg that names a software GPU, and 691 in
+Edge, whose leg names none: a web leg reads the page's canvas and holds that it offers `Fifo` alone, where natively a
+mode the surface offers is taken. Natively the window run opens a system window, so it needs a display. On macOS the
+window run holds a renderer on it reporting once, as `Window`, that it has no surface yet, and leaves the cases after it
+to GPU-11, saying so. Natively on Windows the legs run with `@kama/gpu`'s `dxcompiler.dll` on the PATH
+(`tools/legs.sh`), so Direct3D 12 compiles with DXC, as Firefox's WebGPU does.
 
 - **The goldens** (kyoten's rendering.md § Decided, GFX-1's part 1, questions 2 and 3):
   - Each leg names its software GPU: `--golden warp` natively on Windows and in Firefox there, whose fallback adapter

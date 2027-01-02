@@ -273,9 +273,9 @@ become 161.0.1). Edge and Chrome as installed are left out
 (`KAMA_BROWSERS_INSTALLED=0`), since they run on a real GPU, which a hosted runner has none of. The browser legs run on
 macOS's runner alone (`KAMA_BROWSER_LEGS`: `0` on Linux's and Windows', each skip printed, `1` on macOS's, which fails
 a leg it would skip; kyoten's web-and-native.md § Decided, 2026-12-08, question 14), and only there are the browsers
-fetched. On Linux the gate runs under Xvfb, so a window opens and is drawn in, by `@kama/gpu`'s surface on X11 (0.1.4);
-on macOS a window has no surface yet (`@kama/window`'s WIN-12, `@kama/gpu`'s GPU-11), so the window cases and the cube's
-native run are held to saying so, and GPU-11 turns those holds red. Firefox names WARP on Windows alone, its fallback
+fetched. On Linux the gate runs under Xvfb, so a window opens and is drawn in, by `@kama/gpu`'s surface on X11 (0.1.4),
+as on macOS by its surface on Metal, where the session must not be locked: a window the system shows none of gives no
+frames there. Firefox names WARP on Windows alone, its fallback
 adapter there; elsewhere it runs on its GPU, held by FLIP as Edge is. Every failure is a FAIL line, a crashed run's and
 a refused build's included, and each is an annotation carrying the output after it (`.github/annotate.awk`, kyoten's). A
 line is looked for in a log by reading the file itself (`hasLine`), never through a pipe into `grep -q`: that stops at
@@ -291,8 +291,10 @@ on every run, and compared byte for byte.
   natively and Linux natively name none and compare no golden. Linux's software GPU is Mesa's lavapipe, at whatever
   version the system has, so its bytes may move with the system's update: natively there the cube's last frame is held
   by FLIP to WARP's golden, as a GPU's is (measured 2027-01-01 on Mesa 25.2.8: a mean of 0.0023 on lavapipe and 0.00096
-  on an RTX 4090, under the limit of 0.005, and no pixel above 0.1). The adapter is held to what it can say: its kind is
-  CPU, and SwiftShader's architecture names it.
+  on an RTX 4090, under the limit of 0.005, and no pixel above 0.1). On macOS too, in a window at a scale of 1, the size
+  of WARP's golden (a mean of 0.0001 on an Apple M4, the same day; a screen at a scale of 2 draws twice that size, and
+  its golden is still to be chosen). The adapter is held to what it can say: its kind is CPU, and SwiftShader's
+  architecture names it.
 - **Every browser runs under `kama run`, started as `tools/browsers.mjs` says** (decided with the owner on 2026-11-14,
   kyoten's rendering.md § Decided). The pinned Chrome for Testing alone takes flags, on its own command line:
   `--enable-unsafe-webgpu` and `--enable-unsafe-swiftshader`, which offer WebGPU SwiftShader,

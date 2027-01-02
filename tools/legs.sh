@@ -103,11 +103,10 @@ runGolden() {
 }
 
 # The software golden a leg on a player's GPU holds examples/cube's frame to by FLIP (GFX-1's part 6, step 3; kyoten's
-# rendering.md § Decided, 2026-11-20): natively on Windows and Linux, WARP's, at the same 640 x 400; a Chromium on its own GPU
+# rendering.md § Decided, 2026-11-20): natively, WARP's, at the same 640 x 400; a Chromium on its own GPU
 # (Edge, an installed Chrome, Firefox off Windows), at Chrome for Testing's scale of 1.5, SwiftShader's, the web's, so
-# every web leg on every operating system can be held to it. "" for a leg with none: natively on macOS, whose
-# window has no surface yet, and a browser's leg already on a software GPU.
-nativeFlip() { if [ "$(uname -s)" != Darwin ]; then echo warp; fi; }
+# every web leg on every operating system can be held to it. "" for a browser's leg already on a software GPU.
+nativeFlip() { echo warp; }
 
 # The architecture a software GPU's frame is drawn on, as a golden's name carries it: "" on x86-64, whose goldens are
 # named for their GPU alone, having been written there first; arm64 on arm64, which Linux's uname calls aarch64; and any

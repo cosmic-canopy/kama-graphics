@@ -17,11 +17,11 @@ transcoded to a compressed format the GPU takes. Images are decoded off the fram
 names them, and a mesh is drawn once its images are in. A file is held to glTF-Validator's rules, and what it holds that
 the library does not draw yet is named. `GLTFDocument` reads a model with no GPU, for a build or a tool. A misuse the
 types cannot refuse is refused and reported, never ending the program. Natively, on wgpu-native, it draws into a window
-on Windows and, with `@kama/gpu` 0.1.4, on Linux's X11, and into a render target on macOS, whose window has no surface
-yet; on the web, on a canvas, in Chrome, Edge and Firefox. `examples/cube`, a lit cube spun in a window, draws from
-one source on both. Every frame its tests draw is held to a software GPU's golden image. A whole level comes next, with
-automatic instancing, frustum culling and GPU time per pass ([ROADMAP.md](ROADMAP.md)); every feature it will have, with
-its status, is [FEATURES.md](FEATURES.md), and exactly what is built is [SPEC.md](SPEC.md).
+on Windows and, with `@kama/gpu` 0.1.4, on Linux's X11 and on macOS; on the web, on a canvas, in Chrome, Edge and
+Firefox. `examples/cube`, a lit cube spun in a window, draws from one source on both. Every frame its tests draw is held
+to a software GPU's golden image. A whole level comes next, with automatic instancing, frustum culling and GPU time per
+pass ([ROADMAP.md](ROADMAP.md)); every feature it will have, with its status, is [FEATURES.md](FEATURES.md), and exactly
+what is built is [SPEC.md](SPEC.md).
 
 ## Using it
 

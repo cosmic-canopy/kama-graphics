@@ -127,10 +127,6 @@ fetchCases() {
 hasLine() { grep -qxF -e "$2" -e "$2"$'\r' "$1"; }
 wasm=0
 if command -v emcc >/dev/null 2>&1 && command -v node >/dev/null 2>&1; then wasm=1; fi
-# @kama/window gives a macOS window no native handle yet (its WIN-12), so there a window has no surface (@kama/gpu's
-# GPU-11): the cube's is held refused, in its words, so GPU-11 turns the hold red.
-onDarwin=0
-[ "$(uname -s)" != Darwin ] || onDarwin=1
 
 # A leg that names a software GPU compares every golden tests/assets/goldens/ has for it, and each matches: the run's
 # last word on its goldens must count exactly that many declared and matched, so a run that skipped one, or a golden no
@@ -286,18 +282,6 @@ cubeHeld() {
     fi
 }
 
-# On macOS, examples/cube natively: its window has no surface yet, and the run says so in @kama/gpu's words.
-CUBE_NO_SURFACE="cube: the first: the renderer draws nothing: no surface on its window: no surface for this window on this system"
-cubeRefused() {
-    local log="$1" leg="$2"
-    if grep -qx "$CUBE_NO_SURFACE" "$log"; then
-        echo "ok   on macOS, examples/cube's window has no surface yet, refused in its words, until GPU-11 ($leg)"
-    else
-        echo "FAIL on macOS, examples/cube ($leg) was not refused a surface as it is until GPU-11: its log is $log"
-        failed=1
-    fi
-}
-
 # `refusedHeld <program> <check's log>`: the lines `kama check` refused are exactly the program's lines marked `refused`
 # (tests/refused/src/main.kama), so a read getter that hands out a writable handle again fails, and so does a twin that
 # no longer does. A log with no refusal at all is a check that never reached them.
@@ -341,14 +325,6 @@ gateCase "a program's run that crashes is named with its own exit status, after 
 gateCase "a failed build is named with its log, and the gate goes on" \
     "FAIL the crafted program did not build: its log is tests/out/crafted-build.log"$'\n'"failed=1" \
     "$(failed=0; buildFailed "the crafted program" tests/out/crafted-build.log; echo "failed=$failed")"
-printf '%s\n' "build: debug" "cube: 0 frames drawn, 1 misuses reported" "$CUBE_NO_SURFACE" > tests/out/crafted-cube.log
-gateCase "on macOS, the cube refused a surface in its words is held" \
-    "ok   on macOS, examples/cube's window has no surface yet, refused in its words, until GPU-11 (crafted)"$'\n'"failed=0" \
-    "$(failed=0; cubeRefused tests/out/crafted-cube.log crafted; echo "failed=$failed")"
-printf '%s\n' "build: debug" "cube: $CUBE_FRAMES frames drawn, 0 misuses reported" > tests/out/crafted-cube.log
-gateCase "on macOS, a cube that drew fails the hold, GPU-11's to change" \
-    "FAIL on macOS, examples/cube (crafted) was not refused a surface as it is until GPU-11: its log is tests/out/crafted-cube.log"$'\n'"failed=1" \
-    "$(failed=0; cubeRefused tests/out/crafted-cube.log crafted; echo "failed=$failed")"
 # A log far past any pipe's size, its build line first, as a run's is: read through a pipe, `grep -q` cut the writer
 # off and pipefail failed the line found (macOS's runner).
 { echo "build: debug"; head -c 2000000 /dev/zero | tr '\0' x | fold -w 100; } > tests/out/crafted-long.log
@@ -407,7 +383,7 @@ if command -v node >/dev/null 2>&1; then
     nativeOn() { local sys="$1"; (uname() { echo "$sys"; }; echo "$(nativeGolden)/$(nativeFlip)"); }
     gateCase "natively on Windows, the leg names WARP, and a GPU's cube is held by FLIP to its golden" "warp/warp" "$(nativeOn MINGW64_NT-10.0)"
     gateCase "natively on Linux, it names no software GPU, and the cube is held by FLIP to WARP's golden" "/warp" "$(nativeOn Linux)"
-    gateCase "natively on macOS, it names none and is held to none, its window having no surface yet" "/" "$(nativeOn Darwin)"
+    gateCase "natively on macOS, it names no software GPU, and the cube is held by FLIP to WARP's golden" "/warp" "$(nativeOn Darwin)"
     # Which browser's leg offers no fallback adapter (offersNoFallback, tools/legs.sh), on each system: the one a leg whose
     # device never opens is run on.
     fallbackOn() { local sys="$1" browser="$2"; (uname() { echo "$sys"; }; if offersNoFallback "$browser"; then echo none; else echo fallback; fi); }
@@ -714,11 +690,6 @@ else
     for mode in debug release; do
         if ! buildCube "$mode"; then
             buildFailed "examples/cube, native, $mode," "tests/out/build-cube-$mode.log"
-        elif [ "$onDarwin" = 1 ]; then
-            echo "-- examples/cube, native, $mode: on macOS its window has no surface yet (GPU-11)"
-            runCube "$mode" "" "tests/out/run-cube-$mode.log" || true
-            cubeRefused "tests/out/run-cube-$mode.log" "native, $mode"
-            builtAs "tests/out/run-cube-$mode.log" "$mode" "examples/cube, native, $mode"
         else
             flip="$(nativeFlip)"
             echo "-- examples/cube, native, $mode, on the GPU${flip:+, --flip-against $flip}"

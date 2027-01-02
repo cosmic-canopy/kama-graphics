@@ -26,8 +26,8 @@ package follows [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of its passes in order with its view and its nanoseconds, and the whole frame's. A renderer that asks for its own GPU
   asks for timestamps where its adapter has them, and `supportsTimestamp()` says so: natively a Mac has none until wgpu
   reads them right (`@kama/gpu` 0.1.2). `examples/instances` prints what the GPU took, on a page too.
-- **Added: it draws in a window on Linux,** on X11, with `@kama/gpu` 0.1.4's surface there (its GPU-11). Nothing in the
-  library changed: its window tests and `examples/cube` run there now, and ask for that version.
+- **Added: it draws in a window on Linux,** on X11, **and on macOS,** with `@kama/gpu` 0.1.4's surfaces there (its GPU-11).
+  Nothing in the library changed: its window tests and `examples/cube` run on both now, and ask for that version.
 - **Changed: `RenderInfo` gains `render`,** the render's number, first of its fields. A program that makes one with
   `RenderInfo.of(…)` names the new field.
 - **Changed: `@kama/gpu` `^0.1.3`:** 0.1.2's query sets time the passes, and 0.1.3 builds on kama 0.9.1523.

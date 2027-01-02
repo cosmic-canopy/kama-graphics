@@ -9,14 +9,13 @@ is the git log and [CHANGELOG.md](CHANGELOG.md).
 and the environment as data, GFX-24 to GFX-26, and GFX-2's loader and its textures: a glTF model drawn, its PNG, JPEG
 and KTX2 images decoded off the frame (§ Textures, § Loaders). A `Renderer` draws a scene of boxes, a program's own
 geometry or a glTF model's through a perspective camera into a window or a render target, with reversed depth, and reads
-either back as an `@kama/image` `Image`: natively on wgpu-native v29.0.1.1, into a window on Windows and into a render
-target on Linux and macOS, which have no surface until `@kama/window` answers their handles; and on the web, in headless
-Edge, Chrome for Testing and Firefox. `examples/cube`, a lit cube spun in a window, draws from one source on both legs,
-its last frame held to its golden on each software GPU byte for byte, and on the GPU natively and in Edge by FLIP. Its
-web code as a player gets it is held by a ratchet (`examples/cube/web-size.json`). A box is lit by directional and
-ambient lights through three.js r187's physical model (`MeshStandardMaterial`), or drawn unlit (`MeshBasicMaterial`). A
-material's shader is typed nodes compiled to WGSL at run time. A misuse the types cannot refuse is refused and reported,
-never ending the program. Every frame in the tests is held to its software GPU's golden.
+either back as an `@kama/image` `Image`: natively on wgpu-native v29.0.1.1, on Windows, Linux and macOS; and on the web,
+in headless Edge, Chrome for Testing and Firefox. `examples/cube`, a lit cube spun in a window, draws from one source on
+both legs, its last frame held to its golden on each software GPU byte for byte, and on the GPU natively and in Edge by
+FLIP. Its web code as a player gets it is held by a ratchet (`examples/cube/web-size.json`). A box is lit by directional
+and ambient lights through three.js r187's physical model (`MeshStandardMaterial`), or drawn unlit
+(`MeshBasicMaterial`). A material's shader is typed nodes compiled to WGSL at run time. A misuse the types cannot refuse
+is refused and reported, never ending the program. Every frame in the tests is held to its software GPU's golden.
 
 ## Using it
 
@@ -2448,8 +2447,9 @@ tick; Escape or the close button quits. It reaches the GPU only through the libr
 - **`cube --frames N`** draws N frames and exits, its window opened unfocused; on the web the page passes it. It asks
   `compile(scene:, camera:)` first and counts frames only once that is `Ready`, so each counted frame draws with no miss,
   and the cube turns a degree a frame, so the last frame is the same on every run. That frame is read back from the
-  window with `readWindowPixels()`. Its exit status is 1 when the frame was never read or was not as it should be, a
-  counted frame missed, or the renderer reported a misuse.
+  window with `readWindowPixels()`. A render the window gave no frame, as one wholly covered or hidden gives none on
+  macOS, is not counted, and 30 s of them end the run. Its exit status is 1 when the frame was never read or was not as
+  it should be, a counted frame missed, the window gave no frame for that long, or the renderer reported a misuse.
 - **`--golden <golden>`** names a software GPU's golden: `warp` or `swiftshader`, or either followed by the
   architecture the frame is drawn on, in lower-case letters and digits, `swiftshader-arm64`. A software GPU draws on the
   CPU, and on another architecture may round a texel differently, so the gate names the cube's golden for the machine's
@@ -2533,10 +2533,9 @@ prints a line for each view.
 - then `tests/`, one program, built debug and release and run natively, and built for the web and run under `kama run`
   in Edge, Firefox and the pinned Chrome for Testing, each started as `tools/browsers.mjs` says;
 - and `examples/cube` for 60 frames, built debug and release: natively on the GPU, held against WARP's golden by FLIP on
-  Windows and Linux, and with the leg's `--golden`; and in each browser beside the tests, with the leg's `--golden`
+  every system, and with the leg's `--golden`; and in each browser beside the tests, with the leg's `--golden`
   where it names one, and in Edge and in Firefox off Windows, each on its GPU, held against SwiftShader's golden by
-  FLIP. Natively on macOS a window has no surface yet (`@kama/window`'s WIN-12, `@kama/gpu`'s GPU-11), so there the run
-  is held to saying so in `@kama/gpu`'s words, until GPU-11 turns the hold red. Each run is held to its last frame read
+  FLIP. Each run is held to its last frame read
   back, as its golden, within FLIP's limits or as drawn, to 60 frames with no misuse reported, and to the build it says
   it is;
   its release build's JS to Closure. A leg that holds the cube to no golden fails. Natively the cube naming SwiftShader
@@ -2562,18 +2561,18 @@ prints a line for each view.
   (`tools/browsers.mjs`, kyoten's); held on 11 crafted cases, as is `tools/fetch-browsers.sh` filling the folder
   `tools/browsers.mjs` reads;
 - **every failure a `FAIL` line,** a crashed run's or a refused build's included, each naming what failed, held on 5
-  crafted cases; the cube's hold on macOS on 2; the golden each browser's leg names on each system on 6, and each native
+  crafted cases; the golden each browser's leg names on each system on 6, and each native
   leg on 3;
 - **the gate's last word on itself:** it runs itself once more under `tee` and fails a run that printed a `FAIL` line,
   whatever its status said, so a check that prints FAIL and forgets the status cannot pass. A passing gate prints none.
 
 Natively on Linux it is 2,278 cases on an RTX 4090 and 2,276 on lavapipe, which offers every present mode; 2,275 in
-Firefox and 2,316 in Chrome for Testing there (2027-01-01): a leg that names a software GPU compares its goldens too, a
-web leg reads the page's canvas and holds that it offers `Fifo` alone, and natively a mode the surface offers is taken.
-Natively the window run opens a system window, so it needs a display. On macOS the window run holds a renderer on it
-reporting once, as `Window`, that it has no surface yet, and leaves the cases after it to GPU-11, saying so. Natively on
-Windows the legs run with `@kama/gpu`'s `dxcompiler.dll` on the PATH (`tools/legs.sh`), so Direct3D 12 compiles with
-DXC, as Firefox's WebGPU does.
+Firefox and 2,316 in Chrome for Testing there, and 2,254 on macOS, whose adapter offers no timestamps (2027-01-01): a
+leg that names a software GPU compares its goldens too, a web leg reads the page's canvas and holds that it offers
+`Fifo` alone, and natively a mode the surface offers is taken. Natively the window run opens a system window, so it
+needs a display, and on macOS a session that is not locked, since a window the system shows none of gives no frames
+there. Natively on Windows the legs run with `@kama/gpu`'s `dxcompiler.dll` on the PATH (`tools/legs.sh`), so Direct3D
+12 compiles with DXC, as Firefox's WebGPU does.
 
 - **The goldens** (kyoten's rendering.md § Decided, GFX-1's part 1, questions 2 and 3):
   - Each leg names its software GPU: `--golden warp` natively on Windows and in Firefox there, whose fallback adapter

@@ -458,9 +458,9 @@ unsafe fn void textureCases(ref Verdicts found) {
     uint32 after = t.version();
     found.add(name: "texture: each setting written moves its version, so a renderer binds it again",
               why: after == before + 8 ? "" : "its version went ${before} to ${after}, not by 8");
-    Shared<TextureSource> source = t.source();
+    Shared<TextureSource> source = t.sourceMut();
     found.add(name: "texture: its source holds its image, 2 x 2", why: source.width() == 2 && source.height() == 2 ? "" : "it does not");
-    Shared<Texture> twin = new Texture.sharing(source: t.source());
+    Shared<Texture> twin = new Texture.sharing(source: t.sourceMut());
     uint32 imageBefore = twin.source().version();
     source.imageMut() = Optional::Some(value: one(r: 1, g: 2, b: 3));
     uint32 imageAfter = twin.source().version();
@@ -475,6 +475,18 @@ unsafe fn void textureCases(ref Verdicts found) {
     bool linear = match (source.image()) { case Some(value: i): i.colorSpace().transfer == Transfer::Linear; case None: false; };
     found.add(name: "texture: a source's image is changed in place through imageMut, which moves its version",
               why: linear && source.version() != inPlaceBefore ? "" : "it is not, or its version stayed");
+    // what a program that moves a map each frame does: the handle taken once, and written through
+    Shared<MeshStandardMaterial> worn = new MeshStandardMaterial.make();
+    worn.mapMut() = Optional::Some(value: copy t);
+    Optional<Shared<Texture>> kept = copy worn.mapMut();
+    uint32 compiled = worn.graphVersion();
+    match (kept) { case Some(value: moving): { moving.offsetMut() = F32Vec2.of(x: 0.25, y: 0.5); } case None: { } };
+    bool still = worn.graphVersion() == compiled;
+    bool shifted = match (worn.map()) { case Some(value: seen): seen.offset().x == 0.25 && seen.offset().y == 0.5; case None: false; };
+    worn.mapMut() = Optional::None;
+    bool again = worn.graphVersion() != compiled;
+    found.add(name: "texture: a map moved through a handle kept leaves its material's nodes as they were, and mapMut moves their version",
+              why: (still ? "" : "the kept handle's write moved it; ") + (shifted ? "" : "the map did not move; ") + (again ? "" : "mapMut did not move it"));
     found.add(name: "texture: a filter's mipmaps are read by its name, as three.js r187's WebGPU backend",
               why: MinificationTextureFilter::LinearMipmapLinear.mipmapped() && !MinificationTextureFilter::Linear.mipmapped()
                    && MinificationTextureFilter::NearestMipmapLinear.betweenLevelsLinear() && !MinificationTextureFilter::LinearMipmapNearest.betweenLevelsLinear()
@@ -990,7 +1002,7 @@ type resource TexturesRun {
     unsafe fn void drawBy(Renderer r, Shared<Scene> s, Shared<PerspectiveCamera> cam) {
         r.clearColorMut() = Color.fromHex(hex: 0x000000);
         r.render(scene: copy s, camera: copy cam);
-        Shared<RenderTarget> target = match (cam.target()) { case Some(value: x): copy x; case None: { panic(msg: "the camera has its target"); } };
+        Shared<RenderTarget> target = match (cam.targetMut()) { case Some(value: x): copy x; case None: { panic(msg: "the camera has its target"); } };
         this.reading = Optional::Some(value: r.readRenderTargetPixels(target: copy target));
         this.renderer = Optional::Some(value: give r);
         this.held = Optional::Some(value: s);
@@ -1199,7 +1211,7 @@ type resource TexturesRun {
     unsafe fn void again() {
         Shared<Scene> s = match (this.held) { case Some(value: x): copy x; case None: { return; } };
         Shared<PerspectiveCamera> cam = match (this.eye) { case Some(value: x): copy x; case None: { return; } };
-        Shared<RenderTarget> target = match (cam.target()) { case Some(value: x): copy x; case None: { return; } };
+        Shared<RenderTarget> target = match (cam.targetMut()) { case Some(value: x): copy x; case None: { return; } };
         match (this.renderer) {
             case Some(value: r): {
                 r.render(scene: copy s, camera: copy cam);
@@ -1411,7 +1423,7 @@ type resource TexturesRun {
             this.found.add(name: "texture-maps: its filter changed after a render samples so at the next", why: give why);
             match (this.keptMap) {
                 case Some(value: t): {
-                    Shared<TextureSource> source = t.source();
+                    Shared<TextureSource> source = t.sourceMut();
                     source.imageMut() = Optional::Some(value: one(r: 255, g: 255, b: 0));
                 }
                 case None: { }
@@ -1496,7 +1508,7 @@ type resource TexturesRun {
             this.found.add(name: "texture-maps: an image of two channels is grey and alpha, its alpha the texture's fourth value", why: give why);
             // one source, two textures: nearest on the left, linear on the right, each half the size
             Shared<Texture> sharp = textureOf(image: fourColours(), mag: MagnificationTextureFilter::Nearest);
-            Shared<Texture> soft = new Texture.sharing(source: sharp.source());
+            Shared<Texture> soft = new Texture.sharing(source: sharp.sourceMut());
             Shared<Scene> s = new Scene.make();
             Shared<Mesh> left = new Mesh.make(geometry: mapped(scale: 1.0), material: this.showing(map: sharp, colour: 0xffffff));
             left.positionMut() = F32Vec3.of(x: -0.45, y: 0.45, z: 0.0);
@@ -1525,7 +1537,7 @@ type resource TexturesRun {
             this.found.add(name: "texture: a source that keeps its image, as by default, still holds it once uploaded", why: holds ? "" : "it holds none");
             match (this.keptMap) {
                 case Some(value: t): {
-                    Shared<TextureSource> source = t.source();
+                    Shared<TextureSource> source = t.sourceMut();
                     source.imageMut() = Optional::Some(value: checker(width: 128, height: 128, r: 255, g: 0, b: 0));
                 }
                 case None: { }
@@ -1630,7 +1642,7 @@ type resource TexturesRun {
             this.found.add(name: "texture-maps: a 16-bit image keeps its 16 bits, a grey of 1000 / 65535 read back from a float target as 0.015259", why: give why);
             this.floatTarget = false;
             Shared<Texture> t = textureOf(image: one(r: 255, g: 0, b: 0), mag: MagnificationTextureFilter::Nearest);
-            Shared<TextureSource> source = t.source();
+            Shared<TextureSource> source = t.sourceMut();
             source.keepsImageMut() = false;
             this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: copy t, colour: 0xffffff), lit: false);
             this.keptMap = Optional::Some(value: give t);
@@ -1658,7 +1670,7 @@ type resource TexturesRun {
                                ? "" : "it reported ${count}, the first: " + first);
             match (this.keptMap) {
                 case Some(value: t): {
-                    Shared<TextureSource> source = t.source();
+                    Shared<TextureSource> source = t.sourceMut();
                     source.imageMut() = Optional::Some(value: one(r: 0, g: 255, b: 0));
                 }
                 case None: { }
@@ -1705,7 +1717,7 @@ type resource TexturesRun {
             this.found.add(name: "texture-maps: a source that keeps its image is drawn", why: give why);
             match (this.keptMap) {
                 case Some(value: t): {
-                    Shared<TextureSource> source = t.source();
+                    Shared<TextureSource> source = t.sourceMut();
                     source.keepsImageMut() = false;
                 }
                 case None: { }
@@ -1724,7 +1736,7 @@ type resource TexturesRun {
             // a setting moves the texture's stamp, so its material's group is made again and finds its upload
             match (this.keptMap) {
                 case Some(value: t): {
-                    Shared<TextureSource> source = t.source();
+                    Shared<TextureSource> source = t.sourceMut();
                     source.keepsImageMut() = false; t.magFilterMut() = MagnificationTextureFilter::Linear;
                 }
                 case None: { }
@@ -1735,7 +1747,7 @@ type resource TexturesRun {
             if (why.isEmpty()) { why = this.letGoneIn(); }
             this.found.add(name: "texture-maps: ...told to let it go after its upload as a setting changes, its group made again, it is drawn and then holds no image", why: give why);
             Shared<Texture> t = textureOf(image: one(r: 0, g: 0, b: 255), mag: MagnificationTextureFilter::Nearest);
-            Shared<TextureSource> source = t.source();
+            Shared<TextureSource> source = t.sourceMut();
             source.keepsImageMut() = false;
             this.draw(geometry: mapped(scale: 1.0), look: this.showing(map: copy t, colour: 0xffffff), lit: false);
             this.keptMap = Optional::Some(value: give t);
@@ -1744,7 +1756,7 @@ type resource TexturesRun {
             this.found.add(name: "texture-maps: a third source that lets its image go once uploaded is drawn", why: give why);
             match (this.keptMap) {
                 case Some(value: t): {
-                    Shared<TextureSource> source = t.source();
+                    Shared<TextureSource> source = t.sourceMut();
                     source.imageMut() = Optional::Some(value: one(r: 0, g: 255, b: 0));
                 }
                 case None: { }

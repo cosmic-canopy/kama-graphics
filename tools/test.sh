@@ -298,8 +298,36 @@ cubeRefused() {
     fi
 }
 
+# `refusedHeld <program> <check's log>`: the lines `kama check` refused are exactly the program's lines marked `refused`
+# (tests/refused/src/main.kama), so a read getter that hands out a writable handle again fails, and so does a twin that
+# no longer does. A log with no refusal at all is a check that never reached them.
+refusedHeld() {
+    local marked found
+    marked="$(tr -d '\r' < "$1" | grep -n '// refused$' | cut -d: -f1 | tr '\n' ' ')"
+    found="$(tr -d '\r' < "$2" | grep -oE 'main\.kama:[0-9]+:[0-9]+: error' | cut -d: -f2 | sort -nu | tr '\n' ' ')"
+    if [ -n "$marked" ] && [ "$marked" = "$found" ]; then
+        echo "ok   each read getter refuses a writable handle, $(echo "$marked" | wc -w | tr -d ' ') lines, and each twin gives one"
+    else
+        echo "FAIL $1: kama check refused line(s) ${found:-none }and the lines marked refused are ${marked:-none }"
+        failed=1
+    fi
+}
+
 step "the gate's own verdicts, crafted"
 mkdir -p tests/out
+printf '%s\n' 'a = m.map();   // refused' 'b = copy m.mapMut();' 'c = m.aoMap();   // refused' > tests/out/crafted-refused.kama
+printf '%s\n' 'src/main.kama:1:4: error: read-only' 'src/main.kama:3:4: error: read-only' > tests/out/crafted-refused.log
+gateCase "each marked line refused, and no other, is held" \
+    "ok   each read getter refuses a writable handle, 2 lines, and each twin gives one"$'\n'"failed=0" \
+    "$(failed=0; refusedHeld tests/out/crafted-refused.kama tests/out/crafted-refused.log; echo "failed=$failed")"
+printf '%s\n' 'src/main.kama:1:4: error: read-only' > tests/out/crafted-refused.log
+gateCase "a marked line the compiler takes fails" \
+    "FAIL tests/out/crafted-refused.kama: kama check refused line(s) 1 and the lines marked refused are 1 3 "$'\n'"failed=1" \
+    "$(failed=0; refusedHeld tests/out/crafted-refused.kama tests/out/crafted-refused.log; echo "failed=$failed")"
+printf '%s\n' 'src/main.kama:1:4: error: x' 'src/main.kama:2:4: error: x' 'src/main.kama:3:4: error: x' > tests/out/crafted-refused.log
+gateCase "a twin the compiler refuses fails" \
+    "FAIL tests/out/crafted-refused.kama: kama check refused line(s) 1 2 3 and the lines marked refused are 1 3 "$'\n'"failed=1" \
+    "$(failed=0; refusedHeld tests/out/crafted-refused.kama tests/out/crafted-refused.log; echo "failed=$failed")"
 gateCase "a command that passes says nothing" "failed=0" "$(failed=0; must "a pass" true; echo "failed=$failed")"
 gateCase "a command that fails is named with its exit status, and the gate goes on" \
     "FAIL a refusal: exit 3"$'\n'"failed=1" "$(failed=0; must "a refusal" sh -c 'exit 3'; echo "failed=$failed")"
@@ -601,6 +629,9 @@ for manifest in kama.json tests/kama.json examples/cube/kama.json examples/inspe
     must "kama pkg install $manifest" quiet "$KAMA" pkg install "$manifest"
     must "kama check $manifest" "$KAMA" check "$manifest"
 done
+must "kama pkg install tests/refused/kama.json" quiet "$KAMA" pkg install tests/refused/kama.json
+"$KAMA" check tests/refused/kama.json > tests/out/refused.log 2>&1 || true   # refused is what it must be
+refusedHeld tests/refused/src/main.kama tests/out/refused.log
 
 gpu="$(nativeGolden)"
 for mode in debug release; do

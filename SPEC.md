@@ -5,7 +5,7 @@ tested. What comes next is [ROADMAP.md](ROADMAP.md), every feature it will have 
 decided design and the library's departures from kama's are [AGENTS.graphics.md](AGENTS.graphics.md), and its history
 is the git log and [CHANGELOG.md](CHANGELOG.md).
 
-**Where it stands** (0.2.0, kama 0.9.1232): GFX-1's six parts, GFX-21's first three, the flat scene, views, and lights
+**Where it stands** (0.3.0, published 2027-01-02; kama 0.10.0): GFX-1's six parts, GFX-21's first three, the flat scene, views, and lights
 and the environment as data, GFX-24 to GFX-26, and GFX-2's loader and its textures: a glTF model drawn, its PNG, JPEG
 and KTX2 images decoded off the frame (§ Textures, § Loaders). A `Renderer` draws a scene of boxes, a program's own
 geometry or a glTF model's through a perspective camera into a window or a render target, with reversed depth, and reads
@@ -55,6 +55,14 @@ and a camera names a render target, `camera.targetMut() = Optional::Some(value: 
 question 3): nodes, geometries, materials and render targets. Handing one on keeps a reference, so one material serves
 many meshes, and the last drop frees it. Colours, vectors, `Euler` and render info are plain values, and a `Renderer` is
 a resource the program owns.
+
+**A getter reads, and its `Mut` twin writes.** `x()` hands back a read-only handle, `Shared<const T>`, and `xMut()` the
+writable one: `mesh.material()` is read, `mesh.materialMut()` written through or replaced. kama holds it: nothing makes
+a read-only handle writable, so a program that writes takes the twin, from an object it holds writable itself. A
+function that only reads takes a `Shared<const T>`, which either gives. **Take a twin's handle once, and keep it.** A
+twin that hands out the place itself, as `mapMut()`, `geometryMut()` and `materialMut()` do, marks its owner changed at
+each call, since the program may replace what is there, and for a material's map that compiles its nodes again. Writing
+through a handle kept marks what it is written to alone: a map's `offsetMut()` moved each frame compiles nothing.
 
 ## Colour
 
@@ -452,7 +460,7 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
   `nodeMut()`.
 - **`add(object:)` adds a child, taking it from any parent it had, and `remove(object:)` takes one out,** as three.js's;
   removing a node that is not a child leaves everything as it was. `childCount()` and `child(index:)` read the
-  children. A node is held by every holder of its `Shared`, the tree included, and freed with the last.
+  children, and `childMut(index:)` hands one back writable. A node is held by every holder of its `Shared`, the tree included, and freed with the last.
 - **`add` says whether it added.** A node added under itself or one of its own children would make a loop the scene
   could never walk or free, so `add` refuses it: it changes nothing (each node keeps its children, its parent and its
   marks), prints the refusal and says `false`, which a program may ignore (§ Misuse). Godot's `add_child` and three.js's
@@ -464,7 +472,8 @@ Decided, GFX-1's part 2, question 4), as `@kama/gpu` reports every misuse of Web
 - **Every node has three.js's `name`,** `name()`/`nameMut()`, a `string`, `""` until a program names it (kyoten's
   rendering.md § Decided, 2026-12-13). Nothing is drawn by it, so naming a node marks nothing. The glTF loader names the
   nodes it makes as three.js's `GLTFLoader` does.
-- **`getObjectByName(name:)` gives the first node below this one with that name,** an `Optional<Shared<Object3D>>`:
+- **`getObjectByName(name:)` gives the first node below this one with that name,** an
+  `Optional<Shared<const Object3D>>`, and `getObjectByNameMut(name:)` the same node writable:
   its children in order, each before its own children, as three.js's. An unnamed node answers `""`. **Departure:**
   three.js's checks the node itself first and can answer `this`; a kama method cannot hand back the `Shared` that holds
   its object (kyoten's KY-58, kama's KR-395), so the node itself is left out, and a program holding it compares its
@@ -669,7 +678,7 @@ beside the tree's meshes, and its lights; a view draws any flat scene (§ Views)
 it draws into, a rectangle of it, an order and a clear. An engine keeps one for each camera it draws, as Filament's `View`, Godot's viewport
 and Bevy's camera are kept, and draws every view of a frame in one render.
 
-- **`new View.make(scene:, fovRad:, near:, far:)`,** held through `Shared`, a view of a `FlatRenderScene`, `scene()`; and
+- **`new View.make(scene:, fovRad:, near:, far:)`,** held through `Shared`, a view of a `FlatRenderScene`, `scene()`/`sceneMut()`; and
   `View.withInfiniteFar(scene:, fovRad:, near:)`. Its camera is at the identity in the cell at the origin, drawing into
   the window, until set.
 - **Its camera is data:** `place(world:, cell:)`, a world matrix within a cell, as an `Instance` is placed, read back with
@@ -1073,7 +1082,8 @@ kyoten's rendering.md § Decided, 2026-12-22, the texture path's first four ques
     `texture(name:, at:)` samples at `at` alone, as r187's texture node given its coordinates does;
   - `generateMipmaps()`/`generateMipmapsMut()`, true by default: its mip levels made where its `minFilter` reads them
     (below); `name()`/`nameMut()`, "" by default, which moves nothing.
-- **Its image is its `TextureSource`, three.js's `Source`:** `source()`; `image()`, an `Optional<Image>`, and
+- **Its image is its `TextureSource`, three.js's `Source`:** `source()`/`sourceMut()`, the one source of every
+  texture made `sharing` it; `image()`, an `Optional<Image>`, and
   `imageMut()`, which moves the source's `version()`, so a renderer uploads it again before its next draw, as three.js's
   `needsUpdate`, the image changed in place or replaced; `width()` and `height()`.
 - **An image may still be on its way as its source is made,** a JPEG the browser is decoding (kyoten's rendering.md
@@ -1660,10 +1670,10 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
   - sparse indices that are not unsigned, or that do not increase, or that reach past the accessor's count;
   - sparse indices or values that run past their bufferView's end.
 - **`GLTF` gives the file's scenes, as three.js's `gltf.scene` and `gltf.scenes`.** `scenes()` gives each scene in the
-  file's order as a `Group` holding its root nodes, since three.js's `loadScene` gives a `Group`, not a `Scene`, by
-  value, each the file's own `Group`, so a program changes what it reaches through it, as `cameras()` gives its cameras.
-  `scene()` gives the scene the file's `scene` names, or with none the first, and `None` for a file with no scenes. A
-  program adds one to its own `Scene`. Only nodes a scene reaches are built, as in three.js. A node is built as
+  file's order as a `Group` holding its root nodes, since three.js's `loadScene` gives a `Group`, not a `Scene`, each
+  the file's own. `scene()` gives the scene the file's `scene` names, or with none the first, and `None` for a file with
+  no scenes. Both are read, and `scenesMut()` and `sceneMut()` hand back the same `Group`s writable, to change or to add
+  to a program's own `Scene`. Only nodes a scene reaches are built, as in three.js. A node is built as
   three.js's `_loadNodeShallow` builds it, its children under it in the file's order, of its objects in three.js's
   order: its mesh's object, its camera and its `KHR_lights_punctual` light, each where it has one. A node of one object
   is that object; of several, a `Group` of them, each at the `Group`'s origin and keeping its own name; and of none, a
@@ -1755,8 +1765,8 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **`GLTF.cameras()` and `directionalLights()` list the cameras and the suns the file's scenes hold,** one for each node
   that uses one, a copy included, in each scene that holds the node, in the walk's order, as glTFast's
   `SceneInstance.Cameras` and `Lights` and Filament's `getCameraEntities()` and `getLightEntities()` list them. Each
-  entry is the scene's own object, so a program draws through a loaded camera or changes a loaded sun; each call gives a
-  new list of handles to them. `cameraIndexOf(object:)` and `lightIndexOf(object:)` give the file's camera or light an
+  entry is the scene's own object, and `camerasMut()` and `directionalLightsMut()` give a list of writable handles to
+  them, so a program draws through a loaded camera or changes a loaded sun. `cameraIndexOf(object:)` and `lightIndexOf(object:)` give the file's camera or light an
   object was built from, a stand-in's too, and `None` for any other, as `nodeIndexOf` gives its node. **Departure:**
   three.js's `gltf.cameras` holds one camera for each of the file's, so for a camera two nodes use its entry is in no
   scene, and it lists no light.
@@ -1770,11 +1780,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
 - **`GLTF` gives the file's meshes and materials, each at the file's index,** as Bevy's `Gltf.meshes` and
   `Gltf.materials`, Godot's `GLTFState.get_meshes()` and `get_materials()`, and glTFast's `GetMeshes()` and
   `GetMaterial(index)` give them:
-  - **`materials()`:** material i at i, by value, each the file's own material, so a program changes it, as `cameras()`
-    gives its cameras; a `GLTFMaterial`, typed, as `AttributeArray` holds a typed array, so a reader takes each case and
+  - **`materials()`:** material i at i, each the file's own material, which a program changes through
+    `materialsMut()`, as `camerasMut()` gives its cameras; a `GLTFMaterial`, typed, as `AttributeArray` holds a typed array, so a reader takes each case and
     none draws an unlit file lit (kyoten's rendering.md § Decided, 2026-12-24, the owner's entry on unlit):
     `Standard(material:)`, a `MeshStandardMaterial`, or `Basic(material:)`, the `MeshBasicMaterial` an unlit material is
-    drawn as. Its `material()` is the `Shared<Material>` it draws with, as a `Mesh` holds it. **A material giving
+    drawn as. Its `material()`/`materialMut()` is the material it draws with, as a `Mesh` holds it. **A material giving
     `KHR_materials_unlit`** (`{}` included, whether or not `extensionsUsed` lists it, as its other extensions are read)
     is `Basic`, as r187's `GLTFMaterialsUnlitExtension` makes it (`GLTFLoader.js:821-855`): its `color` the
     `baseColorFactor`, linear, its `map` its base color texture as below, its side as `doubleSided` says and its
@@ -1836,10 +1846,11 @@ whatever it does, a program can do too. Its JSON schema is a child module no pro
     at it in `issues()`;
   - **`defaultMaterial()`:** glTF's default material, `Standard`, as three.js's `createDefaultMaterial` makes it (white,
     metalness 1, roughness 1, no emission, front faces), one for the file, which every primitive naming no material
-    draws. `None` when every primitive names one;
+    draws, writable through `defaultMaterialMut()`. `None` when every primitive names one;
   - **`meshes()`:** mesh i at i, a `GLTFMesh`: its `name()` as the file gives it, "" where none, and its `primitives()`
     in order. Each `GLTFPrimitive` gives its `geometry()`, its `material()`, a `GLTFMaterial`, and its `mode()`, a
-    `GLTFMode` of glTF's seven, `Points` to `TriangleFan`.
+    `GLTFMode` of glTF's seven, `Points` to `TriangleFan`. `meshesMut()`, `primitivesMut()`, `geometryMut()` and
+    `materialMut()` reach the same, writable.
 
   A primitive's geometry is made as three.js's `addPrimitiveAttributes` makes it: each attribute its accessor, read by
   `loadAccessor`, under three.js's name (`POSITION` `position`, `NORMAL` `normal`, `TANGENT` `tangent`, `TEXCOORD_0`
@@ -2517,7 +2528,8 @@ prints a line for each view.
 `tools/test.sh` is the gate:
 - `tools/check-roadmap.sh` and `tools/check-features.sh`;
 - `tools/goldens-agree.sh` on five crafted records;
-- `kama check` on the library, its tests and its examples;
+- `kama check` on the library, its tests and its examples, and on `tests/refused/`, whose marked lines each ask a read
+  getter for a writable handle and whose others ask its twin: exactly the marked ones refused;
 - then `tests/`, one program, built debug and release and run natively, and built for the web and run under `kama run`
   in Edge, Firefox and the pinned Chrome for Testing, each started as `tools/browsers.mjs` says;
 - and `examples/cube` for 60 frames, built debug and release: natively on the GPU, held against WARP's golden by FLIP on

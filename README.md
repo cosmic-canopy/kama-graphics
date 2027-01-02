@@ -4,7 +4,7 @@ A lightweight 3D graphics library for [kama](https://kama-lang.org), on `@kama/g
 materials, lights and cameras. It names no engine, so a tool, an editor, a product or a game can use it, and it
 does not need a frame loop, a simulation or real time.
 
-**Status (0.2.0):** a `Renderer` draws a scene through a perspective camera into an `@kama/window` window or a render
+**Status (0.3.0):** a `Renderer` draws a scene through a perspective camera into an `@kama/window` window or a render
 target, and reads either back as an `@kama/image` `Image`. A mesh is a box or a `BufferGeometry` of a program's own, lit
 by directional and ambient lights through a physically based material or drawn unlit, with reversed depth, a depth
 prepass, an HDR frame, AgX tone mapping by default, 4x MSAA, and pipelines compiled off the frame. A scene is a graph of
@@ -25,14 +25,14 @@ its status, is [FEATURES.md](FEATURES.md), and exactly what is built is [SPEC.md
 
 ## Using it
 
-It needs kama 0.9.1232 or later. A program names it, `@kama/window` for its window, `@kama/gpu` when it uses a device
+It needs kama 0.9.1523 or later. A program names it, `@kama/window` for its window, `@kama/gpu` when it uses a device
 itself, and `@kama/image` when it reads frames back, and sets `"webgpu": true` in its own `kama.json` (kama reads that
 key from the root manifest only):
 
 ```json
 "dependencies": {
-  "@kama/graphics": { "version": "^0.2.0" },
-  "@kama/window": { "version": "^0.1.0" }
+  "@kama/graphics": { "version": "^0.3.0" },
+  "@kama/window": { "version": "^0.1.1" }
 },
 "webgpu": true
 ```

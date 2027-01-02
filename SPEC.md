@@ -2590,8 +2590,8 @@ prints a line for each view.
 - **the gate's last word on itself:** it runs itself once more under `tee` and fails a run that printed a `FAIL` line,
   whatever its status said, so a check that prints FAIL and forgets the status cannot pass. A passing gate prints none.
 
-Natively on Linux it is 2,293 cases on an RTX 4090 and 2,291 on lavapipe, which offers every present mode; 2,290 in
-Firefox and 2,331 in Chrome for Testing there (2027-01-01): a leg that names a software GPU compares its goldens too, a
+Natively on Linux it is 2,296 cases on an RTX 4090 and 2,294 on lavapipe, which offers every present mode; 2,293 in
+Firefox and 2,334 in Chrome for Testing there (2027-01-01): a leg that names a software GPU compares its goldens too, a
 web leg reads the page's canvas and holds that it offers `Fifo` alone, and natively a mode the surface offers is taken.
 Natively the window run opens a system window, so it needs a display. On macOS the window run holds a renderer on it
 reporting once, as `Window`, that it has no surface yet, and leaves the cases after it to GPU-11, saying so. Natively on
@@ -2780,7 +2780,7 @@ DXC, as Firefox's WebGPU does.
 - **Part 3's third part, step 3, with no GPU** (`tests/src/physical.kama`):
   - a standard material's WGSL holding each of three.js's functions once under its name, the DFG table's read and the
     camera's position before the loop over the lights, and `BRDF_GGX` inside it; the occlusion's two functions in a
-    material that gives an occlusion alone;
+    material that gives an occlusion alone, and the number raised to a power there held at 0;
   - the float64 reference the drawn cases are held to against what three.js r188 itself drew under an ambient light, 13
     surfaces, turned, coloured, metal and occluded, within 0.0002 (kyoten's `.scratch/audit-r188/ambient-188.html`);
   - the physical model lit in the vertex stage, refused in the DFG table's words;
@@ -2795,11 +2795,13 @@ DXC, as Firefox's WebGPU does.
     roughness 0.2, half metal; the three slots set, a roughness of 1.5 among them, capped at 1; the slots cleared with an
     emissive; and an ambient light alone on the default material;
   - an ambient light alone on a program's material, (lit − r188's float64 value) × 128 + 0.5, within a step of mid-grey,
-    so a term of a thousandth is many steps: a white dielectric, a grey metal and an occluded half metal. No WebGPU error;
+    so a term of a thousandth is many steps: a white dielectric, a grey metal, an occluded half metal and an occluded
+    black dielectric. No WebGPU error;
   - an ambient light alone on a wide box, its centre texel within a step: a metal facing the camera; turned 65 degrees, a
     smoother metal, a quarter metal and a dark dielectric; a smooth metal turned and occluded, and a dielectric occluded.
     Then where r188 gives no number or no end: an occlusion below 0 beside a sun, and a rough metal of a colour past 1;
-  - a program's own material drawing `reflectedDirection` at a roughness of 0.8, within a step;
+  - a program's own material drawing `reflectedDirection` at a roughness of 0.8, and one drawing
+    `environmentBrdfMultiScattering` at an F90 of 0.5, each within a step;
   - how rough a surface's turning normals make it, on a square whose vertices' normals turn across it, each centre texel
     within a step of the change worked in float64 from the exact rays through it and the texels beside it: along the
     view's x, turning either way, and its y, by a camera rolled about its view, so the world's axes say otherwise; along

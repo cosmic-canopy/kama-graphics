@@ -30,7 +30,7 @@ import {
     graphics::FloatNode, graphics::vec3, graphics::vec4, graphics::constant, graphics::varying, graphics::cameraPosition,
     graphics::normalWorld, graphics::lit, graphics::IndirectInputs, graphics::PhysicalLightingModel, graphics::MeshStandardMaterial,
     graphics::DirectionalLight, graphics::AmbientLight, graphics::dfgTable, graphics::fSchlick, graphics::getGeometryRoughness,
-    graphics::reflectedDirection,
+    graphics::reflectedDirection, graphics::environmentBrdfMultiScattering, graphics::vec2,
     graphics::cameraViewMatrix, graphics::BufferGeometry, graphics::BufferAttribute, graphics::GeometryError, graphics::VertexLayout,
     gpuResolved, Verdicts, encoded, sampledAt,
 };
@@ -291,6 +291,13 @@ unsafe fn void physicalCases(ref Verdicts found) {
             }
             found.add(name: "PhysicalLightingModel: a material that gives an occlusion holds r188's multiBounceOcclusion and computeSpecularOcclusion once each, and one that gives none holds neither",
                       why: give off);
+            // no picture can show this one: WGSL leaves a power of a number below 0 undefined, and every GPU here gives a
+            // number that is then held to 0
+            isize body = firstAfter(hay: shaded, needle: "fn computeSpecularOcclusion(", from: 0);
+            isize raised = body < 0 ? -1 : firstAfter(hay: shaded, needle: "pow(max(", from: body);
+            isize end = body < 0 ? -1 : firstAfter(hay: shaded, needle: "}", from: body);
+            found.add(name: "PhysicalLightingModel: the number computeSpecularOcclusion raises to a power is held at 0 or more in its WGSL, where r188 raises one below 0",
+                      why: raised >= 0 && raised < end ? "" : "`pow(max(` is at ${raised}, and the function runs from ${body} to ${end}");
         }
         // what the surface's turning normals add is measured once, before the loop, and only where its vertices' normals shade it
         {
@@ -433,6 +440,24 @@ type resource ShowReflected implements Material {
     }
 }
 
+// A program's own material showing `environmentBrdfMultiScattering` with a reflectance at grazing of 0.5, which the
+// standard material's, 1, never is, of a surface reflecting (0, 0.2, 0.4) at normal incidence.
+type resource ShowScattered implements Material {
+    public const fn MaterialState state() { return MaterialState.defaults(); }
+    MaterialGpu cache;
+    public ctor make() { this.cache = MaterialGpu.make(); }
+    public fn ref MaterialGpu gpuMut() { return this.cache; }
+    public const fn uint32 version() { return 0; }
+    public const fn uint32 graphVersion() { return 0; }
+    public fn void settings(ref MaterialSettings into) { }
+    public fn void shade(ref NodeBuilder builder) {
+        Vec3Node at0 = vec3(x: constant(value: 0.0), y: constant(value: 0.2), z: constant(value: 0.4));
+        Vec3Node shown = environmentBrdfMultiScattering(specularColor: at0, specularF90: constant(value: 0.5),
+                                                        scaleBias: vec2(x: constant(value: 0.6), y: constant(value: 0.3)));
+        builder.fragmentColor(node: vec4(xyz: shown, w: constant(value: 1.0)));
+    }
+}
+
 // A program's own material lit by the physical model, a grey of `colour`, roughness 1 and `metalness`, its occlusion
 // `occlusion` where it has one, showing (lit − `want`) × 128 + 0.5: a term of a thousandth, below the 8-bit target's
 // step, is many steps amplified. With the ambient light alone the DFG table is read at its corner texel, roughness 1
@@ -486,6 +511,13 @@ fn uint32 reflectedShown() {
     return storedAs(r: x / size * 0.5 + 0.5, g: y / size * 0.5 + 0.5, b: z / size * 0.5 + 0.5);
 }
 
+// What one channel of `ShowScattered` is, worked in float64.
+fn float64 scatteredAt(float64 f0) {
+    float64 once = f0 * 0.6 + 0.5 * 0.3;
+    float64 average = f0 + (1.0 - f0) * 0.047619;
+    return once + once * average / (1.0 - 0.1 * average) * 0.1;
+}
+
 fn Vec3Node vec3Of(float32 v) {
     return vec3(x: constant(value: v), y: constant(value: v), z: constant(value: v));
 }
@@ -527,7 +559,7 @@ fn float64 bouncedRef(float64 seen, float64 albedo) {
     float64 more = ((seen * a + b) * seen + c) * seen;
     return more > seen ? more : seen;
 }
-// r188's `computeSpecularOcclusion`, its power's raised held at 0 or more.
+// r188's `computeSpecularOcclusion`, the number it raises to a power held at 0 or more.
 fn float64 specularOcclusionRef(float64 occlusion, float64 nv, float64 roughness) {
     float64 raised = nv + occlusion;
     if (raised < 0.0) { raised = 0.0; }
@@ -1239,6 +1271,13 @@ type resource PhysicalRun {
             if (!this.settled()) { return false; }
             this.found.add(name: "PhysicalLightingModel: an occluded half metal matches r188's formulas in float64 to 1/128 of a step, both its occlusions among them",
                            why: this.centreIs(want: storedAs(r: 0.5, g: 0.5, b: 0.5)));
+            // black, so what it reflects is all it shows, and r188's bounces alone would darken that below the occlusion
+            this.amplifiedOn(colour: 0.0, metalness: 0.0, occlusion: Optional::Some(value: 0.4));
+            this.next(to: 32);
+        } else if (this.stage == 32) {
+            if (!this.settled()) { return false; }
+            this.found.add(name: "PhysicalLightingModel: an occluded black dielectric is never darkened below its occlusion, to 1/128 of a step",
+                           why: this.centreIs(want: storedAs(r: 0.5, g: 0.5, b: 0.5)));
             // an aoMapIntensity above 1 takes the occlusion below 0, where r188 raises a number below 0 to a power
             this.ambientOn(r: 0.9, g: 0.5, b: 0.1, roughness: 0.5, metalness: 1.0, occlusion: Optional::Some(value: -1.5), rad: 0.0, sun: true);
             this.next(to: 29);
@@ -1262,6 +1301,14 @@ type resource PhysicalRun {
             if (!this.settled()) { return false; }
             this.found.add(name: "reflectedDirection(): the view mirrored about the normal, leaning to it by the roughness to the fourth, of length 1, within a step",
                            why: this.centreIs(want: reflectedShown()));
+            Shared<Scene> s = new Scene.make();
+            s.add(object: new Mesh.make(geometry: new BoxGeometry.make(width: 1.0, height: 1.0, depth: 1.0), material: new ShowScattered.make()));
+            this.draw(s: give s);
+            this.next(to: 33);
+        } else if (this.stage == 33) {
+            if (!this.settled()) { return false; }
+            this.found.add(name: "environmentBrdfMultiScattering(): a reflectance at grazing of 0.5 is scattered once and many times as r188's, within a step",
+                           why: this.centreIs(want: storedAs(r: scatteredAt(f0: 0.0), g: scatteredAt(f0: 0.2), b: scatteredAt(f0: 0.4))));
             DeviceErrors errs = this.device.takeErrors();
             isize nerr = errs.reports().length();
             string firstError = nerr > 0 ? errs.reports()[0].message() : "";
